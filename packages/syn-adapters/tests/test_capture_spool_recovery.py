@@ -241,10 +241,11 @@ async def test_unrecoverable_spool_is_never_claimed_again_and_keeps_its_reason(
     for session in ("gone", "healthy"):
         await spools.project(CaptureSpool(run=run, session_id=session, phase_id="phase"))
     async with db_pool.acquire() as conn:
-        # Claim order is retry_at: the doomed spool is leased first.
+        # Claim order is retry_at, and a new spool's is '-infinity': moving the
+        # neighbour later (still due) makes the doomed spool the one leased first.
         await conn.execute(
             """UPDATE session_capture_spools SET retry_at=now()-interval '1 hour'
-            WHERE source_instance_id=$1 AND session_id='gone'""",
+            WHERE source_instance_id=$1 AND session_id='healthy'""",
             source,
         )
     lease = await spools.claim(lease_seconds=60, backends=("docker",))
