@@ -1,13 +1,23 @@
 """Only a fully drained page can advance the durable capture cursor."""
 
+import logging
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
 
-from syn_adapters.session_inventory.recovery_worker import CaptureRecoveryWorker, RecoveryReaders
+from syn_adapters.session_inventory.recovery_worker import (
+    CaptureRecoveryWorker,
+    CaptureVolumeMissingError,
+    RecoveryReaders,
+)
 from syn_adapters.session_inventory.spool_drain import SpoolDrainProgress
-from syn_domain.contexts.agent_sessions import CaptureSpool, CaptureSpoolLease, RunIdentity
+from syn_domain.contexts.agent_sessions import (
+    CaptureSpool,
+    CaptureSpoolLease,
+    CaptureSpoolLeaseLost,
+    RunIdentity,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -219,3 +229,70 @@ async def test_traversal_frozen_by_an_earlier_claim_never_releases(carried: str)
     assert await worker.step()
     spools.mark_drained.assert_awaited_once_with(lease)
     release.after_drain.assert_awaited_once_with(lease, exclusive=False)
+
+
+def _opening_fails(error: Exception) -> object:
+    class Failing:
+        @asynccontextmanager
+        async def open(self, lease, *, fence):
+            raise error
+            yield
+
+    return Failing()
+
+
+async def test_missing_volume_is_marked_unrecoverable_once_without_a_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lease = _lease()
+    spools, drain = AsyncMock(), AsyncMock()
+    spools.claim.return_value = lease
+    error = CaptureVolumeMissingError("Registered capture volume no longer exists")
+    worker = CaptureRecoveryWorker(
+        spools, {"docker": _opening_fails(error)}, drain, lease_seconds=120, retry_seconds=10
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await worker.step()
+    spools.mark_unrecoverable.assert_awaited_once_with(
+        lease, reason="Registered capture volume no longer exists"
+    )
+    spools.advance.assert_not_awaited()
+    [record] = [r for r in caplog.records if r.name.endswith("recovery_worker")]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert "session" in record.getMessage()
+    assert "no longer exists" in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FileNotFoundError("Registered capture volume is not available"), RuntimeError("daemon")],
+)
+async def test_any_other_open_failure_stays_retryable(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    lease = _lease()
+    spools, drain = AsyncMock(), AsyncMock()
+    spools.claim.return_value = lease
+    worker = CaptureRecoveryWorker(
+        spools, {"docker": _opening_fails(error)}, drain, lease_seconds=120, retry_seconds=10
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await worker.step()
+    spools.mark_unrecoverable.assert_not_awaited()
+    spools.advance.assert_awaited_once_with(lease, after=0, watermark=None, retry_seconds=10)
+    assert any(r.exc_info is not None for r in caplog.records)
+
+
+async def test_lease_lost_while_marking_unrecoverable_is_suppressed() -> None:
+    lease = _lease()
+    spools, drain = AsyncMock(), AsyncMock()
+    spools.claim.return_value = lease
+    spools.mark_unrecoverable.side_effect = CaptureSpoolLeaseLost("taken")
+    error = CaptureVolumeMissingError("Registered capture volume no longer exists")
+    worker = CaptureRecoveryWorker(
+        spools, {"docker": _opening_fails(error)}, drain, lease_seconds=120, retry_seconds=10
+    )
+    assert await worker.step()
+    spools.mark_unrecoverable.assert_awaited_once()
+    spools.advance.assert_not_awaited()

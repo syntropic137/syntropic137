@@ -13,7 +13,7 @@ from agentic_isolation.session_spool import WorkspaceSpoolReader, capture_retain
 
 from syn_adapters.workspace_backends.image_verification import verify_image_async
 
-from .recovery_worker import RecoveryReaders
+from .recovery_worker import CaptureVolumeMissingError, RecoveryReaders
 from .workspace_location import workspace_capture_location
 
 if TYPE_CHECKING:
@@ -72,6 +72,18 @@ async def volume_unreferenced(volume: str) -> bool:
     return users.exit_code == 0 and not users.stdout.strip()
 
 
+async def _volume_absent(volume: str) -> bool:
+    """True only when the daemon answered and listed no such volume.
+
+    An unreachable or failing daemon is never "absent": that is transient.
+    Volume names are ``syn-capture-<hex>``, so the anchored filter is exact.
+    """
+    listed = await _docker(
+        ["volume", "ls", "--quiet", "--filter", f"name=^{volume}$"], max_bytes=65536
+    )
+    return listed.exit_code == 0 and not listed.stdout.strip()
+
+
 class DockerSpoolRecovery:
     def __init__(self, image: str) -> None:
         self._image = image
@@ -87,6 +99,8 @@ class DockerSpoolRecovery:
         # Never manufacture an empty replacement for a lost capture volume.
         exists = await _docker(["volume", "inspect", location.volume_name], max_bytes=65536)
         if exists.exit_code != 0:
+            if await _volume_absent(location.volume_name):
+                raise CaptureVolumeMissingError("Registered capture volume no longer exists")
             raise FileNotFoundError("Registered capture volume is not available")
         # Checked before our helper attaches: any other reference (a running or
         # stopped workspace) could still write, so this traversal cannot release.

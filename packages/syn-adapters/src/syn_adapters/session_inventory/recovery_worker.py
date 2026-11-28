@@ -45,6 +45,13 @@ class SpoolReleasePort(Protocol):
         ...
 
 
+class CaptureVolumeMissingError(FileNotFoundError):
+    """The backend answered that the spool's capture storage no longer exists.
+
+    Permanent: raise it only on a definite answer, never when the backend
+    could not be asked. Anything else stays retryable."""
+
+
 class SpoolRecoveryPort(Protocol):
     def open(
         self, lease: CaptureSpoolLease, *, fence: Callable[[], Awaitable[None]]
@@ -53,7 +60,9 @@ class SpoolRecoveryPort(Protocol):
 
         ``fence`` renews the lease and raises ``CaptureSpoolLeaseLost`` once
         another worker owns it. An adapter that changes what it reopens calls it
-        after every slow step and before every destructive one."""
+        after every slow step and before every destructive one.
+
+        Raises ``CaptureVolumeMissingError`` when the spool's storage is gone."""
         ...
 
 
@@ -86,6 +95,11 @@ class CaptureRecoveryWorker:
             return False
         try:
             await self._execute(lease)
+        except CaptureVolumeMissingError as exc:
+            # Retrying cannot bring bytes back: record it once and stop claiming it.
+            logger.warning("Capture spool %s is unrecoverable: %s", lease.spool.session_id, exc)
+            with suppress(CaptureSpoolLeaseLost):
+                await self._spools.mark_unrecoverable(lease, reason=str(exc))
         except Exception:
             logger.exception("Capture recovery failed; retained spool remains retryable")
             with suppress(CaptureSpoolLeaseLost):
