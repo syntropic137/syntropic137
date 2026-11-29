@@ -6220,6 +6220,8 @@ export interface components {
             session_store?: components["schemas"]["SessionStoreHealth"] | null;
             /** @description The GitHub Events API poller (#1870). Omitted when it is not running, e.g. with no GitHub App configured or polling disabled. */
             event_poller?: components["schemas"]["EventPollerHealth"] | null;
+            /** @description The configured workspace image against the pinned one (#951). Omitted when the workspace settings could not be read. */
+            workspace_image?: components["schemas"]["WorkspaceImageHealth"] | null;
         };
         /**
          * HeatmapDayBucketResponse
@@ -11030,6 +11032,30 @@ export interface components {
         WorkflowTrendsResponse: {
             /** Trends */
             trends: components["schemas"]["WorkflowCardTrendResponse"][];
+        };
+        /**
+         * WorkspaceImageHealth
+         * @description The workspace image this instance runs against the pinned one (#951).
+         *
+         *     ``SYN_WORKSPACE_DOCKER_IMAGE`` may override the pin on purpose; this says
+         *     whether it does. Registry credentials are redacted from both references.
+         */
+        WorkspaceImageHealth: {
+            /**
+             * Configured
+             * @description The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset.
+             */
+            configured: string;
+            /**
+             * Pinned
+             * @description The digest-pinned default this build ships.
+             */
+            pinned: string;
+            /**
+             * Overridden
+             * @description True when the configured image is not the pinned one. Compared by @sha256: digest when both references carry one, otherwise by the exact reference.
+             */
+            overridden: boolean;
         };
         /**
          * WorkspaceReclaimHealth
