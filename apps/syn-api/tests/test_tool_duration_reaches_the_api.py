@@ -403,7 +403,7 @@ class _CodexRows:
     def __init__(self) -> None:
         self.rows: list[_Row] = []
 
-    def note_agent_activity(self, *, changed_nothing: bool = False) -> None:
+    def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
         # Part of the recorder protocol; it writes no row, so nothing in this
         # file - which is entirely about rows and their timestamps - reads it (#1303).
         return

@@ -15,7 +15,7 @@ from syn_domain.contexts.agent_sessions import ObservationType, SessionSummaryDa
 from syn_domain.contexts.orchestration.slices.execute_workflow.announced_model import (
     announced_model_from,
 )
-from syn_shared.events import GIT_COMMIT, SESSION_SUMMARY
+from syn_shared.events import GIT_COMMIT, GIT_PUSH, SESSION_SUMMARY
 from syn_shared.observed_model import OBSERVED_MODEL_KEY, REQUESTED_MODEL_KEY
 from syn_shared.pricing import cost_json_number
 
@@ -96,6 +96,7 @@ class ObservabilityCollector:
         self._observed_model: str | None = None
         self._saw_agent_activity = False
         self._may_have_written = False
+        self._reached_outside = False
 
     @property
     def requested_model(self) -> str | None:
@@ -158,7 +159,7 @@ class ObservabilityCollector:
         """
         return self._saw_agent_activity
 
-    def note_agent_activity(self, *, changed_nothing: bool = False) -> None:
+    def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
         """Record that the agent was seen doing something, whatever it was.
 
         For the stream processors, which see events this collector is never
@@ -176,11 +177,15 @@ class ObservabilityCollector:
         read-only. Left at its default, the activity may have written. See
         `may_have_written`.
 
+        ``outside``: `external_effect` could not certify it stayed inside. See `reached_outside`.
+
         Idempotent, and one-way: nothing un-sees activity.
         """
         self._saw_agent_activity = True
         if not changed_nothing:
             self._may_have_written = True
+        if outside:
+            self._reached_outside = True
 
     @property
     def may_have_written(self) -> bool:
@@ -203,6 +208,11 @@ class ObservabilityCollector:
         """
         return self._may_have_written
 
+    @property
+    def reached_outside(self) -> bool:
+        """Whether the agent may have written BEYOND its workspace, a push included (#2400)."""
+        return self._reached_outside
+
     async def record_hook_event(self, enriched: dict[str, Any]) -> None:
         """Record an enriched hook event to observability.
 
@@ -212,7 +222,7 @@ class ObservabilityCollector:
         way rather than as `tool_use` blocks are exactly the side effects a
         rerun would repeat (#1303).
         """
-        self.note_agent_activity()
+        self.note_agent_activity(outside=enriched.get("event_type") == GIT_PUSH)
         await self._note_shipped_commit(enriched.get("event_type"), enriched.get("context"))
         if self._writer is None:
             return
@@ -522,7 +532,7 @@ class ObservabilityCollector:
         These are scanned out of a tool's OUTPUT, so the work they describe -
         a commit, a push - has already happened by the time one is seen.
         """
-        self.note_agent_activity()
+        self.note_agent_activity(outside=event_type == GIT_PUSH)
         await self._note_shipped_commit(event_type, enriched.get("context"))
         if self._writer is None:
             return
