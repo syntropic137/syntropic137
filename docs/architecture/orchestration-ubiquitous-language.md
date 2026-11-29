@@ -1887,7 +1887,10 @@ only the keep; #2321 tracks the read side.
 
 **Content proof** (proposed, not yet in code, #2321) is a second judgment of a
 directory the guard kept: every tree and blob it holds that no advertised tip
-covers is among the **served objects** of a remote the Execution names. It
+covers, counting HEAD, the index and the working tree separately, is among the
+**served objects** of a remote the Execution names. A tree counts only by its
+own id, never by its entries, so its paths and modes are proven too. Served
+objects are walked only from the tips the remote advertised in that pass. It
 overturns only `unpushed_unproven`, `unreachable_objects`, `dirty` and
 `unversioned`, never `stash`, `submodule_store_unproven` or `unreadable`, and
 drops the **commit envelope** (message, authorship, parents) of what it

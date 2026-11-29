@@ -1,6 +1,7 @@
 # Content proof: reclaiming a retained workspace whose content is on the remote (#2321, part 2)
 
-**Status:** design, revision 1. Nothing here is built. Checked against
+**Status:** design, revision 2 (revision 1 plus the three verification
+findings R1–R3, recorded as open questions 9–11). Nothing here is built. Checked against
 `origin/main` @ `e2e02e794` on 2026-11-29. Every `file:line` below was read at
 that revision. Claims not read there are labelled **Assumption**.
 
@@ -29,8 +30,12 @@ The vocabulary used here:
 - **Content proof**: the proof that every piece of content a directory holds,
   and no ref the remote advertises already covers, is an object the remote
   serves. Content means trees and blobs. It does not mean commit or tag objects.
-- **Served objects**: every object id reachable from the refs a named remote
-  advertises, read from a store that holds only what that remote sent.
+  A tree counts as served only by its own id, never by its entries (see
+  "Trees are proven by id" below).
+- **Served objects**: every object id reachable from a set of **validated
+  tips**, the refs a named remote advertised in this pass, read from a store
+  that holds only what that remote sent. A served set always carries the tips
+  it was built from.
 - **Commit envelope**: what a commit object holds besides its tree, which is
   the message, author, committer, dates and parents. A content proof does not
   preserve it. See open question 1.
@@ -83,7 +88,7 @@ containers are still running, so it is not judging stale directories.
 |---|---|---|
 | `UNPUSHED_UNPROVEN` (`:325-351`) | **Yes** | Commits held by a local ref or reflog. Their trees and blobs are content. Only the commit envelope is lost (open question 1). |
 | `UNREACHABLE_OBJECTS` (`:318-322`) | **Yes** | The case #2321 names. Every unreachable tree and blob must be served. An unreachable commit or tag is proven through its tree. |
-| `DIRTY` (`:283-286`) | **Yes, with limits** | Every changed, staged or untracked regular file must be a served blob. A deletion or a mode-only change carries no blob and keeps the directory (see Q3 and open question 4). |
+| `DIRTY` (`:283-286`) | **Yes, with limits** | HEAD, the index and the working tree are each covered on their own: every index entry's blob id and every changed or untracked regular file must be a served blob (Q2, items 3 and 4). An unmerged or uninterpretable index keeps. A deletion or a mode-only change carries no blob and keeps the directory (see Q3 and open question 4). |
 | `UNVERSIONED` (`:291-299`) | **Yes** | Each file is hashed as a blob and checked. This rarely helps in practice: ignored build output is almost never committed anywhere. **Assumption:** most `UNVERSIONED` keeps stay kept. |
 | `STASH` (`:279-281`) | **Never** | Proving a stash's content would be easy. But a stash is an explicit act that says "keep this", and the guard checks it first for that reason. Deleting it on the grounds that the bytes exist elsewhere overrides an intent the agent stated. See open question 3. |
 | `SUBMODULE_STORE_UNPROVEN` (`:312-315`) | **Never** | A submodule's objects belong to a remote the Execution does not name. `OwnerExecution.repositories` (`:161-162`) lists only the superproject's clones. There is no pinned URL to prove them against, and proving them against any other URL would let the agent pick its own remote (Q3). |
@@ -108,17 +113,56 @@ advertised tip already covers:
    its root tree;
 2. every unreachable object from `git fsck --unreachable` (`:504-516`), with
    commits and tags replaced by the trees they name;
-3. every changed, staged or untracked regular file of each non-bare
-   repository, hashed as a blob (the files `is_dirty` detects, `:459-480`);
-4. every file from `unversioned_paths` (`:548`), hashed as a blob.
+3. every **index** entry of each non-bare repository, read from the index
+   itself (`git ls-files --stage -z`: mode, blob id, stage, path), not from
+   the working tree;
+4. every changed or untracked regular file in the **working tree** of each
+   non-bare repository, hashed as a blob;
+5. every file from `unversioned_paths` (`:548`), hashed as a blob.
 
 The directory is reclaimable by content when **I ⊆ S**, where **S** is the
-served objects of the URLs in `stale.remote_urls`.
+served objects of the URLs in `stale.remote_urls`. That one predicate is the
+whole acceptance rule: every inventoried tree id and every inventoried blob id
+is in S. There is no second, weaker rule.
 
-Trees are included because they record paths and modes. An unproven commit
-whose root tree is served is proven by that single id, so the motivating case
-costs one lookup. A tree that is not served is opened, and its entries are
-checked one by one.
+**HEAD, index and working tree are three versions, and each is inventoried on
+its own.** `is_dirty` already looks at both sides (`diff --cached` and `diff`,
+`stale_dirs.py:473-478`), but a blob hash of the working file says nothing
+about the index. A file staged as B and then restored to A in the working tree
+holds B only in the index: the working file matches the remote, HEAD matches
+the remote, and B is in neither the unproven-commit walk nor `fsck
+--unreachable`, because fsck treats the index as a reachability root
+(verified on git 2.39.5 during verification of revision 1). Item 3 is what
+covers B. HEAD is covered by item 1, or by an advertised tip. `DIRTY` may be
+overturned only when all three are covered. The index is read, never written:
+`git write-tree` would give one tree id for item 3, but it writes objects into
+the workspace's store, and the guard and this proof are read-only.
+
+The index is refused, and the directory kept, when the proof cannot interpret
+it:
+
+- any entry at a stage other than 0 (an unmerged conflict holds up to three
+  versions, and none of them is "the" content);
+- an intent-to-add entry (`git add -N`), which names no real blob;
+- the skip-worktree and assume-unchanged flags `is_dirty` already raises on
+  (`stale_dirs.py:463-469`);
+- any index `ls-files --stage` cannot read, or an index extension or version
+  the API's git does not understand. **Assumption:** split and sparse indexes
+  surface through `ls-files` as ordinary entries; slice 2 must confirm this or
+  refuse them outright. See open question 9.
+
+**Trees are proven by id.** Trees are included because they record paths and
+modes. An unproven commit whose root tree is served is proven by that single
+id, so the motivating case costs one lookup. A tree that is **not** served by
+id keeps the directory: revision 2 does not open it and check its entries. An
+entry-by-entry check would accept a tree that places served blobs at new paths
+or with a new mode (for example `100755` on a served `100644` blob), and that
+tree's shape is content the remote does not hold. Revision 1 described such a
+fallback while also stating `I ⊆ S`; the two were different predicates, and
+revision 2 keeps only the strict one. Whether the owner wants the weaker
+"blobs only" rule for committed and unreachable trees is open question 10. The
+cost of the strict rule is that a commit the agent made on top of `main`,
+which adds one file whose blob is already served elsewhere, stays kept.
 
 ### Getting S without trusting local state
 
@@ -133,15 +177,25 @@ in a host directory owned by the API's uid, outside every workspace and never
 mounted into one. It receives only what that remote sends:
 
 ```
-git -c protocol.ext.allow=never -C <scratch> fetch --filter=blob:none --no-tags \
+git -c protocol.ext.allow=never -C <scratch> fetch --prune --filter=blob:none --no-tags \
     --refmap= -- <url> '+refs/heads/*:refs/served/heads/*' '+refs/tags/*:refs/served/tags/*'
-git -C <scratch> rev-list --objects --missing=print --all     # trees + blob ids, no blob bodies
+git -C <scratch> rev-list --objects --missing=print --stdin < <validated tips>   # never --all
 ```
 
-- `--filter=blob:none` fetches commits and trees only. Trees name every blob
+- `--filter=blob:none` asks for commits and trees only. Trees name every blob
   id, so the full set of blob ids is known without downloading a single blob.
-  **Assumption:** every remote we support implements partial-clone filters.
-  GitHub does. If a remote does not, the fetch fails and the directory is kept.
+  **A server that does not support filters does not make this fetch fail.**
+  Git prints `warning: filtering not recognized by server, ignoring`, exits 0,
+  and downloads every blob body (reproduced by the verifier against a local
+  bare remote with `uploadpack.allowFilter=false`). S is still correct, since
+  more objects only means a fuller store, but the cost is no longer bounded by
+  "trees and commits". So the fetch runs under a hard byte budget, checked
+  against free disk before it starts and enforced while it runs: exceeding it
+  aborts the fetch, discards the scratch store, and keeps every directory
+  naming that URL for the pass. How an ignored filter is *detected*, rather
+  than only bounded, is open question 11; until that is settled, an unknown
+  answer is treated as "budget exceeded" and keeps. **Assumption:** GitHub
+  honours `blob:none`.
 - `rev-list --missing=print` lists blob ids that are named but absent, and does
   not fetch them. Never ask the scratch store about an object by
   `cat-file`: in a partial clone that triggers a lazy fetch from the promisor
@@ -153,8 +207,38 @@ git -C <scratch> rev-list --objects --missing=print --all     # trees + blob ids
   git's SHA-1 collision detection (sha1dc). It is the same trust the SHA
   proof already places in object ids.
 - The scratch store's object format must match the remote's, and every blob
-  hash in items 3 and 4 is computed in that format, not the workspace's. A
+  hash in items 4 and 5 is computed in that format, not the workspace's. A
   mismatch keeps the directory.
+
+### S is bound to the tips it was built from
+
+A scratch store outlives a pass, so it can hold refs the remote no longer
+advertises. Without pruning, a branch fetched in one pass and deleted on the
+remote before the next stays under `refs/served/heads/`, and a walk over
+`--all` keeps its objects in S (reproduced by the verifier). Two rules close
+this:
+
+1. **`--prune`** on every fetch, so the `refs/served/*` namespace mirrors what
+   the remote advertised at that fetch. (Checked on git 2.39.5: with an
+   explicit URL and these refspecs, a branch deleted on the remote is pruned
+   from `refs/served/heads/` on the next fetch.) Pruning removes the ref, not
+   the objects, which is why rule 2 is the one that carries the safety.
+2. **S is walked from validated tips only, never from `--all` and never from
+   `cat-file --batch-all-objects`.** The validated tips are the
+   `(ref, object id)` pairs the remote advertised in this pass (the
+   `ls-remote` the fetch is paired with), restricted to those whose
+   `refs/served/*` value in the scratch store is the same id. S records them
+   as its provenance: `ServedContent` is `(url, validated_tips, objects)`.
+   The final judgment's check (Q4) compares exactly those tips with a fresh
+   `ls-remote`.
+
+Rule 2 alone is safe. Rule 1 is what keeps the proof live: if S were built
+from every ref the store ever held, the final judgment's "every contributing
+tip is still advertised" would fail on a stale ref forever, and the directory
+could never be reclaimed. Checking only the tips fetched *this* time, while
+walking `--all`, would be the unsafe variant, and the design forbids it. How
+the store is reconciled when a prune itself fails (rebuild from scratch, or
+keep for the pass) is part of open question 11; revision 2 keeps.
 
 ### Which refs count
 
@@ -180,7 +264,7 @@ Slice 3 must measure them before the defaults are fixed.
 
 | | First fetch of a repo | Later passes | Per directory |
 |---|---|---|---|
-| Network | commits and trees of full history. **Assumption:** tens of MB for a repository like this one, more for large monorepos | incremental fetch, usually KB to a few MB | **none**: the proof is local |
+| Network | commits and trees of full history. **Assumption:** tens of MB for a repository like this one, more for large monorepos. With a server that ignores the filter, every blob too, up to the byte budget | incremental fetch, usually KB to a few MB | one `ls-remote` per URL in the final judgment (Q4). The object proof itself is local. The guard already pays an `ls-remote` per directory when it reaches `_unproven` (`orphaned_workspace.py:336-338`) |
 | Disk | that blobless store, once per repository | grows with history | none beyond the hashing pass |
 | Time | **Assumption:** tens of seconds | **Assumption:** seconds per repository | one `rev-list` over the dir's unproven objects plus hashing of changed files. Bounded by the dir's own size. |
 
@@ -254,11 +338,13 @@ A blob id names the bytes of a file and nothing else.
 - **Hard links.** Deleting a hard link unlinks one name and leaves the inode
   for any other name, so a match on bytes is a match on content. A hard link to
   a file outside the workspace is hashed but never sent anywhere (see above).
-- **Modes.** Trees carry modes, so items 1 and 2 of the inventory prove them:
-  a tree is served only with the same entries and modes. Items 3 and 4 do
-  not. A working-tree file proven by its blob loses its executable bit if the
-  remote only holds it as `100644`. Revision 1 accepts that loss for regular
-  files. See open question 4.
+- **Modes.** Items 1 and 2 prove paths and modes, but only because a tree is
+  proven by its own id (see "Trees are proven by id"): a served tree id fixes
+  every entry's name and mode. An entry-by-entry fallback would not, which is
+  why revision 2 has none. Items 3, 4 and 5 prove blob ids only. An index
+  entry or working-tree file proven by its blob loses its path and its
+  executable bit if the remote holds that blob elsewhere or as `100644`.
+  Revision 2 accepts that loss for regular files, pending open question 4.
 - **Filters.** Working-tree files are hashed raw (`git hash-object
   --no-filters`), so `.gitattributes`, which the agent writes, cannot shape
   the hash. A CRLF file then does not match its LF blob, and the directory is
@@ -285,6 +371,11 @@ The content proof fails closed everywhere, with the same rule as the guard
 | A file changes while it is being hashed | the second and final judgments hash again; a mismatch keeps |
 | A never-overturn clause appears (stash, submodule store, unreadable) | keep, with that reason |
 | Mixed object formats | keep |
+| Index has a stage ≠ 0, an intent-to-add entry, or cannot be read | keep (Q2) |
+| An inventoried tree id is not served, even if every blob under it is | keep (Q2, "Trees are proven by id") |
+| Fetch exceeds its byte budget, e.g. because the server ignored the filter | keep; S unknown for that URL this pass |
+| A scratch ref disagrees with this pass's advertisement | that tip is not validated; anything only it would prove keeps |
+| `--prune` fails | keep; S unknown for that URL this pass (open question 11) |
 
 **The race with the final re-judgment (#2378, #2393).** The final judgment
 before the delete (`_judge_marked`, `workspace_dir_reclaim.py:485-505`) goes
@@ -293,7 +384,8 @@ re-hashes the directory and re-reads its object store. The one input it does
 not refresh is S, which is cached for the pass. To cover that, the final
 judgment re-reads `ls-remote` for each URL, which the guard does anyway
 (`orphaned_workspace.py:336-338`). The proof is valid only if every tip
-whose history built S is still advertised. A tip that moved or vanished
+in S's provenance (its validated tips, Q2) is still advertised with the same
+id. A tip that moved or vanished
 keeps the directory until a later pass refetches.
 
 **The window that remains.**
@@ -340,8 +432,9 @@ Mutations are committed under `.mutations/` as patches, per
 | # | Slice | Contents | Tests (unit unless noted) | Mutations the tests must kill |
 |---|---|---|---|---|
 | 1 | **Port + domain judgment** | `WorkspaceContent` and `ServedContent` Protocols, `ContentInventory` (frozen dataclass: `objects: frozenset[str]`, `files: tuple[ContentFile, ...]`, `unprovable: tuple[str, ...]`), and `prove_content_on_remote`, in the `execute_workflow` slice beside the guard. Not wired. | Test doubles drive every row of the Q1 table. A `STASH` keep with a fully served inventory stays kept. Doubles that raise keep the directory. | Allow `STASH` to be overturned; treat an empty `remote_urls` as proven; return reclaimable when the inventory raises; skip the re-check of the never-overturn clauses |
-| 2 | **Host inventory adapter** | `SubprocessHostWorkspaceGit.content_inventory`: unproven-commit trees, fsck-unreachable objects, raw `hash-object --no-filters` of changed, untracked and unversioned regular files, symlinks marked unprovable | real `git` in tmp repos (the existing adapter-test pattern): a reset-away commit equal to a served tree; a symlink; a CRLF file; an unreachable blob | drop `--no-filters`; follow symlinks; omit untracked files; ignore a non-zero `fsck` exit |
-| 3 | **Remote served-content adapter** | scratch-store fetch (`blob:none`, heads and tags), `rev-list --missing=print`, `github_app_credential`, env as in `remote_refs.py`, `GIT_ALLOW_PROTOCOL`, timeout and byte budget. Measures the costs in Q2. | a local bare remote over `file://`, allowed in tests only. Asserts no token reaches argv or the scratch config. | read objects with `cat-file` (lazy fetch); write the header into config; count `refs/pull/*` |
+| 1a | *(domain, in slice 1)* strict tree predicate | `prove_content_on_remote` accepts a tree only by id | a double serving every blob of a tree, at other paths or as `100644`, but not the tree id (a new path, and a new `100755` mode, over existing blobs): kept | accept a tree when all its entries' blobs are served |
+| 2 | **Host inventory adapter** | `SubprocessHostWorkspaceGit.content_inventory`: unproven-commit trees, fsck-unreachable objects, index entries from `ls-files --stage -z` (refusing stages ≠ 0, intent-to-add, unreadable indexes), raw `hash-object --no-filters` of changed, untracked and unversioned regular files, symlinks marked unprovable | real `git` in tmp repos (the existing adapter-test pattern): a reset-away commit equal to a served tree; a symlink; a CRLF file; an unreachable blob; **staged B with the working file restored to a served A** (B must be in the inventory); an unmerged conflict (refused) | drop `--no-filters`; follow symlinks; omit untracked files; ignore a non-zero `fsck` exit; **omit the index entries** (the staged-B test then goes reclaimable); accept stage ≠ 0 entries |
+| 3 | **Remote served-content adapter** | scratch-store fetch (`--prune`, `blob:none`, heads and tags), `rev-list --missing=print --stdin` from validated tips, `ServedContent` carrying its tips, `github_app_credential`, env as in `remote_refs.py`, `GIT_ALLOW_PROTOCOL`, timeout and byte budget. Measures the costs in Q2. | a local bare remote over `file://`, allowed in tests only. Asserts no token reaches argv or the scratch config. **A branch fetched, deleted on the remote, then fetched again: its exclusive blob is not in S.** **A remote with `uploadpack.allowFilter=false` and a budget below its blob size: the fetch is aborted and S is unknown.** | read objects with `cat-file` (lazy fetch); write the header into config; count `refs/pull/*`; **walk `--all` instead of the validated tips**; **drop `--prune`** (with the tip check, the deleted-ref test then never reclaims); **remove the byte budget** |
 | 4 | **Wiring** | composed in `_guarded`, gated on `disk_pressure`, S cached per pass, the final judgment's tip re-check, the `proven_by=content` log line | reclaimer tests: deleted only when all three judgments agree; a tip that vanishes between the first and the final judgment keeps the directory | compose only on the first look; skip the tip re-check; run without disk pressure |
 | 5 | *(optional)* typed reporting | `PhaseWorkspaceRetained` v2 and an upcaster | consumer-side test on `GET /executions/{id}` | the field written but dropped at the projection |
 
@@ -368,6 +461,26 @@ Mutations are committed under `.mutations/` as patches, per
    content reclaim makes that question more pressing.
 8. **Scratch stores.** Where they live (a settings path under ADR-004), and
    when one is garbage-collected after its repository stops being used.
+9. **Index content (verification R1).** Revision 2 inventories the index on
+   its own and refuses unmerged stages, intent-to-add entries and any index it
+   cannot read. Is refusing enough, or should split, sparse and
+   future-version indexes be refused by format check before `ls-files` runs?
+   And should index paths and modes be proven (they are blob-only today, like
+   the working tree)? Default until answered: anything uninterpretable keeps.
+10. **Tree shape for committed and unreachable content (verification R2).**
+    Revision 2 proves a tree only by its id, which proves its paths and modes
+    and keeps any commit that rearranges or re-modes served blobs. Should the
+    owner prefer "every blob is served" for these trees, it reclaims more but
+    drops paths and modes the remote never held, the same trade as open
+    question 4 one level up. Default until answered: the strict, by-id rule.
+11. **Filter fallback and scratch-ref reconciliation (verification R3).** How
+    should an ignored `blob:none` be detected, not only bounded: by the
+    server's advertised capabilities before fetching, by the warning (a
+    localized string, so `LC_ALL=C`), or by counting blob bodies in the store
+    afterwards? And when a prune fails or the store's refs disagree with this
+    pass's `ls-remote`, should the store be rebuilt or the pass kept? Default
+    until answered: the byte budget bounds the fetch, anything unknown keeps,
+    and S is only ever walked from validated tips.
 
 ## Corrections found while checking the premise
 
