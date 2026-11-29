@@ -1862,9 +1862,10 @@ failure; /health counts each reason.
 a guard kept an Execution's workspace because it could not prove its **work**
 safe, so the directory may hold the last copy. It is recorded on the
 `WorkflowExecution` aggregate, in any status, by the startup guard of an
-**Orphaned Workspace**. The stale-directory reclaimer does NOT record it: the
-janitor never writes the event store (#1983), so its keeps stay counted on
-/health only until that decision is revisited (#2321). Only the work reasons count
+**Orphaned Workspace**, and by the stale-directory reclaimer's pass observer
+(`record_reclaim_keeps`). The janitor itself still never writes the event
+store (#1983): an observer built outside it records each pass's owned keeps.
+Only the work reasons count
 (`WORK_UNPROVEN`): `unreadable`, `dirty`, `unversioned`, `stash`,
 `unpushed_unproven`, `submodule_store_unproven` and `unreachable_objects`. The
 others (`not_terminal`, `mounted`, `capture_unknown`, `identity_changed`,
@@ -1883,6 +1884,14 @@ stays.
 **Unclear:** whether a Retained Workspace that a later pass reclaims (the work
 was pushed afterwards, say) should be closed by a second fact. Slice A records
 only the keep; #2321 tracks the read side.
+
+**Content proof** (proposed, not yet in code, #2321) is a second judgment of a
+directory the guard kept: every tree and blob it holds that no advertised tip
+covers is among the **served objects** of a remote the Execution names. It
+overturns only `unpushed_unproven`, `unreachable_objects`, `dirty` and
+`unversioned`, never `stash`, `submodule_store_unproven` or `unreadable`, and
+drops the **commit envelope** (message, authorship, parents) of what it
+deletes. Design: [retained-workspace-content-sweep](../design/retained-workspace-content-sweep.md).
 
 **Claim** is the rename of a directory to `.reclaiming-<workspace id>` before
 it is judged the second time, so nothing can reach it at its workspace path.
