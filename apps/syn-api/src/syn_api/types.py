@@ -3646,6 +3646,25 @@ class DbPoolHealth(BaseModel):
         return [cls.model_validate(stats, from_attributes=True) for stats in pool_stats()]
 
 
+class WorkspaceImageHealth(BaseModel):
+    """The workspace image this instance runs against the pinned one (#951).
+
+    ``SYN_WORKSPACE_DOCKER_IMAGE`` may override the pin on purpose; this says
+    whether it does. Registry credentials are redacted from both references.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    configured: str = Field(
+        description="The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset."
+    )
+    pinned: str = Field(description="The digest-pinned default this build ships.")
+    overridden: bool = Field(
+        description="True when the configured image is not the pinned one. Compared by "
+        "@sha256: digest when both references carry one, otherwise by the exact reference."
+    )
+
+
 class HealthResponse(_OmitsAbsentFields):
     """Payload of ``GET /health``.
 
@@ -3727,6 +3746,11 @@ class HealthResponse(_OmitsAbsentFields):
         default=None,
         description="The GitHub Events API poller (#1870). Omitted when it is not running, "
         "e.g. with no GitHub App configured or polling disabled.",
+    )
+    workspace_image: WorkspaceImageHealth | None = Field(
+        default=None,
+        description="The configured workspace image against the pinned one (#951). Omitted "
+        "when the workspace settings could not be read.",
     )
 
 

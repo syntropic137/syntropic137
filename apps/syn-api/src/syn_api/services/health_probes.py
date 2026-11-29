@@ -19,6 +19,7 @@ from syn_api.types import (
     DiskSpaceHealth,
     RetainedWorkspaceDirs,
     SessionStoreHealth,
+    WorkspaceImageHealth,
     WorkspaceReclaimHealth,
     format_bytes,
 )
@@ -193,4 +194,22 @@ def _measure_session_store(root: Path, now: float) -> SessionStoreHealth | None:
         filesystem_free_bytes=usage.filesystem_free_bytes,
         days_until_full=runway,
         detail=detail,
+    )
+
+
+def describe_workspace_image() -> WorkspaceImageHealth | None:
+    """The configured workspace image against the pinned one (#951). Never raises.
+
+    No exception object is logged: a settings error can echo its input, and
+    the input here may carry a registry credential.
+    """
+    try:
+        from syn_api.services.workspace_image_status import current_workspace_image_status
+
+        status = current_workspace_image_status()
+    except Exception:
+        logger.warning("workspace image probe could not read the workspace settings")
+        return None
+    return WorkspaceImageHealth(
+        configured=status.configured, pinned=status.pinned, overridden=status.overridden
     )
