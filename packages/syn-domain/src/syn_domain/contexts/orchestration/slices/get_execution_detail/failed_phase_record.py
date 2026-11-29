@@ -144,16 +144,6 @@ class FailedPhaseRecord:
             + self.cache_read_tokens
         )
 
-    @property
-    def elapsed_seconds(self) -> float:
-        """What this phase adds to the execution's duration total.
-
-        0.0 when unmeasured: a failure with no phase in flight has no time to
-        add, and adding nothing is the right answer rather than a reason to
-        skip the tokens beside it.
-        """
-        return self.duration_seconds or 0.0
-
     @classmethod
     def from_event(cls, event_data: Mapping[str, object]) -> FailedPhaseRecord:
         """Read the failed-phase fields out of a WorkflowFailed payload.
