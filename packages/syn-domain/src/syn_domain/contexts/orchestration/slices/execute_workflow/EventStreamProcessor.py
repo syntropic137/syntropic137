@@ -32,6 +32,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.CancelSignalPolle
 from syn_domain.contexts.orchestration.slices.execute_workflow.EmbeddedEventScanner import (
     EmbeddedEventScanner,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.external_effect import (
+    tool_call_reaches_outside,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.HookEventParser import (
     HookEventParser,
 )
@@ -856,12 +859,11 @@ class EventStreamProcessor:
             # A turn made only of words changed nothing; a tool call is decided
             # by its own record below, and any other block type may have
             # written (#1825).
-            self._collector.note_agent_activity(
-                changed_nothing=all(
-                    isinstance(block, dict) and block.get("type") in _WORDS_OR_TOOL_USE
-                    for block in content
-                )
+            known = all(
+                isinstance(block, dict) and block.get("type") in _WORDS_OR_TOOL_USE
+                for block in content
             )
+            self._collector.note_agent_activity(changed_nothing=known, reached_outside=not known)
 
         for item in content:
             if not isinstance(item, dict):
@@ -955,6 +957,10 @@ class EventStreamProcessor:
 
         skill = tool_input.get(_SKILL_INPUT_FIELD) if tool_name == SKILL_TOOL_NAME else None
         changes_nothing = tool_call_changes_nothing(tool_name, tool_input.get("command"))
+        self._collector.note_agent_activity(
+            changed_nothing=changes_nothing,
+            reached_outside=tool_call_reaches_outside(tool_name, tool_input.get("command")),
+        )
         if changes_nothing:
             self._read_only_tool_use_ids.add(tool_use_id)
         await self._collector.record_tool_started(

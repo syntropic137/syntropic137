@@ -73,6 +73,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProces
     ReportedUsage,
     StreamResult,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.external_effect import (
+    codex_item_reaches_outside,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.held_token_rows import HeldTokenRows
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_cost_limit import (
     limit_exceeded,
@@ -226,8 +229,10 @@ class CodexObservabilityRecorder(Protocol):
     ``EventStreamProcessor.ObservabilityRecorder``.
     """
 
-    def note_agent_activity(self, *, changed_nothing: bool = False) -> None:
-        """See ``ObservabilityCollector.note_agent_activity`` (#1303, #1825)."""
+    def note_agent_activity(
+        self, *, changed_nothing: bool = False, reached_outside: bool = False
+    ) -> None:
+        """See ``ObservabilityCollector.note_agent_activity`` (#1303, #1825, #2400)."""
         ...
 
     def note_observed_model(self, model: str | None) -> None:
@@ -851,7 +856,10 @@ class CodexStreamProcessor:
         # may also have WRITTEN is a narrower fact, and only an item read in
         # full can claim it did not (#1825).
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
-        self._collector.note_agent_activity(changed_nothing=changes_nothing)
+        self._collector.note_agent_activity(
+            changed_nothing=changes_nothing,
+            reached_outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+        )
 
         item_type = item.get("type")
         tool_use_id = str(item.get("id", "unknown"))
@@ -883,7 +891,10 @@ class CodexStreamProcessor:
         # completion can be the first and last the stream says about a
         # workspace mutation. Same rule as the start: any type counts.
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
-        self._collector.note_agent_activity(changed_nothing=changes_nothing)
+        self._collector.note_agent_activity(
+            changed_nothing=changes_nothing,
+            reached_outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+        )
 
         item_type = item.get("type")
         if item_type == CodexItemType.COMMAND_EXECUTION:
