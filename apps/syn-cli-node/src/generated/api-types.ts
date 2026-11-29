@@ -6220,7 +6220,7 @@ export interface components {
             session_store?: components["schemas"]["SessionStoreHealth"] | null;
             /** @description The GitHub Events API poller (#1870). Omitted when it is not running, e.g. with no GitHub App configured or polling disabled. */
             event_poller?: components["schemas"]["EventPollerHealth"] | null;
-            /** @description The configured workspace image against the pinned one (#951). Omitted when the workspace settings could not be read. */
+            /** @description The configured workspace image against the pinned one (#951). null when the workspace settings could not be read. */
             workspace_image?: components["schemas"]["WorkspaceImageHealth"] | null;
         };
         /**
@@ -11063,10 +11063,7 @@ export interface components {
         };
         /**
          * WorkspaceImageHealth
-         * @description The workspace image this instance runs against the pinned one (#951).
-         *
-         *     ``SYN_WORKSPACE_DOCKER_IMAGE`` may override the pin on purpose; this says
-         *     whether it does. Registry credentials are redacted from both references.
+         * @description The workspace image against the pinned one (#951), credentials redacted.
          */
         WorkspaceImageHealth: {
             /**
