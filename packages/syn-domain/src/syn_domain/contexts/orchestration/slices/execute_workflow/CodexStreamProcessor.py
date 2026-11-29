@@ -229,9 +229,7 @@ class CodexObservabilityRecorder(Protocol):
     ``EventStreamProcessor.ObservabilityRecorder``.
     """
 
-    def note_agent_activity(
-        self, *, changed_nothing: bool = False, reached_outside: bool = False
-    ) -> None:
+    def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
         """See ``ObservabilityCollector.note_agent_activity`` (#1303, #1825, #2400)."""
         ...
 
@@ -858,7 +856,7 @@ class CodexStreamProcessor:
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
         self._collector.note_agent_activity(
             changed_nothing=changes_nothing,
-            reached_outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+            outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
         )
 
         item_type = item.get("type")
@@ -893,7 +891,7 @@ class CodexStreamProcessor:
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
         self._collector.note_agent_activity(
             changed_nothing=changes_nothing,
-            reached_outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+            outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
         )
 
         item_type = item.get("type")

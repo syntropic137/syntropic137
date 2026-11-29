@@ -1,17 +1,9 @@
 """Whether an agent's tool call may have reached OUTSIDE its workspace (#2400).
 
-`side_effect_free` answers "did this change the workspace". A phase that
-delivers no repo changes (a review) does not care about that: its workspace is
-scratch, and a fresh attempt loses nothing in it. What such a phase must not do
-twice is what a fresh workspace cannot undo, which is a write to GitHub: a push,
-a PR comment or review, a PR or issue edit.
-
-FAILS SAFE: "this stayed inside" is claimed for everything EXCEPT what may talk
-to GitHub. Any `gh` call is an effect unless it is a read-only pair or a
-``gh api`` naming no method and no body; any command naming both ``git`` and
-``push`` is one; so is any tool or item type not known here, since an MCP tool
-can comment on a PR as easily as ``gh``. A false "effect" costs a retry, which
-is where this started; a false "inside" costs a second comment on someone's PR.
+FAILS CLOSED: a command touching ``gh`` (after quote removal, so ``g'h'`` too),
+or naming ``git`` and ``push``, is an effect unless every ``gh`` segment parses
+to a known read and nothing in it is substituted. ``$'...'`` can spell anything,
+so it always counts, as do unknown tools and item types.
 """
 
 from __future__ import annotations
@@ -20,6 +12,7 @@ import re
 import shlex
 from pathlib import PurePosixPath
 
+from syn_domain.contexts.orchestration._shared.gh_pr_create import is_gh_pr_create
 from syn_domain.contexts.orchestration.slices.execute_workflow.side_effect_free import (
     READ_ONLY_GH,
     SHELL_TOOLS,
@@ -27,23 +20,18 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.side_effect_free 
 )
 from syn_shared.codex_stream import CodexItemType
 
-#: Claude tools that act only on the workspace or only read from the web.
-#: `Task`/`Agent` are absent: a subagent's calls are not decided here.
 _LOCAL_TOOLS: frozenset[str] = frozenset(
     {"Read", "Grep", "Glob", "LS", "Write", "Edit", "MultiEdit", "NotebookEdit", "TodoWrite",
      "Skill", "WebFetch", "WebSearch"}
 )  # fmt: skip
-
-#: Codex item types that stay inside the workspace. ``reasoning``, ``todo_list``
-#: and ``web_search`` have no `CodexItemType` member.
 _LOCAL_CODEX_ITEMS: frozenset[str] = frozenset(
     {CodexItemType.AGENT_MESSAGE, CodexItemType.FILE_CHANGE, "reasoning", "todo_list", "web_search"}
 )
-
-#: ``gh`` as a word anywhere: by path, as an argument to xargs, inside ``$(...)``.
 _GH_WORD = re.compile(r"(?<![\w-])gh(?![\w-])")
 #: Both words anywhere, so ``git -c alias.p=push p`` counts as well as ``git push``.
 _GIT_PUSH = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
+_QUOTING = re.compile(r"[\\'\"]")
+_SUBSTITUTION = re.compile(r"\$\(|`|[<>]\(")
 _SEGMENT_SEPARATOR = re.compile(r"\|\|?|&&|;|&|\n")
 #: ``gh api`` options that send a body, which makes its default method POST.
 _GH_API_BODY: tuple[str, ...] = ("-f", "-F", "--field", "--raw-field", "--input")
@@ -66,14 +54,17 @@ def codex_item_reaches_outside(item_type: object, command: object) -> bool:
 def command_reaches_outside(command: str) -> bool:
     """Whether a shell command line may push, or may write to GitHub through ``gh``."""
     script = unwrap_shell(command)
-    if script is None:
-        return bool(_GH_WORD.search(command) or _GIT_PUSH.search(command))
-    if _GIT_PUSH.search(script):
+    plain = _QUOTING.sub("", script or command)
+    if "$'" in command or is_gh_pr_create(command) or _GIT_PUSH.search(plain):
+        return True
+    if not _GH_WORD.search(plain):
+        return False
+    if script is None or _SUBSTITUTION.search(script):
         return True
     return any(
         not _segment_reads_github(segment)
         for segment in _SEGMENT_SEPARATOR.split(script)
-        if _GH_WORD.search(segment)
+        if _GH_WORD.search(_QUOTING.sub("", segment))
     )
 
 
@@ -83,7 +74,7 @@ def _segment_reads_github(segment: str) -> bool:
         words = shlex.split(segment)
     except ValueError:
         return False
-    if not words or PurePosixPath(words[0]).name != "gh" or len(words) < 2:
+    if len(words) < 2 or PurePosixPath(words[0]).name != "gh":
         return False
     if words[1] == "api":
         return _gh_api_gets(words[2:])
@@ -91,5 +82,4 @@ def _segment_reads_github(segment: str) -> bool:
 
 
 def _gh_api_gets(args: list[str]) -> bool:
-    """``gh api`` with no body and no method: a GET. Naming any method counts."""
     return not any(a.startswith((*_GH_API_BODY, "-X", "--method")) for a in args)

@@ -159,9 +159,7 @@ class ObservabilityCollector:
         """
         return self._saw_agent_activity
 
-    def note_agent_activity(
-        self, *, changed_nothing: bool = False, reached_outside: bool = False
-    ) -> None:
+    def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
         """Record that the agent was seen doing something, whatever it was.
 
         For the stream processors, which see events this collector is never
@@ -179,16 +177,14 @@ class ObservabilityCollector:
         read-only. Left at its default, the activity may have written. See
         `may_have_written`.
 
-        ``reached_outside`` is the opposite claim, made by whoever saw a call
-        `external_effect` cannot certify as staying inside the workspace. See
-        `reached_outside`.
+        ``outside``: `external_effect` could not certify it stayed inside. See `reached_outside`.
 
         Idempotent, and one-way: nothing un-sees activity.
         """
         self._saw_agent_activity = True
         if not changed_nothing:
             self._may_have_written = True
-        if reached_outside:
+        if outside:
             self._reached_outside = True
 
     @property
@@ -214,14 +210,7 @@ class ObservabilityCollector:
 
     @property
     def reached_outside(self) -> bool:
-        """Whether this phase's agent may have written BEYOND its workspace (#2400).
-
-        Asked instead of the two above for a phase that delivers no repo
-        changes: its workspace is scratch, so tests run and files written there
-        are lost with it, while a push or a PR comment is made again by a rerun.
-        True for every call `external_effect` cannot certify, and for a
-        ``git_push`` hook event. Cumulative, like the rest.
-        """
+        """Whether the agent may have written BEYOND its workspace, a push included (#2400)."""
         return self._reached_outside
 
     async def record_hook_event(self, enriched: dict[str, Any]) -> None:
@@ -233,7 +222,7 @@ class ObservabilityCollector:
         way rather than as `tool_use` blocks are exactly the side effects a
         rerun would repeat (#1303).
         """
-        self.note_agent_activity(reached_outside=enriched.get("event_type") == GIT_PUSH)
+        self.note_agent_activity(outside=enriched.get("event_type") == GIT_PUSH)
         await self._note_shipped_commit(enriched.get("event_type"), enriched.get("context"))
         if self._writer is None:
             return
@@ -543,7 +532,7 @@ class ObservabilityCollector:
         These are scanned out of a tool's OUTPUT, so the work they describe -
         a commit, a push - has already happened by the time one is seen.
         """
-        self.note_agent_activity(reached_outside=event_type == GIT_PUSH)
+        self.note_agent_activity(outside=event_type == GIT_PUSH)
         await self._note_shipped_commit(event_type, enriched.get("context"))
         if self._writer is None:
             return

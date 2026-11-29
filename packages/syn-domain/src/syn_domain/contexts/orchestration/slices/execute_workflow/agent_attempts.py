@@ -38,13 +38,6 @@ diff and was then refused has done nothing a second agent would redo, and
 refusing it the fallback is what lost exec-dc6a7109b21b.
 The result names the agent that produced it, on the completion command, so the
 execution records the model that actually ran rather than the one declared.
-
-A PHASE THAT DELIVERS NO REPO CHANGES ASKS A THIRD QUESTION, for both rules
-(#2400). Its workspace is scratch, so what a rerun must not redo is only what
-outlives the workspace: a push, or a write to GitHub
-(`ObservabilityCollector.reached_outside`). A verify that ran its gates for
-three minutes and was then told the model is at capacity is retried, then
-handed to its fallback; one that had already commented on the PR is not.
 """
 
 from __future__ import annotations

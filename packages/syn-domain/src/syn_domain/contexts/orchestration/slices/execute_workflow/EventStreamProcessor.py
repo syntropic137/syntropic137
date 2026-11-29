@@ -863,7 +863,7 @@ class EventStreamProcessor:
                 isinstance(block, dict) and block.get("type") in _WORDS_OR_TOOL_USE
                 for block in content
             )
-            self._collector.note_agent_activity(changed_nothing=known, reached_outside=not known)
+            self._collector.note_agent_activity(changed_nothing=known, outside=not known)
 
         for item in content:
             if not isinstance(item, dict):
@@ -959,7 +959,7 @@ class EventStreamProcessor:
         changes_nothing = tool_call_changes_nothing(tool_name, tool_input.get("command"))
         self._collector.note_agent_activity(
             changed_nothing=changes_nothing,
-            reached_outside=tool_call_reaches_outside(tool_name, tool_input.get("command")),
+            outside=tool_call_reaches_outside(tool_name, tool_input.get("command")),
         )
         if changes_nothing:
             self._read_only_tool_use_ids.add(tool_use_id)

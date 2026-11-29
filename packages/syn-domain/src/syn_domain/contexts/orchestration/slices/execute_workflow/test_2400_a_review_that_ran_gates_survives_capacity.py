@@ -1,15 +1,14 @@
 """A review that ran its gates is retried, then falls back, on capacity (#2400).
 
-exec-0faa111e8295 `verify` fetched the PR, ran the tests and wrote a scratch
-file before codex reported `Selected model is at capacity`, with no
-`turn.completed`. The tool calls follow devops' description of that session, in
-the item shape codex emits; the capacity line is agentic-workspace's
+The tool calls follow devops' description of exec-0faa111e8295 `verify`, with no
+`turn.completed`; the capacity line is agentic-workspace's
 `agentic_isolation/tests/fixtures/upstream_failure/codex.jsonl`, line 1.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
 
 import pytest
 
@@ -73,12 +72,17 @@ class TestAReviewThatReachedGitHub:
             pytest.param("gh pr review 2398 --approve", id="pr-review"),
             pytest.param("gh api -X POST repos/o/r/issues/1/comments -f body=x", id="api-post"),
             pytest.param("git push origin HEAD", id="git-push"),
+            pytest.param("g'it' pu'sh' origin HEAD", id="quoted-git-push"),
+            pytest.param("g'h' pr create --title=x --body=y", id="quoted-pr-create"),
+            pytest.param("g\\h pr create --title=x --body=y", id="escaped-pr-create"),
+            pytest.param("gh pr view $(gh pr comment 1 --body=x)", id="nested-comment"),
+            pytest.param("gh pr view `gh pr create --title=x`", id="backtick-create"),
+            pytest.param("$'\\x67h' pr comment 1 --body=x", id="ansi-c-quoted"),
         ],
     )
     async def test_is_neither_retried_nor_handed_over(self, effect: str) -> None:
-        handler = await _run(
-            *_command("item_9", f"/bin/zsh -lc '{effect}'"), delivers_repo_changes=False
-        )
+        wrapped = shlex.join(["/bin/zsh", "-lc", effect])
+        handler = await _run(*_command("item_9", wrapped), delivers_repo_changes=False)
 
         assert handler.runners == [CODEX]
 
@@ -89,14 +93,7 @@ class TestAReviewThatReachedGitHub:
         self, event_type: str, reaches: bool
     ) -> None:
         """A push run through a script names no `git push`; its hook event does."""
-        collector = ObservabilityCollector(
-            writer=None,
-            session_id="s",
-            execution_id="e",
-            phase_id="p",
-            workspace_id=None,
-            requested_model=None,
-        )
+        collector = ObservabilityCollector(None, "s", "e", "p", None, None)
 
         await collector.record_hook_event({"event_type": event_type, "context": {}})
 
@@ -120,9 +117,11 @@ class TestAPhaseThatDeliversRepoChangesIsUnchanged:
         ("gh api -X GET repos/o/r/pulls/1", True),
         ("/usr/bin/gh pr close 1", True),
         ("gh issue comment 1 -b x", True),
+        ("cat x && g'h' issue comment 1 -b x", True),
         ("echo 1 | xargs gh pr close", True),
         ("git -c alias.p=push p", True),
         ("gh pr view 'unterminated", True),
+        ("cat $(pwd)/report.md && uv run pytest -q", False),
     ],
 )
 def test_what_counts_as_reaching_github(command: str, reaches: bool) -> None:
