@@ -6,11 +6,8 @@ The ``SYN_WORKSPACE_DOCKER_IMAGE`` override is never refused, only made visible.
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
-
-logger = logging.getLogger(__name__)
 
 _DIGEST_MARKER = "@sha256:"
 
@@ -61,22 +58,3 @@ def current_workspace_image_status() -> WorkspaceImageStatus:
     from syn_shared.settings.workspace_images import DEFAULT_WORKSPACE_IMAGE
 
     return workspace_image_status(WorkspaceSettings().docker_image, DEFAULT_WORKSPACE_IMAGE)
-
-
-def warn_if_workspace_image_overridden() -> None:
-    """Log one WARNING at startup when the image is not the pinned one. Never raises.
-
-    No exception is logged: a settings error can echo a credential-bearing input.
-    """
-    try:
-        status = current_workspace_image_status()
-    except Exception:
-        logger.warning("Could not compare the workspace image with the pinned one at startup.")
-        return
-    if status.overridden:
-        logger.warning(
-            "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "
-            "workspaces run %s, not the pinned %s.",
-            status.configured,
-            status.pinned,
-        )

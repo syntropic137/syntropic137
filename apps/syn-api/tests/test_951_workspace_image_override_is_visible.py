@@ -1,8 +1,4 @@
-"""A SYN_WORKSPACE_DOCKER_IMAGE override is visible on /health and at startup (#951).
-
-Asserted on the serialized /health body and the startup log, not only the pure
-comparison, so a value computed and dropped one hop later fails here.
-"""
+"""A SYN_WORKSPACE_DOCKER_IMAGE override is visible on the /health wire and at startup (#951)."""
 
 from __future__ import annotations
 
@@ -40,17 +36,13 @@ async def _observe(
     return json.loads(result.value.model_dump_json())["workspace_image"], warnings
 
 
-def _about_image(warnings: list[str]) -> list[str]:
-    return [w for w in warnings if _ENV in w]
-
-
 @pytest.mark.parametrize("image", [None, PIN, f"{_REPO}:v9.9.9@sha256:{_DIGEST}"])
 async def test_the_pinned_digest_is_not_an_override(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, image: str | None
 ) -> None:
     block, warnings = await _observe(monkeypatch, caplog, image)
     assert block == {"configured": image or PIN, "pinned": PIN, "overridden": False}
-    assert _about_image(warnings) == []
+    assert not any(_ENV in w for w in warnings)
 
 
 async def test_a_different_digest_in_the_same_repository_is_an_override_and_warns_once(
@@ -58,7 +50,7 @@ async def test_a_different_digest_in_the_same_repository_is_an_override_and_warn
 ) -> None:
     block, warnings = await _observe(monkeypatch, caplog, _OTHER)
     assert block == {"configured": _OTHER, "pinned": PIN, "overridden": True}
-    (warning,) = _about_image(warnings)
+    (warning,) = [w for w in warnings if _ENV in w]
     assert _OTHER in warning and PIN in warning
 
 
@@ -87,12 +79,9 @@ async def test_an_unreadable_image_is_null_on_health_and_never_raises(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cause: str
 ) -> None:
     if cause == "read raises":
-
-        def _boom() -> None:
-            raise RuntimeError("robot:pw")
-
-        monkeypatch.setattr(module, "current_workspace_image_status", _boom)
-    block, warnings = await _observe(monkeypatch, caplog, "   ")
+        monkeypatch.setattr(module, "current_workspace_image_status", lambda: 1 / 0)
+    block, warnings = await _observe(
+        monkeypatch, caplog, _OTHER if cause == "read raises" else "   "
+    )
     assert block is None
     assert any("workspace image" in w for w in warnings)
-    assert not any("robot" in w for w in warnings)

@@ -198,11 +198,8 @@ def _measure_session_store(root: Path, now: float) -> SessionStoreHealth | None:
 
 
 def describe_workspace_image() -> WorkspaceImageHealth | None:
-    """The configured workspace image against the pinned one (#951). Never raises.
-
-    No exception object is logged: a settings error can echo its input, and
-    the input here may carry a registry credential.
-    """
+    """The workspace image against the pin (#951). Never raises, and never logs the
+    exception: a settings error can echo a credential-bearing input."""
     try:
         from syn_api.services.workspace_image_status import current_workspace_image_status
 

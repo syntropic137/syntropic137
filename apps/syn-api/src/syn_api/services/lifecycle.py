@@ -67,7 +67,6 @@ from syn_api.services.workspace_dir_reclaim import (
     start_workspace_reclaim,
     stop_workspace_reclaim,
 )
-from syn_api.services.workspace_image_status import warn_if_workspace_image_overridden
 from syn_api.types import (
     DbPoolHealth,
     Err,
@@ -296,7 +295,13 @@ async def startup(
     except Exception:
         logger.warning("Could not determine execution concurrency posture at startup.")
 
-    warn_if_workspace_image_overridden()
+    if (image := describe_workspace_image()) and image.overridden:  # #951: visible, not refused
+        logger.warning(
+            "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "
+            "workspaces run %s, not the pinned %s.",
+            image.configured,
+            image.pinned,
+        )
 
     if settings.uses_in_memory_stores:
         if settings.is_offline:
