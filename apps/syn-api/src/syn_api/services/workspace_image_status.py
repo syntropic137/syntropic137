@@ -1,9 +1,7 @@
 """Whether the workspace image is the pinned one, as /health and startup report it (#951).
 
-``SYN_WORKSPACE_DOCKER_IMAGE`` replaces the pinned ``DEFAULT_WORKSPACE_IMAGE``.
-That is the deliberate hot-swap path, so it is never refused; this module only
-makes it visible. Every reference it hands out has any registry credential
-removed, because /health is served without auth.
+The ``SYN_WORKSPACE_DOCKER_IMAGE`` override is never refused, only made visible.
+/health is served without auth, so every reference handed out is redacted.
 """
 
 from __future__ import annotations
@@ -16,10 +14,12 @@ logger = logging.getLogger(__name__)
 
 _DIGEST_MARKER = "@sha256:"
 
-#: ``[scheme://]userinfo@`` ahead of a registry host: everything up to the last
-#: ``@`` before the first ``/``, so a password may itself contain ``@``. The
-#: ``/`` is what tells a credential from the ``@sha256:`` digest at the end.
-_USERINFO = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)?[^/]*@(?=[^/@]+/)")
+#: ``[scheme://]userinfo@``: everything up to the LAST ``@`` that is not the
+#: ``@sha256:`` digest separator. An image reference has no other ``@``, so a
+#: password may contain ``@`` or ``/``; leading whitespace is dropped too.
+_USERINFO = re.compile(
+    r"^\s*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)?.*@(?!sha256:[0-9A-Fa-f]*\s*$)", re.DOTALL
+)
 
 
 @dataclass(frozen=True)
@@ -56,11 +56,7 @@ def workspace_image_status(configured: str, pinned: str) -> WorkspaceImageStatus
 
 
 def current_workspace_image_status() -> WorkspaceImageStatus:
-    """The status of this process's ``WorkspaceSettings`` against the pin.
-
-    Raises whatever ``WorkspaceSettings`` raises; callers that must not fail
-    catch it.
-    """
+    """This process's ``WorkspaceSettings`` against the pin. Raises what they raise."""
     from syn_shared.settings.workspace import WorkspaceSettings
     from syn_shared.settings.workspace_images import DEFAULT_WORKSPACE_IMAGE
 
@@ -68,11 +64,9 @@ def current_workspace_image_status() -> WorkspaceImageStatus:
 
 
 def warn_if_workspace_image_overridden() -> None:
-    """Log one WARNING at startup when the workspace image is not the pinned one.
+    """Log one WARNING at startup when the image is not the pinned one. Never raises.
 
-    Never raises: a diagnostic must not become a startup prerequisite. No
-    exception object is logged, since a settings error can echo its input and
-    the input may carry a registry credential.
+    No exception is logged: a settings error can echo a credential-bearing input.
     """
     try:
         status = current_workspace_image_status()
