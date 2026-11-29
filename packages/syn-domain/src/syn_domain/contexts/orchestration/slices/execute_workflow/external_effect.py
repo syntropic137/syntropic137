@@ -6,15 +6,12 @@ scratch, and a fresh attempt loses nothing in it. What such a phase must not do
 twice is what a fresh workspace cannot undo, which is a write to GitHub: a push,
 a PR comment or review, a PR or issue edit.
 
-ASKED IN THE DIRECTION THAT FAILS SAFE, like `side_effect_free`, but about a
-different boundary. The claim made here is "this stayed inside", and it is made
-for everything EXCEPT what may talk to GitHub. Any `gh` call is an effect unless
-it is one of the read-only pairs or a plain GET of ``gh api``. Any command that
-names both ``git`` and ``push`` is an effect, however it is spelled. Any tool or
-item type this module does not know is an effect too: an MCP tool can comment
-on a PR as easily as ``gh`` can. The cost of a false "effect" is a review that
-does not retry, which is what happened before this module. The cost of a false
-"inside" is a second comment on someone's PR.
+FAILS SAFE: "this stayed inside" is claimed for everything EXCEPT what may talk
+to GitHub. Any `gh` call is an effect unless it is a read-only pair or a
+``gh api`` naming no method and no body; any command naming both ``git`` and
+``push`` is one; so is any tool or item type not known here, since an MCP tool
+can comment on a PR as easily as ``gh``. A false "effect" costs a retry, which
+is where this started; a false "inside" costs a second comment on someone's PR.
 """
 
 from __future__ import annotations
@@ -43,8 +40,8 @@ _LOCAL_CODEX_ITEMS: frozenset[str] = frozenset(
     {CodexItemType.AGENT_MESSAGE, CodexItemType.FILE_CHANGE, "reasoning", "todo_list", "web_search"}
 )
 
-#: ``gh`` as a word anywhere: a program, an argument to xargs, inside ``$(...)``.
-_GH_WORD = re.compile(r"(?<![\w./-])gh(?![\w-])")
+#: ``gh`` as a word anywhere: by path, as an argument to xargs, inside ``$(...)``.
+_GH_WORD = re.compile(r"(?<![\w-])gh(?![\w-])")
 #: Both words anywhere, so ``git -c alias.p=push p`` counts as well as ``git push``.
 _GIT_PUSH = re.compile(r"\bgit\b.*\bpush\b", re.DOTALL)
 _SEGMENT_SEPARATOR = re.compile(r"\|\|?|&&|;|&|\n")
@@ -94,21 +91,5 @@ def _segment_reads_github(segment: str) -> bool:
 
 
 def _gh_api_gets(args: list[str]) -> bool:
-    """``gh api`` with no body and no method, or with ``GET`` named outright."""
-    if any(a.startswith(_GH_API_BODY) for a in args):
-        return False
-    for index, arg in enumerate(args):
-        method = _method_of(arg, args[index + 1 : index + 2])
-        if method is not None and method.upper() != "GET":
-            return False
-    return True
-
-
-def _method_of(arg: str, following: list[str]) -> str | None:
-    if arg in {"-X", "--method"}:
-        return following[0] if following else ""
-    if arg.startswith("--method="):
-        return arg.removeprefix("--method=")
-    if arg.startswith("-X"):
-        return arg.removeprefix("-X")
-    return None
+    """``gh api`` with no body and no method: a GET. Naming any method counts."""
+    return not any(a.startswith((*_GH_API_BODY, "-X", "--method")) for a in args)

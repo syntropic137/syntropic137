@@ -216,15 +216,11 @@ class ObservabilityCollector:
     def reached_outside(self) -> bool:
         """Whether this phase's agent may have written BEYOND its workspace (#2400).
 
-        Narrower again than `may_have_written`, and asked only for a phase that
-        delivers no repo changes, whose workspace is scratch: running tests,
-        fetching a branch or writing a scratch file is lost with the workspace,
-        so a retry or a fallback redoes nothing anyone keeps. A push, a PR
-        comment, a review or any other write to GitHub is not lost, and a
-        second agent would make it again.
-
-        True is the claim here, made for every call `external_effect` cannot
-        certify, and for a ``git_push`` hook event. Cumulative, like the rest.
+        Asked instead of the two above for a phase that delivers no repo
+        changes: its workspace is scratch, so tests run and files written there
+        are lost with it, while a push or a PR comment is made again by a rerun.
+        True for every call `external_effect` cannot certify, and for a
+        ``git_push`` hook event. Cumulative, like the rest.
         """
         return self._reached_outside
 
