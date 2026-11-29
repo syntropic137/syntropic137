@@ -1,0 +1,26 @@
+diff --git a/apps/syn-cli-node/src/commands/health.ts b/apps/syn-cli-node/src/commands/health.ts
+index 134002864..3053e8fcb 100644
+--- a/apps/syn-cli-node/src/commands/health.ts
++++ b/apps/syn-cli-node/src/commands/health.ts
+@@ -88,7 +88,7 @@ export const healthCommand: CommandDef = {
+     const status = data.status ?? "";
+     const mode = data.mode ?? "";
+ 
+-    if (values["json"] === true) {
++    if (false && values["json"] === true) {
+       print(JSON.stringify(data));
+       failUnlessServing(status);
+       return;
+diff --git a/apps/syn-cli-node/src/commands/version.ts b/apps/syn-cli-node/src/commands/version.ts
+index 733794e63..921aec74d 100644
+--- a/apps/syn-cli-node/src/commands/version.ts
++++ b/apps/syn-cli-node/src/commands/version.ts
+@@ -27,7 +27,7 @@ export const versionCommand: CommandDef = {
+   handler: async ({ values }) => {
+     const server = await probeServerBuild();
+     const skew = compareReleases(CLI_VERSION, server);
+-    if (values["json"] === true) {
++    if (false && values["json"] === true) {
+       print(JSON.stringify({ cli_version: CLI_VERSION, server, skew }));
+       return;
+     }
