@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/commands/workflow/resolver.ts b/apps/syn-cli-node/src/commands/workflow/resolver.ts
+index 8a2ddcca1..e31173774 100644
+--- a/apps/syn-cli-node/src/commands/workflow/resolver.ts
++++ b/apps/syn-cli-node/src/commands/workflow/resolver.ts
+@@ -45,7 +45,7 @@ export async function listAllWorkflows(
+     all.push(...batch);
+     // A short page is the last page. Stopping on an empty page instead would
+     // cost one extra request on every exact-multiple boundary.
+-    if (batch.length < PAGE_SIZE) return { workflows: all, total: data.total };
++    return { workflows: all, total: data.total };
+   }
+ }
+ 

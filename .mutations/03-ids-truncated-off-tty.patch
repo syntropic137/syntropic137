@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/commands/workflow/crud.ts b/apps/syn-cli-node/src/commands/workflow/crud.ts
+index 6586ff98c..bcaa27851 100644
+--- a/apps/syn-cli-node/src/commands/workflow/crud.ts
++++ b/apps/syn-cli-node/src/commands/workflow/crud.ts
+@@ -249,7 +249,7 @@ export const listCommand: CommandDef = {
+     // only for a terminal the full table would overflow.
+     const full = renderWorkflowTable(workflows, false);
+     const width = Math.max(...full.split("\n").map((line) => stripAnsi(line).length));
+-    const fits = !process.stdout.isTTY || width <= (process.stdout.columns ?? Infinity);
++    const fits = width <= (process.stdout.columns ?? Infinity);
+     print(fits ? full : renderWorkflowTable(workflows, true));
+ 
+     const first = all ? 1 : (page - 1) * pageSize + 1;
