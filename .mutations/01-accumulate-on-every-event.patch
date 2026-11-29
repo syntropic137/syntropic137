@@ -1,0 +1,18 @@
+diff --git a/packages/syn-domain/src/syn_domain/contexts/orchestration/slices/get_execution_detail/projection.py b/packages/syn-domain/src/syn_domain/contexts/orchestration/slices/get_execution_detail/projection.py
+index 7a58a5d04..0a25f18b8 100644
+--- a/packages/syn-domain/src/syn_domain/contexts/orchestration/slices/get_execution_detail/projection.py
++++ b/packages/syn-domain/src/syn_domain/contexts/orchestration/slices/get_execution_detail/projection.py
+@@ -261,10 +261,11 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
+         A duration stored as None is unmeasured and sums as 0.
+         """
+         phases = detail.get("phases", [])
++        latest = phases[-1] if phases else {}
+         for field, total in _PHASE_TOTALS:
+-            detail[total] = sum(phase.get(field) or 0 for phase in phases)
++            detail[total] = detail.get(total, 0) + (latest.get(field) or 0)
+         detail["total_duration_seconds"] = float(
+-            sum(phase.get("duration_seconds") or 0.0 for phase in phases)
++            detail.get("total_duration_seconds", 0.0) + (latest.get("duration_seconds") or 0.0)
+         )
+ 
+     @staticmethod
