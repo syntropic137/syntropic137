@@ -411,4 +411,72 @@ describe("health command", () => {
     mockFetch.mockRejectedValue(new TypeError("fetch failed"));
     await expect(healthCommand.handler(emptyArgs)).rejects.toThrow();
   });
+
+  // #1871: the payload an expired Codex credential produces. The API keeps
+  // mode "full" and says so only in `warnings`.
+  const CODEX_WARNING = "Codex credential expired 2026-11-20; run `codex login` on the host";
+  const WARNED = {
+    build: BUILD,
+    status: "healthy",
+    mode: "full",
+    codex_auth: { state: "expired", expires_at: "2026-11-20T00:00:00Z", detail: CODEX_WARNING },
+    warnings: [CODEX_WARNING],
+  };
+
+  function stdout(): string {
+    return (process.stdout.write as ReturnType<typeof vi.fn>).mock.calls
+      .map((c: unknown[]) => String(c[0]))
+      .join("");
+  }
+
+  it("prints exactly the /health body with --json (#1871)", async () => {
+    mockFetch.mockResolvedValue(jsonResponse(WARNED));
+
+    await healthCommand.handler({ positionals: [], values: { json: true } });
+
+    expect(JSON.parse(stdout())).toEqual(WARNED);
+  });
+
+  it("still exits non-zero with --json when the API is unhealthy", async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ build: BUILD, status: "unhealthy", mode: "full" }));
+
+    await expect(
+      healthCommand.handler({ positionals: [], values: { json: true } }),
+    ).rejects.toThrow(CLIError);
+    expect(JSON.parse(stdout())).toMatchObject({ status: "unhealthy" });
+  });
+
+  it("does not say Healthy over a Codex credential warning (#1871)", async () => {
+    mockFetch.mockResolvedValue(jsonResponse(WARNED));
+
+    await healthCommand.handler(emptyArgs);
+
+    const output = stdout();
+    expect(output).not.toContain("Healthy");
+    expect(output).toContain("status: healthy, mode: full");
+    expect(output).toContain(`  • ${CODEX_WARNING}`);
+  });
+
+  it("lists warnings beside the reasons when degraded", async () => {
+    mockFetch.mockResolvedValue(
+      jsonResponse({ ...WARNED, mode: "degraded", degraded_reasons: ["projection_catchup"] }),
+    );
+
+    await healthCommand.handler(emptyArgs);
+
+    const output = stdout();
+    expect(output).toContain("Degraded");
+    expect(output).toContain("  • projection_catchup");
+    expect(output).toContain(`  • ${CODEX_WARNING}`);
+  });
+
+  it("prints the same two lines as before for a clean healthy payload", async () => {
+    mockFetch.mockResolvedValue(
+      jsonResponse({ build: BUILD, status: "healthy", mode: "full", warnings: null }),
+    );
+
+    await healthCommand.handler(emptyArgs);
+
+    expect(stdout()).toBe("syn-api 0.29.0\nHealthy — all systems operational\n");
+  });
 });
