@@ -1,0 +1,13 @@
+diff --git a/apps/syn-api/src/syn_api/services/workspace_reclaim_status.py b/apps/syn-api/src/syn_api/services/workspace_reclaim_status.py
+index 768c70dec..e45f50d93 100644
+--- a/apps/syn-api/src/syn_api/services/workspace_reclaim_status.py
++++ b/apps/syn-api/src/syn_api/services/workspace_reclaim_status.py
+@@ -106,7 +106,7 @@ class ReclaimStatus:
+ 
+ 
+ def _tally(reason: RetainedReason, dirs: list[RetainedDir]) -> RetainedTally:
+-    largest = sorted(dirs, key=lambda d: (-d.size_bytes, d.workspace_id))
++    largest = sorted(dirs, key=lambda d: (d.size_bytes, d.workspace_id))
+     return RetainedTally(
+         reason,
+         count=len(dirs),
