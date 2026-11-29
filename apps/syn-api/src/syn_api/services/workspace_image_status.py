@@ -68,8 +68,17 @@ def current_workspace_image_status() -> WorkspaceImageStatus:
 
 
 def warn_if_workspace_image_overridden() -> None:
-    """Log one WARNING at startup when the workspace image is not the pinned one."""
-    status = current_workspace_image_status()
+    """Log one WARNING at startup when the workspace image is not the pinned one.
+
+    Never raises: a diagnostic must not become a startup prerequisite. No
+    exception object is logged, since a settings error can echo its input and
+    the input may carry a registry credential.
+    """
+    try:
+        status = current_workspace_image_status()
+    except Exception:
+        logger.warning("Could not compare the workspace image with the pinned one at startup.")
+        return
     if status.overridden:
         logger.warning(
             "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "

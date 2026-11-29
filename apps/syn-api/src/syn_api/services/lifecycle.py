@@ -296,10 +296,7 @@ async def startup(
     except Exception:
         logger.warning("Could not determine execution concurrency posture at startup.")
 
-    try:
-        warn_if_workspace_image_overridden()
-    except Exception:
-        logger.warning("Could not compare the workspace image with the pinned one at startup.")
+    warn_if_workspace_image_overridden()
 
     if settings.uses_in_memory_stores:
         if settings.is_offline:

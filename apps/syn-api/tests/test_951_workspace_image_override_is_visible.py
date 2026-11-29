@@ -122,3 +122,14 @@ async def test_a_blank_override_omits_the_block_instead_of_failing_health(
 ) -> None:
     """A blank value fails WorkspaceSettings validation (#954); /health stays up."""
     assert await _workspace_image(monkeypatch, "   ") is None
+
+
+async def test_an_unreadable_image_setting_does_not_fail_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The blank value again, at startup: one warning, no credential, no raise."""
+    monkeypatch.setenv(_ENV, "   ")
+    with caplog.at_level(logging.WARNING):
+        result = await lifecycle.startup(skip_validation=True)
+    assert isinstance(result, Ok)
+    assert any("workspace image" in r.getMessage() for r in caplog.records)
