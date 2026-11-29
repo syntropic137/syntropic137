@@ -1,0 +1,13 @@
+diff --git a/apps/syn-api/src/syn_api/services/workspace_image_status.py b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+index e9479d623..aa6ffacd9 100644
+--- a/apps/syn-api/src/syn_api/services/workspace_image_status.py
++++ b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+@@ -51,7 +51,7 @@ def workspace_image_status(configured: str, pinned: str) -> WorkspaceImageStatus
+     return WorkspaceImageStatus(
+         configured=redact_image_reference(configured),
+         pinned=redact_image_reference(pinned),
+-        overridden=not same,
++        overridden=False,
+     )
+ 
+ 

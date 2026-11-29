@@ -1,0 +1,16 @@
+diff --git a/apps/syn-api/src/syn_api/services/workspace_image_status.py b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+index e9479d623..b702d7446 100644
+--- a/apps/syn-api/src/syn_api/services/workspace_image_status.py
++++ b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+@@ -44,10 +44,7 @@ def workspace_image_status(configured: str, pinned: str) -> WorkspaceImageStatus
+     or credential surrounds them, since the digest is what Docker pulls. When
+     either has no digest, the full references must match exactly.
+     """
+-    if _DIGEST_MARKER in configured and _DIGEST_MARKER in pinned:
+-        same = configured.rpartition(_DIGEST_MARKER)[2] == pinned.rpartition(_DIGEST_MARKER)[2]
+-    else:
+-        same = configured == pinned
++    same = configured.partition(_DIGEST_MARKER)[0] == pinned.partition(_DIGEST_MARKER)[0]
+     return WorkspaceImageStatus(
+         configured=redact_image_reference(configured),
+         pinned=redact_image_reference(pinned),

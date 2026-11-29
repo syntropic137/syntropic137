@@ -1,0 +1,13 @@
+diff --git a/apps/syn-api/src/syn_api/services/workspace_image_status.py b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+index e9479d623..6cf88e71d 100644
+--- a/apps/syn-api/src/syn_api/services/workspace_image_status.py
++++ b/apps/syn-api/src/syn_api/services/workspace_image_status.py
+@@ -33,7 +33,7 @@ class WorkspaceImageStatus:
+ 
+ def redact_image_reference(reference: str) -> str:
+     """Replace any ``user:pass@`` before the registry host with ``***@``."""
+-    return _USERINFO.sub(lambda m: f"{m['scheme'] or ''}***@", reference)
++    return reference
+ 
+ 
+ def workspace_image_status(configured: str, pinned: str) -> WorkspaceImageStatus:
