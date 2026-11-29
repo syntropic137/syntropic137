@@ -114,7 +114,7 @@ export const healthCommand: CommandDef = {
     } else if (status === "healthy" && mode === "full") {
       print(style("Needs attention", BOLD, YELLOW) + ` — status: ${status}, mode: ${mode}`);
     } else if (status === "healthy") {
-      print(style("Degraded", BOLD, YELLOW) + ` — mode: ${mode}`);
+      print(style("Degraded", BOLD, YELLOW) + ` — status: ${status}, mode: ${mode}`);
     } else if (status === "starting") {
       // Alive but not ready (#1575): a long startup migration is running and
       // every route but /health and /version answers 503 until it finishes.

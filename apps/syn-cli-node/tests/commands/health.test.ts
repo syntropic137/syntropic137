@@ -65,7 +65,7 @@ describe("health command", () => {
     const output = (process.stdout.write as ReturnType<typeof vi.fn>).mock.calls
       .map((c: unknown[]) => String(c[0]))
       .join("");
-    expect(output).toContain("Degraded");
+    expect(output).toContain("Degraded — status: healthy, mode: degraded");
     expect(output).toContain("subscription_coordinator");
     expect(output).toContain("projection_catchup");
   });
@@ -465,7 +465,7 @@ describe("health command", () => {
     await healthCommand.handler(emptyArgs);
 
     const output = stdout();
-    expect(output).toContain("Degraded");
+    expect(output).toContain("Degraded — status: healthy, mode: degraded");
     expect(output).toContain("  • projection_catchup");
     expect(output).toContain(`  • ${CODEX_WARNING}`);
   });
