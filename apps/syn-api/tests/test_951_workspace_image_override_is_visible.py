@@ -74,14 +74,12 @@ async def test_a_registry_credential_is_redacted(
         assert "robot" not in published and "pw" not in published and "p/w" not in published
 
 
-@pytest.mark.parametrize("cause", ["blank setting", "read raises"])
+@pytest.mark.parametrize(("image", "read_raises"), [("   ", False), (_OTHER, True)])
 async def test_an_unreadable_image_is_null_on_health_and_never_raises(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cause: str
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, image: str, read_raises: bool
 ) -> None:
-    if cause == "read raises":
+    if read_raises:
         monkeypatch.setattr(module, "current_workspace_image_status", lambda: 1 / 0)
-    block, warnings = await _observe(
-        monkeypatch, caplog, _OTHER if cause == "read raises" else "   "
-    )
+    block, warnings = await _observe(monkeypatch, caplog, image)
     assert block is None
     assert any("workspace image" in w for w in warnings)

@@ -1,8 +1,4 @@
-"""Whether the workspace image is the pinned one, as /health and startup report it (#951).
-
-The ``SYN_WORKSPACE_DOCKER_IMAGE`` override is never refused, only made visible.
-/health is served without auth, so every reference handed out is redacted.
-"""
+"""Is the workspace image the pinned one (#951)? References are redacted: /health is public."""
 
 from __future__ import annotations
 

@@ -210,3 +210,14 @@ def describe_workspace_image() -> WorkspaceImageHealth | None:
     return WorkspaceImageHealth(
         configured=status.configured, pinned=status.pinned, overridden=status.overridden
     )
+
+
+def warn_if_workspace_image_overridden() -> None:
+    """One startup WARNING when the image is not the pinned one (#951): visible, not refused."""
+    if (image := describe_workspace_image()) and image.overridden:
+        logger.warning(
+            "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "
+            "workspaces run %s, not the pinned %s.",
+            image.configured,
+            image.pinned,
+        )

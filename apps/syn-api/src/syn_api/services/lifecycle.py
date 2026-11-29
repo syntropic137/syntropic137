@@ -56,6 +56,7 @@ from syn_api.services.health_probes import (
     describe_disk_health,
     describe_session_store,
     describe_workspace_image,
+    warn_if_workspace_image_overridden,
 )
 from syn_api.services.process_role import current_role, resolve_previous_world, role_services
 from syn_api.services.read_path_health import _judge_read_path
@@ -295,13 +296,7 @@ async def startup(
     except Exception:
         logger.warning("Could not determine execution concurrency posture at startup.")
 
-    if (image := describe_workspace_image()) and image.overridden:  # #951: visible, not refused
-        logger.warning(
-            "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "
-            "workspaces run %s, not the pinned %s.",
-            image.configured,
-            image.pinned,
-        )
+    warn_if_workspace_image_overridden()
 
     if settings.uses_in_memory_stores:
         if settings.is_offline:
