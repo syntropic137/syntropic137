@@ -291,6 +291,16 @@ class RealTimeProjection:
         await self._forward_event(event, "WorkflowFailed", terminal=True)
         await self.broadcast_global("WorkflowFailed", event)
 
+    async def on_workflow_interrupted(self, event: dict[str, JsonValue]) -> None:
+        """Handle WorkflowInterrupted event — sends terminal sentinel.
+
+        An interrupted run never transitions again, so without the sentinel a
+        watcher of that execution waits forever (#1871). Also broadcasts on the
+        global activity channel.
+        """
+        await self._forward_event(event, "WorkflowInterrupted", terminal=True)
+        await self.broadcast_global("WorkflowInterrupted", event)
+
     async def on_execution_cancelled(self, event: ExecutionCancelledPayload) -> None:
         """Handle ExecutionCancelled event — sends terminal sentinel.
 
