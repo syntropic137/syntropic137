@@ -1,0 +1,12 @@
+diff --git a/packages/syn-adapters/src/syn_adapters/subscriptions/realtime_adapter.py b/packages/syn-adapters/src/syn_adapters/subscriptions/realtime_adapter.py
+index 7f6c3d5aa..a91eb7a48 100644
+--- a/packages/syn-adapters/src/syn_adapters/subscriptions/realtime_adapter.py
++++ b/packages/syn-adapters/src/syn_adapters/subscriptions/realtime_adapter.py
+@@ -62,7 +62,6 @@ class RealTimeProjectionAdapter(CheckpointedProjection):
+             "WorkflowCompleted",
+             "WorkflowFailed",
+             "ExecutionCancelled",
+-            "WorkflowInterrupted",
+             "SessionStarted",
+             "OperationRecorded",
+             "SessionCompleted",

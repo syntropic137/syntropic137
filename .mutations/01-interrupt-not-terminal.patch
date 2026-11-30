@@ -1,0 +1,13 @@
+diff --git a/packages/syn-adapters/src/syn_adapters/projections/realtime.py b/packages/syn-adapters/src/syn_adapters/projections/realtime.py
+index e0a9f7abc..cde68ee4e 100644
+--- a/packages/syn-adapters/src/syn_adapters/projections/realtime.py
++++ b/packages/syn-adapters/src/syn_adapters/projections/realtime.py
+@@ -298,7 +298,7 @@ class RealTimeProjection:
+         watcher of that execution waits forever (#1871). Also broadcasts on the
+         global activity channel.
+         """
+-        await self._forward_event(event, "WorkflowInterrupted", terminal=True)
++        await self._forward_event(event, "WorkflowInterrupted")
+         await self.broadcast_global("WorkflowInterrupted", event)
+ 
+     async def on_execution_cancelled(self, event: ExecutionCancelledPayload) -> None:
