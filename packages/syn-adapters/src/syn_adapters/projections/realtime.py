@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from agentic_logging import get_logger
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 logger = get_logger(__name__)
 
@@ -83,8 +83,31 @@ class ExecutionCancelledPayload(BaseModel):
     reason: str | None = None
 
 
+class WorkflowInterruptedPayload(BaseModel):
+    """What an interrupt frame carries: the ``WorkflowInterrupted`` event's fields.
+
+    Typed for the same reason as ``ExecutionCancelledPayload``; extra fields
+    are ignored so a field added to the event does not drop the frame.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    workflow_id: str
+    execution_id: str
+    phase_id: str
+    interrupted_at: str
+    reason: str | None = None
+    git_sha: str | None = None
+    partial_artifact_ids: list[str] = Field(default_factory=list)
+    partial_input_tokens: int = 0
+    partial_output_tokens: int = 0
+
+
 # Handlers that take a typed payload instead of the event's raw dump, by event type.
-TYPED_PAYLOADS: dict[str, type[BaseModel]] = {"ExecutionCancelled": ExecutionCancelledPayload}
+TYPED_PAYLOADS: dict[str, type[BaseModel]] = {
+    "ExecutionCancelled": ExecutionCancelledPayload,
+    "WorkflowInterrupted": WorkflowInterruptedPayload,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -291,15 +314,16 @@ class RealTimeProjection:
         await self._forward_event(event, "WorkflowFailed", terminal=True)
         await self.broadcast_global("WorkflowFailed", event)
 
-    async def on_workflow_interrupted(self, event: dict[str, JsonValue]) -> None:
+    async def on_workflow_interrupted(self, event: WorkflowInterruptedPayload) -> None:
         """Handle WorkflowInterrupted event — sends terminal sentinel.
 
         An interrupted run never transitions again, so without the sentinel a
         watcher of that execution waits forever (#1871). Also broadcasts on the
         global activity channel.
         """
-        await self._forward_event(event, "WorkflowInterrupted", terminal=True)
-        await self.broadcast_global("WorkflowInterrupted", event)
+        data: dict[str, JsonValue] = event.model_dump(mode="json")
+        await self.broadcast(event.execution_id, "WorkflowInterrupted", data, terminal=True)
+        await self.broadcast_global("WorkflowInterrupted", data)
 
     async def on_execution_cancelled(self, event: ExecutionCancelledPayload) -> None:
         """Handle ExecutionCancelled event — sends terminal sentinel.
