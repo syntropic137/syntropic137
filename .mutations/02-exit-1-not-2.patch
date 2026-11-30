@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/framework/cli.ts b/apps/syn-cli-node/src/framework/cli.ts
+index 78ac30acc..0792ee70c 100644
+--- a/apps/syn-cli-node/src/framework/cli.ts
++++ b/apps/syn-cli-node/src/framework/cli.ts
+@@ -158,7 +158,7 @@ function checkChoices(cmd: CommandDef, parsed: ParsedArgs): void {
+     if (bad !== undefined) {
+       throw new CLIError(
+         `Invalid value "${bad}" for --${name}. Expected one of: ${choices.join(", ")}.`,
+-        EXIT_USAGE,
++        1,
+       );
+     }
+   }

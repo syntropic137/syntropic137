@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/framework/cli.ts b/apps/syn-cli-node/src/framework/cli.ts
+index 78ac30acc..e0f06ce5e 100644
+--- a/apps/syn-cli-node/src/framework/cli.ts
++++ b/apps/syn-cli-node/src/framework/cli.ts
+@@ -117,7 +117,7 @@ export class CLI {
+       process.exit(0);
+       return;
+     }
+-    checkChoices(cmd, parsed);
++    // checkChoices(cmd, parsed);
+     if (this.preflight && !cmd.skipPreflight) await this.preflight();
+     await cmd.handler(parsed);
+   }

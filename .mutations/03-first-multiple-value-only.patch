@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/framework/cli.ts b/apps/syn-cli-node/src/framework/cli.ts
+index 78ac30acc..1649c25d4 100644
+--- a/apps/syn-cli-node/src/framework/cli.ts
++++ b/apps/syn-cli-node/src/framework/cli.ts
+@@ -154,7 +154,7 @@ function checkChoices(cmd: CommandDef, parsed: ParsedArgs): void {
+     const value = parsed.values[name];
+     if (!choices || typeof value === "boolean" || value === undefined) continue;
+     const values: readonly string[] = typeof value === "string" ? [value] : value;
+-    const bad = values.find((v) => !choices.includes(v));
++    const bad = values.slice(0, 1).find((v) => !choices.includes(v));
+     if (bad !== undefined) {
+       throw new CLIError(
+         `Invalid value "${bad}" for --${name}. Expected one of: ${choices.join(", ")}.`,
