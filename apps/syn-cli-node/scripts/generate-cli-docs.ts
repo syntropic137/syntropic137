@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import type { ArgDef, CommandDef, OptionDef } from "../src/framework/command.js";
 import { CommandGroup } from "../src/framework/command.js";
+import { describeOption } from "../src/framework/help.js";
 
 // ---------------------------------------------------------------------------
 // Import from the shared registry — single source of truth.
@@ -113,7 +114,7 @@ function extractCommand(def: CommandDef): CmdInfo {
         typeStr: typeLabel(opt),
         required: false,
         defaultValue: defaultStr(opt),
-        help: opt.description,
+        help: describeOption(opt),
         flags: buildFlags(name, opt),
       });
     }
