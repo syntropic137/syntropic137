@@ -1,13 +1,13 @@
 diff --git a/packages/syn-adapters/src/syn_adapters/projections/realtime.py b/packages/syn-adapters/src/syn_adapters/projections/realtime.py
-index e0a9f7abc..40a7afbb2 100644
+index 50d047385..a234c3858 100644
 --- a/packages/syn-adapters/src/syn_adapters/projections/realtime.py
 +++ b/packages/syn-adapters/src/syn_adapters/projections/realtime.py
-@@ -299,7 +299,7 @@ class RealTimeProjection:
-         global activity channel.
+@@ -323,7 +323,7 @@ class RealTimeProjection:
          """
-         await self._forward_event(event, "WorkflowInterrupted", terminal=True)
--        await self.broadcast_global("WorkflowInterrupted", event)
-+        await self.broadcast("exec-2", "WorkflowInterrupted", event)
+         data: dict[str, JsonValue] = event.model_dump(mode="json")
+         await self.broadcast(event.execution_id, "WorkflowInterrupted", data, terminal=True)
+-        await self.broadcast_global("WorkflowInterrupted", data)
++        await self.broadcast("exec-2", "WorkflowInterrupted", data)
  
      async def on_execution_cancelled(self, event: ExecutionCancelledPayload) -> None:
          """Handle ExecutionCancelled event — sends terminal sentinel.
