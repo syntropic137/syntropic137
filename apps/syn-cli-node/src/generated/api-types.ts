@@ -1930,7 +1930,8 @@ export interface paths {
          *     Sends a ``connected`` handshake frame on connect, then forwards every
          *     domain event emitted by the RealTimeProjection for this execution.
          *     Closes automatically when a terminal event (WorkflowCompleted /
-         *     WorkflowFailed) is broadcast, or when the client disconnects.
+         *     WorkflowFailed / ExecutionCancelled / WorkflowInterrupted) is broadcast,
+         *     or when the client disconnects.
          */
         get: operations["execution_sse_sse_executions__execution_id__get"];
         put?: never;

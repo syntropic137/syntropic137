@@ -6144,7 +6144,7 @@
           "sse"
         ],
         "summary": "Execution Sse",
-        "description": "Stream domain events for a single execution.\n\nSends a ``connected`` handshake frame on connect, then forwards every\ndomain event emitted by the RealTimeProjection for this execution.\nCloses automatically when a terminal event (WorkflowCompleted /\nWorkflowFailed) is broadcast, or when the client disconnects.",
+        "description": "Stream domain events for a single execution.\n\nSends a ``connected`` handshake frame on connect, then forwards every\ndomain event emitted by the RealTimeProjection for this execution.\nCloses automatically when a terminal event (WorkflowCompleted /\nWorkflowFailed / ExecutionCancelled / WorkflowInterrupted) is broadcast,\nor when the client disconnects.",
         "operationId": "execution_sse_sse_executions__execution_id__get",
         "parameters": [
           {
