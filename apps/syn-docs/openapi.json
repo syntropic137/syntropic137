@@ -16869,6 +16869,17 @@
               }
             ],
             "description": "The GitHub Events API poller (#1870). Omitted when it is not running, e.g. with no GitHub App configured or polling disabled."
+          },
+          "workspace_image": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceImageHealth"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The configured workspace image against the pinned one (#951). null when the workspace settings could not be read."
           }
         },
         "additionalProperties": false,
@@ -26679,6 +26690,34 @@
         ],
         "title": "WorkflowTrendsResponse",
         "description": "The latest runs of several workflows as trend points, in one response (#1872).\n\nThe Workflows page reads every card on screen from this, so the page costs\none request however many workflows it shows. Each entry is what\n``GET /workflows/{id}/trend`` answers for page 1 at the same page size."
+      },
+      "WorkspaceImageHealth": {
+        "properties": {
+          "configured": {
+            "type": "string",
+            "title": "Configured",
+            "description": "The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset."
+          },
+          "pinned": {
+            "type": "string",
+            "title": "Pinned",
+            "description": "The digest-pinned default this build ships."
+          },
+          "overridden": {
+            "type": "boolean",
+            "title": "Overridden",
+            "description": "True when the configured image is not the pinned one. Compared by @sha256: digest when both references carry one, otherwise by the exact reference."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "configured",
+          "pinned",
+          "overridden"
+        ],
+        "title": "WorkspaceImageHealth",
+        "description": "The workspace image against the pinned one (#951), credentials redacted."
       },
       "WorkspaceReclaimHealth": {
         "properties": {
