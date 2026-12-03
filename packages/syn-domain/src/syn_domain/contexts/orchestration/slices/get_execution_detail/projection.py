@@ -102,6 +102,14 @@ _OPTIONAL_FIELD_NAMES = (
 #: defeat future corrections.
 _ZERO_IS_SUSPECT = "total_duration_seconds"
 
+#: Each phase-row token field and the execution total that is its sum (#981).
+_PHASE_TOTALS = (
+    ("input_tokens", "total_input_tokens"),
+    ("output_tokens", "total_output_tokens"),
+    ("cache_creation_tokens", "total_cache_creation_tokens"),
+    ("cache_read_tokens", "total_cache_read_tokens"),
+)
+
 
 #: Phase statuses that mean "this phase had not finished". Only these are
 #: closed out when a run is cancelled or interrupted; anything else already
@@ -203,7 +211,13 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
     # v20: starting_checkout and each phase's image_manifest from
     # WorkspaceProvisionedForPhase, so every eval trial already in the store
     # is judged against its base and reports its image (#2108).
-    VERSION = 20
+    # v21: source_commits from WorkflowExecutionStarted and each phase's
+    # checked_out_commits from WorkspaceProvisionedForPhase, so every run
+    # already in the store says which commit it ran on (#1004).
+    # v22: execution totals recomputed from the phase rows rather than added
+    # per PhaseCompleted / WorkflowFailed, so totals a replay doubled are
+    # rebuilt (#981).
+    VERSION = 22
 
     def __init__(self, store: ProjectionStore):
         """Initialize with a projection store.
@@ -237,24 +251,21 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
         return None
 
     @staticmethod
-    def _aggregate_totals(
-        detail: dict[str, Any],
-        input_tokens: int,
-        output_tokens: int,
-        cache_creation_tokens: int,
-        cache_read_tokens: int,
-        duration: float,
-    ) -> None:
-        """Add phase metrics to execution totals."""
-        detail["total_input_tokens"] = detail.get("total_input_tokens", 0) + input_tokens
-        detail["total_output_tokens"] = detail.get("total_output_tokens", 0) + output_tokens
-        detail["total_cache_creation_tokens"] = (
-            detail.get("total_cache_creation_tokens", 0) + cache_creation_tokens
+    def _recompute_totals(detail: dict[str, Any]) -> None:
+        """Set the execution totals to the sum of the stored phase rows.
+
+        A function of the rows, never an accumulator: projections are
+        at-least-once, so an event reprocessed after a crash between save and
+        checkpoint re-applies its phase update idempotently, and an added total
+        would count it twice (#981). Call it after the phase row is written.
+        A duration stored as None is unmeasured and sums as 0.
+        """
+        phases = detail.get("phases", [])
+        for field, total in _PHASE_TOTALS:
+            detail[total] = sum(phase.get(field) or 0 for phase in phases)
+        detail["total_duration_seconds"] = float(
+            sum(phase.get("duration_seconds") or 0.0 for phase in phases)
         )
-        detail["total_cache_read_tokens"] = (
-            detail.get("total_cache_read_tokens", 0) + cache_read_tokens
-        )
-        detail["total_duration_seconds"] = detail.get("total_duration_seconds", 0.0) + duration
 
     @staticmethod
     def _completed_phases_after(event_data: dict, accumulated: int) -> int:
@@ -364,6 +375,9 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
             # budget onto the phase that it belongs to, which is where a
             # reader needs it next to that phase's elapsed time (#1262).
             "phase_budgets": phase_budgets,
+            # As recorded, None included: a run before #1457 recorded no
+            # commits, which is not the claim that it had no repositories.
+            "source_commits": event_data.get("source_commits"),
         }
         await self._store.save(self.PROJECTION_NAME, execution_id, detail)
 
@@ -501,6 +515,11 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
         phase["provisioned_at"] = event.provisioned_at.isoformat()
         if event.image_manifest is not None:
             phase["image_manifest"] = event.image_manifest.model_dump(mode="json")
+        phase["checked_out_commits"] = (
+            None
+            if event.checked_out_commits is None
+            else [c.model_dump(mode="json") for c in event.checked_out_commits]
+        )
         await self._store.save(self.PROJECTION_NAME, event.execution_id, existing)
 
     @staticmethod
@@ -547,25 +566,12 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
             row.update(existing.get("phase_agents", {}).get(phase_id, {}))
             phases.append(row)
 
-        # Aggregate totals
-        input_tokens = event_data.get("input_tokens", 0)
-        output_tokens = event_data.get("output_tokens", 0)
-        cache_creation_tokens = event_data.get("cache_creation_tokens", 0)
-        cache_read_tokens = event_data.get("cache_read_tokens", 0)
-        duration = event_data.get("duration_seconds", 0.0)
-        self._aggregate_totals(
-            existing,
-            input_tokens,
-            output_tokens,
-            cache_creation_tokens,
-            cache_read_tokens,
-            duration,
-        )
+        existing["phases"] = phases
+        self._recompute_totals(existing)
 
         self._track_artifact(existing, event_data.get("artifact_id"))
         existing["completed_phases"] = existing.get("completed_phases", 0) + 1
 
-        existing["phases"] = phases
         await self._store.save(self.PROJECTION_NAME, execution_id, existing)
 
     async def on_next_phase_ready(self, event_data: NextPhaseReadyEvent) -> None:
@@ -612,10 +618,10 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
         # Update with final totals from event if provided.
         #
         # A ZERO DURATION never overwrites a non-zero accumulation (#969); every
-        # other field here stays authoritative. The totals are
-        # are accumulated from PhaseCompleted events -- each one an observation of
-        # work that actually happened. A completion event claiming 0 while phases
-        # reported 33s is self-contradictory, and the accumulated value is the one
+        # other field here stays authoritative. The stored totals are the sum
+        # of the phase rows (#981) -- each one an observation of work that
+        # actually happened. A completion event claiming 0 while phases
+        # reported 33s is self-contradictory, and the phase sum is the one
         # backed by evidence.
         #
         # Observed on a live run: the phase reported duration_seconds 33.004841,
@@ -717,18 +723,11 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
             failed.stamp_onto(phase)
             existing["phases"][index] = phase.to_dict()
 
-            # ONE roll-up for both, where before it was the duration alone:
-            # the execution totals only accumulate from PhaseCompleted, so
-            # they under-report by exactly the failed phase's time AND by
-            # exactly what it spent (#1262).
-            self._aggregate_totals(
-                existing,
-                failed.input_tokens,
-                failed.output_tokens,
-                failed.cache_creation_tokens,
-                failed.cache_read_tokens,
-                failed.elapsed_seconds,
-            )
+            # The failed phase's tokens AND time reach the totals (#1262),
+            # from the row just stamped, so a replay cannot add them twice
+            # (#981). Not in the orphan branch: it has no rows, and its totals
+            # come from the event.
+            self._recompute_totals(existing)
 
         # Outside the phase lookup, and outside the orphan branch above, on
         # purpose: an artifact that was stored exists whether or not this
@@ -784,7 +783,7 @@ class WorkflowExecutionDetailProjection(AutoDispatchProjection):
         elapsed = compute_duration_seconds(phase.get("started_at"), now=ended_at)
         if elapsed is not None:
             phase["duration_seconds"] = elapsed
-            self._aggregate_totals(existing, 0, 0, 0, 0, elapsed)
+            self._recompute_totals(existing)
 
     async def on_execution_cancelled(self, event_data: dict) -> None:
         """Handle ExecutionCancelled event.

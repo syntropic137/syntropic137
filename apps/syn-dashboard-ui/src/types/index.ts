@@ -155,7 +155,10 @@ export interface SessionResponse {
   cache_creation_tokens: number
   cache_read_tokens: number
   total_tokens: number
-  total_cost_usd: number
+  /** Decimal string, as the API serializes it. */
+  total_cost_usd: components['schemas']['SessionResponse']['total_cost_usd']
+  /** `total_cost_usd` as the API's `format_cost` words it, with its coverage. Render verbatim (#897). */
+  total_cost_display: components['schemas']['SessionResponse']['total_cost_display']
   /**
    * Observations that carried no usable rate and so added nothing to the total.
    *
@@ -163,6 +166,10 @@ export interface SessionResponse {
    */
   unpriced_observation_count: number
   cost_by_model: Record<string, string>
+  /** `format_cost` of each `cost_by_model` value. Render verbatim (#897). */
+  cost_by_model_display: components['schemas']['SessionResponse']['cost_by_model_display']
+  /** What the total holds beyond `cost_by_model`, or null when there is nothing to show (#897). */
+  unattributed_cost_display: components['schemas']['SessionResponse']['unattributed_cost_display']
   operations: OperationInfo[]
   started_at: string | null
   completed_at: string | null
@@ -239,6 +246,8 @@ export interface PhaseMetrics {
    * Non-zero means `cost_usd` is INCOMPLETE, not that the work was free (#890).
    */
   unpriced_observation_count: number
+  /** `cost_usd` as the API's `format_cost` words it, with its coverage. Render verbatim (#897). */
+  cost_display: components['schemas']['PhaseMetrics']['cost_display']
   /** True while a run of this phase is open: `cost_usd` is a lower bound "so far" (#1048). */
   cost_in_progress: boolean
   /** Nullable: the API returns null when the duration is genuinely unknown. */
@@ -269,6 +278,10 @@ export interface MetricsResponse {
   /** Input + output + cache creation + cache read. */
   total_tokens: number
   total_cost_usd: number
+  /** The cost as the API renders it, coverage included: show this, never format `total_cost_usd` (#897). */
+  total_cost_display: string
+  /** Observations with no usable rate. Non-zero means the total omits real work (#890). */
+  unpriced_observation_count: number
   total_artifacts: number
   total_artifact_bytes: number
   phases: PhaseMetrics[]
@@ -320,6 +333,10 @@ export interface WorkflowExecutionSummary {
   phase_progress: PhaseProgressInfo
   total_tokens: number
   total_cost_usd: number
+  /** The cost as the API renders it, coverage included: show this, never format `total_cost_usd` (#897). */
+  total_cost_display: string
+  /** Observations with no usable rate. Non-zero means the total omits real work (#890). */
+  unpriced_observation_count: number
   /**
    * Why a `failed` run failed, as `ExecutionRunSummary` now carries it (#1367).
    *
@@ -438,7 +455,10 @@ export interface PhaseExecutionDetail {
   cache_read_tokens: number
   /** Nullable: the API returns null when the duration is genuinely unknown. */
   duration_seconds: number | null
-  cost_usd: number
+  /** Decimal string, as the API serializes it. */
+  cost_usd: components['schemas']['PhaseExecutionInfo']['cost_usd']
+  /** The cost as the API renders it, coverage included: show this, never format `cost_usd` (#897). */
+  cost_display: components['schemas']['PhaseExecutionInfo']['cost_display']
   /**
    * Observations that carried no usable rate and so added nothing to the total.
    *
@@ -455,6 +475,8 @@ export interface PhaseExecutionDetail {
   model_display: string
   /** Keyed by observed model id, or UNATTRIBUTED_MODEL_KEY. */
   cost_by_model: Record<string, string>
+  /** Each priced model's cost as the API renders it, keyed like cost_by_model. Render verbatim (#897). */
+  cost_by_model_display?: components['schemas']['PhaseExecutionInfo']['cost_by_model_display']
   /** Models the phase ran that nothing priced, so absent from cost_by_model (#1743). */
   unpriced_models?: string[]
   /** What to show in place of a cost for each of unpriced_models. Render verbatim. */
@@ -533,7 +555,24 @@ export interface ExecutionDetailResponse {
   total_cache_creation_tokens: number
   total_cache_read_tokens: number
   total_tokens: number
-  total_cost_usd: number
+  /** Decimal string, as the API serializes it. */
+  total_cost_usd: components['schemas']['ExecutionDetailResponse']['total_cost_usd']
+  /** The cost as the API renders it, coverage included: show this, never format `total_cost_usd` (#897). */
+  // Absent from an API before #897: read through `withCostFields`.
+  total_cost_display?: components['schemas']['ExecutionDetailResponse']['total_cost_display'] | null
+  /**
+   * Each phase's `cost_by_model` summed per model, by the API. The split of the
+   * phases that have one, NOT the execution's cost: a running phase's map is
+   * empty, so mid-run it accounts for less than `total_cost_usd`.
+   */
+  // Absent from an API before #2360: read through `withCostFields`.
+  cost_by_model?: components['schemas']['ExecutionDetailResponse']['cost_by_model'] | null
+  /** `format_cost` of each `cost_by_model` value. Render verbatim (#897). */
+  // Absent from an API before #2360: read through `withCostFields`.
+  cost_by_model_display?: components['schemas']['ExecutionDetailResponse']['cost_by_model_display'] | null
+  /** What `total_cost_usd` holds beyond `cost_by_model`, or null when there is nothing to show (#897). */
+  // Absent from an API before #2360: read through `withCostFields`.
+  unattributed_cost_display?: components['schemas']['ExecutionDetailResponse']['unattributed_cost_display'] | null
   /**
    * Observations that carried no usable rate and so added nothing to the total.
    *
@@ -711,111 +750,3 @@ export type PhaseStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skip
 
 /** Relative time window used by the Sessions filter bar. */
 export type TimeWindow = '15m' | '1h' | '24h' | '7d' | 'all'
-
-// =============================================================================
-// COST TRACKING TYPES
-// =============================================================================
-
-export interface SessionCost {
-  session_id: string
-  execution_id: string | null
-  workflow_id: string | null
-  phase_id: string | null
-  workspace_id: string | null
-
-  // Cost totals
-  total_cost_usd: number
-  token_cost_usd: number
-  compute_cost_usd: number
-
-  // Token counts
-  input_tokens: number
-  output_tokens: number
-  total_tokens: number
-  cache_creation_tokens: number
-  cache_read_tokens: number
-
-  // Metrics
-  tool_calls: number
-  turns: number
-  duration_ms: number
-
-  // Breakdowns
-  cost_by_model: Record<string, string>
-  cost_by_tool: Record<string, string>
-
-  // Tool token attribution (estimated)
-  tokens_by_tool: Record<string, number>
-  cost_by_tool_tokens: Record<string, string>
-
-  // Status
-  is_finalized: boolean
-  /**
-   * Observations that carried no usable rate and so added nothing to the total.
-   *
-   * Non-zero means the cost is INCOMPLETE, not that the work was free (#890).
-   */
-  unpriced_observation_count: number
-  started_at: string | null
-  completed_at: string | null
-}
-
-export interface ExecutionCost {
-  execution_id: string
-  workflow_id: string | null
-
-  // Session tracking
-  session_count: number
-  /** null when suppressed via include_session_ids=false (default) */
-  session_ids: string[] | null
-
-  // Cost totals
-  total_cost_usd: number
-  token_cost_usd: number
-  compute_cost_usd: number
-
-  // Token counts
-  input_tokens: number
-  output_tokens: number
-  total_tokens: number
-  cache_creation_tokens: number
-  cache_read_tokens: number
-
-  // Metrics
-  tool_calls: number
-  turns: number
-  duration_ms: number
-
-  // Breakdowns
-  cost_by_phase: Record<string, string>
-  /**
-   * Per-phase count of observations that could not be priced.
-   *
-   * A phase listed here but missing from `cost_by_phase` cost an UNKNOWN
-   * amount; a phase in neither genuinely spent nothing (#890).
-   */
-  unpriced_by_phase: Record<string, number>
-  cost_by_model: Record<string, string>
-  cost_by_tool: Record<string, string>
-
-  // Status
-  is_complete: boolean
-  /**
-   * Observations that carried no usable rate and so added nothing to the total.
-   *
-   * Non-zero means the cost is INCOMPLETE, not that the work was free (#890).
-   */
-  unpriced_observation_count: number
-  started_at: string | null
-  completed_at: string | null
-}
-
-export interface CostSummary {
-  total_cost_usd: number
-  total_sessions: number
-  total_executions: number
-  total_tokens: number
-  total_tool_calls: number
-  top_models: Array<{ model: string; cost_usd: string }>
-  top_sessions: Array<{ session_id: string; total_cost_usd: string; total_tokens: number }>
-}

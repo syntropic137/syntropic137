@@ -664,7 +664,7 @@
           "prompt_file": "phases/finalize_pr.md"
         }
       ],
-      "document_sha256": "4b6c1b1bacdff1d9ac827dec0bf344b19700e8ccd07b12e112bd694406b9435d"
+      "document_sha256": "9750eec1a11a321e15b8548b0170c3521631e3c0efeb3cbd648960d256408ece"
     },
     "workflows/sdlc/implement-v4-precheck/workflow.yaml": {
       "phases": [
@@ -717,7 +717,7 @@
           "prompt_file": "phases/finalize_pr.md"
         }
       ],
-      "document_sha256": "ab8fb00a8750d2d971c947236d82d095b14b40e1584945d59489502499d9dba3"
+      "document_sha256": "c66b6b0d77d0544ea30a2c06499d6ab96c4bb3c0f4ac0e8543f85d8482fa83f5"
     },
     "workflows/sdlc/implement-v4-precheck-sonnet-fix/workflow.yaml": {
       "phases": [
@@ -770,7 +770,7 @@
           "prompt_file": "phases/finalize_pr.md"
         }
       ],
-      "document_sha256": "66a39720496ed5ffcc280a8c0fe48df912da1bdf20c5522167d635026337f53f"
+      "document_sha256": "ea4cb9d154eb2ee236342fb8e7210e01e8c2997940a20b8603ae2fdf1a8c5bc7"
     },
     "workflows/sdlc/implement-v7/workflow.yaml": {
       "phases": [
@@ -823,7 +823,7 @@
           "prompt_file": "phases/finalize_pr.md"
         }
       ],
-      "document_sha256": "fd733f5697270cbe7625be3a358b953e48300ae6f314db0a7c9e1f2c13127487"
+      "document_sha256": "2af487e5625d9b564484d387116d7d7d38badbf17f61877d345d3f3bf667362f"
     },
     "workflows/sdlc/pr-review/workflow.yaml": {
       "phases": [
@@ -1032,7 +1032,7 @@
           "prompt_file": "phases/file.md"
         }
       ],
-      "document_sha256": "1796f9be153216abc60862f8eaf888e64f05608b159fe08268d540f92d60b0ee"
+      "document_sha256": "ccebff119d587b57ad6fc008c89d5fb7ffa2a95a73007cea35525ee3e6f118fa"
     },
     "workflows/sdlc/reverify-pr/workflow.yaml": {
       "phases": [
@@ -1079,7 +1079,7 @@
           "prompt_file": "phases/finalize_pr.md"
         }
       ],
-      "document_sha256": "9b93cc97269f4a5aa5572297fea58eebd00731cb5b4964b329b9fbb01ff7e28a"
+      "document_sha256": "2307b8a9e21be640e84f830375d4fa97be84e957a9a77ebd09c77e7c9625af80"
     },
     "workflows/triggers/ci-fix.yaml": {
       "phases": [

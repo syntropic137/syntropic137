@@ -97,6 +97,7 @@ from syn_domain.contexts.orchestration import (
     RetainedReason,
     ReviewVerdict,
     SideEffectStatus,
+    SourceCommit,
     TagSet,
     TrialExclusion,
     TrialOutcome,
@@ -524,28 +525,6 @@ class UpdateTriggerRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Response models — Pydantic schemas for API consumers
 # ---------------------------------------------------------------------------
-
-
-class WorkflowSummary(BaseModel):
-    """Summary of a workflow template for list views."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
-    name: str
-    workflow_type: str
-    classification: str
-    phase_count: int
-    description: str | None = None
-    created_at: datetime | None = None
-    runs_count: int = 0
-    is_archived: bool = False
-    requires_repos: bool = True
-    tags: list[str] = Field(default_factory=list)
-    """The workflow's tags, normalised and sorted (#967). Future runs inherit them."""
-    """Whether this workflow requires repository access at execution time (ADR-058 #666)."""
-    skills: list[DeclaredSkillResponse] = Field(default_factory=list)
-    """Every distinct skill the workflow's phases declare, first-declared first."""
 
 
 class InputDeclarationResponse(BaseModel):
@@ -1052,6 +1031,9 @@ class ArtifactSummary(BaseModel):
     #: as filtered on, because a filter a client cannot verify is what the
     #: silent drop looked like from outside.
     execution_id: str | None = None
+    #: Which agent session produced it (#975). Reported for the same reason as
+    #: execution_id: the list filters on it, so the rows must show it.
+    session_id: str | None = None
     phase_id: str | None = None
     artifact_type: str = ""
     title: str | None = None
@@ -1091,6 +1073,32 @@ class ExecutionTagsResponse(BaseModel):
     """The execution's current tags, normalised and sorted. What `?tag=` filters on."""
     inherited_tags: list[str]
     """The tags it launched with. A record of the launch: no edit ever changes it."""
+
+
+class RecordedPush(BaseModel):
+    """One push a phase's own workspace made, as `PhaseCommitPushed` recorded it (#1544)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    phase_id: str
+    repository: str
+    """The clone's directory name, as the workspace's push hook reported it."""
+    branch: str
+    sha: str
+
+
+class ExecutionPushesResponse(BaseModel):
+    """Every push this execution's phases recorded, read from the aggregate, not a projection.
+
+    In the order they were recorded. Empty means no `PhaseCommitPushed` event
+    exists for the execution, which is not the same as "nothing was pushed":
+    a push the hook did not report is not here.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    execution_id: str
+    pushes: list[RecordedPush]
 
 
 class WorkflowTagsResponse(BaseModel):
@@ -1932,6 +1940,10 @@ class TriggerHistoryEntry(BaseModel):
     fired_at: datetime | None = None
     status: str = "dispatched"
     cost_usd: float | None = None
+    """The execution's Lane 2 cost, read at query time; ``None`` when there is none."""
+    cost_display: str
+    """``cost_usd`` as ``format_cost`` renders it, coverage included."""
+    unpriced_observation_count: int = 0
     guard_name: str = ""
     block_reason: str = ""
 
@@ -2459,6 +2471,45 @@ class PhaseActivityInfo(BaseModel):
     """
 
 
+_SHA_DISPLAY_CHARS = 7
+
+
+class SourceCommitResponse(BaseModel):
+    """One repository's recorded commit, as the API serves it (#1004).
+
+    The domain ``SourceCommit`` is persisted inside events, so the display
+    value lives here and not there (#897). Build it with
+    ``source_commit_responses``, which is where ``sha_display`` is derived.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    repository: str
+    sha: str | None = None
+    """The full SHA; null is "recorded, not resolved"."""
+    sha_display: str | None = None
+    """The first 7 characters of `sha`, or null when `sha` is null."""
+
+
+def source_commit_responses(
+    commits: Sequence[SourceCommit] | None,
+) -> list[SourceCommitResponse] | None:
+    """The recorded commits as the API serves them, None kept None (#1004).
+
+    None is "not recorded" (a run before the field), never "no repository".
+    """
+    if commits is None:
+        return None
+    return [
+        SourceCommitResponse(
+            repository=c.repository,
+            sha=c.sha,
+            sha_display=None if c.sha is None else c.sha[:_SHA_DISPLAY_CHARS],
+        )
+        for c in commits
+    ]
+
+
 class PhaseExecution(BaseModel):
     """Detailed phase execution with tool operations."""
 
@@ -2555,6 +2606,10 @@ class PhaseExecution(BaseModel):
     `[]` here, or anywhere below, would tell an API client that a workspace was
     verifiably unchanged when in truth nothing looked.
     """
+    checked_out_commits: list[SourceCommitResponse] | None = None
+    """Where each repository was checked out when this phase's latest workspace
+    was provisioned (#1004). Null is "not recorded" (a run before the field),
+    never an empty checkout; a `sha` of null is "recorded, not resolved"."""
     pinned_at_start: PhaseStartConfig | None = None
     """What this phase had at start: tools, skills and model (#1454).
 
@@ -2726,6 +2781,10 @@ class ExecutionDetailFull(BaseModel):
     """The execution this run resumed, or None for a fresh run (#1881)."""
     resumed_as: str | None = None
     """The execution that resumed this one, or None. At most one (#1881)."""
+    source_commits: list[SourceCommitResponse] | None = None
+    """The commit each repository was at when this run started (#1004).
+    Null is "not recorded" (a run before the field); a `sha` of null is
+    "recorded, not resolved"."""
 
 
 class ControlResult(BaseModel):
@@ -2875,19 +2934,15 @@ class ArtifactDetail(BaseModel):
 
 
 class DashboardMetrics(BaseModel):
-    """Aggregated dashboard metrics."""
+    """The dashboard projection's counts that GET /metrics reads (#2272).
 
-    total_workflows: int = 0
-    completed_workflows: int = 0
-    failed_workflows: int = 0
-    total_sessions: int = 0
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    total_cache_creation_tokens: int = 0
-    total_cache_read_tokens: int = 0
-    total_tokens: int = 0
-    total_cost_usd: Decimal = Decimal("0")
-    total_artifacts: int = 0
+    Execution, session, token and cost totals come from their own read models.
+    """
+
+    total_workflows: int = Field(
+        default=0,
+        description="Workflow templates that are not archived; matches the default total of GET /workflows",
+    )
     total_artifact_bytes: int = 0
 
 
@@ -2917,6 +2972,9 @@ class SessionCostData(BaseModel):
     cost stayed correct, because pricing reads the cache fields directly.
     """
     cache_creation_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    """The 1-hour share of ``cache_creation_tokens``, which stays the total of every
+    TTL; the 5-minute share is the difference (#2145)."""
     cache_read_tokens: int = 0
     tool_calls: int = 0
     turns: int = 0
@@ -2967,6 +3025,9 @@ class ExecutionCostData(BaseModel):
     # back to its `= 0` defaults. An execution reported 0 cache reads and 0 tool
     # calls while its own sessions reported 144,640 and 11.
     cache_creation_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    """The 1-hour share of ``cache_creation_tokens``, which stays the total of every
+    TTL; the 5-minute share is the difference (#2145)."""
     cache_read_tokens: int = 0
     tool_calls: int = 0
     turns: int = 0
@@ -3019,6 +3080,11 @@ class CostSummary(BaseModel):
     """Overall cost summary across all executions."""
 
     total_cost_usd: Decimal = Decimal("0")
+    total_cost_display: str = EM_DASH
+    """``total_cost_usd`` rendered with its coverage (#897)."""
+    unpriced_observation_count: int = 0
+    """Observations that added nothing to ``total_cost_usd`` because nothing
+    priced them; non-zero means the total is a lower bound (#890)."""
     total_sessions: int = 0
     total_executions: int = 0
     total_tokens: int = 0
@@ -3424,14 +3490,38 @@ class SubscriptionHealth(_OmitsAbsentFields):
     )
 
 
+class RetainedWorkspaceDir(BaseModel):
+    """One workspace directory the reclaimer kept, named so an operator can act (#2007).
+
+    The reclaimer's free-text detail is deliberately not served: it carries host
+    paths, container names and raw exception text, and /health is reachable
+    without auth on the internal network. Match ``workspace_id`` against the
+    reclaimer's log line for it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workspace_id: str = Field(description="The kept directory's workspace id.")
+    execution_id: str | None = Field(
+        description="The execution that owns it, or null when it was kept before ownership was known."
+    )
+    size_bytes: int = Field(description="Bytes the directory holds, as measured.")
+
+
 class RetainedWorkspaceDirs(BaseModel):
     """Workspace directories the reclaimer kept for one reason, at its last pass (#1983)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     reason: RetainedReason = Field(description="The proof that could not be made.")
-    count: int = Field(description="Directories kept for this reason.")
-    size_bytes: int = Field(description="Bytes those directories hold, as measured.")
+    count: int = Field(description="Directories kept for this reason, all of them.")
+    size_bytes: int = Field(description="Bytes all of those directories hold, as measured.")
+    examples: list[RetainedWorkspaceDir] = Field(
+        description=(
+            "A capped sample (at most 5) of those directories, largest first, ties by "
+            "workspace_id. count and size_bytes are totals over every directory, not this sample."
+        )
+    )
 
 
 class WorkspaceReclaimHealth(BaseModel):
@@ -3714,7 +3804,7 @@ class RepoHealthResponse(BaseModel):
 
     Note: ``recent_cost_usd`` is accumulated from WorkflowCompleted/Failed events
     since the projection was last reset — it is not a fixed time window and may
-    differ from ``RepoCostResponse.total_cost_usd`` which is a TimescaleDB total.
+    differ from ``RepoCostResponse.total_cost_usd``, which sums ``ExecutionCost`` (#897).
     """
 
     repo_id: str = ""
@@ -3730,11 +3820,19 @@ class RepoHealthResponse(BaseModel):
 
 
 class RepoCostResponse(BaseModel):
-    """Per-repo cost breakdown by workflow and model."""
+    """Per-repo cost breakdown by workflow and model, summed from ``ExecutionCost``
+    exactly as ``/insights/cost`` sums it (#897)."""
 
     repo_id: str = ""
     repo_full_name: str = ""
     total_cost_usd: str = "0"
+    total_cost_display: str = "$0.00"
+    """``total_cost_usd`` as ``format_cost`` renders it: ``unpriced`` when nothing
+    was priced, ``>=$X (partial)`` when some was (#897)."""
+    unpriced_observation_count: int = 0
+    """Observations across these executions that carried no usable rate and so
+    added nothing to the total. Non-zero means the cost is INCOMPLETE, not that
+    the work was free (#890)."""
     total_tokens: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -3861,12 +3959,20 @@ class SystemStatusResponse(BaseModel):
 
 
 class SystemCostResponse(BaseModel):
-    """System-wide cost breakdown by repo, workflow, and model."""
+    """System-wide cost breakdown by repo, workflow, and model, summed from
+    ``ExecutionCost`` exactly as ``/insights/cost?system_id=`` sums it (#897)."""
 
     system_id: str = ""
     system_name: str = ""
     organization_id: str = ""
     total_cost_usd: str = "0"
+    total_cost_display: str = "$0.00"
+    """``total_cost_usd`` as ``format_cost`` renders it: ``unpriced`` when nothing
+    was priced, ``>=$X (partial)`` when some was (#897)."""
+    unpriced_observation_count: int = 0
+    """Observations across these executions that carried no usable rate and so
+    added nothing to the total. Non-zero means the cost is INCOMPLETE, not that
+    the work was free (#890)."""
     total_tokens: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -3973,6 +4079,10 @@ class TriggerHistoryEntryResponse(BaseModel):
     pr_number: int | None = None
     status: str = "dispatched"
     cost_usd: float | None = None
+    cost_display: str
+    """What the firing's execution cost, rendered: an em dash when it has none,
+    and marked unpriced or partial when ``unpriced_observation_count`` says so."""
+    unpriced_observation_count: int = 0
     guard_name: str = ""
     block_reason: str = ""
 
@@ -4040,15 +4150,29 @@ class GlobalCostResponse(BaseModel):
     system_name: str = ""
     organization_id: str = ""
     total_cost_usd: str = "0"
+    total_cost_display: str = "$0.00"
+    """``total_cost_usd`` as ``format_cost`` renders it: ``unpriced`` when nothing
+    was priced, ``>=$X (partial)`` when some was (#897)."""
+    unpriced_observation_count: int = 0
+    """Observations across these executions that carried no usable rate and so
+    added nothing to the total. Non-zero means the cost is INCOMPLETE, not that
+    the work was free (#890)."""
     total_tokens: int = 0
     """Sum of input, output, cache creation and cache read tokens (issue #873)."""
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_cache_creation_tokens: int = 0
+    total_cache_creation_1h_tokens: int = 0
+    """The 1-hour share of ``total_cache_creation_tokens``, which stays the total of
+    every TTL; the 5-minute share is the difference (#2145)."""
     total_cache_read_tokens: int = 0
     cost_by_repo: dict[str, str] = Field(default_factory=dict)
     cost_by_workflow: dict[str, str] = Field(default_factory=dict)
+    unpriced_by_workflow: dict[str, int] = Field(default_factory=dict)
+    """Per-workflow count of observations that could not be priced. A workflow
+    listed here has a ``cost_by_workflow`` entry that is only a lower bound."""
     cost_by_model: dict[CostModelKey, str] = Field(default_factory=dict)
+    """Priced spend only: the source has no per-model unpriced count."""
     execution_count: int = 0
 
 
@@ -4058,6 +4182,9 @@ class HeatmapDayBucketResponse(BaseModel):
     date: str
     count: float = 0.0
     breakdown: dict[str, float] = Field(default_factory=dict)
+    cost_display: str
+    """``breakdown["cost_usd"]`` as ``format_cost`` renders it: ``unpriced`` or
+    ``>=$X (partial)`` when ``breakdown["unpriced_tokens"]`` is non-zero (#897)."""
     failed: int = 0
     """Executions that ended failed on this UTC day (status ``failed``, by
     ``completed_at``), from the workflow_executions read model. Also in
@@ -4071,6 +4198,9 @@ class ContributionHeatmapResponse(BaseModel):
     start_date: str
     end_date: str
     total: float = 0.0
+    total_cost_display: str
+    """The summed ``cost_usd`` of ``days``, rendered the same way as each day's
+    ``cost_display``: incomplete if any day had unpriced tokens (#897)."""
     days: list[HeatmapDayBucketResponse] = Field(default_factory=list)
     filter: dict[str, str | None] = Field(default_factory=dict)
 

@@ -23,7 +23,16 @@ error or unknown keeps it with a `RetainedReason` that /health counts (#1983):
 Nothing is archived (that is slice 2), so nothing is "saved first": a dirty
 directory stays and is reported. A directory that passes is CLAIMED (renamed
 out of its workspace path, atomically) and then judged again in full, with
-its identity checked, before it is deleted. Maintenance pauses every pass.
+its identity checked; it is authorized and MARKED (``.deleting-``), and judged
+in full once more, as the last step before the delete, there and whenever a
+later pass resumes the delete (#2378). Maintenance pauses every pass.
+
+That last judgment narrows the window, it does not close it. A writer that
+already holds a file descriptor inside the directory can create content after
+it, while the delete empties the tree; the delete checks the directory's
+identity (``st_dev``, ``st_ino``), never its contents. No container may bind
+the directory and its owner is terminal and settled, so no such writer should
+exist; nothing here proves that none does.
 Any doubt about the inputs - docker unreadable, a read model rebuilding,
 subscriptions catching up - skips the whole pass, because "I could not look"
 must never read as "nothing is there".
@@ -78,6 +87,9 @@ class RetainedDir:
     reason: RetainedReason
     detail: str
     size_bytes: int
+    #: The one owner the pass had resolved when it kept the directory, or None
+    #: when it kept it before ownership was known.
+    execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,7 +285,7 @@ class WorkspaceDirReclaimer:
                 )
         verdict = judge_owner(owners, record, now=self.clock(), settle_seconds=self.settle_seconds)
         if verdict is not None:
-            return verdict
+            return verdict if record is None else _owners_keep(verdict, record.execution_id)
         if record is None:  # judge_owner returns None only for a record
             return Retained(RetainedReason.NOT_TERMINAL, "no execution record")
         try:
@@ -281,7 +293,7 @@ class WorkspaceDirReclaimer:
         except Exception as exc:
             capture = f"capture records unreadable: {_described(exc)}"
         if capture is not None:
-            return Retained(RetainedReason.CAPTURE_UNKNOWN, capture)
+            return _OwnersKeep(RetainedReason.CAPTURE_UNKNOWN, capture, record.execution_id)
         return StaleWorkspaceDir(
             host_dir=listing.host_dir,
             workspace_id=listing.workspace_id,
@@ -292,13 +304,17 @@ class WorkspaceDirReclaimer:
 
     async def _guarded(
         self, listing: WorkspaceDirListing, containers: list[ContainerMounts]
-    ) -> ReclaimableDir | Retained:
+    ) -> tuple[ReclaimableDir | Retained, str | None]:
+        """The guard's verdict, and the owner it was judged for, if one was resolved."""
         from syn_domain.contexts.orchestration import guard_stale_workspace_dir
 
         stale = await self.judge(listing, containers)
         if isinstance(stale, Retained):
-            return stale
-        return await guard_stale_workspace_dir(stale, self.git, self.remotes)
+            return stale, stale.execution_id if isinstance(stale, _OwnersKeep) else None
+        verdict = await guard_stale_workspace_dir(stale, self.git, self.remotes)
+        if isinstance(verdict, Retained):
+            return _owners_keep(verdict, stale.execution_id), stale.execution_id
+        return verdict, stale.execution_id
 
     async def _reclaim(
         self, listing: WorkspaceDirListing, containers: list[ContainerMounts], deadline: float
@@ -306,13 +322,13 @@ class WorkspaceDirReclaimer:
         """Judge, claim, judge again, mark, then delete within the pass's time.
 
         A dead pass's claim is put back if kept; a dead pass's delete (a
-        ``.deleting-`` directory) is finished, never judged again or put back.
+        ``.deleting-`` directory) is judged again and finished, never put back.
         """
         from syn_adapters.workspace_backends.stale_dirs import is_being_deleted
 
         if is_being_deleted(listing.host_dir):
             return await self._resume_delete(listing, deadline)
-        verdict = await self._guarded(listing, containers)
+        verdict, owner = await self._guarded(listing, containers)
         if isinstance(verdict, Retained) or self.dry_run:
             await self._put_back(listing.host_dir)
             _log_outcome(listing, verdict, dry_run=self.dry_run)
@@ -326,12 +342,12 @@ class WorkspaceDirReclaimer:
         except OSError as exc:
             kept = Retained(RetainedReason.IDENTITY_CHANGED, f"could not claim it ({exc})")
             _log_outcome(listing, kept)
-            return kept
+            return _owned(kept, owner)
         again = await self._judge_claimed(listing, claimed)
         if isinstance(again, Retained):
             await self._put_back(claimed)
             _log_outcome(listing, again)
-            return again
+            return _owned(again, owner)
         stop = await self._stop_before_destroying()
         if stop is not None:
             await self._put_back(claimed)
@@ -344,14 +360,16 @@ class WorkspaceDirReclaimer:
             await self._put_back(claimed)
             kept = Retained(RetainedReason.IDENTITY_CHANGED, f"could not mark it ({exc})")
             _log_outcome(listing, kept)
-            return kept
-        stop = await self._stop_before_destroying()
-        if stop is not None:
-            return stop  # authorized and marked: the next pass resumes it
-        # Judged at the claimed path; logged under the path it was found at.
-        return await self._finish_delete(
-            listing, replace(again, host_dir=listing.host_dir), marked, listing.identity, deadline
+            return _owned(kept, owner)
+        # A pause here leaves it authorized and marked: the next pass resumes it.
+        last = await self._judge_marked(listing, marked)
+        if not isinstance(last, ReclaimableDir):
+            return _owned(last, owner)
+        # Judged at the marked path; logged under the path it was found at.
+        done = await self._finish_delete(
+            listing, replace(last, host_dir=listing.host_dir), marked, listing.identity, deadline
         )
+        return _owned(done, owner)
 
     async def _resume_delete(
         self, listing: WorkspaceDirListing, deadline: float
@@ -360,7 +378,8 @@ class WorkspaceDirReclaimer:
 
         The name proves nothing: the record written before the mark must name
         this very directory (``st_dev``, ``st_ino``). Containers are read
-        fresh here, not from the pass's opening snapshot.
+        fresh here, not from the pass's opening snapshot, and the contents are
+        judged again in full (#2378): proven once is not proven now.
         """
         identity = await asyncio.to_thread(self.authorized_identity, listing.host_dir)
         if identity is None:
@@ -382,15 +401,10 @@ class WorkspaceDirReclaimer:
             return bound
         if self.dry_run:
             return _Deferred()
-        stop = await self._stop_before_destroying()
-        if stop is not None:
-            return stop
-        resumed = ReclaimableDir(
-            host_dir=listing.host_dir,
-            workspace_id=listing.workspace_id,
-            size_bytes=listing.size_bytes,
-        )
-        return await self._finish_delete(listing, resumed, listing.host_dir, identity, deadline)
+        last = await self._judge_marked(replace(listing, identity=identity), listing.host_dir)
+        if not isinstance(last, ReclaimableDir):
+            return last
+        return await self._finish_delete(listing, last, listing.host_dir, identity, deadline)
 
     async def _finish_delete(
         self,
@@ -402,8 +416,8 @@ class WorkspaceDirReclaimer:
     ) -> ReclaimableDir | Retained | _Deferred:
         """Delete ``at`` off the event loop until the pass's deadline.
 
-        Only ever reached with a `ReclaimableDir` (or a ``.deleting-`` name,
-        which only a `ReclaimableDir` produces), so nothing unguarded is deleted.
+        Only ever reached with a `ReclaimableDir` judged at ``at`` just before
+        (`_judge_marked`), so nothing unguarded is deleted.
 
         Scratch only (owner decision, #1983): the one thing this ever deletes
         is a direct child of the workspace base directory. Run history - the
@@ -443,7 +457,10 @@ class WorkspaceDirReclaimer:
     async def _judge_claimed(
         self, before: WorkspaceDirListing, claimed: str
     ) -> ReclaimableDir | Retained:
-        """Read everything again under the claim; any doubt is a reason to keep it."""
+        """Read everything again at ``claimed``; any doubt is a reason to keep it.
+
+        ``claimed`` is the claimed path, or the marked one (`_judge_marked`).
+        """
         catching_up = Retained(
             RetainedReason.NOT_TERMINAL, "subscriptions began catching up under the claim"
         )
@@ -460,10 +477,32 @@ class WorkspaceDirReclaimer:
         listing = next((x for x in listings if x.host_dir == claimed), None)
         if listing is None or listing.identity != before.identity:
             return Retained(RetainedReason.IDENTITY_CHANGED, "it was replaced under the claim")
-        verdict = await self._guarded(listing, containers)
+        verdict, _owner = await self._guarded(listing, containers)
         if isinstance(verdict, Retained):
             return verdict
         return verdict if self.is_live() else catching_up
+
+    async def _judge_marked(
+        self, before: WorkspaceDirListing, marked: str
+    ) -> ReclaimableDir | Retained | _Paused:
+        """The last judgment before a delete, in full, at the ``.deleting-`` path (#2378).
+
+        Maintenance and liveness are read first, so nothing follows it but the
+        delete. A pause changes nothing: the authorization stands. A keep
+        revokes it, so no later pass can finish the delete. The directory keeps
+        its deleting name: `release` puts back only a claim, and renaming it to
+        its workspace path could land on whatever is there now. Without its
+        authorization, `_resume_delete` keeps it every pass until an operator
+        moves it.
+        """
+        stop = await self._stop_before_destroying()
+        if stop is not None:
+            return stop
+        verdict = await self._judge_claimed(before, marked)
+        if isinstance(verdict, Retained):
+            await asyncio.to_thread(_forget, self.base_dir, before.workspace_id)
+            _log_outcome(before, verdict)
+        return verdict
 
     async def _put_back(self, path: str) -> None:
         """A claimed directory that is kept goes back to its workspace path."""
@@ -473,6 +512,26 @@ class WorkspaceDirReclaimer:
             logger.exception(
                 "Claimed workspace directory %s could not be put back; it stays where it is", path
             )
+
+
+@dataclass(frozen=True)
+class _OwnersKeep(Retained):
+    """A keep decided after the owner was resolved, so it names the execution."""
+
+    execution_id: str | None = None
+
+
+def _owners_keep(kept: Retained, execution_id: str | None) -> Retained:
+    return _OwnersKeep(kept.reason, kept.detail, execution_id)
+
+
+def _owned(
+    outcome: ReclaimableDir | Retained | _Deferred | _Paused, owner: str | None
+) -> ReclaimableDir | Retained | _Deferred | _Paused:
+    """A keep made once ``owner`` was resolved still names it, unless it names its own."""
+    if not isinstance(outcome, Retained) or isinstance(outcome, _OwnersKeep) or owner is None:
+        return outcome
+    return _owners_keep(outcome, owner)
 
 
 @dataclass(frozen=True)
@@ -522,7 +581,11 @@ class _PassTally:
         if isinstance(outcome, Retained):
             self.retained.append(
                 RetainedDir(
-                    listing.workspace_id, outcome.reason, outcome.detail, listing.size_bytes
+                    listing.workspace_id,
+                    outcome.reason,
+                    outcome.detail,
+                    listing.size_bytes,
+                    outcome.execution_id if isinstance(outcome, _OwnersKeep) else None,
                 )
             )
         elif isinstance(outcome, _Deferred):
@@ -766,17 +829,30 @@ def default_reclaimer(is_live: Callable[[], bool]) -> WorkspaceDirReclaimer:
     )
 
 
+class PassObserver(Protocol):
+    """Told about each pass the clock ran (#2321).
+
+    The janitor writes no run history (#1983), so whatever records its keeps
+    is handed in by its caller.
+    """
+
+    async def __call__(self, result: ReclaimPass, /) -> None: ...
+
+
 async def reclaim_on_a_clock(
     reclaimer: WorkspaceDirReclaimer,
     *,
     is_live: Callable[[], bool],
     interval_seconds: float,
     wake: asyncio.Event | None = None,
+    on_pass: PassObserver | None = None,
 ) -> None:
     """Run a pass every ``interval_seconds``, or when ``wake`` is set; only while live.
 
     Live only: during catch-up the execution list is still being rebuilt, and
     an execution it has not replayed yet would read as not terminal at best.
+    ``on_pass`` hears each pass that ran, after it is done: what it decided
+    is final, so an observer that fails is logged and the clock goes on.
     """
     from syn_api.services.workspace_reclaim_status import reclaim_status
 
@@ -793,7 +869,13 @@ async def reclaim_on_a_clock(
                 ReclaimPass(skipped="subscriptions are catching up"), at=time.time()
             )
             continue
-        reclaim_status().record(await reclaimer.run_once(), at=time.time())
+        result = await reclaimer.run_once()
+        reclaim_status().record(result, at=time.time())
+        if on_pass is not None:
+            try:
+                await on_pass(result)
+            except Exception:
+                logger.exception("A workspace reclaim pass observer failed; the clock goes on")
 
 
 _reclaim_task: asyncio.Task[None] | None = None
@@ -804,13 +886,15 @@ class _Subscriptions(Protocol):
     def is_live(self) -> bool: ...
 
 
-def start_workspace_reclaim(subscriptions: Callable[[], _Subscriptions | None]) -> None:
+def start_workspace_reclaim(
+    subscriptions: Callable[[], _Subscriptions | None], on_pass: PassObserver | None = None
+) -> None:
     """Start the clock, once. Called after subscriptions are live.
 
     ``subscriptions`` returns the coordinator the API holds at each call, not
     the one it held at start: the clock starts once, and a recovery re-run of
     the init replaces the coordinator under it. None is not live. Low disk
-    (`disk_pressure`) wakes it between ticks.
+    (`disk_pressure`) wakes it between ticks. ``on_pass`` is handed every pass.
     """
     global _reclaim_task
     if _reclaim_task is not None and not _reclaim_task.done():
@@ -828,6 +912,7 @@ def start_workspace_reclaim(subscriptions: Callable[[], _Subscriptions | None]) 
             is_live=is_live,
             interval_seconds=get_settings().disk.reclaim_interval_minutes * 60,
             wake=pressure_event(),
+            on_pass=on_pass,
         ),
         name="workspace-dir-reclaim",
     )

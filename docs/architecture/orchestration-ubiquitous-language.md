@@ -108,6 +108,25 @@ a non-zero exit, its own timeout or the Phase Deadline. The platform worked as
 designed, so it is kept out of `platform`; a step the platform could not start
 is `platform`. Counted as a Trial fail, not an Infra Error.
 
+## Failure Streak
+
+How many Executions of one Workflow have failed in a row, classified
+`platform` or `unclassified`, since its last completed Execution (#1569). A
+completion resets it to zero. `task`, `correct_refusal` and Gate Failure
+neither extend nor reset it: the platform worked and the answer was no.
+Cancelled and interrupted Executions do neither: they ended before they could
+succeed or fail. Read model: `failure_streak`.
+
+## Failure Streak Threshold
+
+The Failure Streak length at which a trigger may no longer dispatch that
+Workflow (`SYN_POLLING_FAILURE_STREAK_THRESHOLD`, default 5, 0 turns it off;
+#1569). Such a dispatch is a **refused dispatch**, recorded on the trigger's
+dispatch record as `failed` with a reason starting `failure_streak` that names
+the streak length, the threshold and the last failed Executions. Only automatic
+(trigger-fired) dispatch is refused. A manual run is never refused: a completed
+Execution is the only thing that resets the streak, so it is the way out.
+
 ## Phase Deadline
 
 When a Phase's agent is killed on its timeout (#1546). The clock starts when
@@ -745,6 +764,22 @@ that branch, and that head must contain the pin, or it too is a Checkout
 Mismatch. Recorded on every Phase's provisioning; the Execution's Starting
 Checkout is the first provisioning's, even when that one recorded none. (#967.)
 
+A Phase's **Checked-out Commits** are its own latest provisioning's reading of
+the same thing, served per Phase on the execution detail so a reader can see
+which commit each Phase ran on; a retried Phase reports its fresh workspace's.
+Not recorded is not the same as none: a run from before the reading served
+null, never an empty list. (#1004.)
+
+## Source Commit
+
+The commit one repository was at when an Execution started, as its start
+recorded it: its Pin for that repository, the default branch's head or an
+eval's frozen baseline. A **Source Commit** names a repository and a commit
+and nothing else: no ref is recorded, so none is shown. Its commit may be
+unresolved (recorded, but nothing could resolve it), which is a different
+statement from an Execution that recorded no Source Commits at all, as every
+run before #1457 did. The execution detail serves both apart. (#1457, #1004.)
+
 ## Continued Branch
 
 A branch a Resume Phase picks up rather than starting over: one the original's
@@ -796,6 +831,82 @@ The one comment a PR gets naming the Quarantine Ref its run left behind, edited
 rather than repeated when the Phase quarantines again. Owed until a PR exists
 to receive it; with none yet, it is asked again on every live pass, and the
 platform's clock tick guarantees a pass comes. (#1547.)
+
+## Execution Lifecycle Notice
+
+What the outside world is told when an Execution ends:
+`ExecutionLifecycleNotice`. Exactly one is derived from each terminal event,
+by `lifecycle_notice`, and none from any other event. It names the Execution,
+its Workflow, its Execution Outcome and when it ended. A `failed` notice also
+carries the Failure Classification and the error message. A `cancelled` one
+carries the cancel reason, when one was given. No notice carries fields that
+belong to another outcome. (#1661.)
+
+**Unclear:** `interrupted` is terminal but owes no notice yet. The Execution can
+be resumed, and whether to tell anyone about it is decided in #1661.
+
+## Execution Outcome
+
+How an Execution ended, from a notice's point of view: `completed`, `failed`
+or `cancelled`. It is narrower than the Execution's status on purpose. It names
+only the endings a notice is owed for.
+
+## Execution Lifecycle Sink
+
+Something outside the platform that is told an Execution ended, such as a
+webhook or an ntfy topic. Its port is `ExecutionLifecycleSinkPort`. Delivery
+MUST be idempotent per (execution, outcome), and it happens live only, never
+while events are replayed: rebuilding a read model tells nobody anything.
+The adapters are `WebhookExecutionLifecycleSink` and
+`NtfyExecutionLifecycleSink`.
+
+## Ntfy Execution Lifecycle Sink
+
+`NtfyExecutionLifecycleSink`: the Execution Lifecycle Sink that publishes each
+notice to one ntfy topic as a one-line phone notification, for example
+`exec-1 failed (wf-9): platform`. `Title`, `Tags` and `Priority` follow the
+Execution Outcome, and a failure is sent at a higher priority. It fails the
+same way as the webhook sink: any reply but a 2xx raises
+`LifecycleNoticeUndeliveredError`, and so does a timeout or a transport error.
+
+**ntfy cannot dedupe.** The sink sends an `X-Sequence-ID` derived from the
+record key (its SHA-256 hex, because ntfy refuses a `:`). Clients that support
+sequence IDs replace the earlier notification, so a retry shows once. On
+clients that do not, a notice retried after a crash may show twice. The access
+token is optional and is never logged.
+
+## Webhook Execution Lifecycle Sink
+
+`WebhookExecutionLifecycleSink`: the Execution Lifecycle Sink that POSTs each
+notice as JSON to one URL. Any reply but a 2xx, a timeout or a transport error
+raises `LifecycleNoticeUndeliveredError`, so the notice stays owed. It never
+retries by itself: the ProcessManager's next pass over owed records is the
+retry. Two headers go with each POST:
+
+- **`Idempotency-Key`**: `<execution_id>:<outcome>`, for example
+  `exec-1:completed`. This is the same string a Lifecycle Notice Record is
+  stored under. A receiver drops a key it has already seen, because a notice
+  can be offered more than once.
+- **`X-Syn-Signature-256`**: `sha256=<hex>`, an HMAC-SHA256 of the exact body
+  bytes keyed by the shared secret. The receiver recomputes it over the bytes it
+  received. Neither the secret nor the signature is ever logged.
+
+## Execution Lifecycle Notice ProcessManager
+
+`ExecutionLifecycleNoticeProcessManager`: the ProcessManager that tells an
+Execution Lifecycle Sink how each Execution ended. Its projection side writes
+one Lifecycle Notice Record per terminal event and nothing on a replay. Its
+processor side runs live only, delivers each owed record, and marks it
+delivered. A delivery the sink refused stays owed for the next pass. It
+subscribes to the clock tick, so that pass also comes on a quiet system.
+(#1661.)
+
+## Lifecycle Notice Record
+
+`LifecycleNoticeRecord`: one Execution Lifecycle Notice on the to-do list,
+keyed by (execution, outcome), so one Execution that fails and then completes
+owes two. Its Notice Delivery is `owed` until the sink accepts it, then
+`delivered`. `delivered` is final: a replayed event never reopens it.
 
 ## Owed Cancelled Work
 
@@ -1735,8 +1846,9 @@ inside, no container of any name or state binding it, a settled terminal
 owner whose captures all went to spool volumes, clean, unstashed, nothing
 unversioned outside proven caches, and every commit shown by `git ls-remote`
 on a repository the Execution names. Nothing is archived first. Each deletion
-is logged as `WorkspaceReclaimed` with its size. It is housekeeping, not
-domain state: no event, no aggregate.
+is logged as `WorkspaceReclaimed` with its size. Reclaiming is housekeeping,
+not domain state: a deletion has no event and no aggregate. Keeping one for
+unproven work does (see **Retained Workspace** below, #2321).
 
 **Retained** (`Retained`, `RetainedReason`) is the outcome of a directory a
 reclaim pass kept, with the one proof that failed: `unowned`, `not_terminal`,
@@ -1745,6 +1857,44 @@ reclaim pass kept, with the one proof that failed: `unowned`, `not_terminal`,
 (any object no ref or reflog reaches: a staged-then-reset blob, a dropped commit),
 `capture_unknown`, `identity_changed` or `delete_failed`. Retained is not a
 failure; /health counts each reason.
+
+**Retained Workspace** (`PhaseWorkspaceRetained`, #2321) is the domain fact that
+a guard kept an Execution's workspace because it could not prove its **work**
+safe, so the directory may hold the last copy. It is recorded on the
+`WorkflowExecution` aggregate, in any status, by the startup guard of an
+**Orphaned Workspace**, and by the stale-directory reclaimer's pass observer
+(`record_reclaim_keeps`). The janitor itself still never writes the event
+store (#1983): an observer built outside it records each pass's owned keeps.
+Only the work reasons count
+(`WORK_UNPROVEN`): `unreadable`, `dirty`, `unversioned`, `stash`,
+`unpushed_unproven`, `submodule_store_unproven` and `unreachable_objects`. The
+others (`not_terminal`, `mounted`, `capture_unknown`, `identity_changed`,
+`delete_failed`) say "not yet" or "it moved", not "the work is unproven", and
+are only counted. An orphan's keep is named the same way: a walk that could not
+finish is `unreadable`, a refused quarantine push `unpushed_unproven`, and
+submodule work no quarantine push carries `submodule_store_unproven`.
+
+It names the workspace by its id (`workspace_handle`), never a host path or a
+container id, and its Phase from the Execution's own
+`WorkspaceProvisionedForPhase`, because neither guard knows the Phase; a
+workspace the stream never provisioned names no Phase. It is recorded once per
+workspace and reason: keeping the same workspace again adds nothing. Recording never stops the keep: a failure is logged and the directory
+stays.
+
+**Unclear:** whether a Retained Workspace that a later pass reclaims (the work
+was pushed afterwards, say) should be closed by a second fact. Slice A records
+only the keep; #2321 tracks the read side.
+
+**Content proof** (proposed, not yet in code, #2321) is a second judgment of a
+directory the guard kept: every tree and blob it holds that no advertised tip
+covers, counting HEAD, the index and the working tree separately, is among the
+**served objects** of a remote the Execution names. A tree counts only by its
+own id, never by its entries, so its paths and modes are proven too. Served
+objects are walked only from the tips the remote advertised in that pass. It
+overturns only `unpushed_unproven`, `unreachable_objects`, `dirty` and
+`unversioned`, never `stash`, `submodule_store_unproven` or `unreadable`, and
+drops the **commit envelope** (message, authorship, parents) of what it
+deletes. Design: [retained-workspace-content-sweep](../design/retained-workspace-content-sweep.md).
 
 **Claim** is the rename of a directory to `.reclaiming-<workspace id>` before
 it is judged the second time, so nothing can reach it at its workspace path.

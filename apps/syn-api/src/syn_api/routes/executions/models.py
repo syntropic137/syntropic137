@@ -22,6 +22,7 @@ from syn_api.types import (
     PlannedPhaseInfo,
     ReadModelStatus,
     ResumedFromInfo,
+    SourceCommitResponse,
     StartPinsStatus,
 )
 from syn_domain.contexts.orchestration import (
@@ -90,6 +91,8 @@ class PhaseExecutionInfo(BaseModel):
 
     Non-zero means the cost is INCOMPLETE, not that the work was free (#890).
     """
+    cost_display: str
+    """``cost_usd`` as a client shows it, coverage included: ``format_cost`` (#897)."""
     started_at: str | None = None
     completed_at: str | None = None
     error_message: str | None = None
@@ -126,6 +129,12 @@ class PhaseExecutionInfo(BaseModel):
     ``fallback_agent`` on capacity, quota or a content refusal; ``requested_model`` is then the
     fallback's model. Null when nothing recorded it."""
     cost_by_model: dict[CostModelKey, str] = Field(default_factory=dict)
+    cost_by_model_display: dict[CostModelKey, str] = Field(default_factory=dict)
+    """``format_cost`` of each ``cost_by_model`` value: priced spend only (#897).
+
+    The phase card renders this text verbatim beside each model's bar; a model
+    with no entry here shows a dash, never a number the browser formatted.
+    """
     unpriced_models: list[ObservedModelId] = Field(default_factory=list)
     """Models this phase was observed running that are NOT in ``cost_by_model``
     because nothing priced them: no rate and no SDK cost (#1743).
@@ -185,6 +194,10 @@ class PhaseExecutionInfo(BaseModel):
     identical again. What no record claims is who moved a ref: git does not
     carry that, so this reports the two readings and stops.
     """
+    checked_out_commits: list[SourceCommitResponse] | None = None
+    """Where each repository was checked out when this phase's latest workspace
+    was provisioned (#1004). Null is "not recorded" (a run before the field),
+    never an empty checkout; a `sha` of null is "recorded, not resolved"."""
     pinned_at_start: PhaseStartConfig | None = None
     """The tools, skills and model this phase had when its execution started.
 
@@ -351,6 +364,27 @@ class ExecutionDetailResponse(BaseModel):
 
     Non-zero means the cost is INCOMPLETE, not that the work was free (#890).
     """
+    total_cost_display: str
+    """``total_cost_usd`` as a client shows it, coverage included: ``format_cost`` (#897)."""
+    cost_by_model: dict[CostModelKey, str]
+    """Each phase's ``cost_by_model`` summed per model, exactly, as decimal strings.
+
+    The rule is ``sum_cost_by_model``'s, the one the dashboard applied in the
+    browser: unparseable values skipped, zero and negative kept. It is the split
+    of the phases that have one, NOT the execution's cost: a running phase's map
+    is empty, so mid-run it accounts for less than ``total_cost_usd``, and
+    ``unattributed_cost_display`` says by how much.
+    """
+    cost_by_model_display: dict[CostModelKey, str]
+    """``format_cost`` of each ``cost_by_model`` value: priced spend only (#897)."""
+    unattributed_cost_display: str | None
+    """``format_cost`` of what ``total_cost_usd`` holds beyond the positive
+    ``cost_by_model`` values, or ``None`` when that is under half a micro-dollar.
+
+    The model breakdown card's "not yet attributed" row, by its rule: basis =
+    ``max(total_cost_usd, attributed)``, remainder = basis - attributed, in
+    exact decimal. See ``syn_api.cost_by_model_display``.
+    """
     cache_read_rate_display: str | None = None
     """How cache READS are billed relative to fresh input, e.g. ``"0.05x rate"``.
 
@@ -450,6 +484,10 @@ class ExecutionDetailResponse(BaseModel):
     resumed_as: str | None = None
     """The execution that resumed this one. A run is resumed at most once, so
     this is one id or None (#1881)."""
+    source_commits: list[SourceCommitResponse] | None = None
+    """The commit each repository was at when this run started (#1004).
+    Null is "not recorded" (a run before the field); a `sha` of null is
+    "recorded, not resolved"."""
     latest_resumed_as: str | None = None
     """The newest run in the chain this one was resumed into: ``resumed_as``
     followed to its end. Equal to ``resumed_as`` for a single resume (#1881)."""

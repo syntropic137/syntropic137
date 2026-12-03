@@ -573,6 +573,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/executions/{execution_id}/pushes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Execution Pushes Endpoint
+         * @description Every `PhaseCommitPushed` recorded on the execution: phase, repository, branch, SHA.
+         */
+        get: operations["get_execution_pushes_endpoint_executions__execution_id__pushes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/executions/{execution_id}/session-transcripts/{archive_hash}": {
         parameters: {
             query?: never;
@@ -2861,6 +2881,8 @@ export interface components {
             workflow_id: string | null;
             /** Execution Id */
             execution_id?: string | null;
+            /** Session Id */
+            session_id?: string | null;
             /** Phase Id */
             phase_id: string | null;
             /** Artifact Type */
@@ -3278,6 +3300,8 @@ export interface components {
              * @default 0
              */
             total: number;
+            /** Total Cost Display */
+            total_cost_display: string;
             /** Days */
             days?: components["schemas"]["HeatmapDayBucketResponse"][];
             /** Filter */
@@ -3580,11 +3604,13 @@ export interface components {
             name: string;
             /**
              * Workflow Type
+             * @description Workflow type, case-insensitive: research, planning, implementation, review, deployment, custom. An unknown value is refused with 422 (#2290).
              * @default custom
              */
             workflow_type: string;
             /**
              * Classification
+             * @description Workflow classification, case-insensitive: simple, standard, complex, epic. An unknown value is refused with 422 (#2286).
              * @default standard
              */
             classification: string;
@@ -4809,6 +4835,11 @@ export interface components {
              */
             cache_creation_tokens: number;
             /**
+             * Cache Creation 1H Tokens
+             * @default 0
+             */
+            cache_creation_1h_tokens: number;
+            /**
              * Cache Read Tokens
              * @default 0
              */
@@ -4915,6 +4946,18 @@ export interface components {
              * @default 0
              */
             unpriced_observation_count: number;
+            /** Total Cost Display */
+            total_cost_display: string;
+            /** Cost By Model */
+            cost_by_model: {
+                [key: string]: string;
+            };
+            /** Cost By Model Display */
+            cost_by_model_display: {
+                [key: string]: string;
+            };
+            /** Unattributed Cost Display */
+            unattributed_cost_display: string | null;
             /** Cache Read Rate Display */
             cache_read_rate_display?: string | null;
             /** Cache Write Rate Display */
@@ -4957,6 +5000,8 @@ export interface components {
             resumed_from?: components["schemas"]["ResumedFromInfo"] | null;
             /** Resumed As */
             resumed_as?: string | null;
+            /** Source Commits */
+            source_commits?: components["schemas"]["SourceCommitResponse"][] | null;
             /** Latest Resumed As */
             latest_resumed_as?: string | null;
             /** Resumed From Display */
@@ -5050,6 +5095,20 @@ export interface components {
             };
             read_model_status?: components["schemas"]["ReadModelStatus"] | null;
         };
+        /**
+         * ExecutionPushesResponse
+         * @description Every push this execution's phases recorded, read from the aggregate, not a projection.
+         *
+         *     In the order they were recorded. Empty means no `PhaseCommitPushed` event
+         *     exists for the execution, which is not the same as "nothing was pushed":
+         *     a push the hook did not report is not here.
+         */
+        ExecutionPushesResponse: {
+            /** Execution Id */
+            execution_id: string;
+            /** Pushes */
+            pushes: components["schemas"]["RecordedPush"][];
+        };
         /** ExecutionRunListResponse */
         ExecutionRunListResponse: {
             /** Runs */
@@ -5096,6 +5155,16 @@ export interface components {
              * @default 0
              */
             total_cost_usd: string;
+            /**
+             * Total Cost Display
+             * @default $0.00
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
             /** Error Message */
             error_message?: string | null;
             /** @default unclassified */
@@ -5993,6 +6062,16 @@ export interface components {
              */
             total_cost_usd: string;
             /**
+             * Total Cost Display
+             * @default $0.00
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
+            /**
              * Total Tokens
              * @default 0
              */
@@ -6013,6 +6092,11 @@ export interface components {
              */
             total_cache_creation_tokens: number;
             /**
+             * Total Cache Creation 1H Tokens
+             * @default 0
+             */
+            total_cache_creation_1h_tokens: number;
+            /**
              * Total Cache Read Tokens
              * @default 0
              */
@@ -6024,6 +6108,10 @@ export interface components {
             /** Cost By Workflow */
             cost_by_workflow?: {
                 [key: string]: string;
+            };
+            /** Unpriced By Workflow */
+            unpriced_by_workflow?: {
+                [key: string]: number;
             };
             /** Cost By Model */
             cost_by_model?: {
@@ -6149,6 +6237,8 @@ export interface components {
             breakdown?: {
                 [key: string]: number;
             };
+            /** Cost Display */
+            cost_display: string;
             /**
              * Failed
              * @default 0
@@ -6586,22 +6676,26 @@ export interface components {
         MetricsResponse: {
             /**
              * Total Workflows
+             * @description Workflow templates that are not archived; matches the default total of GET /workflows
              * @default 0
              */
             total_workflows: number;
             /**
              * Completed Workflows
+             * @description Executions whose status is completed; equals execution_status_counts.completed
              * @default 0
              */
             completed_workflows: number;
             /**
              * Failed Workflows
+             * @description Executions whose status is failed; equals execution_status_counts.failed
              * @default 0
              */
             failed_workflows: number;
             execution_status_counts?: components["schemas"]["ExecutionStatusCounts"];
             /**
              * Total Sessions
+             * @description Sessions in the session list; matches the total of GET /sessions
              * @default 0
              */
             total_sessions: number;
@@ -6620,6 +6714,16 @@ export interface components {
              * @default 0
              */
             total_cost_usd: string;
+            /**
+             * Total Cost Display
+             * @default $0.00
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
             /**
              * Total Artifacts
              * @default 0
@@ -6988,6 +7092,8 @@ export interface components {
              * @default 0
              */
             unpriced_observation_count: number;
+            /** Cost Display */
+            cost_display: string;
             /** Started At */
             started_at?: string | null;
             /** Completed At */
@@ -7012,6 +7118,10 @@ export interface components {
             cost_by_model?: {
                 [key: string]: string;
             };
+            /** Cost By Model Display */
+            cost_by_model_display?: {
+                [key: string]: string;
+            };
             /** Unpriced Models */
             unpriced_models?: string[];
             /**
@@ -7025,6 +7135,8 @@ export interface components {
             exit_code?: number | null;
             /** Observed Branches */
             observed_branches?: components["schemas"]["BranchObservationInfo"][] | null;
+            /** Checked Out Commits */
+            checked_out_commits?: components["schemas"]["SourceCommitResponse"][] | null;
             pinned_at_start?: components["schemas"]["PhaseStartConfig"] | null;
             /**
              * Start Pins Status
@@ -7089,6 +7201,8 @@ export interface components {
              * @default 0
              */
             unpriced_observation_count: number;
+            /** Cost Display */
+            cost_display: string;
             /**
              * Cost In Progress
              * @default false
@@ -7486,6 +7600,20 @@ export interface components {
             summary_display?: string | null;
         };
         /**
+         * RecordedPush
+         * @description One push a phase's own workspace made, as `PhaseCommitPushed` recorded it (#1544).
+         */
+        RecordedPush: {
+            /** Phase Id */
+            phase_id: string;
+            /** Repository */
+            repository: string;
+            /** Branch */
+            branch: string;
+            /** Sha */
+            sha: string;
+        };
+        /**
          * RegisterClaudePluginRequest
          * @description Request body for ``POST /claude-plugins/registrations`` (Phase A).
          *
@@ -7709,7 +7837,8 @@ export interface components {
         };
         /**
          * RepoCostResponse
-         * @description Per-repo cost breakdown by workflow and model.
+         * @description Per-repo cost breakdown by workflow and model, summed from ``ExecutionCost``
+         *     exactly as ``/insights/cost`` sums it (#897).
          */
         RepoCostResponse: {
             /**
@@ -7727,6 +7856,16 @@ export interface components {
              * @default 0
              */
             total_cost_usd: string;
+            /**
+             * Total Cost Display
+             * @default $0.00
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
             /**
              * Total Tokens
              * @default 0
@@ -7822,7 +7961,7 @@ export interface components {
          *
          *     Note: ``recent_cost_usd`` is accumulated from WorkflowCompleted/Failed events
          *     since the projection was last reset — it is not a fixed time window and may
-         *     differ from ``RepoCostResponse.total_cost_usd`` which is a TimescaleDB total.
+         *     differ from ``RepoCostResponse.total_cost_usd``, which sums ``ExecutionCost`` (#897).
          */
         RepoHealthResponse: {
             /**
@@ -8219,6 +8358,32 @@ export interface components {
          */
         RetainedReason: "unowned" | "not_terminal" | "mounted" | "unreadable" | "dirty" | "unversioned" | "stash" | "unpushed_unproven" | "submodule_store_unproven" | "unreachable_objects" | "capture_unknown" | "identity_changed" | "delete_failed";
         /**
+         * RetainedWorkspaceDir
+         * @description One workspace directory the reclaimer kept, named so an operator can act (#2007).
+         *
+         *     The reclaimer's free-text detail is deliberately not served: it carries host
+         *     paths, container names and raw exception text, and /health is reachable
+         *     without auth on the internal network. Match ``workspace_id`` against the
+         *     reclaimer's log line for it.
+         */
+        RetainedWorkspaceDir: {
+            /**
+             * Workspace Id
+             * @description The kept directory's workspace id.
+             */
+            workspace_id: string;
+            /**
+             * Execution Id
+             * @description The execution that owns it, or null when it was kept before ownership was known.
+             */
+            execution_id: string | null;
+            /**
+             * Size Bytes
+             * @description Bytes the directory holds, as measured.
+             */
+            size_bytes: number;
+        };
+        /**
          * RetainedWorkspaceDirs
          * @description Workspace directories the reclaimer kept for one reason, at its last pass (#1983).
          */
@@ -8227,14 +8392,19 @@ export interface components {
             reason: components["schemas"]["RetainedReason"];
             /**
              * Count
-             * @description Directories kept for this reason.
+             * @description Directories kept for this reason, all of them.
              */
             count: number;
             /**
              * Size Bytes
-             * @description Bytes those directories hold, as measured.
+             * @description Bytes all of those directories hold, as measured.
              */
             size_bytes: number;
+            /**
+             * Examples
+             * @description A capped sample (at most 5) of those directories, largest first, ties by workspace_id. count and size_bytes are totals over every directory, not this sample.
+             */
+            examples: components["schemas"]["RetainedWorkspaceDir"][];
         };
         /**
          * ReviewVerdict
@@ -8417,6 +8587,11 @@ export interface components {
              * @default 0
              */
             cache_creation_tokens: number;
+            /**
+             * Cache Creation 1H Tokens
+             * @default 0
+             */
+            cache_creation_1h_tokens: number;
             /**
              * Cache Read Tokens
              * @default 0
@@ -8832,10 +9007,7 @@ export interface components {
              * @default 0
              */
             total_cost_usd: string;
-            /**
-             * Total Cost Display
-             * @default —
-             */
+            /** Total Cost Display */
             total_cost_display: string;
             /**
              * Unpriced Observation Count
@@ -8846,6 +9018,12 @@ export interface components {
             cost_by_model?: {
                 [key: string]: string;
             };
+            /** Cost By Model Display */
+            cost_by_model_display: {
+                [key: string]: string;
+            };
+            /** Unattributed Cost Display */
+            unattributed_cost_display: string | null;
             cost_by_token_type?: components["schemas"]["TokenTypeCostResponse"] | null;
             /** Cache Read Rate Display */
             cache_read_rate_display?: string | null;
@@ -9441,6 +9619,22 @@ export interface components {
             truncated: boolean;
         };
         /**
+         * SourceCommitResponse
+         * @description One repository's recorded commit, as the API serves it (#1004).
+         *
+         *     The domain ``SourceCommit`` is persisted inside events, so the display
+         *     value lives here and not there (#897). Build it with
+         *     ``source_commit_responses``, which is where ``sha_display`` is derived.
+         */
+        SourceCommitResponse: {
+            /** Repository */
+            repository: string;
+            /** Sha */
+            sha?: string | null;
+            /** Sha Display */
+            sha_display?: string | null;
+        };
+        /**
          * StartPath
          * @description Which entrance an execution start came through.
          * @enum {string}
@@ -9626,7 +9820,8 @@ export interface components {
         };
         /**
          * SystemCostResponse
-         * @description System-wide cost breakdown by repo, workflow, and model.
+         * @description System-wide cost breakdown by repo, workflow, and model, summed from
+         *     ``ExecutionCost`` exactly as ``/insights/cost?system_id=`` sums it (#897).
          */
         SystemCostResponse: {
             /**
@@ -9649,6 +9844,16 @@ export interface components {
              * @default 0
              */
             total_cost_usd: string;
+            /**
+             * Total Cost Display
+             * @default $0.00
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
             /**
              * Total Tokens
              * @default 0
@@ -10320,6 +10525,13 @@ export interface components {
             status: string;
             /** Cost Usd */
             cost_usd?: number | null;
+            /** Cost Display */
+            cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
             /**
              * Guard Name
              * @default
@@ -10768,7 +10980,10 @@ export interface components {
             /** Package Name */
             package_name?: string | null;
         };
-        /** WorkflowSummaryResponse */
+        /**
+         * WorkflowSummaryResponse
+         * @description One workflow template in the `GET /workflows` list.
+         */
         WorkflowSummaryResponse: {
             /** Id */
             id: string;
@@ -10776,6 +10991,10 @@ export interface components {
             name: string;
             /** Workflow Type */
             workflow_type: string;
+            /** Classification */
+            classification: string;
+            /** Description */
+            description: string | null;
             /** Phase Count */
             phase_count: number;
             /** Created At */
@@ -10933,6 +11152,16 @@ export interface components {
              */
             total_cost_usd: string;
             /**
+             * Total Cost Display
+             * @default —
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
+            /**
              * Total Sessions
              * @default 0
              */
@@ -10988,12 +11217,27 @@ export interface components {
              */
             cache_creation_tokens: number;
             /**
+             * Cache Creation 1H Tokens
+             * @default 0
+             */
+            cache_creation_1h_tokens: number;
+            /**
              * Cache Read Tokens
              * @default 0
              */
             cache_read_tokens: number;
             /** Estimated Cost Usd */
             estimated_cost_usd?: string | null;
+            /**
+             * Total Cost Display
+             * @default —
+             */
+            total_cost_display: string;
+            /**
+             * Unpriced Observation Count
+             * @default 0
+             */
+            unpriced_observation_count: number;
         };
     };
     responses: never;
@@ -11985,6 +12229,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionInventoryJobResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_execution_pushes_endpoint_executions__execution_id__pushes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                execution_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionPushesResponse"];
                 };
             };
             /** @description Validation Error */

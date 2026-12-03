@@ -25,6 +25,7 @@ from syn_domain.contexts.orchestration import (
     read_record,
     read_start_record,
 )
+from syn_shared.display import EM_DASH
 
 from .models import ExecutionDetailResponse, ExecutionStartQueueInfo, ExecutionSummaryResponse
 
@@ -224,11 +225,20 @@ async def not_yet_started(
         # Not opened yet, so there is no read model row to carry lineage (#1881).
         resumed_from=None,
         resumed_as=None,
+        # Not started, so its start has recorded no commits yet (#1004).
+        source_commits=None,
         total_input_tokens=0,
         total_output_tokens=0,
         total_cache_creation_tokens=0,
         total_cache_read_tokens=0,
         total_tokens=0,
+        # No cost has been incurred or measured yet: the same em dash the
+        # list row for this start shows, not a "$0.00" that reads as free.
+        total_cost_display=EM_DASH,
+        # No phase has run, so nothing to split and nothing left over.
+        cost_by_model={},
+        cost_by_model_display={},
+        unattributed_cost_display=None,
         review_verdict=None,
         delegation_failure=None,
         quarantined_refs=[],

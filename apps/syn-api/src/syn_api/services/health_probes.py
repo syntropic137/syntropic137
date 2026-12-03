@@ -17,6 +17,7 @@ from syn_api.services.degraded_reasons import DegradedReason
 from syn_api.services.workspace_reclaim_status import DELETE_FAILED_PASSES_TO_DEGRADE
 from syn_api.types import (
     DiskSpaceHealth,
+    RetainedWorkspaceDir,
     RetainedWorkspaceDirs,
     SessionStoreHealth,
     WorkspaceReclaimHealth,
@@ -83,7 +84,19 @@ def describe_workspace_reclaim() -> WorkspaceReclaimHealth | None:
             deletes_in_progress=snapshot.deletes_in_progress,
             out_of_time=snapshot.out_of_time,
             retained=[
-                RetainedWorkspaceDirs(reason=t.reason, count=t.count, size_bytes=t.size_bytes)
+                RetainedWorkspaceDirs(
+                    reason=t.reason,
+                    count=t.count,
+                    size_bytes=t.size_bytes,
+                    examples=[
+                        RetainedWorkspaceDir(
+                            workspace_id=d.workspace_id,
+                            execution_id=d.execution_id,
+                            size_bytes=d.size_bytes,
+                        )
+                        for d in t.examples
+                    ],
+                )
                 for t in snapshot.retained
             ],
             delete_failed_passes=snapshot.delete_failed_passes,

@@ -42,6 +42,28 @@ Started by `SessionStarted`, ended by `SessionCompleted`. A Session that never
 completed is not an error in itself - the run may have been killed - but it has
 no final totals.
 
+## Conversation Log and Conversation Log Row
+
+The **Conversation Log** is a Session's raw agent stdout, stored line by line
+and served under `GET /conversations/{session_id}`. A **Conversation Log Row**
+(`ConversationLogRow`) is what one stored line shows a reader: an event type,
+the tools the line names and a short preview, with nothing harness-specific
+left in it. `ConversationLogReader` is the port that reads one line into one
+row and says whether a line is CLI chrome that does not belong in the log at
+all; how Claude Code or Codex spells a line is the adapter's business (#1424).
+
+An **Unreadable Conversation Line** (`UnreadableConversationLine`) is a stored
+line the reader could not read as a row: a field of the wrong type, or JSON
+nested past the decoder's limit. The reader returns it with its cause rather
+than raising; the API fails the whole log request with it, as it always has.
+When the wrong-typed field is the event type, the cause is a
+`NonStringEventTypeError` carrying the value, so the API can report it as the
+same response-model validation failure it always did.
+
+Not a **Transcript Conversation** (`TranscriptConversationPort`): that is a
+bounded user/assistant excerpt of a whole inventory document. A Conversation
+Log Row is per line, and every line that belongs in the log keeps its row.
+
 ## Requested Model and Observed Model
 
 Two different facts about which model a Session used, never conflated
@@ -89,6 +111,16 @@ token usage, a cost figure, a stream chunk. See `agent_observation.py` and
 
 Observations are Lane 2. An Observation is never the reason state changed; if
 something must be replayed to decide state, it belongs in `orchestration`.
+
+### Reported Observation
+
+A `token_usage` Observation whose four token counts do not sum to zero: the
+turn reported tokens. A turn that reported none is still an Observation, but it
+is priced at zero at any rate (#890), so it never counts behind unpriced work.
+The predicate is `zero_usage_group_by`, and `agent_turn_usage_rollup` keeps the
+count per turn key as `reported_observations`, beside `observations`, which
+counts every turn (ADR-079 D1). A sum of +5 and -5 is zero, so such a turn is
+not reported either.
 
 ## Cost by Token Type
 
@@ -150,6 +182,19 @@ Rebuilding one run's session inventory snapshot from host evidence, one durable
   stream is absent is not free: its save may still commit, so the next holder
   retries that same request rather than scheduling a successor.
 
+## Replica Body
+
+What a remote store holds for one transcript revision, read back behind
+`ReplicaBodyEvidencePort` (#946).
+
+- **Capture receipt:** a store's acknowledgement of one revision. It proves
+  acceptance of the original-content hash, not that a body was stored: a row
+  emptied by the store echoes the same hash.
+- **Replica body reading:** the stored row's sizes (`raw`, search text,
+  message count) for that revision. Remote PRESENT needs one with a non-empty
+  `raw` body whenever the archive has bytes. Search text and message count
+  never stand in for the body.
+
 ## Capture Spool
 
 Staged transcript and child-journal bytes a workspace wrote before they reached
@@ -179,6 +224,12 @@ worker find them after any crash (#1398, #1916).
   stops nothing and does not pause the sandbox its new owner is reading.
 - **Pause-until-drained:** a sandbox spool stays paused until `mark_drained`;
   only release kills it. A failed archive leaves it paused and retryable.
+- **Unrecoverable spool:** a spool whose recovery cannot succeed, such as one
+  whose volume is gone or whose body is over the capture limit
+  (`mark_unrecoverable`, `unrecoverable_at`, `unrecoverable_reason`). It is
+  recorded once, with its reason, and never claimed again. It is not drained.
+  Its bytes are not deleted: only release removes them, under the existing
+  retention limits (#2396).
 - **Release:** removing staged bytes after a drained traversal (`archived`) or
   a retention limit (`expired`). Docker removes the volume; a sandbox is killed,
   but only once the provider confirms no agent process remains: a retention

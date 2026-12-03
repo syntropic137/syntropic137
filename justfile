@@ -25,7 +25,11 @@ import 'just/landing.just'
 # Docker Compose shorthand variables
 compose := "docker compose -f docker/docker-compose.yaml"
 compose_dev := compose + " -f docker/docker-compose.dev.yaml"
-compose_test := compose + " -f docker/docker-compose.test.yaml"
+# Its own project (#2370): without -p the test override inherits the dev file's
+# `name:`, so `down -v` here removed the dev stack and its volumes.
+compose_test := compose + " -f docker/docker-compose.test.yaml -p syntropic137_test"
+# The services the test override defines (ADR-034); the rest are dev-only.
+test_stack_services := "timescaledb event-store collector minio redis"
 compose_selfhost := compose + " -f docker/docker-compose.selfhost.yaml"
 compose_selfhost_cf := compose_selfhost + " -f docker/docker-compose.cloudflare.yaml"
 compose_dev_cf := compose_dev + " -f docker/docker-compose.dev-cloudflare.yaml"
@@ -711,6 +715,14 @@ check-event-store-pin:
 check-compose-images-public:
     @uv run python scripts/check_compose_images_public.py
 
+# Post-release check, not a gate: needs network, gh, npm and published
+# artifacts. Compares the release header and ghcr.io/syntropic137 digests of the
+# release's compose asset with the npm package's template. ARGS: --release
+# vX.Y.Z (default latest), --setup-version X.Y.Z (default npm latest).
+# The published @syntropic137/setup template must pin the release (#1863)
+check-setup-template *ARGS:
+    @uv run python scripts/check_setup_template_current.py {{ARGS}}
+
 # The generated docker-socket-proxy template (#1806) must still match the pinned
 # image's own template and pass `haproxy -c` inside that image. Needs docker.
 check-docker-proxy-haproxy:
@@ -898,10 +910,31 @@ test-debt:
 # See ADR-034: Test Infrastructure Architecture
 
 # Start test stack (ephemeral, ports +10000 from dev)
-test-stack:
+test-stack: test-stack-check-legacy
     @echo "🧪 Starting test stack..."
-    {{compose_test}} up -d --build
+    {{compose_test}} up -d --build {{test_stack_services}}
     @echo "✅ Test stack running on ports 15432, 18080, 55051, 19000, 16379"
+
+# Refuse to start while syn-test-* containers or syn-test-network from before
+# #2370 (when the test stack shared the dev compose project) still hold the
+# fixed names. Read-only: it changes nothing. Cleaning them up is a one-time
+# manual step, because no automatic rule can prove a resource is test-only.
+[private]
+test-stack-check-legacy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    legacy=$(docker ps -a --filter name='^syn-test-' --format '{{{{.Names}} {{{{.Label "com.docker.compose.project"}}' \
+      | awk '$2 != "syntropic137_test" {print $1}')
+    net=$(docker network ls --filter name='^syn-test-network$' --format '{{{{.Label "com.docker.compose.project"}}')
+    if [ -n "$legacy" ] || { [ -n "$net" ] && [ "$net" != "syntropic137_test" ]; }; then
+      echo "❌ A test stack from before #2370 is still present; nothing was changed." >&2
+      [ -z "$legacy" ] || echo "   Containers outside the syntropic137_test project: $legacy" >&2
+      [ -z "$net" ] || [ "$net" = "syntropic137_test" ] || echo "   syn-test-network belongs to compose project '$net'" >&2
+      echo "   One-time cleanup (check each name first; never 'down -v' the dev project):" >&2
+      echo "     docker stop <name> && docker rm <name>     # each syn-test-* listed above" >&2
+      echo "     docker network rm syn-test-network          # after detaching anything still on it" >&2
+      exit 1
+    fi
 
 # Stop test stack
 test-stack-stop:
@@ -1152,6 +1185,8 @@ preflight-portable: check-agent-docs lint format-check typecheck validate-domain
 #                                      image; needs the docker CLI, absent)
 #   check-docker-proxy-haproxy         (added 2026-10-14, not measured in the
 #                                      image; needs the docker CLI, absent)
+#   check-architecture-docs            exit 0    markdown only; the svg prints
+#                                                NOT RUN, no vsa (#1782, 2026-11-16)
 #
 # Re-measure before moving a recipe across the line. "It should work" is how
 # a gate ends up passing because it never ran.
@@ -1190,11 +1225,13 @@ preflight-portable: check-agent-docs lint format-check typecheck validate-domain
 # a PR having passed this can still be failed by vsa or codegen on GitHub, and
 # that is the correct division of labour - CI has the toolchain, the workspace
 # does not.
-preflight-agent: preflight-portable fitness-agent fitness-invariants-agent
+preflight-agent: preflight-portable fitness-agent fitness-invariants-agent check-architecture-docs
     @echo "✅ preflight-agent: every static gate that RUNS in a workspace passed"
     @echo "   Fitness ran in full: fitness-check AND fitness-invariants. Any"
     @echo "   ci/fitness test marked NOT RUN in the pytest summary above needs a"
     @echo "   binary this image lacks (today: test_gateway_bind.py, docker)."
+    @echo "   check-architecture-docs checked the markdown only; without vsa"
+    @echo "   it prints NOT RUN for vsa-overview.svg, which CI checks."
     @echo "   Not run here (no toolchain in the image): vsa-validate,"
     @echo "   codegen-check, check-submodules, check-compose-overlays,"
     @echo "   check-default-workspace-image, check-pinned-image-channels,"
@@ -1995,9 +2032,11 @@ check-docs-drift *FILES:
 docs: docs-cli-gen
     cd apps/syn-docs && pnpm run dev
 
-# Regenerate ALL generated architecture docs from the source tree: rebuilds the
-# VSA manifest, then vsa-overview.svg, projection-subscriptions.md,
-# event-flows/README.md and the README counts row. Hand-written docs under
+# Regenerate ALL generated architecture docs from the source tree:
+# projection-subscriptions.md, event-flows/README.md, the README counts row and
+# the two docs-site pages (from scripts/architecture_manifest.py, so no vsa
+# needed), plus vsa-overview.svg when vsa and pnpm are installed. Without them
+# the svg is reported NOT RUN and left alone (#1782). Hand-written docs under
 # docs/architecture/ are not touched.
 docs-regen:
     @scripts/architecture-docs.sh
@@ -2006,8 +2045,11 @@ alias diagram := docs-regen
 alias docs-gen := docs-regen
 
 # Fail when the committed architecture docs differ from a fresh regeneration
-# (temp dir, never the working tree). In `preflight`, so CI's preflight job
-# runs it; needs vsa, so it cannot be in preflight-portable/-agent.
+# (temp dir, never the working tree). The markdown needs only uv, so it is in
+# `preflight-agent` too (#1782). The svg needs vsa + pnpm: without them it is
+# printed as NOT RUN, never passed. CI's preflight job has both and checks all
+# six files. Not in preflight-portable: with vsa present it builds the
+# visualizer, which is too slow for the fast inner loop.
 check-architecture-docs:
     @scripts/architecture-docs.sh --check
 

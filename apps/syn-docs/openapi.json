@@ -3,7 +3,7 @@
   "info": {
     "title": "Syntropic137 API",
     "description": "API for Syntropic137. Provides real-time observability for workflow execution, agent sessions, and artifacts.",
-    "version": "1.0.5"
+    "version": "1.0.6"
   },
   "paths": {
     "/workflows": {
@@ -1844,6 +1844,49 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SessionInventoryJobResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/executions/{execution_id}/pushes": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Get Execution Pushes Endpoint",
+        "description": "Every `PhaseCommitPushed` recorded on the execution: phase, repository, branch, SHA.",
+        "operationId": "get_execution_pushes_endpoint_executions__execution_id__pushes_get",
+        "parameters": [
+          {
+            "name": "execution_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Execution Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionPushesResponse"
                 }
               }
             }
@@ -8897,6 +8940,17 @@
             ],
             "title": "Execution Id"
           },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
           "phase_id": {
             "anyOf": [
               {
@@ -9819,6 +9873,10 @@
             "title": "Total",
             "default": 0.0
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display"
+          },
           "days": {
             "items": {
               "$ref": "#/components/schemas/HeatmapDayBucketResponse"
@@ -9845,7 +9903,8 @@
         "required": [
           "metric",
           "start_date",
-          "end_date"
+          "end_date",
+          "total_cost_display"
         ],
         "title": "ContributionHeatmapResponse",
         "description": "Contribution heatmap data."
@@ -10534,11 +10593,13 @@
           "workflow_type": {
             "type": "string",
             "title": "Workflow Type",
+            "description": "Workflow type, case-insensitive: research, planning, implementation, review, deployment, custom. An unknown value is refused with 422 (#2290).",
             "default": "custom"
           },
           "classification": {
             "type": "string",
             "title": "Classification",
+            "description": "Workflow classification, case-insensitive: simple, standard, complex, epic. An unknown value is refused with 422 (#2286).",
             "default": "standard"
           },
           "repository_url": {
@@ -13602,6 +13663,11 @@
             "title": "Cache Creation Tokens",
             "default": 0
           },
+          "cache_creation_1h_tokens": {
+            "type": "integer",
+            "title": "Cache Creation 1H Tokens",
+            "default": 0
+          },
           "cache_read_tokens": {
             "type": "integer",
             "title": "Cache Read Tokens",
@@ -13800,6 +13866,35 @@
             "title": "Unpriced Observation Count",
             "default": 0
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display"
+          },
+          "cost_by_model": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Cost By Model"
+          },
+          "cost_by_model_display": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Cost By Model Display"
+          },
+          "unattributed_cost_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unattributed Cost Display"
+          },
           "cache_read_rate_display": {
             "anyOf": [
               {
@@ -13975,6 +14070,20 @@
             ],
             "title": "Resumed As"
           },
+          "source_commits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SourceCommitResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Commits"
+          },
           "latest_resumed_as": {
             "anyOf": [
               {
@@ -14057,6 +14166,10 @@
           "total_cache_creation_tokens",
           "total_cache_read_tokens",
           "total_tokens",
+          "total_cost_display",
+          "cost_by_model",
+          "cost_by_model_display",
+          "unattributed_cost_display",
           "skill_use"
         ],
         "title": "ExecutionDetailResponse"
@@ -14279,6 +14392,29 @@
         ],
         "title": "ExecutionListResponse"
       },
+      "ExecutionPushesResponse": {
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "title": "Execution Id"
+          },
+          "pushes": {
+            "items": {
+              "$ref": "#/components/schemas/RecordedPush"
+            },
+            "type": "array",
+            "title": "Pushes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "execution_id",
+          "pushes"
+        ],
+        "title": "ExecutionPushesResponse",
+        "description": "Every push this execution's phases recorded, read from the aggregate, not a projection.\n\nIn the order they were recorded. Empty means no `PhaseCommitPushed` event\nexists for the execution, which is not the same as \"nothing was pushed\":\na push the hook did not report is not here."
+      },
       "ExecutionRunListResponse": {
         "properties": {
           "runs": {
@@ -14373,6 +14509,16 @@
             "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
             "title": "Total Cost Usd",
             "default": "0"
+          },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "$0.00"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
           },
           "error_message": {
             "anyOf": [
@@ -16456,6 +16602,16 @@
             "title": "Total Cost Usd",
             "default": "0"
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "$0.00"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
+          },
           "total_tokens": {
             "type": "integer",
             "title": "Total Tokens",
@@ -16476,6 +16632,11 @@
             "title": "Total Cache Creation Tokens",
             "default": 0
           },
+          "total_cache_creation_1h_tokens": {
+            "type": "integer",
+            "title": "Total Cache Creation 1H Tokens",
+            "default": 0
+          },
           "total_cache_read_tokens": {
             "type": "integer",
             "title": "Total Cache Read Tokens",
@@ -16494,6 +16655,13 @@
             },
             "type": "object",
             "title": "Cost By Workflow"
+          },
+          "unpriced_by_workflow": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Unpriced By Workflow"
           },
           "cost_by_model": {
             "additionalProperties": {
@@ -16731,6 +16899,10 @@
             "type": "object",
             "title": "Breakdown"
           },
+          "cost_display": {
+            "type": "string",
+            "title": "Cost Display"
+          },
           "failed": {
             "type": "integer",
             "title": "Failed",
@@ -16739,7 +16911,8 @@
         },
         "type": "object",
         "required": [
-          "date"
+          "date",
+          "cost_display"
         ],
         "title": "HeatmapDayBucketResponse",
         "description": "Single day's aggregated activity."
@@ -17709,16 +17882,19 @@
           "total_workflows": {
             "type": "integer",
             "title": "Total Workflows",
+            "description": "Workflow templates that are not archived; matches the default total of GET /workflows",
             "default": 0
           },
           "completed_workflows": {
             "type": "integer",
             "title": "Completed Workflows",
+            "description": "Executions whose status is completed; equals execution_status_counts.completed",
             "default": 0
           },
           "failed_workflows": {
             "type": "integer",
             "title": "Failed Workflows",
+            "description": "Executions whose status is failed; equals execution_status_counts.failed",
             "default": 0
           },
           "execution_status_counts": {
@@ -17727,6 +17903,7 @@
           "total_sessions": {
             "type": "integer",
             "title": "Total Sessions",
+            "description": "Sessions in the session list; matches the total of GET /sessions",
             "default": 0
           },
           "total_input_tokens": {
@@ -17754,6 +17931,16 @@
             "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
             "title": "Total Cost Usd",
             "default": "0"
+          },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "$0.00"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
           },
           "total_artifacts": {
             "type": "integer",
@@ -18649,6 +18836,10 @@
             "title": "Unpriced Observation Count",
             "default": 0
           },
+          "cost_display": {
+            "type": "string",
+            "title": "Cost Display"
+          },
           "started_at": {
             "anyOf": [
               {
@@ -18757,6 +18948,13 @@
             "type": "object",
             "title": "Cost By Model"
           },
+          "cost_by_model_display": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Cost By Model Display"
+          },
           "unpriced_models": {
             "items": {
               "type": "string"
@@ -18808,6 +19006,20 @@
             ],
             "title": "Observed Branches"
           },
+          "checked_out_commits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SourceCommitResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Out Commits"
+          },
           "pinned_at_start": {
             "anyOf": [
               {
@@ -18858,6 +19070,7 @@
           "cache_creation_tokens",
           "cache_read_tokens",
           "total_tokens",
+          "cost_display",
           "requested_model",
           "model_display"
         ],
@@ -18933,6 +19146,10 @@
             "title": "Unpriced Observation Count",
             "default": 0
           },
+          "cost_display": {
+            "type": "string",
+            "title": "Cost Display"
+          },
           "cost_in_progress": {
             "type": "boolean",
             "title": "Cost In Progress",
@@ -18959,7 +19176,8 @@
         "required": [
           "phase_id",
           "phase_name",
-          "status"
+          "status",
+          "cost_display"
         ],
         "title": "PhaseMetrics",
         "description": "Metrics for a single phase."
@@ -19714,6 +19932,36 @@
         "title": "ReadModelStatus",
         "description": "Whether one read model is rebuilding, and how far it has got.\n\nCarried on the list and detail responses a read model serves, so a page can\nsay \"this list is incomplete because it is being rebuilt\" instead of\nlooking broken, and listed on ``/health`` for every read model that is\nrebuilding. Judged by ``services.read_model_status``; every number is\nexact (checkpoint position against store head), never estimated."
       },
+      "RecordedPush": {
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "title": "Phase Id"
+          },
+          "repository": {
+            "type": "string",
+            "title": "Repository"
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch"
+          },
+          "sha": {
+            "type": "string",
+            "title": "Sha"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "phase_id",
+          "repository",
+          "branch",
+          "sha"
+        ],
+        "title": "RecordedPush",
+        "description": "One push a phase's own workspace made, as `PhaseCommitPushed` recorded it (#1544)."
+      },
       "RegisterClaudePluginRequest": {
         "properties": {
           "source_url": {
@@ -20127,6 +20375,16 @@
             "title": "Total Cost Usd",
             "default": "0"
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "$0.00"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
+          },
           "total_tokens": {
             "type": "integer",
             "title": "Total Tokens",
@@ -20164,7 +20422,7 @@
         },
         "type": "object",
         "title": "RepoCostResponse",
-        "description": "Per-repo cost breakdown by workflow and model."
+        "description": "Per-repo cost breakdown by workflow and model, summed from ``ExecutionCost``\nexactly as ``/insights/cost`` sums it (#897)."
       },
       "RepoCreatedResponse": {
         "properties": {
@@ -20317,7 +20575,7 @@
         },
         "type": "object",
         "title": "RepoHealthResponse",
-        "description": "Per-repo health snapshot with success rate, trend, and accumulated costs.\n\nNote: ``recent_cost_usd`` is accumulated from WorkflowCompleted/Failed events\nsince the projection was last reset \u2014 it is not a fixed time window and may\ndiffer from ``RepoCostResponse.total_cost_usd`` which is a TimescaleDB total."
+        "description": "Per-repo health snapshot with success rate, trend, and accumulated costs.\n\nNote: ``recent_cost_usd`` is accumulated from WorkflowCompleted/Failed events\nsince the projection was last reset \u2014 it is not a fixed time window and may\ndiffer from ``RepoCostResponse.total_cost_usd``, which sums ``ExecutionCost`` (#897)."
       },
       "RepoListResponse": {
         "properties": {
@@ -20869,6 +21127,41 @@
         "title": "RetainedReason",
         "description": "Why a stale workspace directory was kept (#1983). Kept is not failed.\n\nEach names the one proof that could not be made. /health counts them, so\nan operator sees what the disk is holding and why, not one opaque number."
       },
+      "RetainedWorkspaceDir": {
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "title": "Workspace Id",
+            "description": "The kept directory's workspace id."
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id",
+            "description": "The execution that owns it, or null when it was kept before ownership was known."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes",
+            "description": "Bytes the directory holds, as measured."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "execution_id",
+          "size_bytes"
+        ],
+        "title": "RetainedWorkspaceDir",
+        "description": "One workspace directory the reclaimer kept, named so an operator can act (#2007).\n\nThe reclaimer's free-text detail is deliberately not served: it carries host\npaths, container names and raw exception text, and /health is reachable\nwithout auth on the internal network. Match ``workspace_id`` against the\nreclaimer's log line for it."
+      },
       "RetainedWorkspaceDirs": {
         "properties": {
           "reason": {
@@ -20878,12 +21171,20 @@
           "count": {
             "type": "integer",
             "title": "Count",
-            "description": "Directories kept for this reason."
+            "description": "Directories kept for this reason, all of them."
           },
           "size_bytes": {
             "type": "integer",
             "title": "Size Bytes",
-            "description": "Bytes those directories hold, as measured."
+            "description": "Bytes all of those directories hold, as measured."
+          },
+          "examples": {
+            "items": {
+              "$ref": "#/components/schemas/RetainedWorkspaceDir"
+            },
+            "type": "array",
+            "title": "Examples",
+            "description": "A capped sample (at most 5) of those directories, largest first, ties by workspace_id. count and size_bytes are totals over every directory, not this sample."
           }
         },
         "additionalProperties": false,
@@ -20891,7 +21192,8 @@
         "required": [
           "reason",
           "count",
-          "size_bytes"
+          "size_bytes",
+          "examples"
         ],
         "title": "RetainedWorkspaceDirs",
         "description": "Workspace directories the reclaimer kept for one reason, at its last pass (#1983)."
@@ -21175,6 +21477,11 @@
           "cache_creation_tokens": {
             "type": "integer",
             "title": "Cache Creation Tokens",
+            "default": 0
+          },
+          "cache_creation_1h_tokens": {
+            "type": "integer",
+            "title": "Cache Creation 1H Tokens",
             "default": 0
           },
           "cache_read_tokens": {
@@ -22182,8 +22489,7 @@
           },
           "total_cost_display": {
             "type": "string",
-            "title": "Total Cost Display",
-            "default": "\u2014"
+            "title": "Total Cost Display"
           },
           "unpriced_observation_count": {
             "type": "integer",
@@ -22197,6 +22503,24 @@
             },
             "type": "object",
             "title": "Cost By Model"
+          },
+          "cost_by_model_display": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Cost By Model Display"
+          },
+          "unattributed_cost_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unattributed Cost Display"
           },
           "cost_by_token_type": {
             "anyOf": [
@@ -22308,6 +22632,9 @@
           "agent_model",
           "requested_model",
           "status",
+          "total_cost_display",
+          "cost_by_model_display",
+          "unattributed_cost_display",
           "agent_model_display"
         ],
         "title": "SessionResponse",
@@ -23390,6 +23717,43 @@
         "title": "SkillStorageStatsResponse",
         "description": "Size of the content-addressed skill store.\n\nSkill storage grows monotonically: registration is keyed by content hash\nand nothing removes old trees (skills-distribution spec D6, eviction is\ndeliberately not implemented). This endpoint exists so that decision stays\na measured one rather than an assumption."
       },
+      "SourceCommitResponse": {
+        "properties": {
+          "repository": {
+            "type": "string",
+            "title": "Repository"
+          },
+          "sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha"
+          },
+          "sha_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha Display"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "repository"
+        ],
+        "title": "SourceCommitResponse",
+        "description": "One repository's recorded commit, as the API serves it (#1004).\n\nThe domain ``SourceCommit`` is persisted inside events, so the display\nvalue lives here and not there (#897). Build it with\n``source_commit_responses``, which is where ``sha_display`` is derived."
+      },
       "StartPath": {
         "type": "string",
         "enum": [
@@ -23730,6 +24094,16 @@
             "title": "Total Cost Usd",
             "default": "0"
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "$0.00"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
+          },
           "total_tokens": {
             "type": "integer",
             "title": "Total Tokens",
@@ -23774,7 +24148,7 @@
         },
         "type": "object",
         "title": "SystemCostResponse",
-        "description": "System-wide cost breakdown by repo, workflow, and model."
+        "description": "System-wide cost breakdown by repo, workflow, and model, summed from\n``ExecutionCost`` exactly as ``/insights/cost?system_id=`` sums it (#897)."
       },
       "SystemCreatedResponse": {
         "properties": {
@@ -24960,6 +25334,15 @@
             ],
             "title": "Cost Usd"
           },
+          "cost_display": {
+            "type": "string",
+            "title": "Cost Display"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
+          },
           "guard_name": {
             "type": "string",
             "title": "Guard Name",
@@ -24972,6 +25355,9 @@
           }
         },
         "type": "object",
+        "required": [
+          "cost_display"
+        ],
         "title": "TriggerHistoryEntryResponse",
         "description": "Single entry in a trigger-specific history response."
       },
@@ -26010,6 +26396,21 @@
             "type": "string",
             "title": "Workflow Type"
           },
+          "classification": {
+            "type": "string",
+            "title": "Classification"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
           "phase_count": {
             "type": "integer",
             "title": "Phase Count"
@@ -26059,10 +26460,13 @@
           "id",
           "name",
           "workflow_type",
+          "classification",
+          "description",
           "phase_count",
           "requires_repos"
         ],
-        "title": "WorkflowSummaryResponse"
+        "title": "WorkflowSummaryResponse",
+        "description": "One workflow template in the `GET /workflows` list."
       },
       "WorkflowTagsResponse": {
         "properties": {
@@ -26373,6 +26777,16 @@
             "title": "Total Cost Usd",
             "default": "0"
           },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "\u2014"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
+          },
           "total_sessions": {
             "type": "integer",
             "title": "Total Sessions",
@@ -26439,6 +26853,11 @@
             "title": "Cache Creation Tokens",
             "default": 0
           },
+          "cache_creation_1h_tokens": {
+            "type": "integer",
+            "title": "Cache Creation 1H Tokens",
+            "default": 0
+          },
           "cache_read_tokens": {
             "type": "integer",
             "title": "Cache Read Tokens",
@@ -26455,6 +26874,16 @@
               }
             ],
             "title": "Estimated Cost Usd"
+          },
+          "total_cost_display": {
+            "type": "string",
+            "title": "Total Cost Display",
+            "default": "\u2014"
+          },
+          "unpriced_observation_count": {
+            "type": "integer",
+            "title": "Unpriced Observation Count",
+            "default": 0
           }
         },
         "type": "object",

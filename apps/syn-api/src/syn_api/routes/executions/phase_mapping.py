@@ -31,6 +31,7 @@ from syn_adapters.workspace_backends.agentic.capture_observation import (
     SESSION_CAPTURE_OBSERVATION,
     read_agent_session_ids,
 )
+from syn_api.cost_by_model_display import model_breakdown_text
 from syn_api.model_identity import cost_by_observed_model, observed_model_of
 from syn_api.types import (
     BranchObservationInfo,
@@ -38,8 +39,9 @@ from syn_api.types import (
     PhaseStartConfig,
     StartPinsStatus,
     ToolOperation,
+    source_commit_responses,
 )
-from syn_shared.display import resolve_duration_seconds
+from syn_shared.display import format_cost, resolve_duration_seconds
 
 from .models import (
     PhaseExecutionInfo,
@@ -328,6 +330,8 @@ async def _map_phase_detail(
                 for w in phase.observed_branches
             ]
         ),
+        # None stays None: "not recorded" is not an empty checkout (#1004).
+        checked_out_commits=source_commit_responses(phase.checked_out_commits),
         # The rows themselves stay a plain list: `activity.telemetry_available`
         # below is the one place that says whether this list is short because
         # nothing happened or because nothing could be read, and a second
@@ -379,6 +383,7 @@ def _map_phase_to_response(phase: PhaseExecution) -> PhaseExecutionInfo:
         )
         for op in (phase.operations or [])
     ]
+    cost_by_model = {k: str(v) for k, v in phase.cost_by_model.items()}
     return PhaseExecutionInfo(
         phase_id=phase.phase_id,
         name=phase.name,
@@ -404,18 +409,26 @@ def _map_phase_to_response(phase: PhaseExecution) -> PhaseExecutionInfo:
         duration_seconds=phase.duration_seconds,
         cost_usd=Decimal(str(phase.cost_usd)),
         unpriced_observation_count=phase.unpriced_observation_count,
+        # Built here, not on PhaseExecution: `_enrich_costs` sets the cost
+        # after that model is constructed, so a display set there is stale.
+        cost_display=format_cost(phase.cost_usd, phase.unpriced_observation_count),
         started_at=str(phase.started_at) if phase.started_at else None,
         completed_at=str(phase.completed_at) if phase.completed_at else None,
         model=phase.model,
         requested_model=phase.requested_model,
         agent_provider=phase.agent_provider,
-        cost_by_model={k: str(v) for k, v in phase.cost_by_model.items()},
+        cost_by_model=cost_by_model,
+        # Built here for the reason `cost_display` is: after `_enrich_costs` (#897).
+        cost_by_model_display=model_breakdown_text(
+            cost_by_model, Decimal(str(phase.cost_usd))
+        ).cost_by_model_display,
         unpriced_models=phase.unpriced_models,
         # Same model, passed through rather than rebuilt: this constructor is
         # the hop that has dropped a field twice (#891, #1176), and a phase
         # whose branch nobody knows about is exactly the thing this field
         # exists to stop being invisible (#1200).
         observed_branches=phase.observed_branches,
+        checked_out_commits=phase.checked_out_commits,
         # Passed through verbatim, None included: this constructor re-lists
         # every field by hand and is exactly the hop that drops one (#891,
         # #1176). `or []` here would erase the not-reported/confirmed-none

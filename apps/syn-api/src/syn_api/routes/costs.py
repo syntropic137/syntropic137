@@ -22,6 +22,7 @@ from syn_api.model_identity import (
     cost_by_observed_model,
     observed_model_ids,
 )
+from syn_api.routes._cost_rollup import roll_up_costs
 from syn_api.types import (
     CostSummary,
     Err,
@@ -33,7 +34,7 @@ from syn_api.types import (
     SessionCostData,
     SessionCostEntry,
 )
-from syn_shared.display.formatters import UNPRICED
+from syn_shared.display.formatters import EM_DASH, UNPRICED
 
 if TYPE_CHECKING:
     from syn_domain.contexts.agent_sessions.domain.read_models.session_cost import SessionCost
@@ -62,6 +63,9 @@ class SessionCostResponse(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cache_creation_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    """The 1-hour share of ``cache_creation_tokens``, which stays the total of every
+    TTL; the 5-minute share is the difference (#2145)."""
     cache_read_tokens: int = 0
     tool_calls: int = 0
     turns: int = 0
@@ -109,6 +113,9 @@ class ExecutionCostResponse(BaseModel):
     output_tokens: int = 0
     total_tokens: int = 0
     cache_creation_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    """The 1-hour share of ``cache_creation_tokens``, which stays the total of every
+    TTL; the 5-minute share is the difference (#2145)."""
     cache_read_tokens: int = 0
     tool_calls: int = 0
     turns: int = 0
@@ -149,6 +156,15 @@ class CostSummaryResponse(BaseModel):
     """Summary of all costs across sessions/executions."""
 
     total_cost_usd: Decimal = Decimal("0")
+    total_cost_display: str = EM_DASH
+    """``total_cost_usd`` as clients should show it: ``unpriced`` or
+    ``>=$X (partial)`` when ``unpriced_observation_count`` is non-zero (#897)."""
+    unpriced_observation_count: int = 0
+    """Observations across the summed executions that carried no usable rate
+    and so added nothing to ``total_cost_usd``.
+
+    Non-zero means the total is INCOMPLETE, not that the work was free (#890).
+    """
     total_sessions: int = 0
     total_executions: int = 0
     total_tokens: int = 0
@@ -188,6 +204,7 @@ def session_cost_to_data(c: SessionCost) -> SessionCostData:
         output_tokens=c.output_tokens,
         total_tokens=c.total_tokens,
         cache_creation_tokens=c.cache_creation_tokens,
+        cache_creation_1h_tokens=c.cache_creation_1h_tokens,
         cache_read_tokens=c.cache_read_tokens,
         tool_calls=c.tool_calls,
         turns=c.turns,
@@ -227,6 +244,7 @@ def execution_cost_to_data(c: ExecutionCost) -> ExecutionCostData:
         output_tokens=c.output_tokens,
         total_tokens=c.total_tokens,
         cache_creation_tokens=c.cache_creation_tokens,
+        cache_creation_1h_tokens=c.cache_creation_1h_tokens,
         cache_read_tokens=c.cache_read_tokens,
         tool_calls=c.tool_calls,
         turns=c.turns,
@@ -364,19 +382,17 @@ async def get_cost_summary() -> Result[CostSummary, MetricsError]:
     await ensure_connected()
     try:
         all_costs = await get_execution_cost_query().list_all()
-
-        total_cost = Decimal(str(sum(c.total_cost_usd for c in all_costs)))
-        total_tokens = sum(c.total_tokens for c in all_costs)
-        total_sessions = sum(c.session_count for c in all_costs)
-        total_tool_calls = sum(c.tool_calls for c in all_costs)
+        totals = roll_up_costs(all_costs)
 
         return Ok(
             CostSummary(
-                total_cost_usd=total_cost,
-                total_sessions=total_sessions,
-                total_executions=len(all_costs),
-                total_tokens=total_tokens,
-                total_tool_calls=total_tool_calls,
+                total_cost_usd=Decimal(totals.total_cost_usd),
+                total_cost_display=totals.total_cost_display,
+                unpriced_observation_count=totals.unpriced_observation_count,
+                total_sessions=sum(c.session_count for c in all_costs),
+                total_executions=totals.execution_count,
+                total_tokens=totals.total_tokens,
+                total_tool_calls=sum(c.tool_calls for c in all_costs),
                 top_models=_top_models(all_costs),
                 top_sessions=[
                     SessionCostEntry(
@@ -422,6 +438,7 @@ def _session_cost_to_api(c: SessionCostData) -> SessionCostResponse:
         output_tokens=c.output_tokens,
         total_tokens=c.total_tokens,
         cache_creation_tokens=c.cache_creation_tokens,
+        cache_creation_1h_tokens=c.cache_creation_1h_tokens,
         cache_read_tokens=c.cache_read_tokens,
         tool_calls=c.tool_calls,
         turns=c.turns,
@@ -452,6 +469,7 @@ def _execution_cost_to_api(c: ExecutionCostData) -> ExecutionCostResponse:
         output_tokens=c.output_tokens,
         total_tokens=c.total_tokens,
         cache_creation_tokens=c.cache_creation_tokens,
+        cache_creation_1h_tokens=c.cache_creation_1h_tokens,
         cache_read_tokens=c.cache_read_tokens,
         tool_calls=c.tool_calls,
         turns=c.turns,
@@ -584,6 +602,8 @@ async def get_cost_summary_endpoint() -> CostSummaryResponse:
     s = result.value
     return CostSummaryResponse(
         total_cost_usd=Decimal(str(s.total_cost_usd)),
+        total_cost_display=s.total_cost_display,
+        unpriced_observation_count=s.unpriced_observation_count,
         total_sessions=s.total_sessions,
         total_executions=s.total_executions,
         total_tokens=s.total_tokens,

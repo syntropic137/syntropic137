@@ -167,6 +167,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects 
     ReportedFailureReason,
     ReviewVerdict,
     SideEffectStatus,
+    SourceCommit,
 )
 from syn_domain.contexts.orchestration.domain.aggregate_execution.WorkflowExecutionAggregate import (
     AgentExecutionCompletedCommand,
@@ -287,6 +288,7 @@ from syn_domain.contexts.orchestration.slices.create_workflow_template.CreateWor
 from syn_domain.contexts.orchestration.slices.detach_execution_from_eval import (
     DetachExecutionFromEvalHandler,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.agent_launch import AgentLaunch
 from syn_domain.contexts.orchestration.slices.execute_workflow.agent_launch_observation import (
     AGENT_LAUNCH_MARKER,
     announce_as,
@@ -343,6 +345,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.resume_handoff im
     InheritanceUnavailableError,
     inherited_outputs,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.retained_workspace_record import (
+    RetainedWorkspaceRecorder,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.stranded_salvage import (
     SalvagedPhase,
     salvage_stranded_phase,
@@ -362,6 +367,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.workspace_prompt 
 from syn_domain.contexts.orchestration.slices.execution_cost.query_service import (
     ExecutionCostQueryService,
 )
+from syn_domain.contexts.orchestration.slices.failure_streak import TriggerDispatchStreakCheck
 from syn_domain.contexts.orchestration.slices.manage_global_claude_plugins import (
     GlobalClaudePluginEntry,
     GlobalClaudePluginNotFoundError,
@@ -457,6 +463,7 @@ __all__ = [
     # Test support types (used by syn_domain.testing)
     "AgentExecutionCompletedCommand",
     "AgentExecutionResult",
+    "AgentLaunch",
     # A phase's own verdict on itself - the type of `StreamResult.verdict` (#1256)
     "AgentVerdict",
     "ArchiveEvalHandler",
@@ -599,6 +606,7 @@ __all__ = [
     "ResumeStarter",
     "Retained",
     "RetainedReason",
+    "RetainedWorkspaceRecorder",
     "ReviewVerdict",
     "SalvagedPhase",
     "SecurityPolicy",
@@ -617,6 +625,7 @@ __all__ = [
     "SkillLockedHashMismatch",
     "SkillNotRegistered",
     "SkillRef",
+    "SourceCommit",
     "StaleWorkspaceDir",
     "StartResumeHandler",
     "StartStatus",
@@ -629,6 +638,7 @@ __all__ = [
     "TokenAccumulator",
     "TrialExclusion",
     "TrialOutcome",
+    "TriggerDispatchStreakCheck",
     "UnsupportedExecutionTypeError",
     "UnsupportedToolPolicyForProviderError",
     "UpdateEvalHandler",
