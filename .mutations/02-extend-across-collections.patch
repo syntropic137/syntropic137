@@ -1,15 +1,14 @@
-diff --git a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
-index 059700c0d..d5f965afc 100644
---- a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
-+++ b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
-@@ -1055,7 +1055,9 @@ class WorkflowExecutionAggregate(
-         self._artifact_ids.extend(evt(event, "artifact_ids", []))
-         phase_id = evt(event, "phase_id")
-         self._phase_artifact_ids.setdefault(phase_id, []).extend(evt(event, "artifact_ids", []))
--        self._collected_artifact_ids[phase_id] = tuple(evt(event, "artifact_ids", []))
-+        self._collected_artifact_ids[phase_id] = self._collected_artifact_ids.get(
-+            phase_id, ()
-+        ) + tuple(evt(event, "artifact_ids", []))
-         if evt(event, "deliverable_recovered", False):
-             self._recovered_phases.add(phase_id)
-         self._refused_files[phase_id] = read_refusals(evt(event, "refused_files", []))
+diff --git a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/collection_record.py b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/collection_record.py
+index d9914c3d4..d86946d88 100644
+--- a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/collection_record.py
++++ b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/collection_record.py
+@@ -44,7 +44,8 @@ class CollectionRecord:
+     def _record_collection(self, phase_id: str, artifact_ids: Sequence[str]) -> None:
+         """One `ArtifactsCollectedForPhase`: joins the resume record, replaces the latest."""
+         self._phase_artifact_ids.setdefault(phase_id, []).extend(artifact_ids)
+-        self._latest_collections = {**self._latest_collections, phase_id: tuple(artifact_ids)}
++        previous = self._latest_collections.get(phase_id, ())
++        self._latest_collections = {**self._latest_collections, phase_id: previous + tuple(artifact_ids)}
+ 
+     def _forget_attempt(self, phase_id: str) -> None:
+         """An abandoned attempt's collections go with it, from both records."""
