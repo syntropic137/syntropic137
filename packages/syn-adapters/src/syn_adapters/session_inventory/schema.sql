@@ -292,6 +292,10 @@ ALTER TABLE session_capture_spools ADD COLUMN IF NOT EXISTS staged_bytes BIGINT 
 ALTER TABLE session_capture_spools ADD COLUMN IF NOT EXISTS release_reason TEXT
     CHECK (release_reason IN ('archived','expired'));
 ALTER TABLE session_capture_spools ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
+-- A recovery that cannot succeed is recorded once and never claimed again (#2396).
+-- It is not drained; retention still releases its bytes.
+ALTER TABLE session_capture_spools ADD COLUMN IF NOT EXISTS unrecoverable_at TIMESTAMPTZ;
+ALTER TABLE session_capture_spools ADD COLUMN IF NOT EXISTS unrecoverable_reason TEXT;
 CREATE INDEX IF NOT EXISTS session_capture_spools_retained
     ON session_capture_spools(source_instance_id,registered_at,session_id)
     WHERE released_at IS NULL;
@@ -332,3 +336,15 @@ CREATE TABLE IF NOT EXISTS session_capture_outbox_retirements (
 CREATE INDEX IF NOT EXISTS session_capture_spools_run_unsettled
     ON session_capture_spools(source_instance_id,(payload->'run'->>'execution_id'))
     WHERE settled_at IS NULL;
+
+-- The request each run last scheduled, written under the run's scheduling guard
+-- before the job's request is saved (#2254). The job projection lags the
+-- schedule; this row does not. The whole command is kept so a save whose
+-- outcome is unknown is retried as the same job, never replaced by a newer one.
+CREATE TABLE IF NOT EXISTS session_inventory_schedules (
+    source_instance_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    command JSONB NOT NULL,
+    PRIMARY KEY (source_instance_id, execution_id)
+);

@@ -57,7 +57,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict
 
-from syn_domain.contexts.agent_sessions import model_from_rollout
 from syn_domain.contexts.orchestration.slices.execute_workflow.announced_model import (
     announced_model_from,
 )
@@ -73,6 +72,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProces
     InterruptibleWorkspace,
     ReportedUsage,
     StreamResult,
+)
+from syn_domain.contexts.orchestration.slices.execute_workflow.external_effect import (
+    codex_item_reaches_outside,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.held_token_rows import HeldTokenRows
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_cost_limit import (
@@ -227,8 +229,8 @@ class CodexObservabilityRecorder(Protocol):
     ``EventStreamProcessor.ObservabilityRecorder``.
     """
 
-    def note_agent_activity(self, *, changed_nothing: bool = False) -> None:
-        """See ``ObservabilityCollector.note_agent_activity`` (#1303, #1825)."""
+    def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
+        """See ``ObservabilityCollector.note_agent_activity`` (#1303, #1825, #2400)."""
         ...
 
     def note_observed_model(self, model: str | None) -> None:
@@ -621,8 +623,8 @@ class CodexStreamProcessor:
             )
             return
 
-        document = await self._rollout.codex_rollout(self._leader_native_session_id)
-        if document is None:
+        reading = await self._rollout.codex_rollout_model(self._leader_native_session_id)
+        if reading is None:
             logger.warning(
                 "Could not read the codex rollout for session %s (phase=%s) - "
                 "the model it ran goes unrecorded",
@@ -631,7 +633,7 @@ class CodexStreamProcessor:
             )
             return
 
-        self._announced_model = model_from_rollout(document)
+        self._announced_model = reading.model
         if self._announced_model is None:
             logger.info(
                 "Codex rollout for session %s (phase=%s) names no single model",
@@ -852,7 +854,10 @@ class CodexStreamProcessor:
         # may also have WRITTEN is a narrower fact, and only an item read in
         # full can claim it did not (#1825).
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
-        self._collector.note_agent_activity(changed_nothing=changes_nothing)
+        self._collector.note_agent_activity(
+            changed_nothing=changes_nothing,
+            outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+        )
 
         item_type = item.get("type")
         tool_use_id = str(item.get("id", "unknown"))
@@ -884,7 +889,10 @@ class CodexStreamProcessor:
         # completion can be the first and last the stream says about a
         # workspace mutation. Same rule as the start: any type counts.
         changes_nothing = codex_item_changes_nothing(item.get("type"), item.get("command"))
-        self._collector.note_agent_activity(changed_nothing=changes_nothing)
+        self._collector.note_agent_activity(
+            changed_nothing=changes_nothing,
+            outside=codex_item_reaches_outside(item.get("type"), item.get("command")),
+        )
 
         item_type = item.get("type")
         if item_type == CodexItemType.COMMAND_EXECUTION:

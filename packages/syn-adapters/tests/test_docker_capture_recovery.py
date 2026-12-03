@@ -24,7 +24,10 @@ from syn_adapters.session_inventory.evidence_reader import PostgresSessionEviden
 from syn_adapters.session_inventory.local_archive import LocalSessionTranscriptArchive
 from syn_adapters.session_inventory.native_evidence import AgenticNativeSessionEvidence
 from syn_adapters.session_inventory.postgres_spools import PostgresCaptureSpools
-from syn_adapters.session_inventory.recovery_worker import CaptureRecoveryWorker
+from syn_adapters.session_inventory.recovery_worker import (
+    CaptureRecoveryWorker,
+    CaptureVolumeMissingError,
+)
 from syn_adapters.session_inventory.spool_drain import LocalSpoolDrain
 from syn_adapters.session_inventory.workspace_location import workspace_capture_location
 from syn_domain.contexts.agent_sessions import (
@@ -56,7 +59,7 @@ async def test_missing_volume_is_not_replaced_by_empty_capture() -> None:
         phase_id="phase",
     )
     location = workspace_capture_location(spool.run, spool.session_id)
-    with pytest.raises(FileNotFoundError, match="not available"):
+    with pytest.raises(CaptureVolumeMissingError, match="no longer exists"):
         async with DockerSpoolRecovery(IMAGE).open(
             CaptureSpoolLease(spool=spool, token=1, after=0), fence=AsyncMock()
         ):

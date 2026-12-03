@@ -6,7 +6,7 @@
 import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/command.js";
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
-import { print, printError, printDim } from "../output/console.js";
+import { print, printError, printDim, printUnpricedNote } from "../output/console.js";
 import { style, BOLD, CYAN, DIM } from "../output/ansi.js";
 import { formatCost, formatCostModelKey, formatCostWithCoverage, formatDuration, formatTimestamp, formatTokens, formatBreakdown } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -17,6 +17,11 @@ function safeCost(v: string): string {
   try { return formatCost(v); } catch { return v; }
 }
 
+// The total covers every cache TTL; the 1-hour share is priced at its own rate (#2145).
+function formatCacheWrite(total: number, oneHour: number | undefined): string {
+  return `${formatTokens(total)} (1h: ${formatTokens(oneHour ?? 0)})`;
+}
+
 const summaryCommand: CommandDef = {
   name: "summary",
   description: "Show aggregated cost summary",
@@ -24,7 +29,8 @@ const summaryCommand: CommandDef = {
     const d = unwrap(await api.GET("/costs/summary"), "Get cost summary");
 
     print(style("Cost Summary", CYAN));
-    print(`  ${style("Total Cost:", BOLD)} ${formatCost(d.total_cost_usd)}`);
+    print(`  ${style("Total Cost:", BOLD)} ${d.total_cost_display}`);
+    printUnpricedNote(d.unpriced_observation_count);
     print(`  ${style("Sessions:", BOLD)} ${d.total_sessions}`);
     print(`  ${style("Executions:", BOLD)} ${d.total_executions}`);
     print(`  ${style("Tokens:", BOLD)} ${formatTokens(d.total_tokens)}`);
@@ -107,11 +113,9 @@ const sessionDetailCommand: CommandDef = {
     print(style("Session Cost Detail", CYAN));
     print(`  ${style("Session:", BOLD)} ${s.session_id}`);
     print(`  ${style("Cost:", BOLD)} ${formatCostWithCoverage(s.total_cost_usd, s.unpriced_observation_count)}`);
-    if (s.unpriced_observation_count) {
-      printDim(`  ${s.unpriced_observation_count} observation(s) had no rate for their model, so this total is incomplete.`);
-    }
+    printUnpricedNote(s.unpriced_observation_count);
     print(`  ${style("Tokens:", BOLD)} ${formatTokens(s.total_tokens)} (in: ${formatTokens(s.input_tokens)}, out: ${formatTokens(s.output_tokens)})`);
-    if (s.cache_creation_tokens) print(`  ${style("Cache Write:", BOLD)} ${formatTokens(s.cache_creation_tokens)}`);
+    if (s.cache_creation_tokens) print(`  ${style("Cache Write:", BOLD)} ${formatCacheWrite(s.cache_creation_tokens, s.cache_creation_1h_tokens)}`);
     if (s.cache_read_tokens) print(`  ${style("Cache Read:", BOLD)}  ${formatTokens(s.cache_read_tokens)}`);
     print(`  ${style("Tool Calls:", BOLD)} ${s.tool_calls}  ${style("Turns:", BOLD)} ${s.turns}`);
     print(`  ${style("Duration:", BOLD)} ${formatDuration(s.duration_ms)}`);
@@ -164,12 +168,10 @@ const executionDetailCommand: CommandDef = {
     print(style("Execution Cost Detail", CYAN));
     print(`  ${style("Execution:", BOLD)} ${e.execution_id}`);
     print(`  ${style("Cost:", BOLD)} ${formatCostWithCoverage(e.total_cost_usd, e.unpriced_observation_count)}`);
-    if (e.unpriced_observation_count) {
-      printDim(`  ${e.unpriced_observation_count} observation(s) had no rate for their model, so this total is incomplete.`);
-    }
+    printUnpricedNote(e.unpriced_observation_count);
     print(`  ${style("Sessions:", BOLD)} ${e.session_count}`);
     print(`  ${style("Tokens:", BOLD)} ${formatTokens(e.total_tokens)} (in: ${formatTokens(e.input_tokens)}, out: ${formatTokens(e.output_tokens)})`);
-    if (e.cache_creation_tokens) print(`  ${style("Cache Write:", BOLD)} ${formatTokens(e.cache_creation_tokens)}`);
+    if (e.cache_creation_tokens) print(`  ${style("Cache Write:", BOLD)} ${formatCacheWrite(e.cache_creation_tokens, e.cache_creation_1h_tokens)}`);
     if (e.cache_read_tokens) print(`  ${style("Cache Read:", BOLD)}  ${formatTokens(e.cache_read_tokens)}`);
     print(`  ${style("Duration:", BOLD)} ${formatDuration(e.duration_ms)}`);
     print(`  ${style("Started:", BOLD)} ${formatTimestamp(e.started_at)}`);

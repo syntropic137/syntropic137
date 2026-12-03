@@ -74,7 +74,7 @@ _READ_ONLY_GIT: dict[str, frozenset[str]] = {
 _GIT_NO_PAGER: frozenset[str] = frozenset({"--no-pager", "-P"})
 
 #: `gh` subcommand pairs that only read from GitHub.
-_READ_ONLY_GH: frozenset[tuple[str, str]] = frozenset(
+READ_ONLY_GH: frozenset[tuple[str, str]] = frozenset(
     {("pr", "view"), ("pr", "diff"), ("pr", "list"), ("pr", "checks"), ("issue", "view"),
      ("issue", "list"), ("run", "view"), ("run", "list")}
 )  # fmt: skip
@@ -126,7 +126,7 @@ def codex_item_changes_nothing(item_type: object, command: object) -> bool:
 
 def command_changes_nothing(command: str) -> bool:
     """Whether a shell command line is known to only read."""
-    script = _unwrap_shell(command)
+    script = unwrap_shell(command)
     if script is None:
         return False
     script = _DEV_NULL_REDIRECT.sub(" ", script)
@@ -136,7 +136,7 @@ def command_changes_nothing(command: str) -> bool:
     return bool(segments) and all(_segment_reads(s) for s in segments)
 
 
-def _unwrap_shell(command: str) -> str | None:
+def unwrap_shell(command: str) -> str | None:
     """The script a ``/bin/zsh -lc '...'`` wrapper runs, or the command itself."""
     try:
         words = shlex.split(command)
@@ -184,7 +184,7 @@ _READS_BY_ARGUMENTS: dict[str, Callable[[list[str]], bool]] = {
     "find": lambda args: not any(a.startswith(_FIND_ACTIONS) for a in args),
     "git": lambda args: _git_reads(args),
     "rg": lambda args: "--no-config" in args,
-    "gh": lambda args: len(args) >= 2 and (args[0], args[1]) in _READ_ONLY_GH,
+    "gh": lambda args: len(args) >= 2 and (args[0], args[1]) in READ_ONLY_GH,
 }
 
 

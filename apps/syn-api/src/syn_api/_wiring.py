@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     import asyncpg
 
     from syn_adapters.control import ExecutionController
-    from syn_adapters.control.commands import ControlSignal
     from syn_adapters.control.ports import SignalQueuePort
     from syn_adapters.conversations.minio import MinioConversationStorage
     from syn_adapters.events.store import AgentEventStore
@@ -32,9 +31,11 @@ if TYPE_CHECKING:
     from syn_api.services.claude_plugin_resolution_service import ClaudePluginResolutionService
     from syn_api.services.skill_materializer import SkillMaterializer
     from syn_api.services.skill_resolution_service import SkillResolutionService
+    from syn_domain.contexts.agent_sessions import ConversationLogReader
     from syn_domain.contexts.agent_sessions.ports.SessionObservationPort import (
         SessionObservationPort,
     )
+    from syn_domain.contexts.github.ports import PullRequestDraftPort
     from syn_domain.contexts.github.services import WebhookHealthTracker
     from syn_domain.contexts.github.slices.dispatch_triggered_workflow.projection import (
         _BudgetChecker,
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
     from syn_shared.settings.config import Settings
     from syn_shared.settings.github import GitHubAppSettings
 
-from syn_adapters.conversations import get_conversation_storage
+from syn_adapters.conversations import StoredConversationLogReader, get_conversation_storage
 from syn_adapters.events import get_event_store
 from syn_adapters.projections.manager import ProjectionManager, get_projection_manager
 from syn_adapters.projections.session_timeline_memory import get_in_memory_session_timeline
@@ -86,7 +87,7 @@ from syn_adapters.projections.session_timeline_memory import get_in_memory_sessi
 from syn_adapters.projections.sync import (
     sync_published_events_to_projections as sync_published_events_to_projections,
 )
-from syn_adapters.session_store import HttpSessionStore
+from syn_adapters.session_store import HttpSessionStore, StoredTranscriptUsageReader
 from syn_adapters.storage import (
     connect_event_store,
     disconnect_event_store,
@@ -114,7 +115,9 @@ from syn_api._wiring_admission import (
 from syn_api._wiring_agent_command import _build_agent_command, _build_workspace_prompt
 from syn_api._wiring_import_ledger import get_import_ledger
 from syn_api._wiring_launch import _build_resume_handler, get_execute_workflow_handler
+from syn_api._wiring_signal import _NullSignalQueueAdapter
 from syn_api._wiring_workspace_memory import get_workspace_memory_ledger, ledger_applies
+from syn_api.services.skill_preflight import require_resolvable_skills_for
 from syn_domain.contexts.artifacts import ArtifactQueryService
 from syn_domain.contexts.orchestration import WorkflowExecutionProcessor
 from syn_shared import settings as shared_settings
@@ -139,15 +142,20 @@ def get_projection_mgr() -> ProjectionManager:
     return get_projection_manager()
 
 
-def get_artifact_query() -> ArtifactQueryService:
+async def get_artifact_query() -> ArtifactQueryService:
     """The artifact read service, on its own.
 
     Narrower than `get_execution_processor()` on purpose: a caller that only
     needs to READ artifacts - resolving a resume's inheritance before admitting it,
     for instance - should not drag the execution processor and therefore the
     observability event store into a request that writes nothing through them.
+    It does need object storage: binary files (#990) and large text (#2042)
+    are there and not in the read model, and without it a resume of a phase
+    that produced one is refused as if its artifacts were gone.
     """
-    return ArtifactQueryService(get_projection_manager().artifact_list)
+    return ArtifactQueryService(
+        get_projection_manager().artifact_list, content_storage=await get_artifact_storage()
+    )
 
 
 def _build_session_store(settings: Settings) -> HttpSessionStore | None:
@@ -308,6 +316,7 @@ async def get_execution_processor() -> WorkflowExecutionProcessor:
         skill_materializer=skill_materializer,
         session_capture=session_capture,
         session_store=_build_session_store(_settings),
+        transcript_reader=StoredTranscriptUsageReader(),
         import_ledger=get_import_ledger(),
         # #1513: records which PR is open from each branch a failing phase
         # left, so a resume continues that PR and never one opened since.
@@ -457,6 +466,7 @@ def get_event_pipeline() -> EventPipeline:
         repository=get_trigger_repo(),
         dispatch_rate_limit=settings.polling.dispatch_rate_limit,
         dispatch_rate_window_seconds=settings.polling.dispatch_rate_window_seconds,
+        draft_reader=get_pull_request_draft_reader(),
     )
     pipeline = EventPipeline(
         dedup=dedup,
@@ -464,6 +474,14 @@ def get_event_pipeline() -> EventPipeline:
     )
     _event_pipeline_singleton = pipeline
     return pipeline
+
+
+def get_pull_request_draft_reader() -> PullRequestDraftPort:
+    """The live draft lookup ``check_run`` trigger rules are held back by (#2058)."""
+    from syn_adapters.github.client import get_github_client
+    from syn_adapters.github.pull_request_draft_reader import GitHubPullRequestDraftReader
+
+    return GitHubPullRequestDraftReader(get_github_client)
 
 
 def _create_dedup_adapter() -> DedupPort:
@@ -706,22 +724,12 @@ async def get_workflow_dispatcher() -> BackgroundWorkflowDispatcher:
         # deployment, resuming or not.
         resume_handler=_build_resume_handler,
         launch_eval_for_workflow=admitted_launch_eval,
+        # #1003: the same skill preflight `POST /execute` runs, so a trigger
+        # whose skill cannot resolve fails with the resolver's message.
+        skill_preflight=require_resolvable_skills_for,
         # #1310 1.3: starts end at `admitted` in the run queue, awaited inline.
         admits_to_run_queue=shared_settings.get_settings().execution.run_queue_enabled,
     )
-
-
-class _NullSignalQueueAdapter:
-    """No-op signal adapter when Redis is not available."""
-
-    async def enqueue(self, execution_id: str, signal: ControlSignal) -> None:
-        pass
-
-    async def dequeue(self, execution_id: str) -> ControlSignal | None:  # noqa: ARG002
-        return None
-
-    async def get_signal(self, execution_id: str) -> ControlSignal | None:  # noqa: ARG002
-        return None
 
 
 def get_event_store_instance() -> AgentEventStore:
@@ -820,6 +828,11 @@ async def get_conversation_store() -> MinioConversationStorage:
     return await get_conversation_storage()
 
 
+def get_conversation_log_reader() -> ConversationLogReader:
+    """Return the reader for stored conversation-log lines (#1424)."""
+    return StoredConversationLogReader()
+
+
 def get_realtime() -> RealTimeProjection:
     """Return the RealTimeProjection singleton."""
     from syn_adapters.projections.realtime import get_realtime_projection
@@ -865,6 +878,7 @@ def get_subscription_coordinator(
         pool=timescale_pool,
         budget_checker=_get_budget_checker(),
         max_dispatches_per_hour=settings.polling.max_dispatches_per_hour,
+        failure_streak_threshold=settings.polling.failure_streak_threshold,
         inventory_replication_manager=(
             None if settings.uses_in_memory_stores else get_inventory_runtime().replication
         ),

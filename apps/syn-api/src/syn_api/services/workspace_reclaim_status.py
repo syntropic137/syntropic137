@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from syn_domain.contexts.orchestration import RetainedReason
 
 if TYPE_CHECKING:
-    from syn_api.services.workspace_dir_reclaim import ReclaimPass
+    from syn_api.services.workspace_dir_reclaim import ReclaimPass, RetainedDir
 
 #: Window for ``reclaimed_bytes_24h``.
 _DAY_SECONDS = 24 * 3600.0
@@ -29,12 +29,19 @@ _DAY_SECONDS = 24 * 3600.0
 #: Consecutive passes with a failed delete before /health degrades.
 DELETE_FAILED_PASSES_TO_DEGRADE = 2
 
+#: Directories named per reason on /health (#2007), so an operator can act
+#: without ssh. The tally's count and bytes are over every directory.
+RETAINED_EXAMPLES_PER_REASON = 5
+
 
 @dataclass(frozen=True)
 class RetainedTally:
     reason: RetainedReason
     count: int
     size_bytes: int
+    #: The largest directories kept for this reason, ties by workspace id,
+    #: at most RETAINED_EXAMPLES_PER_REASON of them.
+    examples: tuple[RetainedDir, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,11 +84,10 @@ class ReclaimStatus:
 
     def snapshot(self, now: float) -> ReclaimSnapshot:
         self._forget_before(now - _DAY_SECONDS)
-        tallies: dict[RetainedReason, tuple[int, int]] = {}
+        by_reason: dict[RetainedReason, list[RetainedDir]] = {}
         last = self.last
         for kept in last.retained if last is not None else ():
-            count, size = tallies.get(kept.reason, (0, 0))
-            tallies[kept.reason] = (count + 1, size + kept.size_bytes)
+            by_reason.setdefault(kept.reason, []).append(kept)
         return ReclaimSnapshot(
             last_pass_at=self.last_pass_at,
             paused=None if last is None else last.paused,
@@ -90,16 +96,23 @@ class ReclaimStatus:
             dry_run_reclaimable=0 if last is None else len(last.would_reclaim),
             deletes_in_progress=0 if last is None else len(last.deleting),
             out_of_time=False if last is None else last.out_of_time,
-            retained=tuple(
-                RetainedTally(reason, count, size)
-                for reason, (count, size) in sorted(tallies.items())
-            ),
+            retained=tuple(_tally(reason, dirs) for reason, dirs in sorted(by_reason.items())),
             delete_failed_passes=self.delete_failed_passes,
         )
 
     def _forget_before(self, cutoff: float) -> None:
         while self._reclaimed and self._reclaimed[0][0] < cutoff:
             self._reclaimed.popleft()
+
+
+def _tally(reason: RetainedReason, dirs: list[RetainedDir]) -> RetainedTally:
+    largest = sorted(dirs, key=lambda d: (-d.size_bytes, d.workspace_id))
+    return RetainedTally(
+        reason,
+        count=len(dirs),
+        size_bytes=sum(d.size_bytes for d in dirs),
+        examples=tuple(largest[:RETAINED_EXAMPLES_PER_REASON]),
+    )
 
 
 _status = ReclaimStatus()

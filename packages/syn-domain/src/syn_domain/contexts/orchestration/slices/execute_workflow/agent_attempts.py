@@ -210,6 +210,7 @@ async def run_phase_agent(
     # `max_cost_usd`.
     cost_limit = PhaseCostLimit(phase.max_cost_usd) if phase.max_cost_usd is not None else None
     run = _AgentRun(
+        delivers_repo_changes=phase.delivers_repo_changes,
         handler=handler,
         todo=todo,
         launch=launch,
@@ -233,7 +234,7 @@ async def run_phase_agent(
     # must not redo is a write. A verify phase that read the PR and was then
     # refused by a content filter changed nothing (#1825).
     grant = attempts.fallback_attempt(
-        reason=primary.result.stream_result.error_reason, work_done=primary.may_have_written
+        reason=primary.result.stream_result.error_reason, work_done=primary.work_done
     )
     if grant is None:
         return primary.result
@@ -277,18 +278,18 @@ def _why_the_primary_failed(agent: AgentConfiguration, result: AgentExecutionRes
 
 
 class _Ended:
-    """How one agent's run ended: its final result, and whether it may have written.
+    """How one agent's run ended: its final result, and whether it did work.
 
-    ``may_have_written`` is `ObservabilityCollector.may_have_written`, read when
-    the run ended. It is the witness the fallback rule asks (#1825). Whether the
-    run got anywhere at all is a retry question, answered inside `until_final`.
+    ``work_done`` is what the fallback rule asks, read when the run ended: see
+    `_AgentRun._work_done`. Whether the run got anywhere at all is a retry
+    question, answered inside `until_final`.
     """
 
-    __slots__ = ("may_have_written", "result")
+    __slots__ = ("result", "work_done")
 
-    def __init__(self, result: AgentExecutionResult, *, may_have_written: bool) -> None:
+    def __init__(self, result: AgentExecutionResult, *, work_done: bool) -> None:
         self.result = result
-        self.may_have_written = may_have_written
+        self.work_done = work_done
 
 
 class _AgentRun:
@@ -297,6 +298,7 @@ class _AgentRun:
     def __init__(
         self,
         *,
+        delivers_repo_changes: bool,
         handler: AgentHandlerProtocol,
         todo: TodoItem,
         launch: PhaseLaunch,
@@ -307,6 +309,7 @@ class _AgentRun:
         on_push: PushObserver | None = None,
         shipped: ShippedRecorder | None = None,
     ) -> None:
+        self._delivers_repo_changes = delivers_repo_changes
         self._handler = handler
         self._shipped = shipped
         self._todo = todo
@@ -339,18 +342,18 @@ class _AgentRun:
                 # after the phase's deadline (#1882). Here the next
                 # `wait_before_retry` reads the clock after this write.
                 await self._record_retry(agent, reason=retried_for)
-            got_somewhere = _phase_got_somewhere(result, collector)
             if _attempt_is_settled(result):
-                return _Ended(result, may_have_written=collector.may_have_written)
+                return self._ended(result, collector)
             successor = await self._attempts.wait_before_retry(
-                reason=result.stream_result.error_reason, work_done=got_somewhere
+                reason=result.stream_result.error_reason,
+                work_done=self._work_done(collector, _phase_got_somewhere(result, collector)),
             )
             if successor is None:
                 # Final, and `result` is the failed one: the reason it carries is
                 # reported by the caller exactly as the agent gave it, whether the
                 # budget ran out, the deadline did, the attempt had already got
                 # somewhere, or the failure never qualified for a retry.
-                return _Ended(result, may_have_written=collector.may_have_written)
+                return self._ended(result, collector)
             grant = successor
             retried_for = result.stream_result.error_reason
             logger.warning(
@@ -407,7 +410,22 @@ class _AgentRun:
         """Run ``agent`` exactly once: the fallback is not itself retried."""
         runner, collector = self._for(agent)
         result = await self._dispatch(agent, runner, collector, claude_cmd, agent_env, grant)
-        return _Ended(result, may_have_written=collector.may_have_written)
+        return self._ended(result, collector)
+
+    def _ended(self, result: AgentExecutionResult, collector: ObservabilityCollector) -> _Ended:
+        return _Ended(result, work_done=self._work_done(collector, collector.may_have_written))
+
+    def _work_done(self, collector: ObservabilityCollector, in_the_workspace: bool) -> bool:
+        """Whether a rerun of this phase would redo work someone keeps.
+
+        ``in_the_workspace`` is the answer for a phase whose workspace IS the
+        deliverable: `_phase_got_somewhere` for a retry, `may_have_written` for
+        the fallback. A phase that delivers no repo changes keeps nothing in
+        its workspace, so only a write beyond it counts (#2400).
+        """
+        if self._delivers_repo_changes:
+            return in_the_workspace
+        return collector.reached_outside
 
     def _for(self, agent: AgentConfiguration) -> tuple[Runner, ObservabilityCollector]:
         """The parser and the Lane-2 collector for ``agent``, shared by all its attempts."""

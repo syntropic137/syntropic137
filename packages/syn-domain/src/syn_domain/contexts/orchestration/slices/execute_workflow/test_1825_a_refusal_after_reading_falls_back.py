@@ -97,7 +97,13 @@ def _reasoning(item_id: str) -> str:
 
 async def _run_codex_with_claude_fallback(*attempts: _Stream) -> AgentExecutionResult:
     """Drive `run_phase_agent` for a codex verify phase that declared claude/opus."""
-    handler = _RawStreamHandler(streams=attempts)
+    return await drive_codex_with_claude_fallback(_RawStreamHandler(streams=attempts))
+
+
+async def drive_codex_with_claude_fallback(
+    handler: _RawStreamHandler, *, delivers_repo_changes: bool = True
+) -> AgentExecutionResult:
+    """The same, over a handler the caller keeps, for a phase that may deliver nothing."""
     return await run_phase_agent(
         handler=handler,
         todo=TodoItem(
@@ -115,6 +121,7 @@ async def _run_codex_with_claude_fallback(*attempts: _Stream) -> AgentExecutionR
             ),
             prompt_template="review the change",
             timeout_seconds=3600,
+            delivers_repo_changes=delivers_repo_changes,
         ),
         launch=PhaseLaunch(
             workspace=cast("ManagedWorkspace", _NeverCancelledWorkspace()),

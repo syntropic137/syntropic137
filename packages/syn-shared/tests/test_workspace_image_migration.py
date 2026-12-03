@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
 _REPO = Path(__file__).resolve().parents[3]
 OLD = (
     "ghcr.io/agentparadise/agentic-workspace-toolchain@sha256:"
-    "036463fb3ed9ca0eb26bf6546d0f14914b92a88ed3a0c6efdf165ebef51e3f43"
+    "9721e427c778fc50ac3bcde7260838f5495bfcc2facf9c3208f0ce98d2c2efa5"
 )
 CUSTOM = "ghcr.io/example/my-omni@sha256:" + "ab" * 32
 

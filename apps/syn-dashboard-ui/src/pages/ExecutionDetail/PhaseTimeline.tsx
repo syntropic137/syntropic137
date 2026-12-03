@@ -8,11 +8,12 @@ import { TokenInOut } from '../../components/TokenInOut'
 import type { ExecutionDetailResponse } from '../../types'
 import { executionTokenTotals, phaseTokenTotals } from '../../utils/executionTokens'
 import { REFUSED, outcomeTone, reportedFailureNote } from '../../utils/executionOutcome'
-import { formatCostWithCoverage, formatTokens, liveDurationSeconds } from '../../utils/formatters'
+import { formatTokens, liveDurationSeconds } from '../../utils/formatters'
 import { costByModelKeyLabel } from '../../utils/modelLabels'
 import { sessionInventoryHref } from '../../utils/sessionInventoryLinks'
 import { phaseStatusColors, phaseStatusIcons } from './executionConstants'
 import { PlannedPhaseCard } from './PlannedPhaseCard'
+import type { ExecutionWithCost } from './withCostFields'
 import './SessionInventory.css'
 
 /**
@@ -20,13 +21,18 @@ import './SessionInventory.css'
  *
  * An unpriced model has no cost to put in the split, so it is listed after it
  * with the backend's label instead of a fabricated $0.
+ *
+ * Each row's dollar text is the API's `cost_by_model_display`, verbatim (#897);
+ * the numeric `costByModel` only orders the rows and sizes the bars.
  */
 function PhaseModelBreakdown({
   costByModel,
+  costByModelDisplay,
   unpricedModels,
   unpricedLabel,
 }: {
   costByModel: Record<string, string>
+  costByModelDisplay: Record<string, string>
   unpricedModels: string[]
   unpricedLabel: string
 }) {
@@ -44,7 +50,7 @@ function PhaseModelBreakdown({
             <div className="flex items-center justify-between text-[10px]">
               <span className="font-mono text-[var(--color-text-muted)]">{costByModelKeyLabel(model)}</span>
               <span className="text-[var(--color-text-secondary)]">
-                ${cost.toFixed(4)} &middot; {pct.toFixed(0)}%
+                {costByModelDisplay[model] ?? '—'} &middot; {pct.toFixed(0)}%
               </span>
             </div>
             <div className="h-1 bg-[var(--color-surface-elevated)] rounded-full overflow-hidden">
@@ -137,6 +143,7 @@ function PhaseCardBody({ phase, tone, now }: { phase: Phase; tone: string; now: 
         (phase.unpriced_models ?? []).length > 0) && (
         <PhaseModelBreakdown
           costByModel={phase.cost_by_model ?? {}}
+          costByModelDisplay={phase.cost_by_model_display ?? {}}
           unpricedModels={phase.unpriced_models ?? []}
           unpricedLabel={phase.unpriced_model_cost_display ?? ''}
         />
@@ -152,9 +159,7 @@ function PhaseCardBody({ phase, tone, now }: { phase: Phase; tone: string; now: 
           {tokens.settled ? formatTokens(tokens.total) : `${formatTokens(tokens.total)} so far`}
         </span>
         <span className="text-[var(--color-border)]">&middot;</span>
-        <span>
-          {formatCostWithCoverage(Number(phase.cost_usd), phase.unpriced_observation_count)}
-        </span>
+        <span>{phase.cost_display}</span>
         <span className="text-[var(--color-border)]">&middot;</span>
         <span>{duration}</span>
       </div>
@@ -212,7 +217,7 @@ interface PhaseTimelineProps {
    * Passing the execution keeps that choice inside this component, so a caller
    * cannot render the timeline against a total derived some other way.
    */
-  execution: ExecutionDetailResponse
+  execution: ExecutionWithCost
   now: number
   /** Phases whose workspace ran with capture degraded (#1516); none by default. */
   captureDegraded?: readonly DegradedPhase[]
@@ -241,9 +246,9 @@ export function PhaseTimeline({ execution, now, captureDegraded = [] }: PhaseTim
   // The unpriced count has to come from the same level for the same reason:
   // unpriced_by_phase is empty on that path too, so the #890 coverage signal
   // was zeroed out exactly when it was needed and the zero rendered as a
-  // precise figure rather than as "unpriced".
-  const totalCost = Number(execution.total_cost_usd)
-  const totalUnpriced = execution.unpriced_observation_count
+  // precise figure rather than as "unpriced". total_cost_display is built by
+  // the API from exactly that execution-level pair (#897).
+  const totalCostDisplay = execution.total_cost_display
   // Duration, unlike cost, IS folded from the cards - deliberately. A running
   // phase's duration is derived live from started_at by the same helper the
   // card uses, so the phases are a true reading here and folding them keeps the
@@ -276,7 +281,7 @@ export function PhaseTimeline({ execution, now, captureDegraded = [] }: PhaseTim
           <span className="text-[var(--color-border)]">|</span>
           <div className="flex items-center gap-1.5">
             <DollarSign className="h-4 w-4 text-[var(--color-text-muted)]" />
-            <span>{formatCostWithCoverage(totalCost, totalUnpriced)}</span>
+            <span>{totalCostDisplay}</span>
           </div>
           <span className="text-[var(--color-border)]">|</span>
           <div className="flex items-center gap-1.5">

@@ -82,6 +82,13 @@ skyline-gateway-smoke:
         for _ in $(seq 1 30); do curl -sf --noproxy '*' -o /dev/null "$url/health" && break; sleep 1; done
         python3 infra/scripts/check_gateway_ui.py "$url" --mode "$mode" \
             --auth-base "$auth_url" --auth-user "$user"
+        # The rendered config (base nginx.conf, includes, entrypoint stanzas)
+        # enables no HTTP/2, HTTP/3, TLS, resolver, mail or stream (#2335).
+        rendered="$(mktemp)"
+        docker exec "$name" nginx -T > "$rendered"
+        python3 infra/scripts/check_nginx_features.py "$rendered"
+        rm -f "$rendered"
+        echo "nginx -T: no disallowed features (SYN_GATEWAY_UI=$mode)"
         docker stop "$name" > /dev/null
         name=""
     done

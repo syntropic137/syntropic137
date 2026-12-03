@@ -2,11 +2,7 @@ import { Clock, Coins, Wrench } from 'lucide-react'
 import { MetricCard, ModelBreakdown } from '../../components'
 import { TokenBreakdown } from '../../components/TokenBreakdown'
 import type { SessionResponse } from '../../types'
-import {
-  formatCostWithCoverage,
-  formatDurationSeconds,
-  liveDurationSeconds,
-} from '../../utils/formatters'
+import { formatDurationSeconds, liveDurationSeconds } from '../../utils/formatters'
 import { TOOL_EVENT_TYPES } from './sessionConstants'
 
 export function SessionMetrics({
@@ -34,10 +30,7 @@ export function SessionMetrics({
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <MetricCard
           title="Total Cost"
-          value={formatCostWithCoverage(
-            Number(session.total_cost_usd),
-            session.unpriced_observation_count
-          )}
+          value={session.total_cost_display}
           icon={Coins}
           color="warning"
           scrollToId={hasCostByModel ? 'cost-by-model' : undefined}
@@ -66,7 +59,9 @@ export function SessionMetrics({
           <ModelBreakdown
             costByModel={session.cost_by_model}
             totalCost={session.total_cost_usd}
-            unpricedObservationCount={session.unpriced_observation_count}
+            totalCostDisplay={session.total_cost_display}
+            costByModelDisplay={session.cost_by_model_display}
+            unattributedCostDisplay={session.unattributed_cost_display}
           />
         </section>
       )}

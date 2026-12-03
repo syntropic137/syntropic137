@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executionGroup } from "../../src/commands/execution.js";
 import { CLIError } from "../../src/framework/errors.js";
+import type { components } from "../../src/generated/api-types.js";
+
+type ExecutionSummaryResponse = components["schemas"]["ExecutionSummaryResponse"];
 
 describe("execution commands", () => {
   const mockFetch = vi.fn();
@@ -94,6 +97,39 @@ describe("execution commands", () => {
       expect(rows.find((r) => r.includes("exec-cert"))).toContain("certified");
       expect(rows.find((r) => r.includes("exec-block"))).toContain("blocked");
       expect(rows.find((r) => r.includes("exec-none"))).not.toMatch(/certified|blocked/);
+    });
+
+    it("shows each run's task summary, so runs of one workflow read apart (#1075)", async () => {
+      // Typed against the generated schema: a field the API does not return
+      // under exactly this name is a compile error here, not a blank column.
+      type TaskFields = Pick<ExecutionSummaryResponse, "task" | "task_display">;
+      const row = (id: string, task: TaskFields) => ({
+        workflow_execution_id: id,
+        workflow_name: "same-workflow",
+        status: "completed",
+        phase_progress: { display: "1 of 1" },
+        total_tokens: 0,
+        total_cost_usd: "0",
+        ...task,
+      });
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          executions: [
+            row("exec-a", { task: "Fix the login bug\nin auth.py", task_display: "Fix the login bug in auth.py" }),
+            row("exec-b", { task: "Add dark mode", task_display: "Add dark mode" }),
+            row("exec-none", { task: null, task_display: null }),
+          ],
+          total: 3,
+        }),
+      );
+
+      await handler({ positionals: [], values: {} });
+      const rows = stdout().split("\n");
+      expect(stdout()).toContain("Task");
+      // The server's summary, never the raw multi-line task.
+      expect(rows.find((r) => r.includes("exec-a"))).toContain("Fix the login bug in auth.py");
+      expect(rows.find((r) => r.includes("exec-b"))).toContain("Add dark mode");
+      expect(rows.find((r) => r.includes("exec-none"))).not.toMatch(/login|dark mode/);
     });
 
     it("sends --verdict as ?review_verdict=, and nothing without it (#1630)", async () => {
@@ -351,6 +387,35 @@ describe("execution commands", () => {
       expect(out).toContain("failed");
       expect(out).toContain("3/3");
       expect(out).toContain("artifact art-1 not found");
+    });
+
+    it("prints each repository's short commit, for the run and each phase (#1004)", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({
+        ...detail,
+        source_commits: [
+          { repository: "acme/api", sha: "0123456789abcdef0123456789abcdef01234567" },
+          { repository: "acme/web", sha: null },
+        ],
+        phases: [
+          { name: "plan", status: "completed", total_tokens: 1, cost_usd: "0", model_display: "m",
+            checked_out_commits: [{ repository: "acme/api", sha: "fedcba9876543210fedcba9876543210fedcba98" }] },
+          { name: "build", status: "pending", total_tokens: 0, cost_usd: "0", model_display: "m", checked_out_commits: null },
+        ],
+      })).mockResolvedValueOnce(jsonResponse({ detail: "denied" }, 403));
+      await handler({ positionals: ["exec-001"], values: {} });
+      const out = stdout();
+      expect(out).toContain("Commits:      acme/api@0123456, acme/web@unresolved");
+      expect(out).not.toContain("0123456789abcdef");
+      expect(out).toContain("plan: acme/api@fedcba9");
+      expect(out).toContain("build: not recorded");
+    });
+
+    it("says an older run's commits were not recorded, never that there were none (#1004)", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse(detail)).mockResolvedValueOnce(jsonResponse({ detail: "denied" }, 403));
+      await handler({ positionals: ["exec-001"], values: {} });
+      const out = stdout();
+      expect(out).toContain("Commits:      not recorded");
+      expect(out).not.toContain("Checked out:");
     });
 
     it("prints resume lineage both ways (#1881)", async () => {

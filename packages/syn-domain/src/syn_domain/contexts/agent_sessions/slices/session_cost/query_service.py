@@ -18,13 +18,14 @@ if TYPE_CHECKING:
 
     from syn_shared.observed_model import RecordedModel
 
-from syn_domain import tool_call_counts
+from syn_domain import agent_event_span, tool_call_counts
 from syn_domain.contexts.agent_sessions.canonical_usage import SUMMARY_USAGE_TABLE
 from syn_domain.contexts.agent_sessions.domain.read_models.session_cost import (
     CostField,
     SessionCost,
 )
 from syn_domain.contexts.agent_sessions.recorded_model_rows import (
+    observed_cache_creation_1h,
     recorded_model_from_row,
     recorded_model_group_by,
     recorded_model_select,
@@ -87,6 +88,7 @@ SELECT
     SUM((data->>'input_tokens')::int) as total_input,
     SUM((data->>'output_tokens')::int) as total_output,
     SUM(COALESCE((data->>'cache_creation_tokens')::int, 0)) as cache_creation,
+    SUM(COALESCE((data->>'cache_creation_1h_tokens')::int, 0)) as cache_creation_1h,
     SUM(COALESCE((data->>'cache_read_tokens')::int, 0)) as cache_read,
     MIN(time) as started_at,
     MAX(time) as last_observation,
@@ -209,7 +211,10 @@ class SessionCostQueryService:
         Args:
             limit: Maximum number of results (pushed down to SQL).
         """
-        async with self._pool.acquire() as conn:
+        # One snapshot for all four reads (#983): a session that finished
+        # between the summary read and the turn read was reported from its
+        # placeholder turn rows instead of its summary.
+        async with self._pool.acquire() as conn, agent_event_span.custom_plans(conn):  # type: ignore[arg-type]  # asyncpg generates PoolConnectionProxy's methods at runtime
             summary_rows = await conn.fetch(_LIST_ALL_FROM_SUMMARY_QUERY, SESSION_SUMMARY, limit)
             summarized_session_ids = {row["session_id"] for row in summary_rows}  # type: ignore[index]
             token_rows = await conn.fetch(_LIST_ALL_FROM_TOKEN_USAGE_QUERY, TOKEN_USAGE)
@@ -252,7 +257,8 @@ class SessionCostQueryService:
         """Build a SessionCost from a session_summary row.
 
         ``turn_rows`` are the session's model-grouped token_usage rows. They
-        price the session only when the summary reports no cost (#1420).
+        price the session only when the summary reports no cost (#1420), and
+        always supply its 1-hour cache-write share (#2145).
         """
         sid = row["session_id"]  # type: ignore[index]
         # Classified, not read raw: a legacy summary's `model` is the REQUEST
@@ -263,6 +269,10 @@ class SessionCostQueryService:
         sc.input_tokens = row["total_input"] or 0  # type: ignore[index]
         sc.output_tokens = row["total_output"] or 0  # type: ignore[index]
         sc.cache_creation_tokens = row["cache_creation"] or 0  # type: ignore[index]
+        # A summary records no TTL split; its turns do (#2145).
+        sc.cache_creation_1h_tokens = observed_cache_creation_1h(
+            cast("Sequence[asyncpg.Record]", turn_rows), sc.cache_creation_tokens
+        )
         sc.cache_read_tokens = row["cache_read"] or 0  # type: ignore[index]
         sc.tool_calls = tool_counts.get(sid, 0)
         sc.turns = row["num_turns"] or 0  # type: ignore[index]
@@ -313,6 +323,7 @@ class SessionCostQueryService:
         sc.input_tokens = totals.input_tokens
         sc.output_tokens = totals.output_tokens
         sc.cache_creation_tokens = totals.cache_creation
+        sc.cache_creation_1h_tokens = totals.cache_creation_1h
         sc.cache_read_tokens = totals.cache_read
         sc.total_cost_usd = totals.total_cost
         sc.token_cost_usd = totals.total_cost
