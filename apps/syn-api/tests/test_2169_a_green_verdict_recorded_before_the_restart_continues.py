@@ -124,7 +124,10 @@ class _ArtifactQuery:
         self._artifacts = artifacts
 
     async def get_files_for_phase_injection(
-        self, execution_id: str, completed_phase_ids: list[str]
+        self,
+        execution_id: str,
+        completed_phase_ids: list[str],
+        collected_artifact_ids: object = None,
     ) -> dict[str, list[PhaseOutputFile]]:
         files: dict[str, list[PhaseOutputFile]] = {}
         for a in self._artifacts.saved:

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from syn_domain.contexts.artifacts.domain.read_models.artifact_summary import (
         ArtifactSummary,
@@ -98,6 +98,38 @@ def _injection_rank(artifact: ArtifactSummary) -> tuple[int, int, datetime, str]
     return (primary, 0, instant, artifact.id)
 
 
+def _rows_by_phase(
+    artifacts: list[ArtifactSummary],
+    completed_phase_ids: Sequence[str],
+    collected_artifact_ids: Mapping[str, Sequence[str]],
+    keep: Callable[[ArtifactSummary], bool],
+) -> dict[str, list[ArtifactSummary]]:
+    """The rows each completed phase hands forward, its alias at the head (#1006).
+
+    A phase with a recorded collection IS that collection: exactly the rows
+    its latest ``ArtifactsCollectedForPhase`` named, in the order it named
+    them. Nothing else of that phase takes part - not a crashed attempt's
+    draft, not an unfinished phase's partial, not an external writer's row -
+    because none of them is what the live run handed forward, and a rank
+    over rows cannot tell them apart from it.
+
+    A phase with no collection recorded is an execution from before that
+    event existed, and falls back to every row of the phase ranked by
+    ``_injection_rank``, which is what it was always injected by.
+    """
+    by_id = {artifact.id: artifact for artifact in artifacts}
+    rows: dict[str, list[ArtifactSummary]] = {}
+    for phase_id in completed_phase_ids:
+        if phase_id in collected_artifact_ids:
+            named = [by_id[i] for i in collected_artifact_ids[phase_id] if i in by_id]
+        else:
+            named = sorted((a for a in artifacts if a.phase_id == phase_id), key=_injection_rank)
+        kept = [artifact for artifact in named if keep(artifact)]
+        if kept:
+            rows[phase_id] = kept
+    return rows
+
+
 class _ArtifactProjection(Protocol):
     """Protocol for the artifact projection dependency."""
 
@@ -130,6 +162,7 @@ class ArtifactQueryServiceProtocol(Protocol):
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, str]:
         """Get artifacts from completed phases for prompt injection.
 
@@ -149,6 +182,7 @@ class ArtifactQueryServiceProtocol(Protocol):
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, list[PhaseOutputFile]]:
         """Get EVERY artifact from each completed phase, with its source path.
 
@@ -160,11 +194,13 @@ class ArtifactQueryServiceProtocol(Protocol):
         Args:
             execution_id: The workflow execution ID
             completed_phase_ids: List of phase IDs that have completed
+            collected_artifact_ids: phase_id -> the ordered ids its latest
+                ``ArtifactsCollectedForPhase`` named, which are then exactly
+                the files returned, in that order (#1006)
 
         Returns:
-            Dict mapping phase_id -> every file that phase produced, in
-            projection order. Files predating ArtifactCreated v5 carry a
-            ``source_path`` of None.
+            Dict mapping phase_id -> the files that phase handed forward.
+            Files predating ArtifactCreated v5 carry a ``source_path`` of None.
         """
         ...
 
@@ -214,14 +250,14 @@ class ArtifactQueryService:
         self._content_storage = content_storage
 
     async def _files(self, rows: list[ArtifactSummary]) -> list[PhaseOutputFile]:
-        """The rows as files to hand forward, in injection rank order.
+        """The rows as files to hand forward, in the order given.
 
         Text comes from the read model as before. A binary row's content is
         empty there by design (Lane 1 holds no bytes), so its bytes are read
         from object storage, which is where the collector put them (#990).
         """
         files: list[PhaseOutputFile] = []
-        for row in sorted(rows, key=_injection_rank):
+        for row in rows:
             content = await self._content_of(row)
             if content is not None:
                 files.append(PhaseOutputFile(source_path=row.source_path, content=content))
@@ -263,43 +299,36 @@ class ArtifactQueryService:
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, str]:
         """Get artifacts from completed phases for prompt injection.
 
-        Queries the artifact projection for primary deliverables from
-        completed phases and returns them as a dict for template substitution.
+        The head of each phase's text rows as `_rows_by_phase` selects them:
+        the first id the phase's latest collection named, or for a phase with
+        no collection recorded, the best-ranked row.
 
         Args:
             execution_id: The workflow execution ID
             completed_phase_ids: List of phase IDs that have completed
+            collected_artifact_ids: phase_id -> the ordered ids its latest
+                ``ArtifactsCollectedForPhase`` named (#1006)
 
         Returns:
             Dict mapping phase_id -> artifact content
         """
-        artifacts = await self._projection.get_by_execution(execution_id)
-
-        # Row order is NOT a selector (#997). The production store returns an
-        # unordered query as `updated_at DESC` -- the LAST file collected --
-        # while the live path injects the FIRST. Ranking instead makes both
-        # paths agree, and keeps them agreeing after a restart.
-        best: dict[str, ArtifactSummary] = {}
-        for artifact in artifacts:
-            phase_id = artifact.phase_id
-            if phase_id is None or phase_id not in completed_phase_ids:
-                continue
-            # Empty content is not a deliverable. `CreateArtifactCommand`
-            # rejects it (min_length=1), the live cache skips it, and the
-            # multi-file path skips it -- so the alias must too, or a
-            # legacy/corrupt row could win here and appear nowhere else.
-            if not _is_prompt_text(artifact):
-                continue
-            incumbent = best.get(phase_id)
-            if incumbent is None or _injection_rank(artifact) < _injection_rank(incumbent):
-                best[phase_id] = artifact
-
+        # Empty content is not a deliverable. `CreateArtifactCommand` rejects
+        # it (min_length=1), the live cache skips it, and the multi-file path
+        # skips it -- so the alias must too, or a legacy/corrupt row could win
+        # here and appear nowhere else.
+        rows = _rows_by_phase(
+            await self._projection.get_by_execution(execution_id),
+            completed_phase_ids,
+            collected_artifact_ids or {},
+            keep=_is_prompt_text,
+        )
         contents: dict[str, str] = {}
-        for phase_id, artifact in best.items():
-            content = await self._content_of(artifact)
+        for phase_id, (head, *_) in rows.items():
+            content = await self._content_of(head)
             if isinstance(content, str):
                 contents[phase_id] = content
         return contents
@@ -308,6 +337,7 @@ class ArtifactQueryService:
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, list[PhaseOutputFile]]:
         """Get every artifact from each completed phase, with its source path.
 
@@ -318,33 +348,27 @@ class ArtifactQueryService:
         whole tree, and collapsing it there silently dropped every file but one
         on the restart path.
 
+        Which rows, and in what order, is `_rows_by_phase`: a phase's latest
+        collection in recorded order, or the ranking for a phase with none.
+        The order matters: `ArtifactCollector._injectable` keeps the first
+        file per destination path and takes the HEAD as `<phase-id>.md`.
+
         Args:
             execution_id: The workflow execution ID
             completed_phase_ids: List of phase IDs that have completed
+            collected_artifact_ids: phase_id -> the ordered ids its latest
+                ``ArtifactsCollectedForPhase`` named (#1006)
 
         Returns:
-            Dict mapping phase_id -> every file that phase produced.
+            Dict mapping phase_id -> every file that phase handed forward.
         """
-        by_phase: dict[str, list[ArtifactSummary]] = {}
-        artifacts = await self._projection.get_by_execution(execution_id)
-
-        for artifact in artifacts:
-            phase_id = artifact.phase_id
-            if (
-                phase_id is None
-                or phase_id not in completed_phase_ids
-                or not _has_content(artifact)
-            ):
-                continue
-            by_phase.setdefault(phase_id, []).append(artifact)
-
-        # Same rank as the flat alias above, and for the same reason: row
-        # order is not a selector. `ArtifactCollector._injectable` dedups by
-        # destination path first-wins, so this list's order decides which
-        # content survives a duplicated `source_path`. Since #1149 it also
-        # takes the HEAD of this list as `<phase-id>.md`, so the ranking here
-        # is what makes the alias and the tree name the same artifact.
-        return {phase_id: await self._files(rows) for phase_id, rows in by_phase.items()}
+        rows = _rows_by_phase(
+            await self._projection.get_by_execution(execution_id),
+            completed_phase_ids,
+            collected_artifact_ids or {},
+            keep=_has_content,
+        )
+        return {phase_id: await self._files(phase_rows) for phase_id, phase_rows in rows.items()}
 
     async def get_files_for_artifacts(
         self,
@@ -369,4 +393,7 @@ class ArtifactQueryService:
             if phase_id is None or not _has_content(artifact):
                 continue
             by_phase.setdefault(phase_id, []).append(artifact)
-        return {phase_id: await self._files(rows) for phase_id, rows in by_phase.items()}
+        return {
+            phase_id: await self._files(sorted(rows, key=_injection_rank))
+            for phase_id, rows in by_phase.items()
+        }

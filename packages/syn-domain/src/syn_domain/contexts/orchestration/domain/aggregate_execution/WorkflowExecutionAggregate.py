@@ -138,6 +138,8 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects 
 from syn_shared.control import ControlSignalType
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from syn_domain.contexts.orchestration.domain.aggregate_execution.aggregate_edits import (
         AggregateEdit,
     )
@@ -334,6 +336,9 @@ class WorkflowExecutionAggregate(
         #: and a parent may be resumed only once.
         self._completed_phase_ids: set[str] = set()
         self._phase_artifact_ids: dict[str, list[str]] = {}
+        #: Each phase's LATEST collection, in the order it named its artifacts:
+        #: what a restart hands forward, never a mix of collections (#1006).
+        self._collected_artifact_ids: dict[str, tuple[str, ...]] = {}
         #: Who holds each artifact its phase's owner does not: the evidence
         #: reports a resume filed for a phase it inherited (plan §A.7).
         self._artifact_owners: dict[str, str] = {}
@@ -528,6 +533,16 @@ class WorkflowExecutionAggregate(
     def eval_membership(self) -> EvalMembership:
         """The eval this run belongs to, how it joined, and what it launched into."""
         return self._eval
+
+    @property
+    def collected_artifact_ids(self) -> Mapping[str, tuple[str, ...]]:
+        """phase_id -> the ordered ids its latest collection named (#1006).
+
+        The authority on what a completed phase hands forward after a restart.
+        A phase absent here was never collected by this run: recorded before
+        `ArtifactsCollectedForPhase` existed, or inherited by a resume.
+        """
+        return self._collected_artifact_ids
 
     @property
     def starting_checkout(self) -> list[SourceCommit]:
@@ -988,6 +1003,7 @@ class WorkflowExecutionAggregate(
         """
         self._running_phase_id = None
         self._phase_artifact_ids.pop(evt(event, "phase_id"), None)
+        self._collected_artifact_ids.pop(evt(event, "phase_id"), None)
 
     @event_sourcing_handler("WorkspaceProvisionedForPhase")
     def on_workspace_provisioned_for_phase(self, event: WorkspaceProvisionedForPhaseEvent) -> None:
@@ -1039,6 +1055,7 @@ class WorkflowExecutionAggregate(
         self._artifact_ids.extend(evt(event, "artifact_ids", []))
         phase_id = evt(event, "phase_id")
         self._phase_artifact_ids.setdefault(phase_id, []).extend(evt(event, "artifact_ids", []))
+        self._collected_artifact_ids[phase_id] = tuple(evt(event, "artifact_ids", []))
         if evt(event, "deliverable_recovered", False):
             self._recovered_phases.add(phase_id)
         self._refused_files[phase_id] = read_refusals(evt(event, "refused_files", []))

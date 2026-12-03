@@ -48,6 +48,8 @@ from syn_shared.workspace_paths import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from syn_domain.contexts.artifacts.domain.services.artifact_query_service import (
         ArtifactQueryServiceProtocol,
     )
@@ -353,6 +355,7 @@ class ArtifactCollector:
         phase_outputs: dict[str, str],
         execution_id: str = "",
         phase_files: dict[str, list[PhaseOutputFile]] | None = None,
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         """Inject artifacts using explicit parameters (ISS-196).
 
@@ -369,12 +372,19 @@ class ArtifactCollector:
             phase_files: phase_id -> that phase's whole output tree (#988).
                 Omitted or missing a phase means "resolve it from the
                 projection", which is the crash-recovery path.
+            collected_artifact_ids: phase_id -> the ordered ids of its latest
+                collection, which is what the projection hands forward for
+                that phase (#1006).
         """
         if not completed_phase_ids:
             return
 
         resolved = await self._resolve_phase_outputs(
-            completed_phase_ids, phase_files or {}, phase_outputs, execution_id
+            completed_phase_ids,
+            phase_files or {},
+            phase_outputs,
+            execution_id,
+            collected_artifact_ids or {},
         )
         await self._inject_and_log(workspace, resolved, completed_phase_ids)
 
@@ -384,6 +394,7 @@ class ArtifactCollector:
         phase_files: dict[str, list[PhaseOutputFile]],
         phase_outputs: dict[str, str],
         execution_id: str,
+        collected_artifact_ids: Mapping[str, Sequence[str]],
     ) -> dict[str, list[PhaseOutputFile]]:
         """What each completed phase produced. The single authority (#1149).
 
@@ -401,10 +412,12 @@ class ArtifactCollector:
         the same way, through the alias only.
 
         The projection is not asked for the alias separately because it
-        cannot answer differently: ``get_files_for_phase_injection`` applies
-        the same filter and the same ``_injection_rank`` as
-        ``get_for_phase_injection`` and returns the latter's answer as its
-        first entry.
+        cannot answer differently: ``get_files_for_phase_injection`` selects
+        rows the same way as ``get_for_phase_injection`` and returns the
+        latter's answer as its first entry. For a phase with a recorded
+        collection that is the collection itself, in recorded order (#1006),
+        which is what the live cache holds; ranking rows is the fallback for a
+        phase recorded before collections were.
         """
         resolved = {pid: phase_files[pid] for pid in completed_phase_ids if pid in phase_files}
         missing = [pid for pid in completed_phase_ids if pid not in resolved]
@@ -413,6 +426,7 @@ class ArtifactCollector:
                 await self._query_service.get_files_for_phase_injection(
                     execution_id=execution_id,
                     completed_phase_ids=missing,
+                    collected_artifact_ids=collected_artifact_ids,
                 )
             )
         for phase_id in completed_phase_ids:
