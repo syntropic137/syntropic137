@@ -18,9 +18,12 @@
 #   --swap-only   skip to `gate`; the version must already be staged
 #   --dry-run     echo every mutating command; still run read-only checks
 #   --skip-probe  EMERGENCIES ONLY: do not prove a real execution starts after ungate
+#   --service all       the default: syn-api, syn-gateway and syn-collector, all
+#                 three built from the same ref, so the collector's schema code
+#                 is never older than the API's (#2412)
 #   --service gateway   build, ship, stage and swap the gateway alone, with no
 #                 gate, no drain and no probe: it is on syn-internal only, never
-#                 agent-net, so no execution depends on it (#1310). Default: all
+#                 agent-net, so no execution depends on it (#1310)
 #   --service api build, ship, stage and swap the API alone, with no gate and no
 #                 drain: the runs are the executor's, and it is not touched.
 #                 Refuses unless the Run Queue is on, an executor is running and
@@ -140,8 +143,11 @@ esac
 # What this pit stop ships: the containers it recreates, the images behind
 # them, and how many of each every count below must find.
 case "$SERVICE" in
-    all) SWAPPED="api gateway"; SHIPS="syn-api + syn-gateway"; REPOINTS="both pins"; N=2
-         ALREADY="both pins are already $TAG" ;;
+    # `all` ships the collector too, built from the same ref (#2412): its image
+    # carries schema code, and a collector older than the API reinstalled an
+    # older usage-rollup trigger on every start until #2413.
+    all) SWAPPED="api gateway collector"; SHIPS="syn-api + syn-gateway + syn-collector"; REPOINTS="all three pins"; N=3
+         ALREADY="all three pins are already $TAG" ;;
     gateway) SWAPPED="gateway"; SHIPS="syn-gateway"; REPOINTS="the syn-gateway pin"; N=1
          ALREADY="the syn-gateway pin is already $TAG" ;;
     api) SWAPPED="api"; SHIPS="syn-api"; REPOINTS="the syn-api pin"; N=1
@@ -150,7 +156,7 @@ case "$SERVICE" in
 esac
 # What compose is asked to recreate, and the repoint that matches it. `all`
 # widens both, and N_PINS, once it has read whether the host has an executor.
-SWAP_ARGS="api gateway"; REPOINT_AS="$SERVICE"; ALSO_PINNED=""; N_PINS="$N"
+SWAP_ARGS="api gateway collector"; REPOINT_AS="$SERVICE"; ALSO_PINNED=""; N_PINS="$N"
 if [ "$SERVICE" = api ]; then SWAP_ARGS="--no-deps api"; fi
 IMAGES=""
 for svc in $SWAPPED; do IMAGES="$IMAGES ghcr.io/syntropic137/syn-$svc:$TAG"; done
@@ -468,7 +474,7 @@ if [ "$SERVICE" != gateway ]; then
 fi
 if [ "$SERVICE" = all ] && [ -n "$EXECUTOR_ID" ]; then
     echo "   syn137-executor exists: it moves to $TAG with the API, or it would stay on the old build"
-    SWAP_ARGS="api gateway executor"; REPOINT_AS="all-with-executor"; REPOINTS="all three pins"
+    SWAP_ARGS="api gateway collector executor"; REPOINT_AS="all-with-executor"; REPOINTS="all four pins"
     ALSO_PINNED="executor"; N_PINS=$((N + 1))
 fi
 
@@ -585,9 +591,10 @@ apply_null_keys() {
     echo "   backed up to $COMPOSE_DIR/$bak"
 }
 
-# A pit stop never moves the collector, so a host can keep one the newest
-# stable release has replaced (#2144). Report only: never a failure, and a fetch
-# that fails skips the check. Moving it is the release upgrade's job.
+# `--service api` and `gateway` do not move the collector, so a host can keep
+# one the newest stable release has replaced (#2144). Report only: never a
+# failure, and a fetch that fails skips the check. `all` ships the collector
+# from the same ref (#2412), so there it is not run.
 # /releases/latest redirects to the newest stable (non-prerelease) tag.
 warn_stale_collector() {
     local releases="https://github.com/syntropic137/syntropic137/releases" latest msg
@@ -619,7 +626,7 @@ if [ "$MODE" != "swap" ]; then
     apply_null_keys
     refuse_drift "Nothing was built, shipped or staged"
     echo "   no drift"
-    warn_stale_collector
+    [ "$SERVICE" = all ] || warn_stale_collector
 
     step "prepare: worktree at $REF, bump to $VERSION"
     WT="$WT_BASE/pit-stop-$VERSION"
@@ -655,6 +662,11 @@ if [ "$MODE" != "swap" ]; then
     if [ "$SERVICE" != api ]; then
         run docker buildx build --platform linux/amd64 \
             -t "ghcr.io/syntropic137/syn-gateway:$TAG" --load -f "$WT/infra/docker/images/gateway/Dockerfile" "$WT"
+    fi
+    if [ "$SERVICE" = all ]; then
+        # Same worktree, so the collector's schema code is the API's (#2412).
+        run docker buildx build --platform linux/amd64 \
+            -t "ghcr.io/syntropic137/syn-collector:$TAG" --load -f "$WT/packages/syn-collector/Dockerfile" "$WT"
     fi
     # The #1216 trap: /health stays green while every execution fails at bootstrap.
     # Only syn-api runs executions, so only syn-api needs the capabilities.
@@ -692,7 +704,7 @@ if [ "$MODE" != "swap" ]; then
     apply_null_keys
     refuse_drift "The $TAG images are on the host, but nothing was staged"
     BAK="$(python3 "$REPOINT_PY" "$TAG" "$TMP/compose.deployed" "$TMP/compose.staged" --service "${REPOINT_AS:-$SERVICE}")" \
-        || die "could not repoint the syn-api/syn-gateway pins in the deployed compose file"
+        || die "could not repoint the $SHIPS pins in the deployed compose file"
     [ -n "$BAK" ] || echo "   $ALREADY"
     # Written beside the file, checked against the staged checksum, and only
     # then renamed into place. `cat` exits 0 on a short read, so without the
@@ -738,7 +750,7 @@ fi
 # Every read guarded with `|| die`: under `set -e` a failed assignment exits on
 # the spot, skipping die() and the RECOVERY it prints. An unreachable host is
 # exactly when the operator needs it (#1575).
-swapped_is_running() {  # $1: api|gateway|executor
+swapped_is_running() {  # $1: api|gateway|collector|executor
     local svc="$1" image="syn-$1" want got up
     if [ "$svc" = executor ]; then image="syn-api"; fi
     want="$(remote "docker image inspect ghcr.io/syntropic137/$image:$TAG --format '{{.Id}}'")" \
