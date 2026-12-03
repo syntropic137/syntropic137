@@ -7,6 +7,8 @@ and every API start ran a full rollup backfill inside startup.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from syn_adapters.events import buffer as buffer_module
@@ -110,3 +112,90 @@ async def test_an_owning_schema_still_creates_the_extension(
     await EventStoreSchema(skip_auto_create=False).ensure_schema(conn)  # type: ignore[arg-type]  # a recording double, not asyncpg
 
     assert conn.executed and "CREATE EXTENSION" in conn.executed[0]
+
+
+class _Event:
+    """Stands in for a CollectedEvent; only `_event_to_dict` reads it."""
+
+
+async def test_a_missing_schema_does_not_block_startup_and_opens_once_created(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh install: compose starts the API only after the collector is healthy.
+
+    The collector must come up without the schema (the API creates it), refuse
+    writes until then, and open the store by itself once it exists. Blocking on
+    the schema here would deadlock the stack (Codex review of #2413).
+    """
+    from syn_adapters.events.schema import SchemaValidationError
+    from syn_collector.collector import store as collector_store
+
+    schema_exists = False
+    opened: list[str] = []
+    closed: list[str] = []
+
+    class _Store:
+        def __init__(self, conn_string: str, schema: EventStoreSchema | None = None) -> None:
+            pass
+
+        async def initialize(self) -> None:
+            if not schema_exists:
+                raise SchemaValidationError("Missing column: time")
+            opened.append("store")
+
+        async def close(self) -> None:
+            closed.append("store")
+
+    added: list[object] = []
+
+    class _Buffer:
+        def __init__(self, store: object) -> None:
+            pass
+
+        async def start(self) -> None:
+            return None
+
+        async def add(self, event: object) -> None:
+            added.append(event)
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(store_module, "AgentEventStore", _Store)
+    monkeypatch.setattr(buffer_module, "EventBuffer", _Buffer)
+    monkeypatch.setattr(collector_store, "_event_to_dict", lambda _e: {"e": 1})
+    monkeypatch.setattr(TimescaleDBObservabilityStore, "SCHEMA_RETRY_SECONDS", (0.01, 0.02))
+
+    collector = TimescaleDBObservabilityStore("postgresql://unused")
+    await collector.initialize()  # returns: the collector can serve /health
+
+    assert opened == [] and closed == ["store"], "a failed attempt closes its pool"
+    with pytest.raises(RuntimeError, match="not ready"):
+        await collector.write_event(_Event())  # type: ignore[arg-type]  # a stand-in event
+
+    schema_exists = True  # the API has created it
+    for _ in range(200):
+        if opened:
+            break
+        await asyncio.sleep(0.01)
+
+    assert opened == ["store"]
+    await collector.write_event(_Event())  # type: ignore[arg-type]  # a stand-in event
+    assert added == [{"e": 1}]
+    await collector.close()
+
+
+async def test_an_unreachable_database_still_fails_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a missing schema is waited out; anything else raises as before."""
+
+    class _Store:
+        def __init__(self, conn_string: str, schema: EventStoreSchema | None = None) -> None:
+            pass
+
+        async def initialize(self) -> None:
+            raise ConnectionRefusedError("timescaledb:5432")
+
+    monkeypatch.setattr(store_module, "AgentEventStore", _Store)
+
+    with pytest.raises(ConnectionRefusedError):
+        await TimescaleDBObservabilityStore("postgresql://unused").initialize()

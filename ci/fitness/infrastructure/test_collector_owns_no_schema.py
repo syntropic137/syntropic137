@@ -8,13 +8,18 @@ API's. On 2026-12-03 an older collector reinstalled its trigger body:
 full rollup backfill inside startup.
 
 Measured by AST over every module in `packages/syn-collector/src`:
-  - no string literal carries a DDL statement;
-  - nothing calls `ensure_schema` or any other schema step: every public
-    and `_create_*` method `EventStoreSchema` defines, read from the class so
-    a new step is covered the day it is added;
+  - no string, f-string included, carries an SQL DDL keyword (an uppercase
+    `CREATE`, `ALTER` or `DROP` followed by whitespace). A part built from
+    variables (`f"CREATE {kind} ..."`) still shows its keyword;
+  - nothing calls `ensure_schema` or any other schema step: every
+    `_create_*` method plus `ensure_schema` and `backfill_usage_rollup`, read
+    from `EventStoreSchema` so a new step is covered the day it is added;
   - every `EventStoreSchema(...)` passes `skip_auto_create=True` as a literal;
-  - every `AgentEventStore(...)` passes `schema=` (else it would read
-    SYN_SKIP_AUTO_CREATE_TABLES and own the DDL whenever that is unset).
+  - every `AgentEventStore(...)` passes `schema=EventStoreSchema(skip_auto_create=True)`
+    as a call, not a variable or `None`: anything else reads
+    SYN_SKIP_AUTO_CREATE_TABLES and owns the DDL whenever that is unset.
+Both constructors are matched under any name they are imported or assigned
+as (`import ... as X`, `X = AgentEventStore`).
 
 Principle: 8. Explicit infrastructure contracts (docs/architecture/architectural-fitness.md)
 """
@@ -35,11 +40,9 @@ if TYPE_CHECKING:
 
 _COLLECTOR_SRC = "packages/syn-collector/src"
 
-_DDL = re.compile(
-    r"\b(CREATE|ALTER|DROP)\s+(OR\s+REPLACE\s+)?"
-    r"(TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER|FUNCTION|EXTENSION|VIEW|MATERIALIZED\s+VIEW|SCHEMA|TYPE)\b",
-    re.IGNORECASE,
-)
+#: Uppercase on purpose: SQL is written that way here, and prose is not.
+_DDL = re.compile(r"\b(CREATE|ALTER|DROP)\s")
+
 #: The schema's own steps, named by the class rather than by a pattern: a
 #: pattern also matched the watcher's unrelated `_create_watch_task`.
 _SCHEMA_STEPS = frozenset(
@@ -49,50 +52,88 @@ _SCHEMA_STEPS = frozenset(
     and (name.startswith("_create_") or name in {"ensure_schema", "backfill_usage_rollup"})
 )
 
+_CONSTRUCTORS = ("AgentEventStore", "EventStoreSchema")
+
 
 def _modules() -> list[Path]:
-    root = repo_root() / _COLLECTOR_SRC
-    return sorted(root.rglob("*.py"))
+    return sorted((repo_root() / _COLLECTOR_SRC).rglob("*.py"))
 
 
-def _called_name(call: ast.Call) -> str | None:
+def _aliases(tree: ast.AST) -> dict[str, str]:
+    """Every local name bound to one of the constructors, mapped to which one."""
+    names = {c: c for c in _CONSTRUCTORS}
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            bound: list[tuple[str, str]] = []
+            if isinstance(node, ast.ImportFrom):
+                bound = [(a.asname or a.name, a.name) for a in node.names]
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name | ast.Attribute):
+                src = node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+                bound = [(t.id, src) for t in node.targets if isinstance(t, ast.Name)]
+            for local, src in bound:
+                if src in names and local not in names:
+                    names[local] = names[src]
+                    changed = True
+    return names
+
+
+def _callee(call: ast.Call, aliases: dict[str, str]) -> str | None:
     if isinstance(call.func, ast.Attribute):
-        return call.func.attr
+        return aliases.get(call.func.attr, call.func.attr)
     if isinstance(call.func, ast.Name):
-        return call.func.id
+        return aliases.get(call.func.id, call.func.id)
+    return None
+
+
+def _is_non_owning_schema(node: ast.expr | None, aliases: dict[str, str]) -> bool:
+    if not (isinstance(node, ast.Call) and _callee(node, aliases) == "EventStoreSchema"):
+        return False
+    skip = {k.arg: k.value for k in node.keywords if k.arg}.get("skip_auto_create")
+    return isinstance(skip, ast.Constant) and skip.value is True
+
+
+def _text(node: ast.AST) -> str | None:
+    """A string literal's text; an f-string's literal parts with `{}` for each hole."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "{}"
+            for v in node.values
+        )
     return None
 
 
 def _violations(path: Path, root: Path | None = None) -> list[str]:
     tree = ast.parse(path.read_text(), filename=str(path))
     rel = path.relative_to(root or repo_root())
+    aliases = _aliases(tree)
     found: list[str] = []
+    # An f-string's literal parts are read once, through the f-string.
+    in_fstring = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and _DDL.search(node.value)
-        ):
-            found.append(f"{rel}:{node.lineno}: DDL in a string literal")
+        text = None if id(node) in in_fstring else _text(node)
+        if text is not None and _DDL.search(text):
+            found.append(f"{rel}:{getattr(node, 'lineno', '?')}: DDL keyword in a string")
         if not isinstance(node, ast.Call):
             continue
-        name = _called_name(node)
-        if name is None:
-            continue
+        name = _callee(node, aliases)
         if name in _SCHEMA_STEPS:
             found.append(f"{rel}:{node.lineno}: calls schema step `{name}`")
-        kwargs = {k.arg: k.value for k in node.keywords if k.arg}
-        if name == "EventStoreSchema":
-            skip = kwargs.get("skip_auto_create")
-            if not (isinstance(skip, ast.Constant) and skip.value is True):
-                found.append(
-                    f"{rel}:{node.lineno}: EventStoreSchema(...) without skip_auto_create=True"
-                )
-        if name == "AgentEventStore" and "schema" not in kwargs:
+        if name == "EventStoreSchema" and not _is_non_owning_schema(node, aliases):
             found.append(
-                f"{rel}:{node.lineno}: AgentEventStore(...) without schema= "
-                "(would own the DDL whenever SYN_SKIP_AUTO_CREATE_TABLES is unset)"
+                f"{rel}:{node.lineno}: EventStoreSchema(...) without skip_auto_create=True"
             )
+        if name == "AgentEventStore":
+            schema = {k.arg: k.value for k in node.keywords if k.arg}.get("schema")
+            if not _is_non_owning_schema(schema, aliases):
+                found.append(
+                    f"{rel}:{node.lineno}: AgentEventStore(...) without "
+                    "schema=EventStoreSchema(skip_auto_create=True) "
+                    "(otherwise it owns the DDL whenever SYN_SKIP_AUTO_CREATE_TABLES is unset)"
+                )
     return found
 
 
@@ -114,24 +155,39 @@ class TestCollectorOwnsNoSchema:
         )
 
     def test_the_check_catches_each_shape(self, tmp_path: Path) -> None:
-        """Each rule fails on the shape it exists for (non-vacuous)."""
+        """Each rule fails on the shape it exists for, renamed or not (non-vacuous)."""
         bad = tmp_path / "bad.py"
         bad.write_text(
             "from x import AgentEventStore, EventStoreSchema\n"
+            "from x import AgentEventStore as Store\n"
+            "Schema = EventStoreSchema\n"
             "SQL = 'CREATE OR REPLACE FUNCTION f() RETURNS trigger'\n"
+            "kind = 'TABLE'\n"
+            "built = f'CREATE {kind} agent_events (time timestamptz)'\n"
             "s = EventStoreSchema()\n"
-            "t = EventStoreSchema(skip_auto_create=flag)\n"
+            "t = Schema(skip_auto_create=flag)\n"
             "a = AgentEventStore(url)\n"
+            "b = Store(url)\n"
+            "c = AgentEventStore(url, schema=None)\n"
+            "d = AgentEventStore(url, schema=s)\n"
             "async def go(conn):\n"
             "    await s.ensure_schema(conn)\n"
             "    await s._create_usage_rollup(conn)\n"
         )
-        found = _violations(bad, root=tmp_path)
-        kinds = "\n".join(found)
-        assert "DDL in a string literal" in kinds
-        assert kinds.count("without skip_auto_create=True") == 2
-        assert "AgentEventStore(...) without schema=" in kinds
-        assert "`ensure_schema`" in kinds and "`_create_usage_rollup`" in kinds
+        found = "\n".join(_violations(bad, root=tmp_path))
+        assert found.count("DDL keyword in a string") == 2
+        assert found.count("without skip_auto_create=True") == 2
+        assert found.count("AgentEventStore(...) without") == 4
+        assert "`ensure_schema`" in found and "`_create_usage_rollup`" in found
+
+    def test_the_compliant_shape_passes(self, tmp_path: Path) -> None:
+        good = tmp_path / "good.py"
+        good.write_text(
+            "from x import AgentEventStore as Store, EventStoreSchema as S\n"
+            "store = Store(url, schema=S(skip_auto_create=True))\n"
+            "note = 'the API creates the schema; drop nothing here'\n"
+        )
+        assert _violations(good, root=tmp_path) == []
 
     def test_the_step_list_is_read_from_the_schema(self) -> None:
         assert {"ensure_schema", "backfill_usage_rollup", "_create_usage_rollup"} <= _SCHEMA_STEPS
