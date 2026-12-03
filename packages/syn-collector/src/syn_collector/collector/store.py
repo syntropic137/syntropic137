@@ -68,11 +68,25 @@ class TimescaleDBObservabilityStore:
         self._buffer: EventBuffer | None = None
 
     async def initialize(self) -> None:
-        """Create store and buffer, connect to DB."""
+        """Create store and buffer, connect to DB.
+
+        THE COLLECTOR NEVER RUNS DDL (#2412). The API is the only owner of the
+        observability schema: tables, indexes, the rollup trigger function and
+        its backfill. The collector ships on its own release cadence, so a
+        collector that also installed schema would install ITS build's trigger
+        body over the API's. On 2026-12-03 an older collector did exactly
+        that: `reported_observations` stopped being maintained, and every API
+        start then found the function "not current" and ran a full rollup
+        backfill inside startup. So the store is built with auto-create off,
+        whatever SYN_SKIP_AUTO_CREATE_TABLES says, and only validates. A
+        collector that starts before the API has created the schema fails
+        validation and restarts (`restart: always`) until it exists.
+        """
         from syn_adapters.events.buffer import EventBuffer
+        from syn_adapters.events.schema import EventStoreSchema
         from syn_adapters.events.store import AgentEventStore
 
-        self._store = AgentEventStore(self._db_url)
+        self._store = AgentEventStore(self._db_url, schema=EventStoreSchema(skip_auto_create=True))
         await self._store.initialize()
 
         self._buffer = EventBuffer(self._store)
