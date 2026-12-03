@@ -178,10 +178,7 @@ class TestArtifactCollector:
 
         class MockQueryService:
             async def get_for_phase_injection(
-                self,
-                execution_id: str,
-                completed_phase_ids: list[str],
-                collected_artifact_ids: object = None,
+                self, execution_id: str, completed_phase_ids: list[str], **_: object
             ) -> dict[str, str]:
                 del execution_id, completed_phase_ids
                 raise AssertionError(
@@ -192,7 +189,7 @@ class TestArtifactCollector:
                 self,
                 execution_id: str,
                 completed_phase_ids: list[str],
-                collected_artifact_ids: object = None,
+                **_: object,
             ) -> dict[str, list[PhaseOutputFile]]:
                 queried.append((execution_id, completed_phase_ids))
                 return {
@@ -858,19 +855,13 @@ class TestTheFlatAliasDerivesFromTheTree:
 
         class FilesOnlyQueryService:
             async def get_for_phase_injection(
-                self,
-                execution_id: str,
-                completed_phase_ids: list[str],
-                collected_artifact_ids: object = None,
+                self, execution_id: str, completed_phase_ids: list[str], **_: object
             ) -> dict[str, str]:
                 del execution_id, completed_phase_ids
                 return {}
 
             async def get_files_for_phase_injection(
-                self,
-                execution_id: str,
-                completed_phase_ids: list[str],
-                collected_artifact_ids: object = None,
+                self, execution_id: str, completed_phase_ids: list[str], **_: object
             ) -> dict[str, list[PhaseOutputFile]]:
                 del execution_id, completed_phase_ids
                 return {

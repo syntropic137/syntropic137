@@ -126,10 +126,7 @@ class _ArtifactQuery:
         self._artifacts = artifacts
 
     async def get_files_for_phase_injection(
-        self,
-        execution_id: str,
-        completed_phase_ids: list[str],
-        collected_artifact_ids: object = None,
+        self, execution_id: str, completed_phase_ids: list[str], **_: object
     ) -> dict[str, list[PhaseOutputFile]]:
         files: dict[str, list[PhaseOutputFile]] = {}
         for a in self._artifacts.saved:
@@ -296,20 +293,14 @@ async def test_a_green_verdict_dispatches_the_next_phase(
         phase_outputs: dict[str, str],
         execution_id: str = "",
         phase_files: dict[str, list[PhaseOutputFile]] | None = None,
-        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
+        **kwargs: Mapping[str, Sequence[str]] | None,
     ) -> None:
         resolved.append(list(completed_phase_ids))
         workspace.inject_files = AsyncMock(
             side_effect=lambda files: injected.extend(path for path, _ in files)
         )
         await real_inject(
-            self,
-            workspace,
-            completed_phase_ids,
-            phase_outputs,
-            execution_id,
-            phase_files,
-            collected_artifact_ids,
+            self, workspace, completed_phase_ids, phase_outputs, execution_id, phase_files, **kwargs
         )
         raise _StopAfterInjection
 

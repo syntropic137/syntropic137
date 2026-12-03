@@ -1,15 +1,7 @@
-"""What each phase's collections stored, two ways (#1006).
+"""Each phase's collections, a mixin of `WorkflowExecutionAggregate` only (#1006).
 
-A mixin of `WorkflowExecutionAggregate`, which is the only class that may use
-it, as `retention_handlers` is: it runs against the aggregate's replayed state.
-
-The two records answer different questions and must not be merged:
-
-- ``_phase_artifact_ids`` accumulates every collection of a phase. It is what a
-  resume inherits (ADR-014 s7), read by `resume_rules`.
-- ``collected_artifact_ids`` keeps only the LATEST collection, in the order it
-  named its artifacts. It is what a restart hands forward: one successful
-  collection, never a mix of two, and never a row no collection named.
+``_phase_artifact_ids`` accumulates every collection, for a resume; ``collected_artifact_ids``
+keeps only the LATEST in recorded order, for a restart. They must not merge.
 """
 
 from __future__ import annotations
@@ -22,23 +14,13 @@ if TYPE_CHECKING:
 
 
 class CollectionRecord:
-    """Each phase's collections, over the aggregate's own replayed state."""
-
     # Replaced, never mutated, so the class default is never shared state.
     _latest_collections: Mapping[str, tuple[str, ...]] = MappingProxyType({})
-
-    if TYPE_CHECKING:
-        # Owned and initialised by `WorkflowExecutionAggregate`.
-        _phase_artifact_ids: dict[str, list[str]]
+    _phase_artifact_ids: dict[str, list[str]]  # owned by the aggregate
 
     @property
     def collected_artifact_ids(self) -> Mapping[str, tuple[str, ...]]:
-        """phase_id -> the ordered ids its latest collection named.
-
-        A phase absent here was never collected by this run: recorded before
-        `ArtifactsCollectedForPhase` existed, inherited by a resume, or retried
-        since its last collection.
-        """
+        """phase_id -> the ordered ids its latest collection named; absent if none."""
         return self._latest_collections
 
     def _record_collection(self, phase_id: str, artifact_ids: Sequence[str]) -> None:
@@ -50,5 +32,5 @@ class CollectionRecord:
         """An abandoned attempt's collections go with it, from both records."""
         self._phase_artifact_ids.pop(phase_id, None)
         self._latest_collections = {
-            phase: ids for phase, ids in self._latest_collections.items() if phase != phase_id
+            p: i for p, i in self._latest_collections.items() if p != phase_id
         }

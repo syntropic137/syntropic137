@@ -40,9 +40,6 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.output_refusals i
     OutputCollectionIncompleteError,
     collect_output_files,
 )
-from syn_domain.contexts.orchestration.slices.execute_workflow.phase_output_resolution import (
-    resolve_phase_outputs,
-)
 from syn_domain.contexts.orchestration.slices.execute_workflow.primary_deliverable import ranked
 from syn_shared.workspace_paths import (
     WORKSPACE_INPUT_DIR,
@@ -375,14 +372,13 @@ class ArtifactCollector:
             phase_files: phase_id -> that phase's whole output tree (#988).
                 Omitted or missing a phase means "resolve it from the
                 projection", which is the crash-recovery path.
-            collected_artifact_ids: phase_id -> the ordered ids of its latest
-                collection: what the projection hands forward for it (#1006).
+            collected_artifact_ids: phase_id -> its latest collection's ordered
+                ids: what the projection hands forward for it (#1006).
         """
         if not completed_phase_ids:
             return
 
-        resolved = await resolve_phase_outputs(
-            self._query_service,
+        resolved = await self._resolve_phase_outputs(
             completed_phase_ids,
             phase_files or {},
             phase_outputs,
@@ -390,6 +386,51 @@ class ArtifactCollector:
             collected_artifact_ids,
         )
         await self._inject_and_log(workspace, resolved, completed_phase_ids)
+
+    async def _resolve_phase_outputs(
+        self,
+        completed_phase_ids: list[str],
+        phase_files: dict[str, list[PhaseOutputFile]],
+        phase_outputs: dict[str, str],
+        execution_id: str,
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None,
+    ) -> dict[str, list[PhaseOutputFile]]:
+        """What each completed phase produced. The single authority (#1149).
+
+        Every shape the next workspace receives is derived from this one
+        answer. There used to be a second resolution, for the flat alias
+        alone, with its own cache-then-projection fallback; nothing forced
+        the two to agree and they did not have to fail together, so a phase
+        could resolve as files and not as an output string and arrive with a
+        tree and no alias.
+
+        Sources in order of how much they know, first hit wins per phase:
+        the caller's file cache, the projection, then the caller's pre-#988
+        primary string. The last is a tree of one file with no recorded path
+        - the same shape a pre-v5 artifact has, and it reaches the next phase
+        the same way, through the alias only.
+
+        The projection is not asked for the alias separately because it
+        cannot answer differently: both of its injection queries select a
+        phase's rows the same way (its latest collection, #1006), and the
+        tree's head is the alias.
+        """
+        resolved = {pid: phase_files[pid] for pid in completed_phase_ids if pid in phase_files}
+        missing = [pid for pid in completed_phase_ids if pid not in resolved]
+        if missing and self._query_service:
+            resolved.update(
+                await self._query_service.get_files_for_phase_injection(
+                    execution_id=execution_id,
+                    completed_phase_ids=missing,
+                    collected_artifact_ids=collected_artifact_ids,
+                )
+            )
+        for phase_id in completed_phase_ids:
+            if phase_id not in resolved and phase_id in phase_outputs:
+                resolved[phase_id] = [
+                    PhaseOutputFile(source_path=None, content=phase_outputs[phase_id])
+                ]
+        return resolved
 
     @classmethod
     def _injectable(

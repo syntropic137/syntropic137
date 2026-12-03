@@ -371,9 +371,8 @@ class WorkspaceProvisionHandler:
             phase_outputs: What each previous phase produced - the primary
                 deliverable for prompt substitution, and every file it wrote so
                 the previous phases' output TREES can be rebuilt (#988).
-            collected_artifact_ids: phase_id -> the ordered artifact ids of its
-                latest collection, which is what a phase missing from
-                ``phase_outputs`` hands forward after a restart (#1006).
+            collected_artifact_ids: phase_id -> its latest collection's ids:
+                what a phase missing from ``phase_outputs`` hands forward (#1006).
             inputs: Workflow execution inputs dict.
             pinned_commits: The commits to check ``repos`` out at instead of
                 their default branches' heads - the run's recorded commits, a

@@ -302,7 +302,7 @@ class TestTheRestartPathRebuildsTheTreeToo:
             self,
             execution_id: str,
             completed_phase_ids: list[str],
-            collected_artifact_ids: object = None,
+            **_: object,
         ) -> dict[str, str]:
             del execution_id
             return dict.fromkeys(completed_phase_ids, "primary from projection")
@@ -311,7 +311,7 @@ class TestTheRestartPathRebuildsTheTreeToo:
             self,
             execution_id: str,
             completed_phase_ids: list[str],
-            collected_artifact_ids: object = None,
+            **_: object,
         ) -> dict[str, list[PhaseOutputFile]]:
             del execution_id
             self.asked_for.append(list(completed_phase_ids))

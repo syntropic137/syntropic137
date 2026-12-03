@@ -685,15 +685,10 @@ chain of Resumes, not the immediate predecessor.
 
 ## Latest Collection
 
-The artifact ids one Phase's most recent `ArtifactsCollectedForPhase` named,
-in the order it named them (`collected_artifact_ids`, #1006). It is what a
-completed Phase hands forward after a restart: its head is the Phase's flat
-alias, and the files are those artifacts only. A crashed attempt's draft, an
-unfinished Phase's partial, or an artifact written outside the collector is
-not part of it. A newer collection replaces it, and a scheduled retry discards
-it. Not the same as the artifact ids a Resume inherits, which accumulate across
-collections. A Phase with no Latest Collection, recorded before the event
-existed, falls back to ranking its artifact rows.
+The ordered artifact ids a Phase's latest `ArtifactsCollectedForPhase` named
+(`collected_artifact_ids`, #1006): exactly what it hands forward after a restart,
+head first as the alias. A newer collection replaces it, a retry discards it;
+a Phase without one predates the event, and its artifact rows are ranked.
 
 ## Declared Phase
 
