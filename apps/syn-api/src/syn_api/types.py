@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime  # noqa: TC003 — needed at runtime for Pydantic
 from decimal import Decimal
 from enum import StrEnum
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
 
 from pydantic import (
     AliasChoices,
@@ -3345,6 +3345,9 @@ class _OmitsAbsentFields(BaseModel):
     correct.
     """
 
+    #: Fields whose ``None`` is an answer, sent as null rather than omitted.
+    _SENDS_NULL: ClassVar[frozenset[str]] = frozenset()
+
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler: SerializerFunctionWrapHandler):
         """Deliberately unannotated. Pydantic builds the SERIALIZATION schema from
@@ -3356,7 +3359,7 @@ class _OmitsAbsentFields(BaseModel):
         asserts the schema stays closed and named, which is what would catch an
         annotation being helpfully added back.
         """
-        return {key: value for key, value in handler(self).items() if value is not None}
+        return {k: v for k, v in handler(self).items() if v is not None or k in self._SENDS_NULL}
 
 
 #: Every value ``subscription.status`` can take. The first four are
@@ -3490,14 +3493,38 @@ class SubscriptionHealth(_OmitsAbsentFields):
     )
 
 
+class RetainedWorkspaceDir(BaseModel):
+    """One workspace directory the reclaimer kept, named so an operator can act (#2007).
+
+    The reclaimer's free-text detail is deliberately not served: it carries host
+    paths, container names and raw exception text, and /health is reachable
+    without auth on the internal network. Match ``workspace_id`` against the
+    reclaimer's log line for it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workspace_id: str = Field(description="The kept directory's workspace id.")
+    execution_id: str | None = Field(
+        description="The execution that owns it, or null when it was kept before ownership was known."
+    )
+    size_bytes: int = Field(description="Bytes the directory holds, as measured.")
+
+
 class RetainedWorkspaceDirs(BaseModel):
     """Workspace directories the reclaimer kept for one reason, at its last pass (#1983)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     reason: RetainedReason = Field(description="The proof that could not be made.")
-    count: int = Field(description="Directories kept for this reason.")
-    size_bytes: int = Field(description="Bytes those directories hold, as measured.")
+    count: int = Field(description="Directories kept for this reason, all of them.")
+    size_bytes: int = Field(description="Bytes all of those directories hold, as measured.")
+    examples: list[RetainedWorkspaceDir] = Field(
+        description=(
+            "A capped sample (at most 5) of those directories, largest first, ties by "
+            "workspace_id. count and size_bytes are totals over every directory, not this sample."
+        )
+    )
 
 
 class WorkspaceReclaimHealth(BaseModel):
@@ -3646,6 +3673,21 @@ class DbPoolHealth(BaseModel):
         return [cls.model_validate(stats, from_attributes=True) for stats in pool_stats()]
 
 
+class WorkspaceImageHealth(BaseModel):
+    """The workspace image against the pinned one (#951), credentials redacted."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    configured: str = Field(
+        description="The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset."
+    )
+    pinned: str = Field(description="The digest-pinned default this build ships.")
+    overridden: bool = Field(
+        description="True when the configured image is not the pinned one. Compared by "
+        "@sha256: digest when both references carry one, otherwise by the exact reference."
+    )
+
+
 class HealthResponse(_OmitsAbsentFields):
     """Payload of ``GET /health``.
 
@@ -3728,6 +3770,13 @@ class HealthResponse(_OmitsAbsentFields):
         description="The GitHub Events API poller (#1870). Omitted when it is not running, "
         "e.g. with no GitHub App configured or polling disabled.",
     )
+    workspace_image: WorkspaceImageHealth | None = Field(
+        default=None,
+        description="The configured workspace image against the pinned one (#951). null "
+        "when the workspace settings could not be read.",
+    )
+
+    _SENDS_NULL: ClassVar[frozenset[str]] = frozenset({"workspace_image"})
 
 
 # ---------------------------------------------------------------------------

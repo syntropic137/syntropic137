@@ -55,6 +55,8 @@ from syn_api.services.health_probes import (
     describe_codex_auth_health,
     describe_disk_health,
     describe_session_store,
+    describe_workspace_image,
+    warn_if_workspace_image_overridden,
 )
 from syn_api.services.process_role import current_role, resolve_previous_world, role_services
 from syn_api.services.read_path_health import _judge_read_path
@@ -294,6 +296,8 @@ async def startup(
     except Exception:
         logger.warning("Could not determine execution concurrency posture at startup.")
 
+    warn_if_workspace_image_overridden()
+
     if settings.uses_in_memory_stores:
         if settings.is_offline:
             await seed_offline_data()
@@ -391,6 +395,7 @@ async def health_check() -> Result[HealthResponse, LifecycleError]:
             execution_budget=await execution_capacity.describe_execution_budget(),
             session_store=await describe_session_store(),
             event_poller=poller_lifecycle.describe_event_poller(_state.event_poller),
+            workspace_image=describe_workspace_image(),
         )
     )
 
