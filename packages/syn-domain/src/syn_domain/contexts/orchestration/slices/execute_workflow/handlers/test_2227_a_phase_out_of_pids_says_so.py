@@ -71,6 +71,10 @@ class _ScriptedWorkspace:
     async def collect_files(self, **_kwargs: object) -> list[tuple[str, bytes]]:
         return []
 
+    async def codex_rollout_model(self, _native_session_id: str) -> None:
+        """No rollout to read: the model goes unrecorded, which these tests do not ask about."""
+        return None
+
     async def codex_rollout(self, _session_id: str) -> None:
         return None
 
