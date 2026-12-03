@@ -34,7 +34,7 @@
 ==> [T] apply: docker-compose.syntropic137.yaml.pit-stop-staged over docker-compose.syntropic137.yaml, the previous one kept as a backup
    (dry-run) remote cd /root/.syntropic137 && cp docker-compose.syntropic137.yaml docker-compose.syntropic137.yaml.bak-v0.33.1-beta.2 && mv docker-compose.syntropic137.yaml.pit-stop-staged docker-compose.syntropic137.yaml
 
-==> [T] swap: recreate api + gateway (no pull: the images are only in the host's daemon)
+==> [T] swap: recreate api + gateway + collector (no pull: the images are only in the host's daemon)
    (dry-run) remote cd /root/.syntropic137 && docker compose -f docker-compose.syntropic137.yaml up -d api gateway collector
 
 ==> [T] verify: images, docker CLI, projections, build identity

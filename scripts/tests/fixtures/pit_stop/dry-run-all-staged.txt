@@ -36,7 +36,7 @@
    (dry-run) remote rm -f /root/.syntropic137/docker-compose.syntropic137.yaml.pit-stop-staged
    all three pins are already v0.0.0-beta.1310
 
-==> [T] swap: recreate api + gateway (no pull: the images are only in the host's daemon)
+==> [T] swap: recreate api + gateway + collector (no pull: the images are only in the host's daemon)
    (dry-run) remote cd /root/.syntropic137 && docker compose -f docker-compose.syntropic137.yaml up -d api gateway collector
 
 ==> [T] verify: images, docker CLI, projections, build identity

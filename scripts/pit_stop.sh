@@ -475,7 +475,7 @@ fi
 if [ "$SERVICE" = all ] && [ -n "$EXECUTOR_ID" ]; then
     echo "   syn137-executor exists: it moves to $TAG with the API, or it would stay on the old build"
     SWAP_ARGS="api gateway collector executor"; REPOINT_AS="all-with-executor"; REPOINTS="all four pins"
-    ALSO_PINNED="executor"; N_PINS=$((N + 1))
+    ALSO_PINNED="executor"; N_PINS=$((N + 1)); ALREADY="all four pins are already $TAG"
 fi
 
 # With the Run Queue off, every run lives inside the API and recreating it kills
@@ -738,7 +738,7 @@ if [ "$MODE" = "swap" ] && [ "$DRY" = 0 ]; then
     [ "$pins" = "${N_PINS:-$N}" ] || die "$STAGED pins $pins/${N_PINS:-$N} services to $TAG; stage it first"
     staged="$(images_on_tag)"
     [ "$staged" = "$N" ] || die "$staged/$N images tagged $TAG on $HOST; stage it first"
-    echo "   pins=$N images=$N"
+    echo "   pins=${N_PINS:-$N} images=$N"
 fi
 
 # The container runs the image tagged $TAG on the host. BY IMAGE ID, NOT BY
@@ -820,7 +820,7 @@ apply_staged() {
         RECOVERY="RECOVERY: admission is still PAUSED and nothing was recreated, but $COMPOSE on $HOST may already name $TAG.
    ssh $HOST 'ls $COMPOSE_DIR/$STAGED'     # still there: the live compose is unchanged; re-open admission (last line)
    gone, so either finish the swap:
-     ssh $HOST 'cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway}'
+     ssh $HOST 'cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway collector}'
      curl -fsS -u admin:\$SYN_API_PASSWORD $API/version     # image_tag must be $TAG
    or put the previous compose back (the running containers already match it):
      ssh $HOST 'cd $COMPOSE_DIR && cp $COMPOSE.bak-$BAK $COMPOSE'
@@ -891,7 +891,7 @@ fi
 
 # Bring api + gateway up. Idempotent: a second call recreates nothing that
 # already matches the compose file, it only starts what is still `Created`.
-swap_up() { run remote "cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway}" 2>&1 | tail -4; }
+swap_up() { run remote "cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway collector}" 2>&1 | tail -4; }
 
 # Wait, bounded, for the API CONTAINER to pass its health check. That check is
 # liveness: /health answers 200 "starting" while a long startup migration runs
@@ -964,7 +964,8 @@ if [ "${SERVICE:-all}" = api ]; then
    ssh $HOST 'cd $COMPOSE_DIR && ls -t $COMPOSE.bak-*'     # the newest is the compose this pit stop replaced
    ssh $HOST 'cd $COMPOSE_DIR && cp $COMPOSE.bak-<suffix> $COMPOSE && docker compose -f $COMPOSE up -d --no-deps api'"
 else
-step "swap: recreate api + gateway (no pull: the images are only in the host's daemon)"
+_recreating="${SWAP_ARGS:-api gateway collector}"
+step "swap: recreate ${_recreating// / + } (no pull: the images are only in the host's daemon)"
 RECOVERY="RECOVERY: admission is still PAUSED. Once syn137-api is healthy, finish by hand:
    ssh $HOST 'cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d gateway${ALSO_PINNED:+ $ALSO_PINNED}'${ALSO_PINNED:+
    ssh $HOST \"docker inspect syn137-executor --format '{{.Config.Image}}'\"     # must name $TAG, or new runs may never be claimed}
@@ -1163,7 +1164,7 @@ else
     # BAK is set only when this run repointed the pins; under --swap-only the
     # backup is the $COMPOSE.bak-* an earlier stage left on the host: put its PIN in.
     rollback="ssh $HOST 'cd $COMPOSE_DIR && ls $COMPOSE.bak-* && cp $COMPOSE.bak-${BAK:-PIN} $COMPOSE'
-   ssh $HOST 'cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway}'"
+   ssh $HOST 'cd $COMPOSE_DIR && docker compose -f $COMPOSE up -d ${SWAP_ARGS:-api gateway collector}'"
     # Admission is open by now, so an executor may hold other people's runs, and
     # a recreate would interrupt them. Only a drained pit stop may move it back.
     if [ -n "${ALSO_PINNED:-}" ]; then
