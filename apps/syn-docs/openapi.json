@@ -21138,6 +21138,41 @@
         "title": "RetainedReason",
         "description": "Why a stale workspace directory was kept (#1983). Kept is not failed.\n\nEach names the one proof that could not be made. /health counts them, so\nan operator sees what the disk is holding and why, not one opaque number."
       },
+      "RetainedWorkspaceDir": {
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "title": "Workspace Id",
+            "description": "The kept directory's workspace id."
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id",
+            "description": "The execution that owns it, or null when it was kept before ownership was known."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes",
+            "description": "Bytes the directory holds, as measured."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "execution_id",
+          "size_bytes"
+        ],
+        "title": "RetainedWorkspaceDir",
+        "description": "One workspace directory the reclaimer kept, named so an operator can act (#2007).\n\nThe reclaimer's free-text detail is deliberately not served: it carries host\npaths, container names and raw exception text, and /health is reachable\nwithout auth on the internal network. Match ``workspace_id`` against the\nreclaimer's log line for it."
+      },
       "RetainedWorkspaceDirs": {
         "properties": {
           "reason": {
@@ -21147,12 +21182,20 @@
           "count": {
             "type": "integer",
             "title": "Count",
-            "description": "Directories kept for this reason."
+            "description": "Directories kept for this reason, all of them."
           },
           "size_bytes": {
             "type": "integer",
             "title": "Size Bytes",
-            "description": "Bytes those directories hold, as measured."
+            "description": "Bytes all of those directories hold, as measured."
+          },
+          "examples": {
+            "items": {
+              "$ref": "#/components/schemas/RetainedWorkspaceDir"
+            },
+            "type": "array",
+            "title": "Examples",
+            "description": "A capped sample (at most 5) of those directories, largest first, ties by workspace_id. count and size_bytes are totals over every directory, not this sample."
           }
         },
         "additionalProperties": false,
@@ -21160,7 +21203,8 @@
         "required": [
           "reason",
           "count",
-          "size_bytes"
+          "size_bytes",
+          "examples"
         ],
         "title": "RetainedWorkspaceDirs",
         "description": "Workspace directories the reclaimer kept for one reason, at its last pass (#1983)."

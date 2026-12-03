@@ -3493,14 +3493,38 @@ class SubscriptionHealth(_OmitsAbsentFields):
     )
 
 
+class RetainedWorkspaceDir(BaseModel):
+    """One workspace directory the reclaimer kept, named so an operator can act (#2007).
+
+    The reclaimer's free-text detail is deliberately not served: it carries host
+    paths, container names and raw exception text, and /health is reachable
+    without auth on the internal network. Match ``workspace_id`` against the
+    reclaimer's log line for it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workspace_id: str = Field(description="The kept directory's workspace id.")
+    execution_id: str | None = Field(
+        description="The execution that owns it, or null when it was kept before ownership was known."
+    )
+    size_bytes: int = Field(description="Bytes the directory holds, as measured.")
+
+
 class RetainedWorkspaceDirs(BaseModel):
     """Workspace directories the reclaimer kept for one reason, at its last pass (#1983)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     reason: RetainedReason = Field(description="The proof that could not be made.")
-    count: int = Field(description="Directories kept for this reason.")
-    size_bytes: int = Field(description="Bytes those directories hold, as measured.")
+    count: int = Field(description="Directories kept for this reason, all of them.")
+    size_bytes: int = Field(description="Bytes all of those directories hold, as measured.")
+    examples: list[RetainedWorkspaceDir] = Field(
+        description=(
+            "A capped sample (at most 5) of those directories, largest first, ties by "
+            "workspace_id. count and size_bytes are totals over every directory, not this sample."
+        )
+    )
 
 
 class WorkspaceReclaimHealth(BaseModel):
