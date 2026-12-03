@@ -372,25 +372,20 @@ class ArtifactCollector:
             phase_files: phase_id -> that phase's whole output tree (#988).
                 Omitted or missing a phase means "resolve it from the
                 projection", which is the crash-recovery path.
-            collected_artifact_ids: phase_id -> its latest collection's ordered
-                ids: what the projection hands forward for it (#1006).
+            collected_artifact_ids: phase_id -> its latest collection's ids (#1006).
         """
         if not completed_phase_ids:
             return
 
         resolved = await self._resolve_phase_outputs(
-            completed_phase_ids,
-            phase_files or {},
-            phase_outputs,
-            execution_id,
-            collected_artifact_ids,
+            completed_phase_ids, phase_files, phase_outputs, execution_id, collected_artifact_ids
         )
         await self._inject_and_log(workspace, resolved, completed_phase_ids)
 
     async def _resolve_phase_outputs(
         self,
         completed_phase_ids: list[str],
-        phase_files: dict[str, list[PhaseOutputFile]],
+        phase_files: dict[str, list[PhaseOutputFile]] | None,
         phase_outputs: dict[str, str],
         execution_id: str,
         collected_artifact_ids: Mapping[str, Sequence[str]] | None,
@@ -398,11 +393,8 @@ class ArtifactCollector:
         """What each completed phase produced. The single authority (#1149).
 
         Every shape the next workspace receives is derived from this one
-        answer. There used to be a second resolution, for the flat alias
-        alone, with its own cache-then-projection fallback; nothing forced
-        the two to agree and they did not have to fail together, so a phase
-        could resolve as files and not as an output string and arrive with a
-        tree and no alias.
+        answer. A second, alias-only resolution once let a phase arrive with
+        a tree and no alias, because nothing forced the two to agree.
 
         Sources in order of how much they know, first hit wins per phase:
         the caller's file cache, the projection, then the caller's pre-#988
@@ -411,10 +403,10 @@ class ArtifactCollector:
         the same way, through the alias only.
 
         The projection is not asked for the alias separately because it
-        cannot answer differently: both of its injection queries select a
-        phase's rows the same way (its latest collection, #1006), and the
-        tree's head is the alias.
+        cannot answer differently: both injection queries select a phase's rows
+        the same way (its latest collection, #1006); the tree's head is the alias.
         """
+        phase_files = phase_files or {}
         resolved = {pid: phase_files[pid] for pid in completed_phase_ids if pid in phase_files}
         missing = [pid for pid in completed_phase_ids if pid not in resolved]
         if missing and self._query_service:
