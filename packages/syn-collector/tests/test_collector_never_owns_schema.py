@@ -195,7 +195,34 @@ async def test_an_unreachable_database_still_fails_startup(monkeypatch: pytest.M
         async def initialize(self) -> None:
             raise ConnectionRefusedError("timescaledb:5432")
 
+        async def close(self) -> None:
+            return None
+
     monkeypatch.setattr(store_module, "AgentEventStore", _Store)
 
     with pytest.raises(ConnectionRefusedError):
         await TimescaleDBObservabilityStore("postgresql://unused").initialize()
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError("lost"), asyncio.CancelledError()])
+async def test_every_failed_attempt_closes_its_pool(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    """Not only a missing schema: any failure, cancellation included, closes the pool it opened."""
+    closed: list[str] = []
+
+    class _Store:
+        def __init__(self, conn_string: str, schema: EventStoreSchema | None = None) -> None:
+            pass
+
+        async def initialize(self) -> None:
+            raise failure
+
+        async def close(self) -> None:
+            closed.append("store")
+
+    monkeypatch.setattr(store_module, "AgentEventStore", _Store)
+
+    with pytest.raises(type(failure)):
+        await TimescaleDBObservabilityStore("postgresql://unused").initialize()
+    assert closed == ["store"]

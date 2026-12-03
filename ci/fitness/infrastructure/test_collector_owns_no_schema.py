@@ -8,9 +8,11 @@ API's. On 2026-12-03 an older collector reinstalled its trigger body:
 full rollup backfill inside startup.
 
 Measured by AST over every module in `packages/syn-collector/src`:
-  - no string, f-string included, carries an SQL DDL keyword (an uppercase
-    `CREATE`, `ALTER` or `DROP` followed by whitespace). A part built from
-    variables (`f"CREATE {kind} ..."`) still shows its keyword;
+  - no string, f-string included, carries a DDL statement: `CREATE`,
+    `ALTER` or `DROP` in any case, followed by a schema object word (`table`,
+    `index`, `trigger`, `function`, ...) or by an f-string hole
+    (`f"create {kind} ..."`). Prose ("drop nothing here") has no object word
+    and passes;
   - nothing calls `ensure_schema` or any other schema step: every
     `_create_*` method plus `ensure_schema` and `backfill_usage_rollup`, read
     from `EventStoreSchema` so a new step is covered the day it is added;
@@ -40,8 +42,14 @@ if TYPE_CHECKING:
 
 _COLLECTOR_SRC = "packages/syn-collector/src"
 
-#: Uppercase on purpose: SQL is written that way here, and prose is not.
-_DDL = re.compile(r"\b(CREATE|ALTER|DROP)\s")
+#: Any case: SQL is not always uppercase. The object word (or an f-string
+#: hole standing in for one) is what separates a statement from prose.
+_DDL = re.compile(
+    r"\b(create|alter|drop)\s+(or\s+replace\s+)?(unique\s+)?(materialized\s+)?"
+    r"(table|index|trigger|function|procedure|extension|view|schema|type|sequence|"
+    r"policy|role|database|rule|aggregate|domain|\{\})",
+    re.IGNORECASE,
+)
 
 #: The schema's own steps, named by the class rather than by a pattern: a
 #: pattern also matched the watcher's unrelated `_create_watch_task`.
@@ -164,6 +172,8 @@ class TestCollectorOwnsNoSchema:
             "SQL = 'CREATE OR REPLACE FUNCTION f() RETURNS trigger'\n"
             "kind = 'TABLE'\n"
             "built = f'CREATE {kind} agent_events (time timestamptz)'\n"
+            "lower = 'create table leaked (id int)'\n"
+            "lower_f = f'drop {kind} leaked'\n"
             "s = EventStoreSchema()\n"
             "t = Schema(skip_auto_create=flag)\n"
             "a = AgentEventStore(url)\n"
@@ -175,7 +185,7 @@ class TestCollectorOwnsNoSchema:
             "    await s._create_usage_rollup(conn)\n"
         )
         found = "\n".join(_violations(bad, root=tmp_path))
-        assert found.count("DDL keyword in a string") == 2
+        assert found.count("DDL keyword in a string") == 4
         assert found.count("without skip_auto_create=True") == 2
         assert found.count("AgentEventStore(...) without") == 4
         assert "`ensure_schema`" in found and "`_create_usage_rollup`" in found
@@ -186,6 +196,7 @@ class TestCollectorOwnsNoSchema:
             "from x import AgentEventStore as Store, EventStoreSchema as S\n"
             "store = Store(url, schema=S(skip_auto_create=True))\n"
             "note = 'the API creates the schema; drop nothing here'\n"
+            "log = 'Create a session, then alter its owner'\n"
         )
         assert _violations(good, root=tmp_path) == []
 

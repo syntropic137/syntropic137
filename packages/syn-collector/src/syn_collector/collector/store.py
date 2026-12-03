@@ -117,6 +117,11 @@ class TimescaleDBObservabilityStore:
                 exc,
             )
             return False
+        except BaseException:
+            # Any other failure, cancellation included, may leave the pool
+            # initialize() opened. Nothing else holds `store`, so close it here.
+            await asyncio.shield(store.close())
+            raise
         self._store = store
         self._buffer = EventBuffer(store)
         await self._buffer.start()
