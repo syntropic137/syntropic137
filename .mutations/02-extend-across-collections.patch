@@ -1,0 +1,15 @@
+diff --git a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
+index 059700c0d..d5f965afc 100644
+--- a/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
++++ b/packages/syn-domain/src/syn_domain/contexts/orchestration/domain/aggregate_execution/WorkflowExecutionAggregate.py
+@@ -1055,7 +1055,9 @@ class WorkflowExecutionAggregate(
+         self._artifact_ids.extend(evt(event, "artifact_ids", []))
+         phase_id = evt(event, "phase_id")
+         self._phase_artifact_ids.setdefault(phase_id, []).extend(evt(event, "artifact_ids", []))
+-        self._collected_artifact_ids[phase_id] = tuple(evt(event, "artifact_ids", []))
++        self._collected_artifact_ids[phase_id] = self._collected_artifact_ids.get(
++            phase_id, ()
++        ) + tuple(evt(event, "artifact_ids", []))
+         if evt(event, "deliverable_recovered", False):
+             self._recovered_phases.add(phase_id)
+         self._refused_files[phase_id] = read_refusals(evt(event, "refused_files", []))
