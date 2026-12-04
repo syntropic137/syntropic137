@@ -452,8 +452,10 @@ In order, it:
    CLI can exit (connection lost) while the restore goes on. If the CLI was
    killed by a signal, the container is still live, the check fails, or
    the restore was interrupted (Ctrl-C), scheduled backups stay paused and
-   the command prints the container name and the `start` command to run
-   once it has exited.
+   the command prints an all-state `docker ps --all` check for that
+   container and the `start` command to run once the check shows nothing,
+   `exited` or `dead` (plain `docker ps` hides a `created` container that
+   can still start).
 3. **Stops the writers: `api`, `collector`, `event-store` and `gateway`.** This
    is the same set the [TimescaleDB 2.29 upgrade](../../docs/deployment/timescaledb-2.29-upgrade.md)
    stops: they reconnect and write the moment Postgres is reachable.

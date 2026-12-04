@@ -247,7 +247,10 @@ def container_states(name: str) -> list[str]:
 
 def _print_left_paused(compose: Compose, container: str, why: str) -> None:
     print(f"⚠️  {why}; scheduled backups ({SCHEDULER}) left PAUSED.")
-    print(f"   Once `docker ps --filter name={container}` shows nothing, resume with:")
+    # --all: plain `docker ps` hides `created`, and a created restore can still start.
+    check = ["docker", "ps", "--all", "--filter", f"name=^/{container}$", "--format", "{{.State}}"]
+    print(f"   Once `{shlex.join(check)}` prints nothing, exited or dead")
+    print("   (`created` can still start: keep waiting), resume with:")
     print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
 
 

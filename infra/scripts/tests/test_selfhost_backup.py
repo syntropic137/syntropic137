@@ -327,6 +327,25 @@ class TestSchedulerPausedDuringRestore:
         assert f"({SCHEDULER}) left PAUSED" in out
         assert "syn137-db-restore-" in out
         assert f"start {SCHEDULER}" in out
+        self._assert_all_state_check_in(out)
+
+    @staticmethod
+    def _assert_all_state_check_in(out: str) -> None:
+        """The printed check must see every state: plain `docker ps` hides
+        `created`, and a created restore container can still start (#1813)."""
+        check = re.search(r"Once `(docker ps [^`]*)`", out)
+        assert check, out
+        assert "--all" in check.group(1).split()
+        assert re.search(r"name=\^/syn137-db-restore-[0-9a-f]{12}\$", check.group(1))
+
+    def test_created_container_recovery_uses_an_all_state_check(
+        self, tmp_path, docker, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(selfhost_backup, "container_states", lambda _name: ["created"])
+        assert self._restore(tmp_path) != 0
+        out = capsys.readouterr().out
+        assert f"({SCHEDULER}) left PAUSED" in out
+        self._assert_all_state_check_in(out)
 
     def _container_checks(self, calls: list[str]) -> list[str]:
         return [c for c in calls if c.startswith("ps --all --filter name=")]
