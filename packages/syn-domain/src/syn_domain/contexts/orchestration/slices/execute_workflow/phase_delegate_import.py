@@ -407,7 +407,11 @@ async def capture_and_import_phase(
     execution_id = getattr(workspace, "execution_id", "") or ""
     leader_native_session_id = leader_native_ids.get((execution_id, phase_id))
     capture = await capture_phase_session(
-        capture_port, workspace, session_id=session_id, phase_id=phase_id
+        capture_port,
+        workspace,
+        session_id=session_id,
+        phase_id=phase_id,
+        leader_native_session_id=leader_native_session_id,
     )
     disposition = await import_delegates_for_phase(
         capture,

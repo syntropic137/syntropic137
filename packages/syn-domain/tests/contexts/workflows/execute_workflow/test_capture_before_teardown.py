@@ -152,6 +152,21 @@ class TestCaptureRunsBeforeTeardown:
         assert capture.seen["execution_id"] == "e-1"
         # The agent ran, so an empty sweep is a gap rather than a success.
         assert capture.seen["expect_sessions"] is True
+        # Nothing announced in this runtime, so nothing to bind to.
+        assert capture.seen["expected_agent_session_id"] is None
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_the_announced_leader_id_is_the_expected_session(self) -> None:
+        """#859: the probe is asked for the id the harness announced, not just "any"."""
+        log: list[str] = []
+        capture = _Capture(log)
+        runtime = _runtime(capture, _Workspace(log), _WorkspaceCm(log))
+        runtime._leader_native_ids[("e-1", PHASE)] = "native-leader"  # pyright: ignore[reportPrivateUsage]
+
+        await _finalize(runtime)
+
+        assert capture.seen["expected_agent_session_id"] == "native-leader"
 
     @pytest.mark.unit
     @pytest.mark.asyncio

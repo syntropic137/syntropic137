@@ -76,6 +76,7 @@ class TestItRecordsWhatItFound:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.CAPTURED
         assert len(writer.calls) == 1
@@ -102,6 +103,7 @@ class TestItRecordsWhatItFound:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.DISABLED
         assert writer.calls == []
@@ -122,6 +124,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.UNKNOWN
         assert outcome.needs_backfill
@@ -138,6 +141,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.CAPTURED
 
@@ -150,6 +154,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.CAPTURED
 
@@ -168,6 +173,7 @@ class TestNothingHereCanFailAPhase:
                 workspace_id="w-1",
                 phase_id="p-1",
                 expect_sessions=True,
+                expected_agent_session_id=None,
             )
 
 
@@ -192,6 +198,7 @@ class TestExpectSessionsReachesTheVerdict:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.UNKNOWN
         assert outcome.needs_backfill
@@ -237,6 +244,7 @@ class TestUnprovisionedWorkspacesAreNotProbed:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         # FAILED, not DISABLED. The binary is baked in, so this workspace was
         # meant to capture and its injection broke. Calling that "off" would
@@ -259,6 +267,7 @@ class TestUnprovisionedWorkspacesAreNotProbed:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
+            expected_agent_session_id=None,
         )
         assert outcome.state is CaptureState.DISABLED
         assert not outcome.needs_backfill

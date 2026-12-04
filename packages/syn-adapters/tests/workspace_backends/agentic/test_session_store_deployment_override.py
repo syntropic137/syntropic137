@@ -85,14 +85,24 @@ class TestExpectationsAgreeWithInjectedValue:
 
     def test_expectations_use_the_override(self) -> None:
         settings = SessionStoreSettings(url=_STORE_URL, deployment="syntropic137__vps")
-        expectations = build_expectations(settings, "selfhost", expect_sessions=True)
+        expectations = build_expectations(
+            settings,
+            "selfhost",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         assert expectations is not None
         assert expectations.deployment == "syntropic137__vps"
 
     def test_expectations_match_what_the_adapter_would_inject(self) -> None:
         settings = SessionStoreSettings(url=_STORE_URL, deployment="syntropic137__vps")
         injected = deployment_identity("selfhost", settings.display_deployment)
-        expectations = build_expectations(settings, "selfhost", expect_sessions=True)
+        expectations = build_expectations(
+            settings,
+            "selfhost",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         assert expectations is not None
         assert expectations.deployment == injected
 
@@ -100,7 +110,12 @@ class TestExpectationsAgreeWithInjectedValue:
         """A rejected override must degrade on BOTH sides, not just one."""
         settings = SessionStoreSettings(url=_STORE_URL, deployment="syn/vps")
         injected = deployment_identity("selfhost", settings.display_deployment)
-        expectations = build_expectations(settings, "selfhost", expect_sessions=True)
+        expectations = build_expectations(
+            settings,
+            "selfhost",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         assert expectations is not None
         assert injected == f"syntropic137{DEPLOYMENT_SEPARATOR}selfhost"
         assert expectations.deployment == injected
@@ -108,7 +123,12 @@ class TestExpectationsAgreeWithInjectedValue:
     def test_no_override_agrees_on_the_derived_identity(self) -> None:
         settings = SessionStoreSettings(url=_STORE_URL)
         injected = deployment_identity("selfhost", settings.display_deployment)
-        expectations = build_expectations(settings, "selfhost", expect_sessions=True)
+        expectations = build_expectations(
+            settings,
+            "selfhost",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         assert expectations is not None
         assert expectations.deployment == injected == "syntropic137__selfhost"
 

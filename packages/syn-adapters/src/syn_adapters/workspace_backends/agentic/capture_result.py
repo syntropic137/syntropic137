@@ -31,7 +31,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from syn_adapters.workspace_backends.agentic.capture_status import CaptureState
 from syn_domain.contexts.agent_sessions.ports.QualifiedSessionStorePort import (
@@ -125,6 +125,40 @@ class CaptureExpectations(BaseModel):
     this True, and a sweep discovering zero then reads UNKNOWN rather than
     success.
     """
+
+    expected_agent_session_id: str | None
+    """The agent-native session id the host SAW this phase's harness announce.
+
+    Closes the decoy (#859). `expect_sessions` distinguishes "some" from
+    "none", so an agent could delete its real transcript, leave one valid
+    decoy, and the exporter would honestly upload it and report a clean sweep.
+    Naming the session binds the verdict to the transcript the host wanted
+    rather than to whatever the sweep happened to find: CAPTURED then requires
+    this id among the ids the STORE confirmed (result schema 2 `sessions`).
+
+    Read from the harness's own stdout stream, which the host captures and the
+    agent cannot rewrite, NOT from the agent-writable spool. syn137's own
+    `session_id` is a host uuid4 in a disjoint namespace, so it cannot be used.
+
+    None means the harness announced no id, so there is nothing to bind to and
+    only `expect_sessions` applies. Required, with no default, so a caller
+    cannot get the weaker check by forgetting to pass one.
+
+    LIMIT: membership proves the id reached the store, not that the bytes are
+    the ones the agent produced. An agent that knows its own id can write a
+    decoy carrying it; closing that needs a host-side content identity.
+    """
+
+    @model_validator(mode="after")
+    def _an_expected_id_implies_sessions(self) -> CaptureExpectations:
+        if self.expected_agent_session_id is not None and not self.expect_sessions:
+            msg = "expected_agent_session_id is set but expect_sessions is False"
+            raise ValueError(msg)
+        if self.expected_agent_session_id == "":
+            # A blank id would match nothing and read as a permanent loss.
+            msg = "expected_agent_session_id must be None or non-empty"
+            raise ValueError(msg)
+        return self
 
 
 class AuthoritativeCapture(BaseModel):
@@ -328,6 +362,7 @@ def _verdict(
             counters,
             store_url=store_url,
             origin_deployment=origin_deployment,
+            confirmed_ids=_agent_session_ids(document),
             expectations=expectations,
         )
         return AuthoritativeCapture(state=state, reason=reason, **fields)  # type: ignore[arg-type]
@@ -346,6 +381,7 @@ def _judge_claimed_success(
     *,
     store_url: str | None,
     origin_deployment: str | None,
+    confirmed_ids: tuple[str, ...] | None,
     expectations: CaptureExpectations,
 ) -> tuple[CaptureState, str | None]:
     """Decide whether a claimed success may be recorded as one."""
@@ -376,6 +412,38 @@ def _judge_claimed_success(
         # Still recorded rather than flattened, so it stays distinguishable
         # from a sweep that actually stored something.
         return CaptureState.CAPTURED, "nothing to capture (discovered=0)"
+    return _judge_expected_session(confirmed_ids, expectations.expected_agent_session_id)
+
+
+def _judge_expected_session(
+    confirmed_ids: tuple[str, ...] | None,
+    expected: str | None,
+) -> tuple[CaptureState, str | None]:
+    """A clean sweep is CAPTURED only if it confirmed the session the host wanted (#859).
+
+    A clean sweep proves the exporter lost nothing it SAW. The spool is
+    agent-writable, so what it saw may be a decoy left in place of the real
+    transcript; only the host-announced id ties the verdict to the right one.
+    """
+    if expected is None:
+        return CaptureState.CAPTURED, None
+    if confirmed_ids is None:
+        # Schema 1 cannot name sessions. Every pinned image emits schema 2, so
+        # this is skew or a broken document, and a verdict we cannot bind to the
+        # expected session is not one to stop worrying about.
+        return (
+            CaptureState.UNKNOWN,
+            f"exporter result names no confirmed sessions, so expected session "
+            f"{expected!r} cannot be confirmed",
+        )
+    if expected not in confirmed_ids:
+        # Not UNKNOWN: the store answered, and the session we wanted is not
+        # among what it confirmed. Something else was swept in its place.
+        return (
+            CaptureState.INCOMPLETE,
+            f"expected session {expected!r} was not among the "
+            f"{len(confirmed_ids)} session(s) the store confirmed",
+        )
     return CaptureState.CAPTURED, None
 
 

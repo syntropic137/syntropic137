@@ -161,7 +161,10 @@ _CONFIG_ERROR_V2 = json.dumps(
 )
 
 _CLEAN_V2_EXPECT = CaptureExpectations(
-    store_url="http://127.0.0.1:8797", deployment=None, expect_sessions=True
+    store_url="http://127.0.0.1:8797",
+    deployment=None,
+    expect_sessions=True,
+    expected_agent_session_id=None,
 )
 
 #: What the fixtures above were actually produced against. Spelled once so a
@@ -170,12 +173,19 @@ _CLEAN_EXPECT = CaptureExpectations(
     store_url="http://host.docker.internal:8799",
     deployment="syntropic137__dev",
     expect_sessions=True,
+    expected_agent_session_id=None,
 )
 _REJECTED_EXPECT = CaptureExpectations(
-    store_url="http://127.0.0.1:8793", deployment=None, expect_sessions=True
+    store_url="http://127.0.0.1:8793",
+    deployment=None,
+    expect_sessions=True,
+    expected_agent_session_id=None,
 )
 _UNREACHABLE_EXPECT = CaptureExpectations(
-    store_url="http://127.0.0.1:1", deployment="syntropic137__dev", expect_sessions=True
+    store_url="http://127.0.0.1:1",
+    deployment="syntropic137__dev",
+    expect_sessions=True,
+    expected_agent_session_id=None,
 )
 
 
@@ -495,6 +505,7 @@ class TestSuccessIsHardToReachByAccident:
                 store_url="http://the-real-store:8799",
                 deployment="syntropic137__dev",
                 expect_sessions=True,
+                expected_agent_session_id=None,
             ),
         )
         assert out.state is CaptureState.UNKNOWN
@@ -509,6 +520,7 @@ class TestSuccessIsHardToReachByAccident:
                 store_url="http://host.docker.internal:8799",
                 deployment="syntropic137__prod",
                 expect_sessions=True,
+                expected_agent_session_id=None,
             ),
         )
         assert out.state is CaptureState.UNKNOWN
@@ -594,6 +606,7 @@ class TestSuccessIsHardToReachByAccident:
                 store_url="http://host.docker.internal:8799",
                 deployment="syntropic137__dev",
                 expect_sessions=False,
+                expected_agent_session_id=None,
             ),
         )
         assert out.state is CaptureState.CAPTURED

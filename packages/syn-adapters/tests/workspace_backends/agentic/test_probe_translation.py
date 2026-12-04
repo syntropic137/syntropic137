@@ -45,6 +45,7 @@ EXPECTATIONS = CaptureExpectations(
     store_url="https://sessions.example.com",
     deployment="syntropic137__development",
     expect_sessions=True,
+    expected_agent_session_id=None,
 )
 
 

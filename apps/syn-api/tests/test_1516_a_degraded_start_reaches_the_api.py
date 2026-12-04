@@ -137,6 +137,7 @@ async def _run(
         workspace_id="w-1",
         phase_id="p-1",
         expect_sessions=True,
+        expected_agent_session_id=None,
     )
     monkeypatch.setattr("syn_api.routes.capture.get_event_store", lambda: recorder)
     return await get_capture_status(limit=50, needs_backfill=False, execution_id="e-1")

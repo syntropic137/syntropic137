@@ -25,7 +25,10 @@ from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects 
 )
 
 _EXPECT = CaptureExpectations(
-    store_url="http://store:8799", deployment="syntropic137__dev", expect_sessions=True
+    store_url="http://store:8799",
+    deployment="syntropic137__dev",
+    expect_sessions=True,
+    expected_agent_session_id=None,
 )
 
 _CLEAN = json.dumps(
@@ -166,6 +169,7 @@ class TestNotKnowingIsNeverSuccess:
                 store_url="http://somewhere-else:9999",
                 deployment="syntropic137__dev",
                 expect_sessions=True,
+                expected_agent_session_id=None,
             ),
         )
         assert out.state is CaptureState.UNKNOWN
