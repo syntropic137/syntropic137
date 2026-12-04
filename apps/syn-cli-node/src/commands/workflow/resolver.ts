@@ -7,7 +7,10 @@ import { CLIError } from "../../framework/errors.js";
 import { api, unwrap } from "../../client/typed.js";
 import { printError, print, printDim } from "../../output/console.js";
 import { style, YELLOW, DIM as DIM_CODE } from "../../output/ansi.js";
+import type { components } from "../../generated/api-types.js";
 import type { WorkflowSummary } from "./models.js";
+
+type WorkflowSummaryResponse = components["schemas"]["WorkflowSummaryResponse"];
 
 /**
  * WHY 100 (issue #880): the API caps page_size at 100, so this is the
@@ -17,7 +20,7 @@ import type { WorkflowSummary } from "./models.js";
  * one message guaranteed to send a user off reinstalling something that was
  * already installed correctly.
  */
-const PAGE_SIZE = 100;
+export const PAGE_SIZE = 100;
 
 /**
  * Pages the workflow list to exhaustion.
@@ -25,8 +28,10 @@ const PAGE_SIZE = 100;
  * A partial match genuinely needs every workflow, so a single page is not a
  * shortcut, it is a wrong answer that looks like a right one.
  */
-async function listAllWorkflows(includeArchived: boolean): Promise<WorkflowSummary[]> {
-  const all: WorkflowSummary[] = [];
+export async function listAllWorkflows(
+  includeArchived: boolean,
+): Promise<{ workflows: WorkflowSummaryResponse[]; total: number }> {
+  const all: WorkflowSummaryResponse[] = [];
   for (let page = 1; ; page++) {
     const data = unwrap(
       await api.GET("/workflows", {
@@ -37,17 +42,10 @@ async function listAllWorkflows(includeArchived: boolean): Promise<WorkflowSumma
       "Failed to list workflows",
     );
     const batch = data.workflows ?? [];
-    all.push(
-      ...batch.map((w) => ({
-        id: w.id,
-        name: w.name,
-        workflow_type: w.workflow_type,
-        phase_count: w.phase_count ?? 0,
-      })),
-    );
+    all.push(...batch);
     // A short page is the last page. Stopping on an empty page instead would
     // cost one extra request on every exact-multiple boundary.
-    if (batch.length < PAGE_SIZE) return all;
+    if (batch.length < PAGE_SIZE) return { workflows: all, total: data.total };
   }
 }
 
@@ -74,7 +72,13 @@ export async function resolveWorkflow(
     };
   }
 
-  const workflows = await listAllWorkflows(opts?.includeArchived ?? false);
+  const { workflows: all } = await listAllWorkflows(opts?.includeArchived ?? false);
+  const workflows: WorkflowSummary[] = all.map((w) => ({
+    id: w.id,
+    name: w.name,
+    workflow_type: w.workflow_type,
+    phase_count: w.phase_count ?? 0,
+  }));
   const matching = workflows.filter((w) => w.id.startsWith(partialId));
 
   if (matching.length === 0) {
