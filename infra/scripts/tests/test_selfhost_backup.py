@@ -57,10 +57,16 @@ class FakeDocker:
         scheduler_stop_exit: int = 0,
         scheduler_start_exit: int = 0,
         writers_stop_exit: int = 0,
+        restore_container_running: bool = False,
+        container_check_exit: int = 0,
     ) -> None:
         container_id = "0123abcd" if scheduler_running else ""
+        restore_id = "4567ef01" if restore_container_running else ""
         writers = " ".join(WRITERS)
         services = (
+            # `docker ps` (no compose prefix): is the restore container gone?
+            f"  \"ps --quiet --filter name=\"*) printf '%s\\n' '{restore_id}'; "
+            f"exit {container_check_exit} ;;\n"
             f"  *\" ps \"*) printf '%s\\n' '{container_id}'; exit {ps_exit} ;;\n"
             f'  *" stop {SCHEDULER}") exit {scheduler_stop_exit} ;;\n'
             f'  *" start {SCHEDULER}") exit {scheduler_start_exit} ;;\n'
@@ -282,6 +288,61 @@ class TestSchedulerPausedDuringRestore:
         out = capsys.readouterr().out
         assert f"scheduled backups ({SCHEDULER}) left PAUSED" in out
         assert f"start {SCHEDULER}" in out
+
+    def _container_checks(self, calls: list[str]) -> list[str]:
+        return [c for c in calls if c.startswith("ps --quiet --filter name=")]
+
+    def test_restore_container_has_a_unique_name_and_is_checked(self, tmp_path, docker):
+        assert self._restore(tmp_path) == 0
+        calls = docker.calls
+        name = re.search(
+            r" run --rm --no-TTY --name (syn137-db-restore-[0-9a-f]{12}) ",
+            calls[calls.index(docker.run_call())],
+        )
+        assert name, "restore container is not uniquely named"
+        checks = self._container_checks(calls)
+        assert checks == [f"ps --quiet --filter name=^/{name.group(1)}$"]
+        assert calls.index(checks[0]) < self._index(calls, self._START)
+
+    def test_names_differ_between_restores(self, tmp_path, docker):
+        assert self._restore(tmp_path) == 0
+        assert self._restore(tmp_path) == 0
+        names = {c.split("--name ")[1].split()[0] for c in docker.calls if " run " in c}
+        assert len(names) == 2
+
+    @pytest.mark.parametrize("run_exit", [1, 137, 3])
+    def test_left_paused_while_the_restore_container_still_runs(
+        self, tmp_path, docker, capsys, run_exit
+    ):
+        # CLI killed (137) or attach lost (1): it exits, the container may not.
+        docker.configure(run_exit=run_exit, restore_container_running=True)
+        assert self._restore(tmp_path) == run_exit
+        assert not any(c.endswith(self._START) for c in docker.calls)
+        out = capsys.readouterr().out
+        assert "is still running" in out
+        assert f"({SCHEDULER}) left PAUSED" in out
+        assert f"start {SCHEDULER}" in out
+
+    def test_still_running_after_a_successful_exit_fails_the_command(self, tmp_path, docker):
+        docker.configure(restore_container_running=True)
+        assert self._restore(tmp_path) == 1
+        assert not any(c.endswith(self._START) for c in docker.calls)
+
+    def test_left_paused_when_the_container_check_fails(self, tmp_path, docker, capsys):
+        docker.configure(run_exit=1, container_check_exit=1)
+        assert self._restore(tmp_path) == 1
+        assert not any(c.endswith(self._START) for c in docker.calls)
+        assert "Could not check whether" in capsys.readouterr().out
+
+    def test_failed_container_check_after_success_fails_the_command(self, tmp_path, docker):
+        docker.configure(container_check_exit=1)
+        assert self._restore(tmp_path) == 1
+        assert not any(c.endswith(self._START) for c in docker.calls)
+
+    def test_resumed_once_the_container_is_gone_after_a_cli_failure(self, tmp_path, docker):
+        docker.configure(run_exit=137)
+        assert self._restore(tmp_path) == 137
+        assert any(c.endswith(self._START) for c in docker.calls)
 
     def test_not_started_when_it_was_not_running(self, tmp_path, docker):
         docker.configure(scheduler_running=False)

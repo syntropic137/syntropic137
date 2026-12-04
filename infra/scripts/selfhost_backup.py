@@ -15,8 +15,9 @@ swap) is ``docker/db-backup/syn-db-backup.sh``, which runs inside the
     restore discards running executions too), pause the scheduled backup,
     stop the writers, restore FILE, and start the writers again unless the
     restore itself failed. The scheduled backup is resumed, if it was running
-    before, whenever the restore returns (#1813); an interrupted restore
-    leaves it paused, since the restore container may still be running.
+    before, once the restore returns AND its uniquely named container is
+    confirmed gone (#1813). Interrupted, still running, or unknown: it stays
+    paused (exit 1 if the restore itself succeeded) and the fix is printed.
 
 The database's identity (user and database name, never the password) comes
 from the running container, not from ``infra/.env``, which can have changed
@@ -36,6 +37,7 @@ import os
 import shlex
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -160,34 +162,66 @@ def restore(
         print(f"❌ Could not tell whether {SCHEDULER} is running; nothing was changed")
         return 1
 
+    container = restore_container_name()
     print(f"Pausing scheduled backups: {SCHEDULER}", flush=True)
     try:
         rc = compose.run("stop", SCHEDULER)
         if rc != 0:
             print(f"❌ Could not stop {SCHEDULER}; nothing was restored")
         else:
-            rc = _restore_with_scheduler_paused(compose, identity, given, args)
+            rc = _restore_with_scheduler_paused(compose, identity, given, args, container)
     except BaseException:
         # Interrupted (Ctrl-C) or crashed: the one-off restore container may
         # still be running after the docker CLI is gone, so resuming here
         # could overlap a restore in progress. Leave it paused and say so.
         if scheduler_was_running:
-            print(f"⚠️  Restore interrupted; scheduled backups ({SCHEDULER}) left PAUSED.")
-            print("   Once no restore container is running (docker ps), resume with:")
-            print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+            _print_left_paused(compose, container, "Restore interrupted")
         raise
-    if scheduler_was_running:
-        print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
-        resume_rc = compose.run("start", SCHEDULER)
-        if resume_rc != 0:
-            print(f"⚠️  Could not restart {SCHEDULER}; scheduled backups are OFF until:")
-            print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
-            rc = rc or resume_rc
+    if not scheduler_was_running:
+        return rc
+    # The docker CLI exiting (killed, attach lost) does not mean the restore
+    # container has: resume only once it is confirmed gone.
+    try:
+        still_running = container_running(container)
+    except (subprocess.CalledProcessError, OSError):
+        _print_left_paused(compose, container, f"Could not check whether {container} still runs")
+        return rc or 1
+    if still_running:
+        _print_left_paused(compose, container, f"Restore container {container} is still running")
+        return rc or 1
+    print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
+    resume_rc = compose.run("start", SCHEDULER)
+    if resume_rc != 0:
+        print(f"⚠️  Could not restart {SCHEDULER}; scheduled backups are OFF until:")
+        print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+        rc = rc or resume_rc
     return rc
 
 
+def restore_container_name() -> str:
+    """A name no other container has, so the restore can be found after the CLI is gone."""
+    return f"syn137-db-restore-{uuid.uuid4().hex[:12]}"
+
+
+def container_running(name: str) -> bool:
+    """Whether a container named exactly NAME runs; raises if docker cannot say."""
+    out = subprocess.run(
+        ["docker", "ps", "--quiet", "--filter", f"name=^/{name}$"],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout
+    return bool(out.strip())
+
+
+def _print_left_paused(compose: Compose, container: str, why: str) -> None:
+    print(f"⚠️  {why}; scheduled backups ({SCHEDULER}) left PAUSED.")
+    print(f"   Once `docker ps --filter name={container}` shows nothing, resume with:")
+    print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+
+
 def _restore_with_scheduler_paused(
-    compose: Compose, identity: DbIdentity, given: Path, args: Sequence[str]
+    compose: Compose, identity: DbIdentity, given: Path, args: Sequence[str], container: str
 ) -> int:
     directory = given.parent.resolve()
     name = given.name
@@ -202,6 +236,8 @@ def _restore_with_scheduler_paused(
         "run",
         "--rm",
         "--no-TTY",
+        "--name",
+        container,
         *identity.env_args(),
         "-v",
         f"{directory}:/restore:ro",
