@@ -11,8 +11,9 @@ written to, plus the deployment they were meant to be tagged with, because the
 observed values are missing in exactly the failures worth retrying.
 
 Read-only. Nothing here re-sends anything - deciding to retry is a separate
-concern from being able to see what needs retrying, and the retry itself needs
-a durable archive that does not exist yet (the spool is container-local).
+concern from being able to see what needs retrying. Retrying a spool whose
+container is gone is session inventory's job: it mounts a per-session spool
+volume and recovers it after teardown (session_inventory/recovery_worker.py).
 
 THE BIAS IS TOWARDS REPORTING WORK. A backfill that re-sends an already-stored
 session is a no-op, because the store dedups on content hash. A backfill that

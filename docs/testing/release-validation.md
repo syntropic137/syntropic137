@@ -2164,7 +2164,7 @@ evidence, in either direction.
 
 | Limit | Consequence for this run |
 |---|---|
-| No backfill yet (#861) | Spool is container-local. A SIGKILLed container loses its transcript and nothing retries. Capture is best-effort, not guaranteed |
+| Store upload is not retried in-container | If the container is killed before the exporter uploads, the session store misses that transcript. Session inventory still recovers it from the per-session spool volume (`session_inventory/recovery_worker.py`), so check the local inventory, not the store, for completeness. Spool expiry by age is off by default (`SYN_SESSION_INVENTORY_SPOOL_RETENTION_SECONDS`) |
 | Absence, not substitution (#859, #843) | Ids come from agent-writable filenames, so a valid decoy would read as captured |
 | `origin.host` is the CONTAINER ID | Not the machine. Use tags for identity, never `origin_host` |
 | `origin.environment` is always `container` | It is a runtime CLASS. `origin.deployment` is the axis separating dev from selfhost |

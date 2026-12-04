@@ -159,10 +159,10 @@ class CaptureObservationData(BaseModel):
     partition: str | None = None
     """The spool partition this execution wrote to.
 
-    What a retry needs to find the transcripts again. Note the spool is
-    container-local today, so a post-teardown backfill cannot reach it: this
-    field records the identity a durable archive will need, and does not by
-    itself make backfill possible."""
+    What a retry needs to find the transcripts again. This field records the
+    identity only; it does not itself retry anything. Post-teardown recovery
+    is done by session inventory, which mounts a per-session spool volume and
+    drains it later (session_inventory/recovery_worker.py)."""
 
 
 #: The observation schema that introduced `agent_session_ids`. Below this the

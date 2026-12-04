@@ -40,9 +40,12 @@ ENV_SYN_SESSION_STORE_DEPLOYMENT = "SYN_SESSION_STORE_DEPLOYMENT"
 #: Provider identifier understood by the capability inside the workspace image.
 SESHMAGIC_PROVIDER = "seshmagic"
 
-#: Container-local spool directory the capability writes sessions to before
-#: uploading. Deliberately NOT a mounted volume for this first integration —
-#: see the note in the workspace adapter for the durability tradeoff.
+#: Spool directory the capability writes sessions to before uploading. On its
+#: own this path is container-local and dies with the container. When session
+#: inventory capture is active (every deployment with durable stores), a
+#: per-session Docker volume is mounted here instead, so the spool survives a
+#: killed container and is recovered and reaped by session_inventory/
+#: (workspace_capture.py, recovery_worker.py, spool_release.py).
 DEFAULT_SPOOL_DIR = "/spool"
 
 #: What a store label is allowed to be: ASCII letters, digits, dot, underscore
@@ -210,8 +213,9 @@ class SessionStoreSettings(BaseSettings):
         default=DEFAULT_SPOOL_DIR,
         description=(
             "Directory INSIDE the workspace container where sessions are spooled "
-            "before upload. Container-local by design; not a mounted volume. "
-            "Default: /spool"
+            "before upload. Container-local unless session inventory capture is "
+            "active, which mounts a per-session volume here so the spool "
+            "survives the container and is recovered later. Default: /spool"
         ),
     )
 
