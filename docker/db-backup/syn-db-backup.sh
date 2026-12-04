@@ -219,8 +219,18 @@ require_days() {
 # a truncate wait for the dump; one already under way commits before the
 # snapshot and is in it. The lock session runs pg_dump itself (\!), so the
 # exported snapshot lives exactly as long as the dump needs it.
+#
+# That makes one wait invisible to the server: an ACCESS EXCLUSIVE request
+# queued after these locks (that same truncate, or DDL) cannot be granted, and
+# pg_dump's own ACCESS SHARE request queues behind it, while this session
+# waits for pg_dump. So pg_dump waiting on a lock at all means that cycle, and
+# --lock-wait-timeout ends it; the caller retries, by when the queued request
+# has run.
+DUMP_LOCK_WAIT=5s
+DUMP_ATTEMPTS=3
 dump_locked() {  # $1 FILE, $2 file pg_dump's exit status is written to
-    SYN_DUMP_FILE=$1 SYN_DUMP_RC=$2 psql -X -q -At -v ON_ERROR_STOP=1 <<'SQL' || return 1
+    rm -f -- "$2"
+    SYN_DUMP_FILE=$1 SYN_DUMP_RC=$2 SYN_LOCK_WAIT=$DUMP_LOCK_WAIT psql -X -q -At -v ON_ERROR_STOP=1 <<'SQL' || return 1
 begin;
 do $$
 declare t regclass;
@@ -236,7 +246,7 @@ begin
 end $$;
 select pg_export_snapshot() as syn_snapshot \gset
 \setenv SYN_SNAPSHOT :syn_snapshot
-\! pg_dump --snapshot="$SYN_SNAPSHOT" --format=custom --file="$SYN_DUMP_FILE"; echo $? >"$SYN_DUMP_RC"
+\! pg_dump --snapshot="$SYN_SNAPSHOT" --lock-wait-timeout="$SYN_LOCK_WAIT" --format=custom --file="$SYN_DUMP_FILE"; echo $? >"$SYN_DUMP_RC"
 commit;
 SQL
     [ "$(cat "$2" 2>/dev/null)" = 0 ]
@@ -261,7 +271,12 @@ backup() {
     # directory behind for an operator to remove: prune never guesses.
     trap 'rm -f -- "$partial" "$manifest_partial" "$dump_rc"; rmdir -- "$work" 2>/dev/null ||
         echo "syn-db-backup: $work is not empty; left in place" >&2' EXIT
-    dump_locked "$partial" "$dump_rc" || fail "pg_dump failed"
+    attempt=1
+    until dump_locked "$partial" "$dump_rc"; do
+        [ "$attempt" -lt "$DUMP_ATTEMPTS" ] || fail "pg_dump failed $DUMP_ATTEMPTS times"
+        attempt=$((attempt + 1))
+        echo "syn-db-backup: pg_dump failed; attempt $attempt of $DUMP_ATTEMPTS" >&2
+    done
     rm -f -- "$dump_rc"
     tables=$(table_data_count "$partial")
     [ "$tables" -gt 0 ] || fail "archive lists no table data; refusing to keep it"

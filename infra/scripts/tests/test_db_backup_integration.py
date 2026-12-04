@@ -471,6 +471,67 @@ class TestConsistentSnapshot:
         _restore(container, backup, "syn_race_restored")
         assert _sql(container, "select count(*) from public.ev", "syn_race_restored") == "24"
 
+    @staticmethod
+    async def _wait_for_lock_waiters(watcher, db: str, n: int, backup) -> None:
+        deadline = time.monotonic() + 30
+        while await watcher.fetchval(_LOCK_WAITERS, db) < n:
+            assert not backup.done(), await backup
+            assert time.monotonic() < deadline, f"never saw {n} lock waiters"
+            await asyncio.sleep(0.1)
+
+    async def _backup_past_a_queued_exclusive_lock(self, server: _Server, db: str) -> str:
+        """An ACCESS EXCLUSIVE queued after the backup's locks, before pg_dump's.
+
+        ``late`` is created after ``early``, so the backup locks it later:
+        holding ``late`` stops the backup between its two locks, which is when
+        the exclusive request on ``early`` is queued.
+        """
+        import asyncpg
+
+        holder = await asyncpg.connect(f"{server.dsn}/{db}")
+        exclusive = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            held = holder.transaction()
+            await held.start()
+            await holder.execute("lock table public.late in access exclusive mode")
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/cycle", database=db)
+            )
+            await self._wait_for_lock_waiters(watcher, db, 1, backup)
+            queued = exclusive.transaction()
+            await queued.start()
+            granted = asyncio.ensure_future(
+                exclusive.execute("lock table public.early in access exclusive mode")
+            )
+            await self._wait_for_lock_waiters(watcher, db, 2, backup)
+            await held.commit()
+            # Granted only once the backup lets go of early: without a bound
+            # on pg_dump's wait, never.
+            await asyncio.wait_for(granted, 60)
+            await queued.commit()
+            code, out = await asyncio.wait_for(backup, 60)
+        finally:
+            await holder.close()
+            await exclusive.close()
+            await watcher.close()
+        assert code == 0, out
+        assert "attempt 2 of 3" in out, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    def test_an_exclusive_lock_queued_during_the_backup_does_not_hang_it(self, server: _Server):
+        container, db = server.container, "syn_cycle"
+        _sql(container, f"create database {db}", "postgres")
+        _sql(container, "create table public.early (n int); create table public.late (n int)", db)
+        _sql(container, "insert into public.early select generate_series(1, 7)", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/cycle")[0] == 0
+
+        backup = asyncio.run(self._backup_past_a_queued_exclusive_lock(server, db))
+
+        _restore(container, backup, "syn_cycle_restored")
+        assert _sql(container, "select count(*) from public.early", "syn_cycle_restored") == "7"
+
 
 class TestNothingIsLost:
     """Every refusal leaves the live database exactly as it was."""

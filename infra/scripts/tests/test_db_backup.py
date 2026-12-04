@@ -212,7 +212,44 @@ class TestBackup:
         )
 
         assert _run("backup", str(out), env=env).returncode == 0
-        assert f"--snapshot={_SNAPSHOT}" in seen.read_text().splitlines()
+        args = seen.read_text().splitlines()
+        assert f"--snapshot={_SNAPSHOT}" in args
+        # Waiting on a lock while the session holds its own is a cycle the
+        # server cannot see; a bounded wait ends it.
+        assert "--lock-wait-timeout=5s" in args
+
+    def test_a_dump_that_times_out_on_a_lock_is_retried(self, tmp_path, fake_pg):
+        out = tmp_path / "backups"
+        out.mkdir()
+        env = fake_pg(_LISTING_WITH_DATA)
+        tries = tmp_path / "tries"
+        _stub(
+            Path(env["PATH"].split(os.pathsep)[0]),
+            "pg_dump",
+            f'echo x >> "{tries}"\n'
+            f'[ "$(wc -l < "{tries}")" -ge 2 ] || exit 1\n'
+            'for a in "$@"; do case $a in --file=*) echo archive > "${a#--file=}";; esac; done',
+        )
+
+        result = _run("backup", str(out), env=env)
+
+        assert result.returncode == 0, result.stderr
+        assert "attempt 2 of 3" in result.stderr
+        assert len(_published(out)) == 2
+
+    def test_a_dump_that_keeps_failing_gives_up(self, tmp_path, fake_pg):
+        out = tmp_path / "backups"
+        out.mkdir()
+        env = fake_pg(_LISTING_WITH_DATA)
+        tries = tmp_path / "tries"
+        _stub(Path(env["PATH"].split(os.pathsep)[0]), "pg_dump", f'echo x >> "{tries}"; exit 1')
+
+        result = _run("backup", str(out), env=env)
+
+        assert result.returncode != 0
+        assert "pg_dump failed 3 times" in result.stderr
+        assert len(tries.read_text().splitlines()) == 3
+        assert _published(out) == []
 
     def test_a_failed_lock_session_keeps_nothing(self, tmp_path, fake_pg):
         out = tmp_path / "backups"
