@@ -207,6 +207,41 @@ require_days() {
     [ "$1" -ge 1 ] || fail "retention days must be at least 1, got '$1'"
 }
 
+# pg_dump to FILE from a snapshot taken only after every table is locked.
+#
+# pg_dump takes its snapshot first and locks each table after. A TRUNCATE
+# committed in that gap is invisible to MVCC: the table reads back empty. That
+# is exactly what TimescaleDB compression does to a chunk (copy the rows into
+# a new compressed table, truncate the original), so a compression job that
+# commits while pg_dump waits on the chunk's lock drops that chunk from the
+# archive, and the manifest, counted from the archive, agrees (#2356). Holding
+# ACCESS SHARE on every table first, the lock pg_dump itself takes, makes such
+# a truncate wait for the dump; one already under way commits before the
+# snapshot and is in it. The lock session runs pg_dump itself (\!), so the
+# exported snapshot lives exactly as long as the dump needs it.
+dump_locked() {  # $1 FILE, $2 file pg_dump's exit status is written to
+    SYN_DUMP_FILE=$1 SYN_DUMP_RC=$2 psql -X -q -At -v ON_ERROR_STOP=1 <<'SQL' || return 1
+begin;
+do $$
+declare t regclass;
+begin
+    for t in select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
+             where c.relkind in ('r', 'p')
+               and n.nspname not in ('pg_catalog', 'information_schema')
+               and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%'
+             order by c.oid
+    loop
+        execute format('lock table only %s in access share mode', t);
+    end loop;
+end $$;
+select pg_export_snapshot() as syn_snapshot \gset
+\setenv SYN_SNAPSHOT :syn_snapshot
+\! pg_dump --snapshot="$SYN_SNAPSHOT" --format=custom --file="$SYN_DUMP_FILE"; echo $? >"$SYN_DUMP_RC"
+commit;
+SQL
+    [ "$(cat "$2" 2>/dev/null)" = 0 ]
+}
+
 backup() {
     dir=$1
     [ -d "$dir" ] || fail "backup directory $dir does not exist"
@@ -220,13 +255,14 @@ backup() {
     # the X run at the very end.
     work=$(mktemp -d "$dir/.syn-$stamp.backup.XXXXXX") ||
         fail "cannot create a directory in $dir"
-    partial="$work/dump" manifest_partial="$work/manifest"
-    # Only the two files this run writes, and the directory only if that
+    partial="$work/dump" manifest_partial="$work/manifest" dump_rc="$work/dump.rc"
+    # Only the files this run writes, and the directory only if that
     # leaves it empty. A backup killed outright (SIGKILL, OOM) leaves the
     # directory behind for an operator to remove: prune never guesses.
-    trap 'rm -f -- "$partial" "$manifest_partial"; rmdir -- "$work" 2>/dev/null ||
+    trap 'rm -f -- "$partial" "$manifest_partial" "$dump_rc"; rmdir -- "$work" 2>/dev/null ||
         echo "syn-db-backup: $work is not empty; left in place" >&2' EXIT
-    pg_dump --format=custom --file="$partial" || fail "pg_dump failed"
+    dump_locked "$partial" "$dump_rc" || fail "pg_dump failed"
+    rm -f -- "$dump_rc"
     tables=$(table_data_count "$partial")
     [ "$tables" -gt 0 ] || fail "archive lists no table data; refusing to keep it"
     rows=$(archive_rows "$partial") ||

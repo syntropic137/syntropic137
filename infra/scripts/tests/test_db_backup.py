@@ -74,11 +74,26 @@ def _stub(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+#: The backup's lock session (#2356) runs pg_dump from psql's ``\\!`` with the
+#: exported snapshot in SYN_SNAPSHOT. A stub psql that does the same, after
+#: SQL that takes the locks and exports the snapshot, keeps pg_dump the stub
+#: under test; one that does not runs no pg_dump at all.
+_SNAPSHOT = "00000003-0000001B-1"
+#: No sed: a test hooks sed to swap a file at one exact moment.
+_RUN_SHELL_ESCAPES = (
+    'case "$SQL" in *"lock table only"*"pg_export_snapshot()"*) ;; *) exit 9 ;; esac\n'
+    "printf '%s\\n' \"$SQL\" | while IFS= read -r l; do\n"
+    "    case $l in '\\! '*) printf '%s\\n' \"${l#??}\" ;; esac\n"
+    f"done | SYN_SNAPSHOT={_SNAPSHOT} sh"
+)
+
+
 @pytest.fixture
 def fake_pg(tmp_path: Path):
     """PATH with pg_dump writing a file and pg_restore reading LISTING / DATA back."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    _stub(bin_dir, "psql", f"SQL=$(cat)\n{_RUN_SHELL_ESCAPES}")
     _stub(
         bin_dir,
         "pg_dump",
@@ -182,6 +197,35 @@ class TestBackup:
         assert result.returncode != 0, why
         assert "refusing to keep it" in result.stderr, why
         assert _published(out) == [], f"{why}: a failed backup must leave nothing behind"
+
+    def test_pg_dump_reads_the_snapshot_exported_after_the_locks(self, tmp_path, fake_pg):
+        """Its own snapshot would predate its locks, the gap that lost a chunk (#2356)."""
+        out = tmp_path / "backups"
+        out.mkdir()
+        env = fake_pg(_LISTING_WITH_DATA)
+        seen = tmp_path / "pg_dump-args"
+        _stub(
+            Path(env["PATH"].split(os.pathsep)[0]),
+            "pg_dump",
+            f'printf "%s\\n" "$@" > "{seen}"\n'
+            'for a in "$@"; do case $a in --file=*) echo archive > "${a#--file=}";; esac; done',
+        )
+
+        assert _run("backup", str(out), env=env).returncode == 0
+        assert f"--snapshot={_SNAPSHOT}" in seen.read_text().splitlines()
+
+    def test_a_failed_lock_session_keeps_nothing(self, tmp_path, fake_pg):
+        out = tmp_path / "backups"
+        out.mkdir()
+        env = fake_pg(_LISTING_WITH_DATA)
+        _stub(Path(env["PATH"].split(os.pathsep)[0]), "psql", "cat >/dev/null; exit 1")
+
+        result = _run("backup", str(out), env=env)
+
+        assert result.returncode != 0
+        assert "pg_dump failed" in result.stderr
+        assert _published(out) == []
+        assert list(out.glob(".syn-*")) == [], "the private work directory was left behind"
 
     def test_archive_without_table_data_is_not_kept(self, tmp_path, fake_pg):
         out = tmp_path / "backups"
@@ -640,11 +684,13 @@ class TestRestoreGuards:
         _stub(
             bin_dir,
             "psql",
-            f'sql=$(cat; printf "%s\\n" "$@")\nprintf "%s\\n" "$sql" >> "{log}"\n'
-            'case "$sql" in\n'
-            "  *pg_database*) echo 1 ;;\n"
-            f"  *information_schema*) {'echo public.events' if populated else ':'} ;;\n"
-            "esac",
+            f'SQL=$(cat; printf "%s\\n" "$@")\nprintf "%s\\n" "$SQL" >> "{log}"\n'
+            'case "$SQL" in\n'
+            "  *pg_export_snapshot*) ;;\n"
+            "  *pg_database*) echo 1; exit 0 ;;\n"
+            f"  *information_schema*) {'echo public.events' if populated else ':'}; exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            f"esac\n{_RUN_SHELL_ESCAPES}",
         )
         _stub(bin_dir, "pg_dump", "exit 0" if dump_ok else "echo 'pg_dump: boom' >&2; exit 1")
         _stub(bin_dir, "pg_restore", "exit 64")

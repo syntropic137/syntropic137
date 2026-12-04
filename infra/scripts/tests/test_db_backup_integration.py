@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -108,8 +109,15 @@ async def _production_schema(dsn: str) -> None:
         await conn.close()
 
 
+@dataclass(frozen=True)
+class _Server:
+    container: object
+    #: Reachable from the test process; append ``/DATABASE``.
+    dsn: str
+
+
 @pytest.fixture(scope="module")
-def timescaledb() -> Iterator[object]:
+def server() -> Iterator[_Server]:
     from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(_IMAGE, username="syn", password=_PASSWORD, dbname="syn")
@@ -117,10 +125,15 @@ def timescaledb() -> Iterator[object]:
     with container:
         dsn = (
             f"postgresql://syn:{_PASSWORD}@{container.get_container_host_ip()}:"
-            f"{container.get_exposed_port(5432)}/syn"
+            f"{container.get_exposed_port(5432)}"
         )
-        asyncio.run(_production_schema(dsn))
-        yield container.get_wrapped_container()
+        asyncio.run(_production_schema(f"{dsn}/syn"))
+        yield _Server(container.get_wrapped_container(), dsn)
+
+
+@pytest.fixture(scope="module")
+def timescaledb(server: _Server) -> object:
+    return server.container
 
 
 def _sh(
@@ -230,12 +243,12 @@ def _chunk_evidence(container, *databases: str) -> str:
     return "\n".join(one(db) for db in databases)
 
 
-def _compressed_chunks(container, database: str) -> int:
+def _compressed_chunks(container, database: str, hypertable: str = "agent_events") -> int:
     return int(
         _sql(
             container,
             "select count(*) from timescaledb_information.chunks"
-            " where hypertable_name = 'agent_events' and is_compressed",
+            f" where hypertable_name = '{hypertable}' and is_compressed",
             database,
         )
     )
@@ -387,6 +400,76 @@ class TestRoundTrip:
         assert len(dumps) == 1, listing
         assert f"{dumps[0]}.manifest" in listing.split()
         assert not _databases(timescaledb, "syn\\_restore\\_%"), "staging database left behind"
+
+
+#: One uncompressed day of a compressible hypertable, in its own database so
+#: compressing it touches nothing the other tests compare.
+_RACE_SEED = """
+create extension if not exists timescaledb;
+create table public.ev (time timestamptz not null, n int not null);
+select create_hypertable('public.ev', 'time', chunk_time_interval => interval '1 day');
+alter table public.ev set (timescaledb.compress);
+insert into public.ev select timestamptz '2026-10-01' + g * interval '1 hour', g
+    from generate_series(0, 23) g;
+"""
+_LOCK_WAITERS = (
+    "select count(*) from pg_stat_activity where datname = $1 and wait_event_type = 'Lock'"
+)
+
+
+class TestConsistentSnapshot:
+    """A chunk compressed during a backup is in the archive (#2356).
+
+    Compression copies a chunk's rows into a new table and truncates the
+    original. pg_dump snapshots first and locks each table after, and a
+    truncate committed in between reads back empty: one restore lost exactly
+    one day of agent_events (96 of 120 rows). Here the compression holds the
+    chunk's lock until the backup is blocked on it, then commits, which is that
+    window made certain rather than hoped for.
+    """
+
+    @staticmethod
+    async def _backup_while_compressing(server: _Server, db: str, chunk: str) -> str:
+        import asyncpg
+
+        compressor = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            tx = compressor.transaction()
+            await tx.start()
+            await compressor.execute("select compress_chunk($1::regclass)", chunk)
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/race", database=db)
+            )
+            deadline = time.monotonic() + 30
+            while not await watcher.fetchval(_LOCK_WAITERS, db):
+                assert not backup.done(), await backup
+                assert time.monotonic() < deadline, "the backup never waited on the chunk"
+                await asyncio.sleep(0.1)
+            await tx.commit()
+            code, out = await backup
+        finally:
+            await compressor.close()
+            await watcher.close()
+        assert code == 0, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    def test_a_chunk_compressed_while_the_backup_waits_is_kept(self, server: _Server):
+        container, db = server.container, "syn_race"
+        _sql(container, f"create database {db}", "postgres")
+        code, out = _sh(
+            container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", _RACE_SEED, database=db
+        )
+        assert code == 0, out
+        chunk = _sql(container, "select show_chunks('public.ev')", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/race")[0] == 0
+
+        backup = asyncio.run(self._backup_while_compressing(server, db, chunk))
+
+        assert _compressed_chunks(container, db, "ev") == 1
+        _restore(container, backup, "syn_race_restored")
+        assert _sql(container, "select count(*) from public.ev", "syn_race_restored") == "24"
 
 
 class TestNothingIsLost:
