@@ -12,8 +12,10 @@ swap) is ``docker/db-backup/syn-db-backup.sh``, which runs inside the
 
 ``restore FILE [ARGS...]``
     Refuse while executions are in flight (``predeploy_check.py ARGS``; a
-    restore discards running executions too), stop the writers, restore FILE,
-    and start the writers again unless the restore itself failed.
+    restore discards running executions too), pause the scheduled backup,
+    stop the writers, restore FILE, and start the writers again unless the
+    restore itself failed. The scheduled backup is resumed however the restore
+    ends, if it was running before (#1813).
 
 The database's identity (user and database name, never the password) comes
 from the running container, not from ``infra/.env``, which can have changed
@@ -21,7 +23,8 @@ since the container was created. FILE and ARGS only ever travel as argv, so a
 file name is data, never shell.
 
 Exit codes: whatever the step that failed returned; 1 when timescaledb is not
-running or FILE does not exist; 3 when the script refused a populated database
+running, FILE does not exist, or whether db-backup is running cannot be
+read; 3 when the script refused a populated database
 without ``--force`` (the writers are started again, nothing changed).
 """
 
@@ -43,6 +46,13 @@ if TYPE_CHECKING:
 #: docs/deployment/timescaledb-2.29-upgrade.md stops before its backup,
 #: because they reconnect and write the moment Postgres is reachable.
 WRITERS: tuple[str, ...] = ("api", "collector", "event-store", "gateway")
+
+#: The service that runs scheduled backups. Paused (stopped) for the whole
+#: restore so it cannot dump, or prune around, a database mid-swap (#1813).
+#: The restore itself and its ``--force`` pre-backup run in one-off
+#: ``compose run`` containers of the same service, which stopping it does not
+#: touch.
+SCHEDULER = "db-backup"
 
 #: Where the db-backup service mounts BACKUP_DIR, and BACKUP_DIR's default.
 CONTAINER_BACKUP_DIR = "/backups"
@@ -82,6 +92,10 @@ class Compose:
 
     def run(self, *args: str) -> int:
         return subprocess.run(self.argv(*args), check=False).returncode
+
+    def is_running(self, service: str) -> bool:
+        """Whether SERVICE has a running container; raises CalledProcessError."""
+        return bool(self.output("ps", "--status", "running", "--quiet", service).strip())
 
     def output(self, *args: str) -> str:
         """stdout of a command that must succeed; raises CalledProcessError."""
@@ -134,15 +148,41 @@ def restore(
     if not given.is_file():
         print(f"❌ No such backup: {file}")
         return 1
-    directory = given.parent.resolve()
-    name = given.name
-
     rc = predeploy_check(args)
     if rc != 0:
         return rc
 
-    force = [FORCE] if FORCE in args else []
     identity = db_identity(compose)
+    try:
+        scheduler_was_running = compose.is_running(SCHEDULER)
+    except subprocess.CalledProcessError:
+        print(f"❌ Could not tell whether {SCHEDULER} is running; nothing was changed")
+        return 1
+
+    print(f"Pausing scheduled backups: {SCHEDULER}", flush=True)
+    try:
+        rc = compose.run("stop", SCHEDULER)
+        if rc != 0:
+            print(f"❌ Could not stop {SCHEDULER}; nothing was restored")
+            return rc
+        rc = _restore_with_scheduler_paused(compose, identity, given, args)
+    finally:
+        if scheduler_was_running:
+            print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
+            resume_rc = compose.run("start", SCHEDULER)
+            if resume_rc != 0:
+                print(f"⚠️  Could not restart {SCHEDULER}; scheduled backups are OFF until:")
+                print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+                rc = rc or resume_rc
+    return rc
+
+
+def _restore_with_scheduler_paused(
+    compose: Compose, identity: DbIdentity, given: Path, args: Sequence[str]
+) -> int:
+    directory = given.parent.resolve()
+    name = given.name
+    force = [FORCE] if FORCE in args else []
     writers = " ".join(WRITERS)
     print(f"Stopping writers: {writers}", flush=True)
     rc = compose.run("stop", *WRITERS)

@@ -441,29 +441,35 @@ just selfhost-restore /var/backups/syn/syn-20261008T030000Z.dump
 In order, it:
 
 1. Runs the in-flight execution check (`predeploy_check.py`), as `selfhost-update` does.
-2. **Stops the writers: `api`, `collector`, `event-store` and `gateway`.** This
+2. **Pauses scheduled backups** by stopping the `db-backup` service, so a
+   scheduled run cannot fire mid-restore. It is started again however the
+   restore ends (success, refusal, failure or Ctrl-C), but only if it was
+   running before. If it cannot be stopped, nothing is restored; if it cannot
+   be started again, the command fails and prints how to start it.
+3. **Stops the writers: `api`, `collector`, `event-store` and `gateway`.** This
    is the same set the [TimescaleDB 2.29 upgrade](../../docs/deployment/timescaledb-2.29-upgrade.md)
    stops: they reconnect and write the moment Postgres is reachable.
    `timescaledb`, `redis` and `minio` keep running.
-3. Checks the archive against its manifest's sha256. A truncated or altered
+4. Checks the archive against its manifest's sha256. A truncated or altered
    file is refused before anything is touched.
-4. Refuses, changing nothing, if any table in the current database holds a
+5. Refuses, changing nothing, if any table in the current database holds a
    row. It lists those tables. Re-run with `--force` to replace it; `--force`
    also overrides the in-flight execution check, and first takes a fresh
    backup of the current database into `BACKUP_DIR`. If that backup fails,
    nothing is restored.
-5. Restores into a new staging database, between `timescaledb_pre_restore()`
-   and `timescaledb_post_restore()` (without those calls the hypertables come
-   back broken), and checks every table's row count against the manifest. Only
+6. Restores into a new staging database, between `timescaledb_pre_restore()`
+   and `timescaledb_post_restore()` (TimescaleDB's documented requirement;
+   without `post_restore()` the database stays in restore mode and hypertable
+   inserts fail), and checks every table's row count against the manifest. Only
    then does it rename the current `syn` database aside, to
    `syn_pre_restore_<UTC>_<pid>`, and the staging database to `syn`, in one
    transaction. Any failure before that drops only the staging database:
    the current one is untouched. Before the swap it also **pauses execution
    admission inside the restored data** (`maintenance_mode`), and after it
    restarts TimescaleDB's background workers, which a database rename stops.
-6. Starts the writers again. If the restore failed, they are left stopped;
+7. Starts the writers again. If the restore failed, they are left stopped;
    the command prints how to start them.
-7. Leaves admission paused. The backup holds the queue as it was when it was
+8. Leaves admission paused. The backup holds the queue as it was when it was
    taken: dispatches still pending and executions still queued, some of which
    may have run since. With admission paused the API starts none of them.
    Review them, then resume with

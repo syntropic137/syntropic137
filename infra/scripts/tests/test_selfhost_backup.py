@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
-from infra.scripts.selfhost_backup import WRITERS, main
+from infra.scripts.selfhost_backup import SCHEDULER, WRITERS, Compose, main
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,7 +46,26 @@ class FakeDocker:
         }.items():
             monkeypatch.setenv(name, value)
 
-    def configure(self, *, run_exit: int = 0, running: bool = True, run_output: str = "") -> None:
+    def configure(
+        self,
+        *,
+        run_exit: int = 0,
+        running: bool = True,
+        run_output: str = "",
+        scheduler_running: bool = True,
+        ps_exit: int = 0,
+        scheduler_stop_exit: int = 0,
+        scheduler_start_exit: int = 0,
+        writers_stop_exit: int = 0,
+    ) -> None:
+        container_id = "0123abcd" if scheduler_running else ""
+        writers = " ".join(WRITERS)
+        services = (
+            f"  *\" ps \"*) printf '%s\\n' '{container_id}'; exit {ps_exit} ;;\n"
+            f'  *" stop {SCHEDULER}") exit {scheduler_stop_exit} ;;\n'
+            f'  *" start {SCHEDULER}") exit {scheduler_start_exit} ;;\n'
+            f'  *" stop {writers}") exit {writers_stop_exit} ;;\n'
+        )
         printenv = (
             '  *"printenv POSTGRES_USER"*) echo container_user ;;\n'
             '  *"printenv POSTGRES_DB"*) echo container_db ;;\n'
@@ -59,6 +78,7 @@ class FakeDocker:
             f'printf "%s\\n" "$*" >> "{self.calls_file}"\n'
             'case "$*" in\n'
             f"{printenv}"
+            f"{services}"
             f"  *\" run \"*) printf '{run_output}'; exit {run_exit} ;;\n"
             "esac\n"
         )
@@ -171,7 +191,7 @@ class TestRestore:
         docker.configure(run_exit=1)
         file = _backup_file(tmp_path)
         assert main(["--compose", _COMPOSE, "restore", str(file)], PredeployCheck()) == 1
-        assert not any(" start " in c for c in docker.calls)
+        assert not any(c.endswith(f"start {' '.join(WRITERS)}") for c in docker.calls)
         out = capsys.readouterr().out
         assert "Writers left STOPPED" in out
         assert f"start {' '.join(WRITERS)}" in out
@@ -189,6 +209,99 @@ class TestRestore:
         assert main(["--compose", _COMPOSE, "restore", str(file)], PredeployCheck()) == 0
         assert not sentinel.exists(), "the file name was run as a command"
         assert docker.run_call().endswith(f"/restore/{file.name}")
+
+
+class TestSchedulerPausedDuringRestore:
+    """The scheduled db-backup must not run while a restore is in progress (#1813).
+
+    Left running, it can fire mid-restore: dump the database while it is being
+    swapped, or have its pg_dump terminated by the swap. It is paused before
+    anything changes and resumed however the restore ends.
+    """
+
+    _STOP = f"stop {SCHEDULER}"
+    _START = f"start {SCHEDULER}"
+
+    @staticmethod
+    def _index(calls: list[str], suffix: str) -> int:
+        return next(i for i, c in enumerate(calls) if c.endswith(suffix))
+
+    def _restore(self, tmp_path: Path, *extra: str) -> int:
+        file = _backup_file(tmp_path)
+        return main(["--compose", _COMPOSE, "restore", str(file), *extra], PredeployCheck())
+
+    def test_paused_before_writers_stop_and_resumed_after_restore(self, tmp_path, docker):
+        assert self._restore(tmp_path, "--force") == 0
+        calls = docker.calls
+        run = calls.index(docker.run_call())
+        pause = self._index(calls, self._STOP)
+        resume = self._index(calls, self._START)
+        writers_stop = self._index(calls, f"stop {' '.join(WRITERS)}")
+        writers_start = self._index(calls, f"start {' '.join(WRITERS)}")
+        assert pause < writers_stop < run < writers_start
+        assert run < resume
+        assert any(c.endswith(f"ps --status running --quiet {SCHEDULER}") for c in calls)
+
+    def test_resumed_after_a_failed_restore_with_writers_left_stopped(self, tmp_path, docker):
+        docker.configure(run_exit=1)
+        assert self._restore(tmp_path) == 1
+        calls = docker.calls
+        assert calls.index(docker.run_call()) < self._index(calls, self._START)
+        assert not any(c.endswith(f"start {' '.join(WRITERS)}") for c in calls)
+
+    def test_resumed_after_a_refused_restore(self, tmp_path, docker):
+        docker.configure(run_exit=3)
+        assert self._restore(tmp_path) == 3
+        assert any(c.endswith(self._START) for c in docker.calls)
+
+    def test_resumed_when_the_writers_cannot_be_stopped(self, tmp_path, docker):
+        docker.configure(writers_stop_exit=4)
+        assert self._restore(tmp_path) == 4
+        assert not any(" run " in c for c in docker.calls)
+        assert any(c.endswith(self._START) for c in docker.calls)
+
+    def test_resumed_when_the_restore_is_interrupted(self, tmp_path, docker, monkeypatch):
+        real_run = Compose.run
+
+        def interrupted(self: Compose, *args: str) -> int:
+            if args[0] == "run":
+                raise KeyboardInterrupt
+            return real_run(self, *args)
+
+        monkeypatch.setattr(Compose, "run", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            self._restore(tmp_path)
+        assert any(c.endswith(self._START) for c in docker.calls)
+
+    def test_not_started_when_it_was_not_running(self, tmp_path, docker):
+        docker.configure(scheduler_running=False)
+        assert self._restore(tmp_path) == 0
+        assert not any(c.endswith(self._START) for c in docker.calls)
+
+    def test_unknown_scheduler_state_changes_nothing(self, tmp_path, docker, capsys):
+        docker.configure(ps_exit=1)
+        assert self._restore(tmp_path) == 1
+        assert not any(" stop " in c or " run " in c for c in docker.calls)
+        assert f"Could not tell whether {SCHEDULER} is running" in capsys.readouterr().out
+
+    def test_scheduler_that_will_not_stop_blocks_the_restore(self, tmp_path, docker, capsys):
+        docker.configure(scheduler_stop_exit=6)
+        assert self._restore(tmp_path) == 6
+        calls = docker.calls
+        assert not any(" run " in c for c in calls)
+        assert not any(c.endswith(f"stop {' '.join(WRITERS)}") for c in calls)
+        assert "nothing was restored" in capsys.readouterr().out
+
+    def test_failed_resume_is_reported_and_fails_the_command(self, tmp_path, docker, capsys):
+        docker.configure(scheduler_start_exit=7)
+        assert self._restore(tmp_path) == 7
+        out = capsys.readouterr().out
+        assert "scheduled backups are OFF" in out
+        assert f"start {SCHEDULER}" in out
+
+    def test_failed_resume_keeps_the_restore_failure_code(self, tmp_path, docker):
+        docker.configure(run_exit=1, scheduler_start_exit=7)
+        assert self._restore(tmp_path) == 1
 
 
 class TestArguments:
