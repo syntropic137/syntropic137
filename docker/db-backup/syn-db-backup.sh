@@ -232,12 +232,14 @@ require_days() {
 # compression can then truncate) is in the snapshot but not locked. The
 # snapshot is exported by the same statement that checks every table it sees
 # is locked; if one is not, this attempt dumps nothing and the caller retries.
+# READ COMMITTED is stated, not inherited: under a repeatable-read default the
+# snapshot would be the transaction's first, taken before any lock.
 DUMP_LOCK_WAIT=5s
 DUMP_ATTEMPTS=3
 dump_locked() {  # $1 FILE, $2 file pg_dump's exit status is written to
     rm -f -- "$2"
     SYN_DUMP_FILE=$1 SYN_DUMP_RC=$2 SYN_LOCK_WAIT=$DUMP_LOCK_WAIT psql -X -q -At -v ON_ERROR_STOP=1 <<'SQL' || return 1
-begin;
+begin isolation level read committed;
 create temp view syn_dump_tables as
     select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where c.relkind in ('r', 'p')

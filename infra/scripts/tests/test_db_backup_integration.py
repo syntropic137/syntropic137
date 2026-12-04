@@ -455,9 +455,19 @@ class TestConsistentSnapshot:
         line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
         return line.removeprefix("backup ok: ").split(" ")[0]
 
-    def test_a_chunk_compressed_while_the_backup_waits_is_kept(self, server: _Server):
-        container, db = server.container, "syn_race"
+    @pytest.mark.parametrize(
+        ("db", "isolation"),
+        [("syn_race", "read committed"), ("syn_race_rr", "repeatable read")],
+        ids=["default-isolation", "repeatable-read-default"],
+    )
+    def test_a_chunk_compressed_while_the_backup_waits_is_kept(
+        self, server: _Server, db: str, isolation: str
+    ):
+        """Whatever isolation the database defaults to: under repeatable read an
+        inherited BEGIN would snapshot before the locks."""
+        container = server.container
         _sql(container, f"create database {db}", "postgres")
+        _sql(container, f"alter database {db} set default_transaction_isolation = '{isolation}'")
         code, out = _sh(
             container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", _RACE_SEED, database=db
         )
@@ -468,8 +478,8 @@ class TestConsistentSnapshot:
         backup = asyncio.run(self._backup_while_compressing(server, db, chunk))
 
         assert _compressed_chunks(container, db, "ev") == 1
-        _restore(container, backup, "syn_race_restored")
-        assert _sql(container, "select count(*) from public.ev", "syn_race_restored") == "24"
+        _restore(container, backup, f"{db}_restored")
+        assert _sql(container, "select count(*) from public.ev", f"{db}_restored") == "24"
 
     async def _backup_past_a_chunk_created_while_locking(self, server: _Server, db: str) -> str:
         """A chunk created while the backup locks, compressed while it dumps.

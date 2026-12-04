@@ -81,7 +81,8 @@ def _stub(bin_dir: Path, name: str, body: str) -> None:
 _SNAPSHOT = "00000003-0000001B-1"
 #: No sed: a test hooks sed to swap a file at one exact moment.
 _RUN_SHELL_ESCAPES = (
-    'case "$SQL" in *"lock table only"*"pg_export_snapshot()"*"\\if :syn_uncovered"*) ;;'
+    'case "$SQL" in "begin isolation level read committed;"*"lock table only"*'
+    '"pg_export_snapshot()"*"\\if :syn_uncovered"*) ;;'
     " *) exit 9 ;; esac\n"
     "printf '%s\\n' \"$SQL\" | while IFS= read -r l; do\n"
     "    case $l in '\\! '*) printf '%s\\n' \"${l#??}\" ;; esac\n"
