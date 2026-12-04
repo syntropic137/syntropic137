@@ -445,10 +445,13 @@ In order, it:
    scheduled run cannot fire mid-restore. It is started again when the
    restore returns (success, refusal or failure), but only if it was running
    before. If it cannot be stopped, nothing is restored; if it cannot be
-   started again, the command fails and prints how to start it. An
-   interrupted restore (Ctrl-C) leaves it paused, because the restore
-   container may still be running: check `docker ps`, then run the printed
-   `start` command.
+   started again, the command fails and prints how to start it. The restore
+   runs in a uniquely named `syn137-db-restore-<hex>` container, and the
+   scheduler is resumed only once that container is confirmed gone: the
+   docker CLI can exit (killed, connection lost) while the restore goes on.
+   If it is still running, the check fails, or the restore was interrupted
+   (Ctrl-C), scheduled backups stay paused and the command prints the
+   container name and the `start` command to run once it has exited.
 3. **Stops the writers: `api`, `collector`, `event-store` and `gateway`.** This
    is the same set the [TimescaleDB 2.29 upgrade](../../docs/deployment/timescaledb-2.29-upgrade.md)
    stops: they reconnect and write the moment Postgres is reachable.
