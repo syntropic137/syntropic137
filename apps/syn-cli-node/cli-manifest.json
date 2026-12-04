@@ -15,7 +15,13 @@
     {
       "name": "health",
       "args": [],
-      "options": []
+      "options": [
+        {
+          "name": "json",
+          "short": null,
+          "takes_value": false
+        }
+      ]
     },
     {
       "name": "run",
@@ -68,7 +74,13 @@
     {
       "name": "version",
       "args": [],
-      "options": []
+      "options": [
+        {
+          "name": "json",
+          "short": null,
+          "takes_value": false
+        }
+      ]
     }
   ],
   "groups": [
