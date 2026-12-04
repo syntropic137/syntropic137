@@ -161,8 +161,9 @@ class CaptureObservationData(BaseModel):
 
     What a retry needs to find the transcripts again. This field records the
     identity only; it does not itself retry anything. Post-teardown recovery
-    is done by session inventory, which mounts a per-session spool volume and
-    drains it later (session_inventory/recovery_worker.py)."""
+    is done by session inventory, which mounts a per-session spool volume on
+    Docker-backed workspaces and drains it later
+    (session_inventory/recovery_worker.py)."""
 
 
 #: The observation schema that introduced `agent_session_ids`. Below this the
