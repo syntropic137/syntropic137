@@ -65,14 +65,34 @@ function readModelLines(subscription: Record<string, unknown>): string[] {
   return lines;
 }
 
+/** Exit non-zero unless the API is serving. Shared by both output modes so
+ * `syn health --json` is the same gate as `syn health` for a script. */
+function failUnlessServing(status: string): void {
+  if (status === "starting") throw new CLIError("API is still starting");
+  if (status !== "healthy") throw new CLIError("API is unhealthy");
+}
+
 export const healthCommand: CommandDef = {
   name: "health",
   description: "Check API server health status",
-  handler: async () => {
+  options: {
+    json: { type: "boolean", description: "Print the API's /health response body as JSON", default: false },
+  },
+  examples: [
+    "syn health          # verdict, then every degraded reason and warning",
+    "syn health --json   # the /health response, for scripts and agents",
+  ],
+  handler: async ({ values }) => {
     const data = unwrap(await api.GET("/health"), "Health check");
 
     const status = data.status ?? "";
     const mode = data.mode ?? "";
+
+    if (values["json"] === true) {
+      print(JSON.stringify(data));
+      failUnlessServing(status);
+      return;
+    }
 
     // FIRST, above the verdict. `syn health` is how an agent or an operator
     // answers "is the new build live yet?", and until #1380 the API could not
@@ -85,22 +105,25 @@ export const healthCommand: CommandDef = {
     // rather than somewhere it can be forgotten.
     print(style(describeBuild(data.build as BuildInfo | undefined), DIM));
 
-    if (status === "healthy" && mode === "full") {
+    // #1871: an expired Codex credential arrives as a warning with mode
+    // "full", so "Healthy" must wait on the warnings as well as the mode.
+    const notes = [...reasonsOf(data["degraded_reasons"]), ...(data.warnings ?? [])];
+
+    if (status === "healthy" && mode === "full" && notes.length === 0) {
       print(style("Healthy", BOLD, GREEN) + " — all systems operational");
+    } else if (status === "healthy" && mode === "full") {
+      print(style("Needs attention", BOLD, YELLOW) + ` — status: ${status}, mode: ${mode}`);
     } else if (status === "healthy") {
-      print(style("Degraded", BOLD, YELLOW) + ` — mode: ${mode}`);
-      for (const reason of reasonsOf(data["degraded_reasons"])) {
-        print(style(`  • ${reason}`, YELLOW));
-      }
+      print(style("Degraded", BOLD, YELLOW) + ` — status: ${status}, mode: ${mode}`);
     } else if (status === "starting") {
       // Alive but not ready (#1575): a long startup migration is running and
       // every route but /health and /version answers 503 until it finishes.
       print(style("Starting", BOLD, YELLOW) + " — startup still running; retry shortly");
-      throw new CLIError("API is still starting");
     } else {
       print(style("Unhealthy", BOLD, RED) + ` — status: ${status}`);
-      throw new CLIError("API is unhealthy");
     }
+    for (const note of notes) print(style(`  • ${note}`, YELLOW));
+    failUnlessServing(status);
 
     const subscription = data["subscription"];
     if (subscription) {

@@ -6221,6 +6221,8 @@ export interface components {
             session_store?: components["schemas"]["SessionStoreHealth"] | null;
             /** @description The GitHub Events API poller (#1870). Omitted when it is not running, e.g. with no GitHub App configured or polling disabled. */
             event_poller?: components["schemas"]["EventPollerHealth"] | null;
+            /** @description The configured workspace image against the pinned one (#951). null when the workspace settings could not be read. */
+            workspace_image?: components["schemas"]["WorkspaceImageHealth"] | null;
         };
         /**
          * HeatmapDayBucketResponse
@@ -8359,6 +8361,32 @@ export interface components {
          */
         RetainedReason: "unowned" | "not_terminal" | "mounted" | "unreadable" | "dirty" | "unversioned" | "stash" | "unpushed_unproven" | "submodule_store_unproven" | "unreachable_objects" | "capture_unknown" | "identity_changed" | "delete_failed";
         /**
+         * RetainedWorkspaceDir
+         * @description One workspace directory the reclaimer kept, named so an operator can act (#2007).
+         *
+         *     The reclaimer's free-text detail is deliberately not served: it carries host
+         *     paths, container names and raw exception text, and /health is reachable
+         *     without auth on the internal network. Match ``workspace_id`` against the
+         *     reclaimer's log line for it.
+         */
+        RetainedWorkspaceDir: {
+            /**
+             * Workspace Id
+             * @description The kept directory's workspace id.
+             */
+            workspace_id: string;
+            /**
+             * Execution Id
+             * @description The execution that owns it, or null when it was kept before ownership was known.
+             */
+            execution_id: string | null;
+            /**
+             * Size Bytes
+             * @description Bytes the directory holds, as measured.
+             */
+            size_bytes: number;
+        };
+        /**
          * RetainedWorkspaceDirs
          * @description Workspace directories the reclaimer kept for one reason, at its last pass (#1983).
          */
@@ -8367,14 +8395,19 @@ export interface components {
             reason: components["schemas"]["RetainedReason"];
             /**
              * Count
-             * @description Directories kept for this reason.
+             * @description Directories kept for this reason, all of them.
              */
             count: number;
             /**
              * Size Bytes
-             * @description Bytes those directories hold, as measured.
+             * @description Bytes all of those directories hold, as measured.
              */
             size_bytes: number;
+            /**
+             * Examples
+             * @description A capped sample (at most 5) of those directories, largest first, ties by workspace_id. count and size_bytes are totals over every directory, not this sample.
+             */
+            examples: components["schemas"]["RetainedWorkspaceDir"][];
         };
         /**
          * ReviewVerdict
@@ -11059,6 +11092,27 @@ export interface components {
         WorkflowTrendsResponse: {
             /** Trends */
             trends: components["schemas"]["WorkflowCardTrendResponse"][];
+        };
+        /**
+         * WorkspaceImageHealth
+         * @description The workspace image against the pinned one (#951), credentials redacted.
+         */
+        WorkspaceImageHealth: {
+            /**
+             * Configured
+             * @description The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset.
+             */
+            configured: string;
+            /**
+             * Pinned
+             * @description The digest-pinned default this build ships.
+             */
+            pinned: string;
+            /**
+             * Overridden
+             * @description True when the configured image is not the pinned one. Compared by @sha256: digest when both references carry one, otherwise by the exact reference.
+             */
+            overridden: boolean;
         };
         /**
          * WorkspaceReclaimHealth
