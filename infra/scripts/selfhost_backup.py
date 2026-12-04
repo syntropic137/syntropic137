@@ -15,9 +15,10 @@ swap) is ``docker/db-backup/syn-db-backup.sh``, which runs inside the
     restore discards running executions too), pause the scheduled backup,
     stop the writers, restore FILE, and start the writers again unless the
     restore itself failed. The scheduled backup is resumed, if it was running
-    before, once the restore returns AND its uniquely named container is
-    confirmed gone (#1813). Interrupted, still running, or unknown: it stays
-    paused (exit 1 if the restore itself succeeded) and the fix is printed.
+    before, only when the restore CLI exited normally (not signal-killed) AND
+    no container with the restore's unique name is in a non-terminal state
+    (#1813). Interrupted, killed, live, or unknown: it stays paused (exit 1
+    if the restore itself succeeded) and the recovery command is printed.
 
 The database's identity (user and database name, never the password) comes
 from the running container, not from ``infra/.env``, which can have changed
@@ -168,26 +169,56 @@ def restore(
         rc = compose.run("stop", SCHEDULER)
         if rc != 0:
             print(f"❌ Could not stop {SCHEDULER}; nothing was restored")
+            outcome = RestoreOutcome(rc=rc, cli_rc=None)
         else:
-            rc = _restore_with_scheduler_paused(compose, identity, given, args, container)
+            outcome = _restore_with_scheduler_paused(compose, identity, given, args, container)
+        if not scheduler_was_running:
+            return outcome.rc
+        return _resume_scheduler(compose, container, outcome)
     except BaseException:
-        # Interrupted (Ctrl-C) or crashed: the one-off restore container may
-        # still be running after the docker CLI is gone, so resuming here
-        # could overlap a restore in progress. Leave it paused and say so.
+        # Interrupted (Ctrl-C) or crashed anywhere, finalization included: the
+        # one-off restore container may outlive the docker CLI, and a restart
+        # may or may not have happened. Always say how to recover.
         if scheduler_was_running:
             _print_left_paused(compose, container, "Restore interrupted")
         raise
-    if not scheduler_was_running:
-        return rc
-    # The docker CLI exiting (killed, attach lost) does not mean the restore
-    # container has: resume only once it is confirmed gone.
+
+
+@dataclass(frozen=True)
+class RestoreOutcome:
+    """The command's exit code, and the restore CLI's own (None if never launched)."""
+
+    rc: int
+    cli_rc: int | None
+
+
+#: Container states a restore cannot leave on its own: it may still run.
+#: Anything else docker reports (exited, dead, removing) is over.
+_TERMINAL_STATES = frozenset({"exited", "dead", "removing"})
+
+
+def cli_died_abnormally(cli_rc: int) -> bool:
+    """Killed by a signal: negative (Python) or 128+N (a shell's convention)."""
+    return cli_rc < 0 or cli_rc >= 128
+
+
+def _resume_scheduler(compose: Compose, container: str, outcome: RestoreOutcome) -> int:
+    """Start SCHEDULER again only if the restore container is provably over."""
+    rc = outcome.rc
+    # With --rm a finished container vanishes, so "no container" proves
+    # nothing when the CLI was killed: it may have died before the start.
+    if outcome.cli_rc is not None and cli_died_abnormally(outcome.cli_rc):
+        why = f"The restore CLI was killed (exit {outcome.cli_rc})"
+        _print_left_paused(compose, container, why)
+        return rc or 1
     try:
-        still_running = container_running(container)
+        states = container_states(container)
     except (subprocess.CalledProcessError, OSError):
         _print_left_paused(compose, container, f"Could not check whether {container} still runs")
         return rc or 1
-    if still_running:
-        _print_left_paused(compose, container, f"Restore container {container} is still running")
+    live = [s for s in states if s not in _TERMINAL_STATES]
+    if live:
+        _print_left_paused(compose, container, f"Restore container {container} is {live[0]}")
         return rc or 1
     print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
     resume_rc = compose.run("start", SCHEDULER)
@@ -203,15 +234,15 @@ def restore_container_name() -> str:
     return f"syn137-db-restore-{uuid.uuid4().hex[:12]}"
 
 
-def container_running(name: str) -> bool:
-    """Whether a container named exactly NAME runs; raises if docker cannot say."""
+def container_states(name: str) -> list[str]:
+    """The state of every container named exactly NAME, in any state; raises if docker cannot say."""
     out = subprocess.run(
-        ["docker", "ps", "--quiet", "--filter", f"name=^/{name}$"],
+        ["docker", "ps", "--all", "--filter", f"name=^/{name}$", "--format", "{{.State}}"],
         check=True,
         stdout=subprocess.PIPE,
         text=True,
     ).stdout
-    return bool(out.strip())
+    return [line.strip().lower() for line in out.splitlines() if line.strip()]
 
 
 def _print_left_paused(compose: Compose, container: str, why: str) -> None:
@@ -222,7 +253,7 @@ def _print_left_paused(compose: Compose, container: str, why: str) -> None:
 
 def _restore_with_scheduler_paused(
     compose: Compose, identity: DbIdentity, given: Path, args: Sequence[str], container: str
-) -> int:
+) -> RestoreOutcome:
     directory = given.parent.resolve()
     name = given.name
     force = [FORCE] if FORCE in args else []
@@ -230,9 +261,9 @@ def _restore_with_scheduler_paused(
     print(f"Stopping writers: {writers}", flush=True)
     rc = compose.run("stop", *WRITERS)
     if rc != 0:
-        return rc
+        return RestoreOutcome(rc=rc, cli_rc=None)
 
-    rc = compose.run(
+    cli_rc = compose.run(
         "run",
         "--rm",
         "--no-TTY",
@@ -246,18 +277,18 @@ def _restore_with_scheduler_paused(
         f"/restore/{name}",
         *force,
     )
-    if rc not in (0, EXIT_REFUSED_UNCHANGED):
+    if cli_rc not in (0, EXIT_REFUSED_UNCHANGED):
         print(
-            f"❌ Restore failed (exit {rc}); the database was not replaced. Writers left STOPPED:"
+            f"❌ Restore failed (exit {cli_rc}); the database was not replaced. Writers left STOPPED:"
         )
         print(f"   {shlex.join(compose.argv('start', *WRITERS))}")
-        return rc
+        return RestoreOutcome(rc=cli_rc, cli_rc=cli_rc)
 
     print(f"Starting writers: {writers}", flush=True)
     start_rc = compose.run("start", *WRITERS)
     if start_rc != 0:
-        return start_rc
-    if rc == 0:
+        return RestoreOutcome(rc=start_rc, cli_rc=cli_rc)
+    if cli_rc == 0:
         # The restore paused admission inside the restored data, so the API
         # comes up refusing new starts and re-offers no queued work (#1387).
         print(
@@ -267,7 +298,7 @@ def _restore_with_scheduler_paused(
             "   Review it, then resume with PUT /api/v1/maintenance "
             '{"active": false, "reason": "", "actor": "<you>"}'
         )
-    return rc
+    return RestoreOutcome(rc=cli_rc, cli_rc=cli_rc)
 
 
 def main(

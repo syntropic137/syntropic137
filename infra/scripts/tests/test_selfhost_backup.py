@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 
+from infra.scripts import selfhost_backup
 from infra.scripts.selfhost_backup import SCHEDULER, WRITERS, Compose, main
 
 if TYPE_CHECKING:
@@ -57,15 +58,15 @@ class FakeDocker:
         scheduler_stop_exit: int = 0,
         scheduler_start_exit: int = 0,
         writers_stop_exit: int = 0,
-        restore_container_running: bool = False,
+        restore_container_state: str = "",
         container_check_exit: int = 0,
     ) -> None:
         container_id = "0123abcd" if scheduler_running else ""
-        restore_id = "4567ef01" if restore_container_running else ""
         writers = " ".join(WRITERS)
         services = (
-            # `docker ps` (no compose prefix): is the restore container gone?
-            f"  \"ps --quiet --filter name=\"*) printf '%s\\n' '{restore_id}'; "
+            # `docker ps --all` (no compose prefix): what state is the restore
+            # container in? Empty: no such container.
+            f"  \"ps --all --filter name=\"*) printf '%s\\n' '{restore_container_state}'; "
             f"exit {container_check_exit} ;;\n"
             f"  *\" ps \"*) printf '%s\\n' '{container_id}'; exit {ps_exit} ;;\n"
             f'  *" stop {SCHEDULER}") exit {scheduler_stop_exit} ;;\n'
@@ -289,8 +290,46 @@ class TestSchedulerPausedDuringRestore:
         assert f"scheduled backups ({SCHEDULER}) left PAUSED" in out
         assert f"start {SCHEDULER}" in out
 
+    @staticmethod
+    def _interrupt_on(monkeypatch: pytest.MonkeyPatch, target: str, exc: BaseException) -> None:
+        """Raise EXC from finalization step TARGET: 'check' or 'resume'."""
+        if target == "check":
+
+            def boom(name: str) -> list[str]:
+                raise exc
+
+            monkeypatch.setattr(selfhost_backup, "container_states", boom)
+            return
+        real_run = Compose.run
+
+        def run(self: Compose, *args: str) -> int:
+            if args == ("start", SCHEDULER):
+                raise exc
+            return real_run(self, *args)
+
+        monkeypatch.setattr(Compose, "run", run)
+
+    @pytest.mark.parametrize(
+        ("target", "exc"),
+        [
+            ("check", KeyboardInterrupt()),
+            ("resume", KeyboardInterrupt()),
+            ("resume", OSError("docker vanished")),
+        ],
+    )
+    def test_interrupted_finalization_still_prints_recovery(
+        self, tmp_path, docker, monkeypatch, capsys, target, exc
+    ):
+        self._interrupt_on(monkeypatch, target, exc)
+        with pytest.raises(type(exc)):
+            self._restore(tmp_path)
+        out = capsys.readouterr().out
+        assert f"({SCHEDULER}) left PAUSED" in out
+        assert "syn137-db-restore-" in out
+        assert f"start {SCHEDULER}" in out
+
     def _container_checks(self, calls: list[str]) -> list[str]:
-        return [c for c in calls if c.startswith("ps --quiet --filter name=")]
+        return [c for c in calls if c.startswith("ps --all --filter name=")]
 
     def test_restore_container_has_a_unique_name_and_is_checked(self, tmp_path, docker):
         assert self._restore(tmp_path) == 0
@@ -301,7 +340,7 @@ class TestSchedulerPausedDuringRestore:
         )
         assert name, "restore container is not uniquely named"
         checks = self._container_checks(calls)
-        assert checks == [f"ps --quiet --filter name=^/{name.group(1)}$"]
+        assert checks == [f"ps --all --filter name=^/{name.group(1)}$ --format {{{{.State}}}}"]
         assert calls.index(checks[0]) < self._index(calls, self._START)
 
     def test_names_differ_between_restores(self, tmp_path, docker):
@@ -310,23 +349,56 @@ class TestSchedulerPausedDuringRestore:
         names = {c.split("--name ")[1].split()[0] for c in docker.calls if " run " in c}
         assert len(names) == 2
 
-    @pytest.mark.parametrize("run_exit", [1, 137, 3])
-    def test_left_paused_while_the_restore_container_still_runs(
-        self, tmp_path, docker, capsys, run_exit
+    @pytest.mark.parametrize("state", ["running", "created", "restarting", "paused", "weird"])
+    @pytest.mark.parametrize("run_exit", [1, 3])
+    def test_left_paused_while_the_restore_container_is_not_over(
+        self, tmp_path, docker, capsys, run_exit, state
     ):
-        # CLI killed (137) or attach lost (1): it exits, the container may not.
-        docker.configure(run_exit=run_exit, restore_container_running=True)
+        # Attach lost (1): the CLI exits, the container may not, or may not
+        # even have started yet ("created"). Unknown states count as live.
+        docker.configure(run_exit=run_exit, restore_container_state=state)
         assert self._restore(tmp_path) == run_exit
         assert not any(c.endswith(self._START) for c in docker.calls)
         out = capsys.readouterr().out
-        assert "is still running" in out
+        assert f"is {state}" in out
         assert f"({SCHEDULER}) left PAUSED" in out
         assert f"start {SCHEDULER}" in out
 
-    def test_still_running_after_a_successful_exit_fails_the_command(self, tmp_path, docker):
-        docker.configure(restore_container_running=True)
+    def test_live_container_after_a_successful_exit_fails_the_command(self, tmp_path, docker):
+        docker.configure(restore_container_state="created")
         assert self._restore(tmp_path) == 1
         assert not any(c.endswith(self._START) for c in docker.calls)
+
+    @pytest.mark.parametrize("state", ["exited", "dead", "removing"])
+    def test_resumed_when_the_container_is_over(self, tmp_path, docker, state):
+        docker.configure(run_exit=1, restore_container_state=state)
+        assert self._restore(tmp_path) == 1
+        assert any(c.endswith(self._START) for c in docker.calls)
+
+    @pytest.mark.parametrize("run_exit", [137, 143, 130, -9])
+    def test_left_paused_when_the_cli_was_signal_killed(
+        self, tmp_path, docker, monkeypatch, capsys, run_exit
+    ):
+        # --rm makes a finished container vanish, so "no container" proves
+        # nothing once the CLI was killed: it may have died before the start.
+        if run_exit < 0:
+            # subprocess reports death by signal N as -N; a shell cannot exit so.
+            real_run = Compose.run
+
+            def negative(self: Compose, *args: str) -> int:
+                rc = real_run(self, *args)
+                return run_exit if args[0] == "run" else rc
+
+            monkeypatch.setattr(Compose, "run", negative)
+        else:
+            docker.configure(run_exit=run_exit)
+        rc = self._restore(tmp_path)
+        assert rc == run_exit
+        assert not any(c.endswith(self._START) for c in docker.calls)
+        assert not self._container_checks(docker.calls)
+        out = capsys.readouterr().out
+        assert "restore CLI was killed" in out
+        assert f"start {SCHEDULER}" in out
 
     def test_left_paused_when_the_container_check_fails(self, tmp_path, docker, capsys):
         docker.configure(run_exit=1, container_check_exit=1)
@@ -339,9 +411,10 @@ class TestSchedulerPausedDuringRestore:
         assert self._restore(tmp_path) == 1
         assert not any(c.endswith(self._START) for c in docker.calls)
 
-    def test_resumed_once_the_container_is_gone_after_a_cli_failure(self, tmp_path, docker):
-        docker.configure(run_exit=137)
-        assert self._restore(tmp_path) == 137
+    @pytest.mark.parametrize("run_exit", [0, 1, 3])
+    def test_resumed_after_a_normal_exit_with_no_container(self, tmp_path, docker, run_exit):
+        docker.configure(run_exit=run_exit)
+        assert self._restore(tmp_path) == run_exit
         assert any(c.endswith(self._START) for c in docker.calls)
 
     def test_not_started_when_it_was_not_running(self, tmp_path, docker):
