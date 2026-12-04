@@ -62,6 +62,7 @@ class RealTimeProjectionAdapter(CheckpointedProjection):
             "WorkflowCompleted",
             "WorkflowFailed",
             "ExecutionCancelled",
+            "WorkflowInterrupted",
             "SessionStarted",
             "OperationRecorded",
             "SessionCompleted",
