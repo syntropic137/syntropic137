@@ -471,6 +471,75 @@ class TestConsistentSnapshot:
         _restore(container, backup, "syn_race_restored")
         assert _sql(container, "select count(*) from public.ev", "syn_race_restored") == "24"
 
+    async def _backup_past_a_chunk_created_while_locking(self, server: _Server, db: str) -> str:
+        """A chunk created while the backup locks, compressed while it dumps.
+
+        Holding ``late`` (created after ``ev``) stops the backup's lock loop
+        after it has listed the tables. A new day then makes a new chunk, which
+        the list does not have, and a compression of it is started and held.
+        """
+        import asyncpg
+
+        holder = await asyncpg.connect(f"{server.dsn}/{db}")
+        compressor = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            held = holder.transaction()
+            await held.start()
+            await holder.execute("lock table public.late in access exclusive mode")
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/newchunk", database=db)
+            )
+            await self._wait_for_lock_waiters(watcher, db, 1, backup)
+            await compressor.execute(
+                "insert into public.ev select timestamptz '2026-10-02' + g * interval '1 hour', g"
+                " from generate_series(0, 23) g"
+            )
+            chunk = await compressor.fetchval(
+                "select format('%I.%I', chunk_schema, chunk_name)"
+                " from timescaledb_information.chunks where hypertable_name = 'ev'"
+                " order by range_start desc limit 1"
+            )
+            compressing = compressor.transaction()
+            await compressing.start()
+            await compressor.execute("select compress_chunk($1::regclass)", chunk)
+            await held.commit()
+            # Something now waits on the new chunk: pg_dump, unless the backup
+            # saw the chunk was not locked and its retry is locking it.
+            deadline = time.monotonic() + 30
+            while not await compressor.fetchval(
+                "select count(*) from pg_locks where relation = $1::regclass and not granted",
+                chunk,
+            ):
+                assert not backup.done(), await backup
+                assert time.monotonic() < deadline, "nothing waited on the new chunk"
+                await asyncio.sleep(0.1)
+            await compressing.commit()
+            code, out = await asyncio.wait_for(backup, 60)
+        finally:
+            await holder.close()
+            await compressor.close()
+            await watcher.close()
+        assert code == 0, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    def test_a_chunk_created_while_the_backup_locks_is_kept(self, server: _Server):
+        container, db = server.container, "syn_newchunk"
+        _sql(container, f"create database {db}", "postgres")
+        code, out = _sh(
+            container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", _RACE_SEED, database=db
+        )
+        assert code == 0, out
+        _sql(container, "create table public.late (n int)", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/newchunk")[0] == 0
+
+        backup = asyncio.run(self._backup_past_a_chunk_created_while_locking(server, db))
+
+        assert _compressed_chunks(container, db, "ev") == 1
+        _restore(container, backup, "syn_newchunk_restored")
+        assert _sql(container, "select count(*) from public.ev", "syn_newchunk_restored") == "48"
+
     @staticmethod
     async def _wait_for_lock_waiters(watcher, db: str, n: int, backup) -> None:
         deadline = time.monotonic() + 30

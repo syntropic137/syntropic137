@@ -81,7 +81,8 @@ def _stub(bin_dir: Path, name: str, body: str) -> None:
 _SNAPSHOT = "00000003-0000001B-1"
 #: No sed: a test hooks sed to swap a file at one exact moment.
 _RUN_SHELL_ESCAPES = (
-    'case "$SQL" in *"lock table only"*"pg_export_snapshot()"*) ;; *) exit 9 ;; esac\n'
+    'case "$SQL" in *"lock table only"*"pg_export_snapshot()"*"\\if :syn_uncovered"*) ;;'
+    " *) exit 9 ;; esac\n"
     "printf '%s\\n' \"$SQL\" | while IFS= read -r l; do\n"
     "    case $l in '\\! '*) printf '%s\\n' \"${l#??}\" ;; esac\n"
     f"done | SYN_SNAPSHOT={_SNAPSHOT} sh"
@@ -235,6 +236,37 @@ class TestBackup:
 
         assert result.returncode == 0, result.stderr
         assert "attempt 2 of 3" in result.stderr
+        assert len(_published(out)) == 2
+
+    def test_a_snapshot_with_an_unlocked_table_is_not_dumped_from(self, tmp_path, fake_pg):
+        """A table that appeared while locking: that attempt runs no pg_dump (#2356)."""
+        out = tmp_path / "backups"
+        out.mkdir()
+        env = fake_pg(_LISTING_WITH_DATA)
+        bin_dir = Path(env["PATH"].split(os.pathsep)[0])
+        calls, dumps = tmp_path / "psql-calls", tmp_path / "dumps"
+        # The first session finds an uncovered table, as `\if :syn_uncovered`
+        # does: it warns and quits, running no `\!`.
+        _stub(
+            bin_dir,
+            "psql",
+            f'SQL=$(cat)\necho x >> "{calls}"\n'
+            f'if [ "$(wc -l < "{calls}")" -eq 1 ]; then echo "a table appeared" >&2; exit 0; fi\n'
+            f"{_RUN_SHELL_ESCAPES}",
+        )
+        _stub(
+            bin_dir,
+            "pg_dump",
+            f'echo x >> "{dumps}"\n'
+            'for a in "$@"; do case $a in --file=*) echo archive > "${a#--file=}";; esac; done',
+        )
+
+        result = _run("backup", str(out), env=env)
+
+        assert result.returncode == 0, result.stderr
+        assert "attempt 2 of 3" in result.stderr
+        assert len(calls.read_text().splitlines()) == 2
+        assert len(dumps.read_text().splitlines()) == 1, "dumped from the uncovered snapshot"
         assert len(_published(out)) == 2
 
     def test_a_dump_that_keeps_failing_gives_up(self, tmp_path, fake_pg):

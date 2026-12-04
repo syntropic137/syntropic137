@@ -226,25 +226,40 @@ require_days() {
 # waits for pg_dump. So pg_dump waiting on a lock at all means that cycle, and
 # --lock-wait-timeout ends it; the caller retries, by when the queued request
 # has run.
+#
+# The tables are listed before the locks and the snapshot is taken after, so
+# a table created and committed while the loop waits (a new chunk, which a
+# compression can then truncate) is in the snapshot but not locked. The
+# snapshot is exported by the same statement that checks every table it sees
+# is locked; if one is not, this attempt dumps nothing and the caller retries.
 DUMP_LOCK_WAIT=5s
 DUMP_ATTEMPTS=3
 dump_locked() {  # $1 FILE, $2 file pg_dump's exit status is written to
     rm -f -- "$2"
     SYN_DUMP_FILE=$1 SYN_DUMP_RC=$2 SYN_LOCK_WAIT=$DUMP_LOCK_WAIT psql -X -q -At -v ON_ERROR_STOP=1 <<'SQL' || return 1
 begin;
+create temp view syn_dump_tables as
+    select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relkind in ('r', 'p')
+      and n.nspname not in ('pg_catalog', 'information_schema')
+      and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%';
 do $$
 declare t regclass;
 begin
-    for t in select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace
-             where c.relkind in ('r', 'p')
-               and n.nspname not in ('pg_catalog', 'information_schema')
-               and n.nspname not like 'pg\_toast%' and n.nspname not like 'pg\_temp%'
-             order by c.oid
-    loop
+    for t in select oid from syn_dump_tables order by oid loop
         execute format('lock table only %s in access share mode', t);
     end loop;
 end $$;
-select pg_export_snapshot() as syn_snapshot \gset
+select pg_export_snapshot() as syn_snapshot,
+       exists (select 1 from syn_dump_tables d
+               where not exists (select 1 from pg_locks l
+                                 where l.locktype = 'relation' and l.relation = d.oid
+                                   and l.pid = pg_backend_pid() and l.granted)) as syn_uncovered
+\gset
+\if :syn_uncovered
+\warn 'syn-db-backup: a table appeared while locking; not dumping from this snapshot'
+\quit
+\endif
 \setenv SYN_SNAPSHOT :syn_snapshot
 \! pg_dump --snapshot="$SYN_SNAPSHOT" --lock-wait-timeout="$SYN_LOCK_WAIT" --format=custom --file="$SYN_DUMP_FILE"; echo $? >"$SYN_DUMP_RC"
 commit;
