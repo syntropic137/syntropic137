@@ -14,8 +14,9 @@ swap) is ``docker/db-backup/syn-db-backup.sh``, which runs inside the
     Refuse while executions are in flight (``predeploy_check.py ARGS``; a
     restore discards running executions too), pause the scheduled backup,
     stop the writers, restore FILE, and start the writers again unless the
-    restore itself failed. The scheduled backup is resumed however the restore
-    ends, if it was running before (#1813).
+    restore itself failed. The scheduled backup is resumed, if it was running
+    before, whenever the restore returns (#1813); an interrupted restore
+    leaves it paused, since the restore container may still be running.
 
 The database's identity (user and database name, never the password) comes
 from the running container, not from ``infra/.env``, which can have changed
@@ -164,16 +165,24 @@ def restore(
         rc = compose.run("stop", SCHEDULER)
         if rc != 0:
             print(f"❌ Could not stop {SCHEDULER}; nothing was restored")
-            return rc
-        rc = _restore_with_scheduler_paused(compose, identity, given, args)
-    finally:
+        else:
+            rc = _restore_with_scheduler_paused(compose, identity, given, args)
+    except BaseException:
+        # Interrupted (Ctrl-C) or crashed: the one-off restore container may
+        # still be running after the docker CLI is gone, so resuming here
+        # could overlap a restore in progress. Leave it paused and say so.
         if scheduler_was_running:
-            print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
-            resume_rc = compose.run("start", SCHEDULER)
-            if resume_rc != 0:
-                print(f"⚠️  Could not restart {SCHEDULER}; scheduled backups are OFF until:")
-                print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
-                rc = rc or resume_rc
+            print(f"⚠️  Restore interrupted; scheduled backups ({SCHEDULER}) left PAUSED.")
+            print("   Once no restore container is running (docker ps), resume with:")
+            print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+        raise
+    if scheduler_was_running:
+        print(f"Resuming scheduled backups: {SCHEDULER}", flush=True)
+        resume_rc = compose.run("start", SCHEDULER)
+        if resume_rc != 0:
+            print(f"⚠️  Could not restart {SCHEDULER}; scheduled backups are OFF until:")
+            print(f"   {shlex.join(compose.argv('start', SCHEDULER))}")
+            rc = rc or resume_rc
     return rc
 
 

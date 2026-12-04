@@ -442,10 +442,13 @@ In order, it:
 
 1. Runs the in-flight execution check (`predeploy_check.py`), as `selfhost-update` does.
 2. **Pauses scheduled backups** by stopping the `db-backup` service, so a
-   scheduled run cannot fire mid-restore. It is started again however the
-   restore ends (success, refusal, failure or Ctrl-C), but only if it was
-   running before. If it cannot be stopped, nothing is restored; if it cannot
-   be started again, the command fails and prints how to start it.
+   scheduled run cannot fire mid-restore. It is started again when the
+   restore returns (success, refusal or failure), but only if it was running
+   before. If it cannot be stopped, nothing is restored; if it cannot be
+   started again, the command fails and prints how to start it. An
+   interrupted restore (Ctrl-C) leaves it paused, because the restore
+   container may still be running: check `docker ps`, then run the printed
+   `start` command.
 3. **Stops the writers: `api`, `collector`, `event-store` and `gateway`.** This
    is the same set the [TimescaleDB 2.29 upgrade](../../docs/deployment/timescaledb-2.29-upgrade.md)
    stops: they reconnect and write the moment Postgres is reachable.

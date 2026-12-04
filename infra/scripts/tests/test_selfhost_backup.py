@@ -260,18 +260,28 @@ class TestSchedulerPausedDuringRestore:
         assert not any(" run " in c for c in docker.calls)
         assert any(c.endswith(self._START) for c in docker.calls)
 
-    def test_resumed_when_the_restore_is_interrupted(self, tmp_path, docker, monkeypatch):
+    def test_left_paused_when_the_restore_is_interrupted(
+        self, tmp_path, docker, monkeypatch, capsys
+    ):
+        # Ctrl-C while the one-off restore container runs: the docker CLI is
+        # gone but the container may not be, so resuming could overlap it.
         real_run = Compose.run
 
         def interrupted(self: Compose, *args: str) -> int:
+            rc = real_run(self, *args)
             if args[0] == "run":
                 raise KeyboardInterrupt
-            return real_run(self, *args)
+            return rc
 
         monkeypatch.setattr(Compose, "run", interrupted)
         with pytest.raises(KeyboardInterrupt):
             self._restore(tmp_path)
-        assert any(c.endswith(self._START) for c in docker.calls)
+        calls = docker.calls
+        assert any(" run " in c for c in calls), "the restore container was launched"
+        assert not any(c.endswith(self._START) for c in calls)
+        out = capsys.readouterr().out
+        assert f"scheduled backups ({SCHEDULER}) left PAUSED" in out
+        assert f"start {SCHEDULER}" in out
 
     def test_not_started_when_it_was_not_running(self, tmp_path, docker):
         docker.configure(scheduler_running=False)
