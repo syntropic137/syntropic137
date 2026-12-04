@@ -167,6 +167,13 @@ describe("syn watch execution ends with the execution (#1871)", () => {
     expect(output()).toContain("boom");
   });
 
+  it("an interrupt seen on the stream ends the watch, non-zero (#2409)", async () => {
+    vi.mocked(streamSSE).mockImplementation(stream([terminal("WorkflowInterrupted", EXECUTION_ID)]));
+    const err = await within(watch()).catch((e: unknown) => e);
+    expect((err as CLIError).exitCode).toBe(1);
+    expect(output()).toContain("interrupted");
+  });
+
   it("(e) an unknown execution id is an error, not an endless wait", async () => {
     vi.mocked(streamSSE).mockImplementation(stream([]));
     vi.stubGlobal("fetch", vi.fn(async () => detail("", null, 404)));
