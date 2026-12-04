@@ -573,6 +573,11 @@ class EventStreamProcessor:
             execution_id=execution_id,
         )
 
+    @property
+    def leader_native_session_id(self) -> str | None:
+        """The id this run's harness announced so far, readable even if the stream raised (#859)."""
+        return self._leader_native_session_id
+
     async def process_stream(
         self,
         stream: AsyncIterator[str],

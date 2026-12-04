@@ -107,6 +107,7 @@ class AttemptSequence:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         attempts_so_far = self.attempts_at(todo.phase_id or "")
         self.calls.append(todo)

@@ -170,6 +170,21 @@ class TestCaptureRunsBeforeTeardown:
 
     @pytest.mark.unit
     @pytest.mark.asyncio
+    async def test_the_launch_observer_feeds_a_cancelled_phases_capture(self) -> None:
+        """#859: what the launch's on_leader hears reaches the cancel-path probe."""
+        log: list[str] = []
+        capture = _Capture(log)
+        runtime = _runtime(capture, _Workspace(log), _WorkspaceCm(log))
+        launch = runtime.launch(PHASE, session_id="s-1")
+        assert launch.on_leader is not None
+
+        launch.on_leader("native-leader")
+        await runtime.abandon_all("cancel")
+
+        assert capture.seen["expected_agent_session_id"] == "native-leader"
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
     async def test_teardown_still_happens_when_capture_is_off(self) -> None:
         """None means "no store configured", not "skip cleanup"."""
         log: list[str] = []

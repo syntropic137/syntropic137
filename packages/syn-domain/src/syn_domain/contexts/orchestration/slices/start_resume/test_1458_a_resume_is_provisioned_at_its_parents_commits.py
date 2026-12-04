@@ -236,6 +236,7 @@ class _ReadsItsSetup:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         ((_, script),) = await workspace.collect_files([".setup/setup.sh"])
         self.scripts[todo.phase_id or ""] = script.decode()

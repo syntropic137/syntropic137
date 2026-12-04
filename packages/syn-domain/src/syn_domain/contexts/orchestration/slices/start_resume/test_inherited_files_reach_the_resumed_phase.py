@@ -278,6 +278,7 @@ class _ReadsItsInputs:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         self.inputs[todo.phase_id or ""] = dict(
             await workspace.collect_files(["artifacts/input/**"])

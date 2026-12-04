@@ -125,6 +125,7 @@ class _RecordedAttempt:
     workspace: ManagedWorkspace
     agent_env: dict[str, str]
     cost_limit: PhaseCostLimit | None
+    on_leader: object = None
 
 
 @dataclass
@@ -160,6 +161,7 @@ class _RecordingHandler:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         self.attempts.append(
             _RecordedAttempt(
@@ -170,6 +172,7 @@ class _RecordingHandler:
                 workspace=workspace,
                 agent_env=agent_env.copy(),
                 cost_limit=cost_limit,
+                on_leader=on_leader,
             )
         )
         if self.clock is not None and self.takes_seconds:
@@ -473,6 +476,18 @@ class TestWhatIsBuiltOncePerPhaseAndNotOncePerAttempt:
         assert first is not None
         assert len(handler.attempts) == 3
         assert all(attempt.cost_limit is first for attempt in handler.attempts)
+
+    async def test_the_launch_leader_observer_reaches_the_handler(self) -> None:
+        """#859: without it an interrupted run's leader id never reaches capture."""
+
+        def observer(_announced: str) -> None:
+            return None
+
+        handler = _RecordingHandler(scripted=FakeAgentExecutionHandler.success())
+
+        await _run(handler, launch=replace(_launch(), on_leader=observer))
+
+        assert handler.attempts[0].on_leader is observer
 
 
 class TestTheProviderChoosesTheParser:

@@ -418,6 +418,11 @@ class CodexStreamProcessor:
         #: live accumulator (`self._tokens`) is still fed per turn.
         self._held_rows = HeldTokenRows(collector, phase_id)
 
+    @property
+    def leader_native_session_id(self) -> str | None:
+        """The id this run's harness announced so far, readable even if the stream raised (#859)."""
+        return self._leader_native_session_id
+
     async def process_stream(
         self,
         stream: AsyncIterator[str],
