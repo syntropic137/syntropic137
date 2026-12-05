@@ -28,11 +28,16 @@ type ReportedFailureReason = components["schemas"]["ReportedFailureReason"];
 type ReviewVerdict = components["schemas"]["ReviewVerdict"];
 type SourceCommit = components["schemas"]["SourceCommitResponse"];
 
+// The API declares execution status as a plain string, so there is no
+// generated enum to derive this from. These are the statuses the execution
+// list read model writes, plus the API's own "queued" for accepted starts.
+const EXECUTION_STATUSES = ["queued", "running", "completed", "failed", "cancelled", "interrupted"] as const;
+
 const listCommand: CommandDef = {
   name: "list",
   description: "List all workflow executions",
   options: {
-    status: { type: "string", short: "s", description: "Filter by status" },
+    status: { type: "string", short: "s", description: "Filter by status", choices: EXECUTION_STATUSES },
     verdict: { type: "string", description: "Only runs that completed on this review verdict (certified, blocked)" },
     tag: { type: "string", description: "Only executions carrying this tag (repeatable; all must match)", multiple: true },
     page: { type: "string", description: "Page number", default: "1" },

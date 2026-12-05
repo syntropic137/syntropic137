@@ -17,14 +17,21 @@ import { Table } from "../output/table.js";
 
 type FeedbackList = components["schemas"]["FeedbackList"];
 type FeatureDisabled = components["schemas"]["FeatureDisabledResponse"];
+type FeedbackStatus = components["schemas"]["Status"];
+type FeedbackType = components["schemas"]["FeedbackType"];
 
-const STATUS_COLOURS: Record<string, string> = {
+// Keyed by the API's enums, so a value the API adds or drops is a type error
+// here. The generated types carry no runtime list, so the keys are the choices.
+const STATUS_COLOURS: Record<FeedbackStatus, string> = {
   open: YELLOW,
   in_progress: CYAN,
   resolved: GREEN,
   closed: DIM,
   wont_fix: DIM,
 };
+const FEEDBACK_TYPES = Object.keys({
+  bug: true, feature: true, ui_ux: true, performance: true, question: true, other: true,
+} satisfies Record<FeedbackType, true>);
 
 /** The typed 404 the API answers with when SYN_UI_FEEDBACK_ENABLED is off. */
 function disabledNotice(result: { response?: Response; error?: unknown }): string | null {
@@ -38,8 +45,8 @@ const listCommand: CommandDef = {
   name: "list",
   description: "List in-app feedback, newest first",
   options: {
-    status: { type: "string", short: "s", description: "Filter by status (open, in_progress, resolved, closed, wont_fix)" },
-    type: { type: "string", short: "t", description: "Filter by type (bug, feature, ui_ux, performance, question, other)" },
+    status: { type: "string", short: "s", description: "Filter by status", choices: Object.keys(STATUS_COLOURS) },
+    type: { type: "string", short: "t", description: "Filter by type", choices: FEEDBACK_TYPES },
     route: { type: "string", short: "r", description: "Filter by the page path the feedback was left on" },
     execution: { type: "string", short: "e", description: "Filter by the execution the page was about" },
     since: { type: "string", description: "Only feedback created at or after this instant (ISO 8601)" },

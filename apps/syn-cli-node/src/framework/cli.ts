@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { print, printError } from "../output/console.js";
 import type { CommandDef, CommandGroup, ParsedArgs } from "./command.js";
-import { CLIError } from "./errors.js";
+import { CLIError, EXIT_USAGE } from "./errors.js";
 import { renderCommandHelp, renderGroupHelp, renderTopLevelHelp } from "./help.js";
 
 export class CLI {
@@ -117,6 +117,7 @@ export class CLI {
       process.exit(0);
       return;
     }
+    checkChoices(cmd, parsed);
     if (this.preflight && !cmd.skipPreflight) await this.preflight();
     await cmd.handler(parsed);
   }
@@ -142,6 +143,23 @@ export class CLI {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new CLIError(msg);
+    }
+  }
+}
+
+/** Refuse any option value outside its `choices`, each one of a `multiple`. */
+function checkChoices(cmd: CommandDef, parsed: ParsedArgs): void {
+  for (const [name, def] of Object.entries(cmd.options ?? {})) {
+    const { choices } = def;
+    const value = parsed.values[name];
+    if (!choices || typeof value === "boolean" || value === undefined) continue;
+    const values: readonly string[] = typeof value === "string" ? [value] : value;
+    const bad = values.find((v) => !choices.includes(v));
+    if (bad !== undefined) {
+      throw new CLIError(
+        `Invalid value "${bad}" for --${name}. Expected one of: ${choices.join(", ")}.`,
+        EXIT_USAGE,
+      );
     }
   }
 }
