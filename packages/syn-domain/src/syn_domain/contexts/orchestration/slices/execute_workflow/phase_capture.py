@@ -40,6 +40,7 @@ async def capture_phase_session(
     *,
     session_id: str,
     phase_id: str,
+    leader_native_session_id: str | None,
 ) -> AuthoritativeCapture | None:
     """Record whether this phase's session was captured.
 
@@ -79,7 +80,13 @@ async def capture_phase_session(
         # import subtracts the leader from. Returning None on any failure keeps
         # capture fail-open: no import is strictly better than an import that
         # mistakes a partial sweep for a complete one.
-        return await _record(capture, workspace, session_id=session_id, phase_id=phase_id)
+        return await _record(
+            capture,
+            workspace,
+            session_id=session_id,
+            phase_id=phase_id,
+            leader_native_session_id=leader_native_session_id,
+        )
     except Exception:
         logger.exception("Session capture failed for phase %s; continuing with teardown", phase_id)
         return None
@@ -91,6 +98,7 @@ async def _record(
     *,
     session_id: str,
     phase_id: str,
+    leader_native_session_id: str | None,
 ) -> AuthoritativeCapture:
     return await capture.capture_and_record(
         workspace.execute,
@@ -102,6 +110,10 @@ async def _record(
         # transcript. This is what turns an honest empty sweep into a reported
         # gap rather than a silent success.
         expect_sessions=True,
+        # The id the harness announced on its own stdout, which the agent
+        # cannot rewrite. Without it a decoy transcript left in the spool reads
+        # as this phase's session (#859). None when nothing was announced.
+        expected_agent_session_id=leader_native_session_id,
     )
 
 

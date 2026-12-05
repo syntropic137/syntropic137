@@ -187,6 +187,7 @@ class AgentHandlerProtocol(Protocol):
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: Callable[[str], None] | None = None,
     ) -> AgentExecutionResult: ...
 
 

@@ -192,6 +192,7 @@ class AgentLaunchEvidence:
         "_ran_to_the_end",
         "_recorded",
         "_spoke_over",
+        "_unforwarded_line",
         "_wrapper",
         "_wrapper_spoke",
     )
@@ -211,6 +212,18 @@ class AgentLaunchEvidence:
         self._recorded = False
         self._launch_failed = False
         self._wrapper_spoke = False
+        self._unforwarded_line: str | None = None
+
+    @property
+    def unforwarded_line(self) -> str | None:
+        """A line read from the stream but never yielded, or None (#859).
+
+        Set only while the launch is being recorded, so it survives exactly one
+        case: a cancellation landing in that await. The line is the agent's
+        first, which is where a harness announces its session id, and dropping
+        it would leave teardown capture with no id to bind its verdict to.
+        """
+        return self._unforwarded_line
 
     @property
     def launch_failed(self) -> bool:
@@ -261,7 +274,11 @@ class AgentLaunchEvidence:
             else:
                 self._spoke_over = True
                 if self._announced:
+                    # Held across the await: a cancel here would otherwise
+                    # discard the line unread (#859).
+                    self._unforwarded_line = line
                     await self._record()
+                    self._unforwarded_line = None
             yield line
         self._ran_to_the_end = True
 

@@ -12,6 +12,8 @@ export interface SSEEvent {
   data?: Record<string, unknown>;
   timestamp?: string;
   event_type?: string;
+  /** The channel the frame was broadcast on; null on the activity feed. */
+  execution_id?: string | null;
 }
 
 export function parseSseLine(line: string): SSEEvent | null {
@@ -77,6 +79,10 @@ export async function* streamSSE(path: SSEPath): AsyncGenerator<SSEEvent, void, 
       if (event) yield event;
     }
   } finally {
+    // A consumer that stops early must close the connection, or the open
+    // socket keeps the process alive. A stream that already errored rejects
+    // here; that error is the one already propagating, so it is not rethrown.
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

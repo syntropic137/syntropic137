@@ -290,6 +290,7 @@ class _Acts(_ReadsItsSetup):
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         # The production command carries no prompt in argv (#2355): the launch
         # environment does, and the harness reads it on stdin.

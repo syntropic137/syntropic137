@@ -381,6 +381,7 @@ class _AnAgentThatSignsItsWork:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         execution_id = todo.execution_id
         self.launches.append(
@@ -761,6 +762,7 @@ class _OneRunGoesDownWhileTheOtherWorks:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         execution_id = todo.execution_id
         self.sessions[execution_id] = session_id

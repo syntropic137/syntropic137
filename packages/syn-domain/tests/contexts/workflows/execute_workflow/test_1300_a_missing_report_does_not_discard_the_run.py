@@ -132,6 +132,7 @@ class _RecordingAgent(FakeAgentExecutionHandler):
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         found = await workspace.collect_files(patterns=["artifacts/input/**/*"])
         self.injected.append({path: body.decode() for path, body in found})
