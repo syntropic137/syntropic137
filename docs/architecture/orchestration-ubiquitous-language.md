@@ -550,7 +550,9 @@ same. A Phase without the declaration keeps the rule above.
 ## Head Verdict
 
 A Review Verdict as given on one commit (`head_sha`), by the Execution that
-gave it (#2057). A verdict says nothing about a commit pushed after it.
+gave it (#2057). A verdict says nothing about a commit pushed after it. The
+head is a full 40-hex commit id, lowercased; a blank or abbreviated SHA is
+refused, never matched loosely.
 
 ## Ready Override
 

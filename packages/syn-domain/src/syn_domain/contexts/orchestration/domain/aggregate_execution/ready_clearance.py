@@ -26,10 +26,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, field_validator
 
+from syn_domain.contexts.orchestration._shared.evidence_contract import HeadSha
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     ReviewVerdict,
 )
@@ -38,12 +39,23 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+def _lowercase(value: object) -> object:
+    return value.lower() if isinstance(value, str) else value
+
+
+#: A full 40-hex commit id, lowercased so one commit has one spelling. Blank,
+#: abbreviated or non-hex SHAs are refused: a SHA that matches loosely could
+#: let one commit's verdict clear another, or hide a newer `blocked`.
+FullHeadSha = Annotated[HeadSha, BeforeValidator(_lowercase)]
+_FULL_HEAD_SHA: TypeAdapter[str] = TypeAdapter(FullHeadSha)
+
+
 class HeadVerdict(BaseModel):
     """A Review Verdict as given on one commit, by the Execution that gave it."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    head_sha: str
+    head_sha: FullHeadSha
     verdict: ReviewVerdict
     execution_id: str
 
@@ -53,7 +65,7 @@ class ReadyOverride(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    head_sha: str
+    head_sha: FullHeadSha
     reason: str
     #: What the override rests on: a run id, a review URL. Never empty.
     evidence: str
@@ -93,7 +105,11 @@ class ReadyClearance:
 def clear_for_ready(
     head_sha: str, records: Sequence[HeadVerdict | ReadyOverride]
 ) -> ReadyClearance:
-    """Whether `head_sha` is cleared, from every record in recorded order."""
+    """Whether `head_sha` is cleared, from every record in recorded order.
+
+    Raises `ValidationError` when `head_sha` is not a full commit id.
+    """
+    head_sha = _FULL_HEAD_SHA.validate_python(head_sha)
     on_head = [record for record in records if record.head_sha == head_sha]
     if not on_head:
         return ReadyClearance(head_sha=head_sha, reason=ReadyClearanceReason.NO_VERDICT)

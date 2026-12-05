@@ -8,6 +8,7 @@ commits pushed after it. Each test below is one of those paths.
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from syn_domain.contexts.orchestration.domain.aggregate_execution.ready_clearance import (
     HeadVerdict,
@@ -90,6 +91,26 @@ def test_a_blocked_verdict_after_an_override_refuses_again() -> None:
     records = [_override(), _verdict(ReviewVerdict.BLOCKED, run="reverify")]
 
     assert clear_for_ready(HEAD, records).reason is ReadyClearanceReason.BLOCKED
+
+
+def test_a_newer_block_spelled_in_uppercase_still_refuses_the_same_head() -> None:
+    mixed = "Ab" * 20
+    records = [
+        _verdict(ReviewVerdict.CERTIFIED, sha=mixed.lower()),
+        _verdict(ReviewVerdict.BLOCKED, sha=mixed.upper()),
+    ]
+
+    assert clear_for_ready(mixed, records).reason is ReadyClearanceReason.BLOCKED
+
+
+@pytest.mark.parametrize("sha", ["", "   ", HEAD[:7], HEAD[:39], "g" * 40, HEAD + "b"])
+def test_a_sha_that_is_not_a_full_commit_id_is_refused(sha: str) -> None:
+    with pytest.raises(ValidationError):
+        _verdict(ReviewVerdict.CERTIFIED, sha=sha)
+    with pytest.raises(ValidationError):
+        _override(sha)
+    with pytest.raises(ValidationError):
+        clear_for_ready(sha, [])
 
 
 def test_an_override_must_say_why() -> None:
