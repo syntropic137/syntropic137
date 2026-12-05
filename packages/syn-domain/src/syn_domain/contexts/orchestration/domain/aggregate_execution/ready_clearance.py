@@ -28,9 +28,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, field_validator
 
-from syn_domain.contexts.orchestration._shared.evidence_contract import HeadSha
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     ReviewVerdict,
 )
@@ -39,14 +38,12 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-def _lowercase(value: object) -> object:
-    return value.lower() if isinstance(value, str) else value
-
-
 #: A full 40-hex commit id, lowercased so one commit has one spelling. Blank,
 #: abbreviated or non-hex SHAs are refused: a SHA that matches loosely could
-#: let one commit's verdict clear another, or hide a newer `blocked`.
-FullHeadSha = Annotated[HeadSha, BeforeValidator(_lowercase)]
+#: let one commit's verdict clear another, or hide a newer `blocked`. Same id
+#: as `evidence_contract.HeadSha`, but accepts either case and stores lowercase
+#: (pydantic checks the pattern before `to_lower`, so the pattern allows both).
+FullHeadSha = Annotated[str, StringConstraints(to_lower=True, pattern=r"^[0-9a-fA-F]{40}$")]
 _FULL_HEAD_SHA: TypeAdapter[str] = TypeAdapter(FullHeadSha)
 
 
