@@ -482,6 +482,7 @@ class _AgentRun:
                 on_launch=observer_for(session_manager),
                 cost_limit=self._cost_limit,
                 on_push=self._on_push,
+                on_leader=self._launch.on_leader,
             )
         if session_manager is not None:
             await session_manager.finish_invocation(

@@ -55,6 +55,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.phase_capture imp
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_delegate_import import (
     capture_and_import_phase,
     close_phase_workspaces,
+    leader_recorder,
     record_workspace_runtime,
     record_workspace_usage,
     remember_leader_native_id,
@@ -65,7 +66,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.unpushed_work_gua
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from contextlib import AbstractAsyncContextManager
 
     from syn_adapters.workspace_backends.agentic.session_capture_service import (
@@ -111,6 +112,8 @@ class PhaseLaunch:
     #: built at provisioning beside the primary's command (PC-83). None when
     #: the phase declared no fallback.
     fallback: FallbackLaunch | None = None
+    #: Told the leader id the harness announced, however the run ends (#859).
+    on_leader: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -451,13 +454,15 @@ class PhaseRuntime:
         paper over with a default.
         """
         self._session_ids[phase_id] = session_id
+        workspace = self._workspaces[phase_id]
         return PhaseLaunch(
-            workspace=self._workspaces[phase_id],
+            workspace=workspace,
             agent_env=self._envs[phase_id],
             claude_cmd=self._cmds[phase_id],
             started_at=self._started_at.get(phase_id, datetime.now(UTC)),
             session_manager=self._session_managers.get(phase_id),
             fallback=self._fallbacks.get(phase_id),
+            on_leader=leader_recorder(self._leader_native_ids, workspace, phase_id),
         )
 
     async def record_launch(self, phase_id: str) -> None:

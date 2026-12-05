@@ -45,11 +45,24 @@ class TestExpectationsComeFromTheSameSettings:
         # None rather than an empty expectation, so "capture is off" stays
         # distinguishable from "capture ran and told us nothing".
         settings = SessionStoreSettings(url=None)
-        assert build_expectations(settings, "dev", expect_sessions=True) is None
+        assert (
+            build_expectations(
+                settings,
+                "dev",
+                expect_sessions=True,
+                expected_agent_session_id=None,
+            )
+            is None
+        )
 
     def test_expectations_carry_the_configured_store_and_deployment(self) -> None:
         settings = SessionStoreSettings(url="http://store:8799")
-        expect = build_expectations(settings, "dev", expect_sessions=True)
+        expect = build_expectations(
+            settings,
+            "dev",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         assert expect is not None
         assert expect.store_url == "http://store:8799"
         assert expect.deployment == "syntropic137__dev"
@@ -59,7 +72,12 @@ class TestExpectationsComeFromTheSameSettings:
         # Only the caller knows whether an agent actually ran, and that is what
         # stops a deleted spool reading as a clean sweep.
         settings = SessionStoreSettings(url="http://store:8799")
-        expect = build_expectations(settings, "dev", expect_sessions=False)
+        expect = build_expectations(
+            settings,
+            "dev",
+            expect_sessions=False,
+            expected_agent_session_id=None,
+        )
         assert expect is not None
         assert expect.expect_sessions is False
 
@@ -158,6 +176,7 @@ class TestThePhaseToAgentSessionMapping:
                 store_url="http://store:8799",
                 deployment="syntropic137__test",
                 expect_sessions=bool(sessions),
+                expected_agent_session_id=None,
             ),
         )
 
@@ -288,7 +307,12 @@ class TestExpectationsMatchWhatTheContainerActuallyGets:
 
     def test_a_padded_url_still_matches_what_is_injected(self) -> None:
         settings = SessionStoreSettings(url="  http://store:8799  ")
-        expect = build_expectations(settings, "dev", expect_sessions=True)
+        expect = build_expectations(
+            settings,
+            "dev",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         env = build_session_store_env(
             settings,
             execution_id="e-1",
@@ -300,7 +324,12 @@ class TestExpectationsMatchWhatTheContainerActuallyGets:
 
     def test_the_ordinary_case_matches_too(self) -> None:
         settings = SessionStoreSettings(url="http://store:8799")
-        expect = build_expectations(settings, "dev", expect_sessions=True)
+        expect = build_expectations(
+            settings,
+            "dev",
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
         env = build_session_store_env(
             settings,
             execution_id="e-1",

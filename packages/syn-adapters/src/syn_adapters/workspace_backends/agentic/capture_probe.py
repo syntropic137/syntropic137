@@ -15,9 +15,10 @@ WHAT THIS STILL CANNOT PROVE. The probe verifies that the exporter ran, where
 it sent things, and that it lost nothing it SAW. It cannot verify that what the
 exporter saw is everything that existed. An agent that deletes one of its two
 transcripts leaves a sweep reporting `discovered=1` with no losses, which is
-honest and incomplete. Closing that needs a host-known set of expected session
-identities to compare against, which the host does not currently have. Tracked
-rather than papered over: `expect_sessions` closes total deletion only.
+honest and incomplete. `expect_sessions` closes total deletion, and
+`expected_agent_session_id` closes the decoy for the leader session the host
+saw announced (#859). Delegate sessions the host never saw announced are still
+unbound (#843).
 
 FAILING TO ASK IS NOT A FAILURE OF THE RUN. Capture is fail-open by policy: a
 transcript that did not reach the store must never turn an hour of successful

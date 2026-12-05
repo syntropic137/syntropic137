@@ -152,6 +152,36 @@ class TestCaptureRunsBeforeTeardown:
         assert capture.seen["execution_id"] == "e-1"
         # The agent ran, so an empty sweep is a gap rather than a success.
         assert capture.seen["expect_sessions"] is True
+        # Nothing announced in this runtime, so nothing to bind to.
+        assert capture.seen["expected_agent_session_id"] is None
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_the_announced_leader_id_is_the_expected_session(self) -> None:
+        """#859: the probe is asked for the id the harness announced, not just "any"."""
+        log: list[str] = []
+        capture = _Capture(log)
+        runtime = _runtime(capture, _Workspace(log), _WorkspaceCm(log))
+        runtime._leader_native_ids[("e-1", PHASE)] = "native-leader"  # pyright: ignore[reportPrivateUsage]
+
+        await _finalize(runtime)
+
+        assert capture.seen["expected_agent_session_id"] == "native-leader"
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_the_launch_observer_feeds_a_cancelled_phases_capture(self) -> None:
+        """#859: what the launch's on_leader hears reaches the cancel-path probe."""
+        log: list[str] = []
+        capture = _Capture(log)
+        runtime = _runtime(capture, _Workspace(log), _WorkspaceCm(log))
+        launch = runtime.launch(PHASE, session_id="s-1")
+        assert launch.on_leader is not None
+
+        launch.on_leader("native-leader")
+        await runtime.abandon_all("cancel")
+
+        assert capture.seen["expected_agent_session_id"] == "native-leader"
 
     @pytest.mark.unit
     @pytest.mark.asyncio

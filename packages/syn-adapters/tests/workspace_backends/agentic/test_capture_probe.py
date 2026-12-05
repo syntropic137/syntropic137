@@ -24,13 +24,19 @@ from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects 
     ExecutionResult,
 )
 
+_LEADER = "leader-session"
+
 _EXPECT = CaptureExpectations(
-    store_url="http://store:8799", deployment="syntropic137__dev", expect_sessions=True
+    store_url="http://store:8799",
+    deployment="syntropic137__dev",
+    expect_sessions=True,
+    expected_agent_session_id=_LEADER,
 )
 
 _CLEAN = json.dumps(
     {
-        "schema_version": 1,
+        "schema_version": 2,
+        "sessions": [_LEADER],
         "scs_version": "1.0",
         "captured_everything": True,
         "store_url": "http://store:8799",
@@ -166,6 +172,7 @@ class TestNotKnowingIsNeverSuccess:
                 store_url="http://somewhere-else:9999",
                 deployment="syntropic137__dev",
                 expect_sessions=True,
+                expected_agent_session_id=None,
             ),
         )
         assert out.state is CaptureState.UNKNOWN
