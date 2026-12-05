@@ -6944,7 +6944,7 @@
           "repos"
         ],
         "summary": "List Repos Endpoint",
-        "description": "List repos with optional filters.",
+        "description": "List repos with optional filters; ``full_name`` looks one up by owner/name.",
         "operationId": "list_repos_endpoint_repos_get",
         "parameters": [
           {
@@ -7003,6 +7003,22 @@
               "type": "boolean",
               "default": false,
               "title": "Unassigned"
+            }
+          },
+          {
+            "name": "full_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Full Name"
             }
           }
         ],

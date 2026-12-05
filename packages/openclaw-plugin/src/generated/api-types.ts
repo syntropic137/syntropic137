@@ -2200,7 +2200,7 @@ export interface paths {
         };
         /**
          * List Repos Endpoint
-         * @description List repos with optional filters.
+         * @description List repos with optional filters; ``full_name`` looks one up by owner/name.
          */
         get: operations["list_repos_endpoint_repos_get"];
         put?: never;
@@ -15417,6 +15417,7 @@ export interface operations {
                 system_id?: string | null;
                 provider?: string | null;
                 unassigned?: boolean;
+                full_name?: string | null;
             };
             header?: never;
             path?: never;
