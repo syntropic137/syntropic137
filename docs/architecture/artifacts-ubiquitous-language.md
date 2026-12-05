@@ -35,6 +35,8 @@ created before `ArtifactCreated` v5 do not have one; a missing path means
 
 Carries no artifact id of its own, which is why a caller cannot tell from the
 files alone which of several requested Artifacts resolved - see issue #1460.
+The query asked for them can, and refuses a request any of whose ids is Not
+Readable Yet (#2417).
 
 ## Binary Content
 
@@ -92,6 +94,17 @@ locates the bytes, since the object key includes the workflow and execution
 ids and the artifact id alone does not find it (#1652). A deleted Artifact is
 not found either way. Listing and search are not reads by id and stay on the
 read model.
+
+## Not Readable Yet
+
+An artifact id a Phase's collection (or a resume's inheritance) named that the
+read model has no row for. The read model lags, so this is not evidence the
+Artifact is missing, and it is never resolved by handing forward the rows that
+ARE there: dropping the head would make the next file the Phase's alias, a
+wrong deliverable. The injection query reads once, never polls, and raises
+`CollectedArtifactsNotReadableError` naming each Phase and id, which fails the
+provision (#2417). A row that IS read but has no content is not this: it was
+never a deliverable.
 
 ## Creation Time Recovery
 

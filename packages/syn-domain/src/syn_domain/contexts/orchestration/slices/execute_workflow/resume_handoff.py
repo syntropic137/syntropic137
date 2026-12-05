@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from syn_domain.contexts.artifacts import primary_text
+from syn_domain.contexts.artifacts import CollectedArtifactsNotReadableError, primary_text
 from syn_domain.contexts.orchestration.slices.execute_workflow.processor_types import (
     PhaseOutputCache,
 )
@@ -95,13 +95,9 @@ async def inherited_outputs(
 
     files = await _files_by_owner(query, origin)
 
-    # A phase can still resolve PARTIALLY - two artifact ids recorded, one of
-    # them gone - and this function CANNOT see that. `get_files_for_artifacts`
-    # returns files, `PhaseOutputFile` carries no artifact id, and one artifact is
-    # a directory of many files, so file count cannot be compared with id count
-    # in either direction. Detecting it needs the query to report which ids it
-    # resolved; #1460 tracks that. Refusing on a count here would be a false
-    # invariant, not a safer one.
+    # A phase that resolves PARTIALLY - two artifact ids recorded, one of them
+    # gone from the projection - is refused by the query itself (#2417), so
+    # nothing here counts files against ids, which would be a false invariant.
     for phase_id, phase_files in files.items():
         cache.record(phase_id, primary_text(phase_files), phase_files)
     return cache
@@ -126,7 +122,16 @@ async def _files_by_owner(
             wanted_by_owner.setdefault(owner, {})[phase.phase_id] = ids
     files: dict[str, list[PhaseOutputFile]] = {}
     for owner, wanted in wanted_by_owner.items():
-        found = await query.get_files_for_artifacts(owner, wanted)
+        try:
+            found = await query.get_files_for_artifacts(owner, wanted)
+        except CollectedArtifactsNotReadableError as err:
+            # Some named ids unreadable: ranking the rest would pick a substitute head (#2417).
+            msg = (
+                f"Cannot hand resume of {origin.parent_execution_id} its inheritance: "
+                f"execution {owner}, which ran phase(s) {sorted(err.missing)}, cannot read "
+                f"artifact ids they recorded: {err}"
+            )
+            raise InheritanceUnavailableError(msg) from err
         unresolved = sorted(p for p, ids in wanted.items() if ids and not found.get(p))
         if unresolved:
             msg = (
