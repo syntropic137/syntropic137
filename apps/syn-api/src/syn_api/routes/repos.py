@@ -102,8 +102,13 @@ async def list_repos(
     system_id: str | None = None,
     provider: str | None = None,
     unassigned: bool = False,
+    full_name: str | None = None,
 ) -> Result[list[RepoSummaryResponse], RepoError]:
-    """List repos with optional filters."""
+    """List repos with optional filters.
+
+    ``full_name`` matches ``owner/name`` exactly but case-insensitively, as
+    GitHub does, so a caller holding only the name can find the id (#503).
+    """
     from syn_domain.contexts.organization import get_repo_projection
 
     await ensure_connected()
@@ -115,6 +120,9 @@ async def list_repos(
         provider=provider,
         unassigned=unassigned,
     )
+    if full_name is not None:
+        wanted = full_name.casefold()
+        repos = [r for r in repos if r.full_name.casefold() == wanted]
 
     return Ok(
         [
@@ -548,13 +556,15 @@ async def list_repos_endpoint(
     system_id: str | None = None,
     provider: str | None = None,
     unassigned: bool = False,
+    full_name: str | None = None,
 ) -> RepoListResponse:
-    """List repos with optional filters."""
+    """List repos with optional filters; ``full_name`` looks one up by owner/name."""
     result = await list_repos(
         organization_id=organization_id,
         system_id=system_id,
         provider=provider,
         unassigned=unassigned,
+        full_name=full_name,
     )
 
     if isinstance(result, Err):

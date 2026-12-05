@@ -186,6 +186,74 @@ describe("repo commands", () => {
     });
   });
 
+  // #503 M4: `repo show owner/name` 404'd because a slash cannot ride in the
+  // {repo_id} path segment. A ref with a slash is looked up by full_name first.
+  describe("owner/name refs", () => {
+    function requestedUrls(): string[] {
+      return mockFetch.mock.calls.map((c: unknown[]) => (c[0] as Request).url);
+    }
+
+    const repoSummary = { repo_id: "repo-43ca1491", full_name: "Acme/Api", system_id: "", organization_id: "org-1" };
+
+    it("show resolves owner/name to the repo id and shows it", async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ repos: [repoSummary], total: 1 }))
+        .mockResolvedValueOnce(jsonResponse(repoSummary));
+
+      await repoGroup.getCommand("show")!.handler({ positionals: ["acme/api"], values: {} });
+
+      const urls = requestedUrls();
+      expect(urls[0]).toContain("/repos?full_name=acme%2Fapi");
+      expect(urls[1]).toMatch(/\/repos\/repo-43ca1491$/);
+      expect(stdout()).toContain("repo-43ca1491");
+    });
+
+    it("health resolves owner/name before calling the repo-scoped endpoint", async () => {
+      mockFetch
+        .mockResolvedValueOnce(jsonResponse({ repos: [repoSummary], total: 1 }))
+        .mockResolvedValueOnce(jsonResponse({
+          repo_id: "repo-43ca1491", repo_full_name: "Acme/Api", success_rate: 1, trend: "stable",
+          total_executions: 1, recent_cost_usd: "0", window_tokens: 0, last_execution_at: null,
+        }));
+
+      await repoGroup.getCommand("health")!.handler({ positionals: ["acme/api"], values: {} });
+
+      expect(requestedUrls()[1]).toMatch(/\/repos\/repo-43ca1491\/health$/);
+    });
+
+    it("an unknown owner/name fails with a not-found error, not a request", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ repos: [], total: 0 }));
+
+      await expect(
+        repoGroup.getCommand("show")!.handler({ positionals: ["nobody/nothing"], values: {} }),
+      ).rejects.toThrow(CLIError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("an owner/name registered in two orgs is ambiguous and names both ids", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({
+        repos: [repoSummary, { ...repoSummary, repo_id: "repo-other", organization_id: "org-2" }],
+        total: 2,
+      }));
+
+      await expect(
+        repoGroup.getCommand("show")!.handler({ positionals: ["acme/api"], values: {} }),
+      ).rejects.toThrow(CLIError);
+      const err = (process.stderr.write as ReturnType<typeof vi.fn>).mock.calls.map((c: unknown[]) => String(c[0])).join("");
+      expect(err).toContain("repo-43ca1491");
+      expect(err).toContain("repo-other");
+    });
+
+    it("a plain id is passed through without a lookup", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse(repoSummary));
+
+      await repoGroup.getCommand("show")!.handler({ positionals: ["repo-43ca"], values: {} });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(requestedUrls()[0]).toMatch(/\/repos\/repo-43ca$/);
+    });
+  });
+
   // #897: the API decides how honest the total is (total_cost_display); the
   // CLI prints that verdict instead of formatting total_cost_usd itself.
   describe("cost", () => {
