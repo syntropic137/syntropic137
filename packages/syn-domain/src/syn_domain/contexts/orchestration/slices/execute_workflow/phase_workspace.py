@@ -268,6 +268,7 @@ class PhaseWorkspace:
             artifacts=self._collector(),
             completed_phase_ids=completed_phase_ids,
             phase_outputs=phase_outputs,
+            collected_artifact_ids=aggregate.collected_artifact_ids,
             inputs=self._inputs,
             # The execution decides what its repositories are checked out at -
             # the commits it recorded, a resume's being its parent's (#1458),

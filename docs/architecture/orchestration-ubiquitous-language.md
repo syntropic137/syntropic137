@@ -683,6 +683,13 @@ completed it. Carries the artifact ids that Phase produced, and the id of the
 Execution that actually produced them - which may be an ancestor further up a
 chain of Resumes, not the immediate predecessor.
 
+## Latest Collection
+
+The ordered artifact ids a Phase's latest `ArtifactsCollectedForPhase` named
+(`collected_artifact_ids`, #1006): exactly what it hands forward after a restart,
+head first as the alias. A newer collection replaces it, a retry discards it;
+a Phase without one predates the event, and its artifact rows are ranked.
+
 ## Declared Phase
 
 A Phase an Execution set out to do, as its `WorkflowExecutionStarted` stated
