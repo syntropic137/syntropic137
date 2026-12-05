@@ -1985,8 +1985,10 @@ it is off by default.
 
 What the host tells collection about Evidence Gates: that they are on, and over
 which repositories (`EvidenceGatePolicy` on `ArtifactsCollectedCommand`).
-Absent is off. The aggregate reads no settings, so this is how the flag
-`SYN_EVIDENCE_GATE_ENABLED` reaches it.
+Absent is off. The aggregate reads no settings, so this is how a host-side
+flag will reach it. That flag, `SYN_EVIDENCE_GATE_ENABLED`, is planned and does
+not exist yet: no production code builds a policy, so the gate is always off
+until plan PR 6 adds the setting and the adapters (#2085).
 
 ## Predetermined Step
 

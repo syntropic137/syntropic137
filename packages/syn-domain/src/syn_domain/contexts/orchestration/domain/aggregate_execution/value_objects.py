@@ -1441,8 +1441,10 @@ class ObservedHead(BaseModel):
 class EvidenceGatePolicy(BaseModel):
     """What the host tells collection about gates: that they are on, and over which repositories.
 
-    Absent from a command means the gate is OFF (`SYN_EVIDENCE_GATE_ENABLED`
-    defaults false), so every caller written before PR 5b keeps today's path.
+    Absent from a command means the gate is OFF, and today it is always
+    absent: no production code builds one. The setting that will decide it,
+    `SYN_EVIDENCE_GATE_ENABLED`, does not exist yet; plan §A.15 PR 6 adds it
+    with the adapters (#2085). Until then every caller keeps today's path.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
