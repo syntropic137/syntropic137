@@ -114,8 +114,9 @@ class TestAllMovesTheExecutor:
         compose = _with_executor(tmp_path)
         out, _, _ = _dry_run(tmp_path, compose=compose, extra_env=_SPLIT)
         (up,) = _lines(out, "docker compose")
-        assert up.rstrip().endswith("up -d api gateway executor")
-        assert "repoint all three pins" in out
+        # The collector ships with `all` too (#2412), so four pins move.
+        assert up.rstrip().endswith("up -d api gateway collector executor")
+        assert "repoint all four pins" in out
         assert "drain:" in out, "`all` keeps its drain: the executor's runs would die otherwise"
 
     def test_a_host_without_one_never_names_it(self, tmp_path: Path) -> None:
@@ -123,7 +124,7 @@ class TestAllMovesTheExecutor:
         compose = _with_executor(tmp_path)
         out, _, _ = _dry_run(tmp_path, compose=compose)
         (up,) = _lines(out, "docker compose")
-        assert up.rstrip().endswith("up -d api gateway")
+        assert up.rstrip().endswith("up -d api gateway collector")
 
 
 def _between(start: str, end: str) -> str:
