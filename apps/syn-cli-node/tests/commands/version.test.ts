@@ -90,4 +90,27 @@ describe("version command", () => {
     expect(lines[1]).toContain("not a build object");
     expect(stderr).not.toContain("Warning");
   });
+
+  // #1871: one object, both sides and the verdict, for scripts and agents.
+  it("prints the CLI, the server build and the skew as one JSON object with --json", async () => {
+    mockFetch.mockResolvedValue(json(build("0.33.0b5")));
+    await versionCommand.handler({ positionals: [], values: { json: true } });
+    const out = written(process.stdout);
+    expect(JSON.parse(out)).toEqual({
+      cli_version: "0.29.0",
+      server: { kind: "reported", build: build("0.33.0b5") },
+      skew: { kind: "mismatch", cli: "0.29.0", server: "0.33.0b5", cliLine: "0.29", serverLine: "0.33" },
+    });
+    expect(out).not.toContain("Syntropic137 v");
+  });
+
+  it("reports an unreachable server inside the JSON, not as a crash", async () => {
+    mockFetch.mockRejectedValue(new TypeError("fetch failed"));
+    await versionCommand.handler({ positionals: [], values: { json: true } });
+    expect(JSON.parse(written(process.stdout))).toEqual({
+      cli_version: "0.29.0",
+      server: { kind: "unanswered", reason: "fetch failed" },
+      skew: { kind: "undetermined" },
+    });
+  });
 });

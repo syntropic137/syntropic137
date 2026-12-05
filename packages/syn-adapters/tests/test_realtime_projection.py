@@ -352,3 +352,72 @@ class TestCancellationReachesTheActivityFeed:
         assert isinstance(terminal, SSEEventFrame)
         assert terminal.type == "terminal"
         assert run.get_nowait() is None
+
+
+@pytest.mark.unit
+class TestInterruptionEndsTheRunStream:
+    """An interrupted run never transitions again (#1871).
+
+    Dispatched through the coordinator, so the adapter's subscription filter
+    is on the path: an event type it does not subscribe to never reaches the
+    handler, and the watcher of that execution waits forever.
+    """
+
+    @pytest.mark.asyncio
+    async def test_workflow_interrupted_closes_only_its_run_stream_and_reaches_activity(
+        self, projection: RealTimeProjection
+    ) -> None:
+        from datetime import UTC, datetime
+        from unittest.mock import MagicMock
+
+        from event_sourcing import (
+            EventEnvelope,
+            EventMetadata,
+            MemoryCheckpointStore,
+            SubscriptionCoordinator,
+        )
+
+        from syn_adapters.subscriptions.realtime_adapter import RealTimeProjectionAdapter
+        from syn_domain.contexts.orchestration.domain.events.WorkflowInterruptedEvent import (
+            WorkflowInterruptedEvent,
+        )
+
+        coordinator = SubscriptionCoordinator(
+            MagicMock(), MemoryCheckpointStore(), [RealTimeProjectionAdapter(projection)]
+        )
+        activity: SSEQueue = await projection.connect("_activity_")
+        run: SSEQueue = await projection.connect("exec-1")
+        other: SSEQueue = await projection.connect("exec-2")
+        event = WorkflowInterruptedEvent(
+            workflow_id="wf-1",
+            execution_id="exec-1",
+            phase_id="phase-1",
+            interrupted_at=datetime.now(UTC),
+            reason="shutdown",
+        )
+        envelope = EventEnvelope(
+            event=event,
+            metadata=EventMetadata(
+                event_type="WorkflowInterrupted",
+                aggregate_id="exec-1",
+                aggregate_type="WorkflowExecution",
+                aggregate_nonce=3,
+                global_nonce=9,
+            ),
+        )
+        await coordinator.dispatch_event(envelope)
+
+        frame = run.get_nowait()
+        assert isinstance(frame, SSEEventFrame)
+        assert frame.event_type == "WorkflowInterrupted"
+        assert frame.type == "terminal"
+        assert frame.data["reason"] == "shutdown"
+        assert run.get_nowait() is None
+
+        global_frame = activity.get_nowait()
+        assert isinstance(global_frame, SSEEventFrame)
+        assert global_frame.event_type == "WorkflowInterrupted"
+        assert global_frame.data["execution_id"] == "exec-1"
+        assert activity.empty()
+
+        assert other.empty()

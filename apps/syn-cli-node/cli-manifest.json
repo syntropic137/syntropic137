@@ -15,7 +15,13 @@
     {
       "name": "health",
       "args": [],
-      "options": []
+      "options": [
+        {
+          "name": "json",
+          "short": null,
+          "takes_value": false
+        }
+      ]
     },
     {
       "name": "run",
@@ -68,7 +74,13 @@
     {
       "name": "version",
       "args": [],
-      "options": []
+      "options": [
+        {
+          "name": "json",
+          "short": null,
+          "takes_value": false
+        }
+      ]
     }
   ],
   "groups": [
@@ -1721,9 +1733,29 @@
           "args": [],
           "options": [
             {
+              "name": "all",
+              "short": null,
+              "takes_value": false
+            },
+            {
               "name": "include-archived",
               "short": null,
               "takes_value": false
+            },
+            {
+              "name": "json",
+              "short": null,
+              "takes_value": false
+            },
+            {
+              "name": "page",
+              "short": null,
+              "takes_value": true
+            },
+            {
+              "name": "page-size",
+              "short": null,
+              "takes_value": true
             }
           ]
         },
