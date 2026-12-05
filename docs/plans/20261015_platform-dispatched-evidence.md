@@ -428,6 +428,8 @@ The duplicate ADR-072 numbering is noted for whoever renumbers, and is out of sc
 | 7 | Grant the App `Actions: Read and write`. Find and update the manifest location (research Open Q7). Update `docs/deployment/github-app-setup.md:93`, `:436` and `docs/deployment/github-app-security.md`. Each installation owner approves | D | **4 deployed** |
 | 8 | Read path (`apps/syn-api/src/syn_api/types.py`, `just codegen`). Prompts (§A.11) in the adopted workflow. `CLAUDE.md`/`AGENTS.md` "Verification gates" and `.claude/skills/devops/agent_mutation_evidence.md` changed to "declare it". Flag on. Acceptance | W | 2, 3, 5c, 6, 7 |
 
+**Status on `main`, 2026-12-04:** merged are PR 1 (#1987), 2 (#1997), 3 (#2002), 4 (#1998), 5a (#1999), 5b (#2001) and 5c (#2004). PRs 6, 7 and 8 are not started and are tracked by #2085. So the gate is built but never on: no production code builds an `EvidenceGatePolicy`, `WorkflowExecutionProcessor` defaults to `UNWIRED_EVIDENCE_STEPS`, and the setting `SYN_EVIDENCE_GATE_ENABLED` named in §A.3 and under Readiness does not exist yet (PR 6 adds it). PR 7 still needs PR 4 *deployed*, so confirm the running release contains #1998 before raising the App's grant.
+
 **What can run in parallel:** 2, 4 and 5a once 1 lands; 3 once 2 lands. **What serialises:** 7 must follow 4 *deployed*, not merely merged.
 
 **What 4b's DevOps lane owns:**

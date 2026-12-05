@@ -246,7 +246,7 @@ class WorkflowExecutionProcessor:
         #: `run` and `run_resume` only admit, and `run_claimed` drains.
         self._run_queue = run_queue
         #: Drives RUN_EVIDENCE_STEP (plan §A.5). Unwired until the adapters are
-        #: wired (A.15 PR 6); no gate opens before then, because nothing yet
+        #: wired (A.15 PR 6, #2085); no gate opens before then, because nothing yet
         #: attaches an `EvidenceGatePolicy` to collection.
         self._evidence_steps = evidence_steps
         #: What `run_claimed` folds a claimed run's own to-do list from (D8).

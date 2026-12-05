@@ -12,10 +12,32 @@ import { formatCost, formatCostModelKey, formatDuration, formatStatus, formatTim
 import { Table } from "../output/table.js";
 
 
-function reqRepoId(parsed: ParsedArgs): string {
-  const id = parsed.positionals[0];
-  if (!id) { printError("Missing repo-id"); throw new CLIError("Missing argument", 1); }
-  return id;
+const REPO_ARG = { name: "repo-id", description: "Repository ID (or prefix) or owner/name", required: true };
+
+/**
+ * The repo id the first positional names.
+ *
+ * WHY a lookup for owner/name (#503 M4): a repo id never contains a slash and
+ * an owner/name always does, and a slash cannot ride in the {repo_id} path
+ * segment, so `repo show owner/name` 404'd. It is resolved through the list
+ * endpoint's full_name filter instead. The same name may be registered in more
+ * than one organization; that is refused with every candidate id rather than
+ * guessed.
+ */
+async function reqRepoId(parsed: ParsedArgs): Promise<string> {
+  const ref = parsed.positionals[0];
+  if (!ref) { printError("Missing repo-id"); throw new CLIError("Missing argument", 1); }
+  if (!ref.includes("/")) return ref;
+
+  const d = unwrap(await api.GET("/repos", { params: { query: { full_name: ref } } }), "Look up repository");
+  const matches = d.repos ?? [];
+  if (matches.length === 1) return matches[0]!.repo_id;
+  if (matches.length === 0) {
+    printError(`No repository named ${ref}`);
+    throw new CLIError("Repository not found", 1);
+  }
+  printError(`${ref} is registered more than once; use an id: ${matches.map((r) => r.repo_id).join(", ")}`);
+  throw new CLIError("Ambiguous repository", 1);
 }
 
 const registerCommand: CommandDef = {
@@ -105,9 +127,9 @@ const listCommand: CommandDef = {
 const showCommand: CommandDef = {
   name: "show",
   description: "Show repository details",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const d = unwrap(await api.GET("/repos/{repo_id}", { params: { path: { repo_id: id } } }), "Get repository");
     print(`${style("Repository:", BOLD)} ${d.full_name}`);
     print(`  ID:     ${d.repo_id}`);
@@ -119,12 +141,12 @@ const showCommand: CommandDef = {
 const assignCommand: CommandDef = {
   name: "assign",
   description: "Assign a repository to a system",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   options: {
     system: { type: "string", short: "s", description: "System ID to assign to" },
   },
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const system = parsed.values["system"] as string | undefined;
     if (!system) { printError("Missing --system"); throw new CLIError("Missing option", 1); }
     unwrap(await api.POST("/repos/{repo_id}/assign", { params: { path: { repo_id: id } }, body: { system_id: system } }), "Assign repository");
@@ -135,9 +157,9 @@ const assignCommand: CommandDef = {
 const unassignCommand: CommandDef = {
   name: "unassign",
   description: "Remove repository from its system",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     unwrap(await api.POST("/repos/{repo_id}/unassign", { params: { path: { repo_id: id } } }), "Unassign repository");
     printSuccess(`Repository ${id} unassigned from system.`);
   },
@@ -146,9 +168,9 @@ const unassignCommand: CommandDef = {
 const healthCommand: CommandDef = {
   name: "health",
   description: "Show health metrics for a repository",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const d = unwrap(await api.GET("/repos/{repo_id}/health", { params: { path: { repo_id: id } } }), "Get repo health");
 
     print(`${style("Repository Health:", BOLD)} ${id}`);
@@ -164,9 +186,9 @@ const healthCommand: CommandDef = {
 const costCommand: CommandDef = {
   name: "cost",
   description: "Show cost breakdown for a repository",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const d = unwrap(await api.GET("/repos/{repo_id}/cost", { params: { path: { repo_id: id } } }), "Get repo cost");
 
     print(`${style("Repository Costs:", BOLD)} ${id}`);
@@ -191,12 +213,12 @@ const costCommand: CommandDef = {
 const activityCommand: CommandDef = {
   name: "activity",
   description: "Show recent execution activity for a repository",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   options: {
     limit: { type: "string", short: "n", description: "Max results", default: "20" },
   },
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const limit = Number((parsed.values["limit"] as string | undefined) ?? "20");
     const d = unwrap(await api.GET("/repos/{repo_id}/activity", { params: { path: { repo_id: id }, query: { limit } } }), "Get repo activity");
     const items = d.entries ?? [];
@@ -225,12 +247,12 @@ const activityCommand: CommandDef = {
 const failuresCommand: CommandDef = {
   name: "failures",
   description: "Show recent execution failures for a repository",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   options: {
     limit: { type: "string", short: "n", description: "Max results", default: "10" },
   },
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const limit = Number((parsed.values["limit"] as string | undefined) ?? "10");
     const d = unwrap(await api.GET("/repos/{repo_id}/failures", { params: { path: { repo_id: id }, query: { limit } } }), "Get repo failures");
     const items = d.failures ?? [];
@@ -257,12 +279,12 @@ const failuresCommand: CommandDef = {
 const sessionsCommand: CommandDef = {
   name: "sessions",
   description: "Show agent sessions for a repository",
-  args: [{ name: "repo-id", description: "Repository ID", required: true }],
+  args: [REPO_ARG],
   options: {
     limit: { type: "string", short: "n", description: "Max results", default: "20" },
   },
   handler: async (parsed: ParsedArgs) => {
-    const id = reqRepoId(parsed);
+    const id = await reqRepoId(parsed);
     const limit = Number((parsed.values["limit"] as string | undefined) ?? "20");
     const d = unwrap(await api.GET("/repos/{repo_id}/sessions", { params: { path: { repo_id: id }, query: { limit } } }), "Get repo sessions");
     const items = d.sessions ?? [];
