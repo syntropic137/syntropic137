@@ -47,6 +47,12 @@ describe('invalidationsFor (real API event names)', () => {
     const got = names(invalidationsFor(frame('ExecutionCancelled', { workflow_id: 'wf', execution_id: 'ex' })))
     for (const n of ['listExecutions', 'getExecution:ex', 'getWorkflowHistory:wf', 'getContributionHeatmap']) expect(got).toContain(n)
   })
+  it('an interrupted run refreshes its execution, its workflow, evals and the heatmap (#1871)', () => {
+    const got = names(invalidationsFor({ ...frame('WorkflowInterrupted', { workflow_id: 'wf', execution_id: 'ex' }), type: 'terminal' }))
+    for (const n of ['listExecutions', 'getExecution:ex', 'getExecutionCost:ex', 'getWorkflowHistory:wf', 'listWorkflows', 'getWorkflow:wf', 'listEvalRuns', 'getEvalTrend', 'getContributionHeatmap']) {
+      expect(got).toContain(n)
+    }
+  })
   it('a run event with no workflow id refreshes every workflow run list', () => {
     expect(invalidationsFor(frame('WorkflowFailed', {}, 'ex'))).toContainEqual({ name: 'listWorkflowRuns' })
   })

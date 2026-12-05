@@ -143,7 +143,8 @@ async def execution_sse(execution_id: str, request: Request) -> StreamingRespons
     Sends a ``connected`` handshake frame on connect, then forwards every
     domain event emitted by the RealTimeProjection for this execution.
     Closes automatically when a terminal event (WorkflowCompleted /
-    WorkflowFailed) is broadcast, or when the client disconnects.
+    WorkflowFailed / ExecutionCancelled / WorkflowInterrupted) is broadcast,
+    or when the client disconnects.
     """
     realtime = rt.get_realtime_projection_ref()
     queue: SSEQueue = await realtime.connect(execution_id)
