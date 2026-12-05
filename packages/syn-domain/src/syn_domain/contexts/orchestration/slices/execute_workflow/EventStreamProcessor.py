@@ -578,6 +578,24 @@ class EventStreamProcessor:
         """The id this run's harness announced so far, readable even if the stream raised (#859)."""
         return self._leader_native_session_id
 
+    def note_unforwarded_line(self, line: str) -> None:
+        """Take the leader id from a line the stream read but never delivered (#859)."""
+        try:
+            cli_event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if isinstance(cli_event, dict):
+            self._note_leader(cli_event.get("session_id"))  # pyright: ignore[reportUnknownMemberType]
+
+    def _note_leader(self, announced: object) -> None:
+        """Keep the FIRST non-blank id; see `_process_cli_event` for why first wins."""
+        if (
+            self._leader_native_session_id is None
+            and isinstance(announced, str)
+            and announced.strip()
+        ):
+            self._leader_native_session_id = announced
+
     async def process_stream(
         self,
         stream: AsyncIterator[str],
@@ -763,10 +781,7 @@ class EventStreamProcessor:
         # that ever put another session's line on this stream would rebind the
         # leader at the end of the run, and the import would then treat the
         # real leader as a delegate and bill it twice.
-        if self._leader_native_session_id is None:
-            announced = cli_event.get("session_id")
-            if isinstance(announced, str) and announced.strip():
-                self._leader_native_session_id = announced
+        self._note_leader(cli_event.get("session_id"))
 
         if self._announced_model is None:
             self._note_announced_model(cli_event.get("model"), cli_event.get("message"))

@@ -423,6 +423,12 @@ class CodexStreamProcessor:
         """The id this run's harness announced so far, readable even if the stream raised (#859)."""
         return self._leader_native_session_id
 
+    def note_unforwarded_line(self, line: str) -> None:
+        """Take the leader id from a line the stream read but never delivered (#859)."""
+        event = self._parse_event(line)
+        if event is not None and event.get("type") == CodexStreamType.THREAD_STARTED:
+            self._note_leader_session_id(event)
+
     async def process_stream(
         self,
         stream: AsyncIterator[str],

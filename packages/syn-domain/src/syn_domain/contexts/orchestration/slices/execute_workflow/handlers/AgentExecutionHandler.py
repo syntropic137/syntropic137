@@ -642,7 +642,11 @@ class AgentExecutionHandler:
         finally:
             # `finally`: a run cancelled or broken after the harness announced
             # itself still has a transcript to capture, and without its id a
-            # decoy left in the spool reads as CAPTURED (#859).
+            # decoy left in the spool reads as CAPTURED (#859). A cancel inside
+            # the launch marker's await never delivered the first line, which
+            # is where the id is, so it is read from what the marker held.
+            if launch.unforwarded_line is not None:
+                processor.note_unforwarded_line(launch.unforwarded_line)
             if on_leader is not None and processor.leader_native_session_id:
                 on_leader(processor.leader_native_session_id)
 

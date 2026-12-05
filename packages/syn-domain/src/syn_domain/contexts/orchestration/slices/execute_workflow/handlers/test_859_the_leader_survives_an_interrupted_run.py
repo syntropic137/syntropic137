@@ -23,6 +23,9 @@ from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoActio
 from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
     ExecutionResult,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.agent_launch_observation import (
+    announce_as,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
     AgentExecutionHandler,
 )
@@ -33,7 +36,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.phase_delegate_im
 from syn_shared.settings.session_store import SessionStoreSettings
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from syn_adapters.workspace_backends.agentic.capture_probe import WorkspaceExecutor
     from syn_adapters.workspace_backends.agentic.capture_result import AuthoritativeCapture
@@ -69,8 +72,11 @@ class _Workspace:
     def __init__(self, interruption: BaseException) -> None:
         self._interruption = interruption
 
-    def stream(self, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+    def stream(self, *_args: object, wrapper_name: str, **_kwargs: object) -> AsyncIterator[str]:
         async def gen() -> AsyncIterator[str]:
+            # The wrapper's announcement first, as the real transport sends it,
+            # so the agent's first line goes through the launch marker.
+            yield announce_as(wrapper_name)
             yield json.dumps({"type": "system", "subtype": "init", "session_id": _REAL})
             raise self._interruption
 
@@ -107,18 +113,31 @@ class _KeepVerdict:
         return self.verdict
 
 
+async def _cancelled_while_marking_launched() -> None:
+    """A mark_launched await cancelled under it, as shutdown or an idle poll does."""
+    raise asyncio.CancelledError
+
+
 @pytest.mark.parametrize(
-    "interruption",
-    [RuntimeError("stream broke"), asyncio.CancelledError()],
-    ids=["exception", "cancellation"],
+    ("interruption", "on_launch"),
+    [
+        (RuntimeError("stream broke"), None),
+        (asyncio.CancelledError(), None),
+        # The first line is read, then the cancel lands in the launch marker's
+        # await BEFORE the line is yielded, so the processor never sees it.
+        (RuntimeError("never reached"), _cancelled_while_marking_launched),
+    ],
+    ids=["exception", "cancellation", "cancelled-in-launch-marker"],
 )
 async def test_a_decoy_after_an_interrupted_run_is_not_captured(
     interruption: BaseException,
+    on_launch: Callable[[], Awaitable[None]] | None,
 ) -> None:
     workspace = _Workspace(interruption)
     leaders: dict[tuple[str, str], str] = {}
+    expected = asyncio.CancelledError if on_launch is not None else type(interruption)
 
-    with pytest.raises(type(interruption)):
+    with pytest.raises(expected):
         await AgentExecutionHandler(controller=None).handle(
             todo=TodoItem(execution_id="e-1", action=TodoAction.RUN_AGENT, phase_id=_PHASE),
             workspace=workspace,  # type: ignore[arg-type]
@@ -128,6 +147,7 @@ async def test_a_decoy_after_an_interrupted_run_is_not_captured(
             agent_model="claude-opus-4-20250514",
             timeout_seconds=60,
             collector=None,
+            on_launch=on_launch,
             on_leader=leader_recorder(leaders, workspace, _PHASE),  # type: ignore[arg-type]
         )
 
