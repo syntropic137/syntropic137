@@ -1,0 +1,13 @@
+diff --git a/apps/syn-cli-node/src/commands/triggers.ts b/apps/syn-cli-node/src/commands/triggers.ts
+index a8dfd0b5f..efcadb25f 100644
+--- a/apps/syn-cli-node/src/commands/triggers.ts
++++ b/apps/syn-cli-node/src/commands/triggers.ts
+@@ -161,7 +161,7 @@ const listCommand: CommandDef = {
+ 
+     for (const t of items) {
+       table.addRow(
+-        displayId(t.trigger_id),
++        t.trigger_id.slice(0, 12),
+         t.event,
+         displayId(t.repository),
+         t.workflow_name?.slice(0, 12) ?? displayId(t.workflow_id),

@@ -8,6 +8,7 @@ import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim, printSuccess, printWarning } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { printStarted } from "../output/started.js";
 import { style, BOLD, CYAN, DIM, YELLOW } from "../output/ansi.js";
 import { formatCost, formatStatus, formatTimestamp } from "../output/format.js";
@@ -160,10 +161,10 @@ const listCommand: CommandDef = {
 
     for (const t of items) {
       table.addRow(
-        t.trigger_id.slice(0, 12),
+        displayId(t.trigger_id),
         t.event,
-        t.repository.slice(0, 12),
-        (t.workflow_name ?? t.workflow_id).slice(0, 12),
+        displayId(t.repository),
+        t.workflow_name?.slice(0, 12) ?? displayId(t.workflow_id),
         t.unable_to_fire_reason ? `${formatStatus(t.status)} ${style("(unable to fire)", YELLOW)}` : formatStatus(t.status),
         String(t.fire_count),
       );
@@ -173,7 +174,7 @@ const listCommand: CommandDef = {
     // An active rule that can never fire must not read as healthy (#2202).
     for (const t of items) {
       if (t.unable_to_fire_reason) {
-        printWarning(`${t.trigger_id.slice(0, 12)} is unable to fire: ${t.unable_to_fire_reason}`);
+        printWarning(`${displayId(t.trigger_id)} is unable to fire: ${t.unable_to_fire_reason}`);
       }
     }
   },
@@ -239,7 +240,7 @@ const historyCommand: CommandDef = {
 
     const hasBlocked = items.some((h) => h.status === "blocked");
 
-    const table = new Table({ title: `Trigger History: ${id.slice(0, 12)}` });
+    const table = new Table({ title: `Trigger History: ${displayId(id)}` });
     table.addColumn("Time");
     table.addColumn("Execution", { style: DIM });
     table.addColumn("Status");
@@ -253,7 +254,7 @@ const historyCommand: CommandDef = {
       const status = h.status;
       const baseColumns = [
         formatTimestamp(h.fired_at ?? undefined),
-        status === "blocked" ? "—" : h.execution_id.slice(0, 12),
+        status === "blocked" ? "—" : displayId(h.execution_id),
         formatStatus(status),
         status === "blocked" ? "—" : formatCost(String(h.cost_usd ?? "0")),
       ];

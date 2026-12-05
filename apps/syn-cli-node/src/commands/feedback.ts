@@ -11,6 +11,7 @@ import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/com
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printDim } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, CYAN, DIM, GREEN, RED, YELLOW } from "../output/ansi.js";
 import { formatTimestamp } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -92,7 +93,7 @@ const listCommand: CommandDef = {
 
     for (const item of items) {
       table.addRow(
-        item.id.slice(0, 12),
+        displayId(item.id),
         style(item.status, STATUS_COLOURS[item.status] ?? RED),
         item.feedback_type,
         item.route ?? item.url,

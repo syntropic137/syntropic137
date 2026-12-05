@@ -13,6 +13,7 @@ import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM } from "../output/ansi.js";
 import { formatStatus, formatTimestamp } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -62,7 +63,7 @@ const listCommand: CommandDef = {
 
     for (const s of items) {
       table.addRow(
-        s.id.slice(0, 8) + "\u2026",
+        displayId(s.id, 8),
         formatStatus(s.status),
         // The model that RAN, or "X (requested)" (ADR-067 D9). Never
         // the provider: a harness name is not a model.

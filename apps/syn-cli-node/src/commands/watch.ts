@@ -9,6 +9,7 @@ import { streamSSE, type SSEEvent } from "../client/sse.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM, GREEN, RED } from "../output/ansi.js";
 import { formatCost, formatTimestamp, formatTokens } from "../output/format.js";
 
@@ -52,7 +53,7 @@ function extractEventId(data: Record<string, unknown>): string {
 
 function renderEventData(parts: string[], data: Record<string, unknown>): void {
   const id = extractEventId(data);
-  if (id) parts.push(` ${style(id.slice(0, 12), DIM)}`);
+  if (id) parts.push(` ${style(displayId(id), DIM)}`);
   if (data["workflow_name"]) parts.push(` ${String(data["workflow_name"])}`);
   if (data["phase_name"]) parts.push(` phase:${String(data["phase_name"])}`);
   if (data["total_tokens"]) parts.push(` tokens:${formatTokens(Number(data["total_tokens"]))}`);
