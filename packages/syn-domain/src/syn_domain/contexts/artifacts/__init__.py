@@ -32,6 +32,7 @@ from syn_domain.contexts.artifacts._shared import (
     compute_content_hash,
     primary_text,
 )
+from syn_domain.contexts.artifacts._shared.errors import CollectedArtifactsNotReadableError
 from syn_domain.contexts.artifacts.domain.aggregate_artifact.ArtifactAggregate import (
     MAX_INLINE_TEXT_BYTES,
 )
@@ -90,6 +91,7 @@ __all__ = [
     "ArtifactSummary",
     "ArtifactType",
     "ArtifactUploadedEvent",
+    "CollectedArtifactsNotReadableError",
     "ContentType",
     "CreateArtifactCommand",
     "CreateArtifactHandler",

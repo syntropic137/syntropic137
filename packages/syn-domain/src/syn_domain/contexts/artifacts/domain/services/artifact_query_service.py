@@ -8,11 +8,15 @@ See ADR-012: Artifact Storage Architecture
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, runtime_checkable
 
-from syn_domain.contexts.artifacts._shared.errors import ArtifactStorageError
+from syn_domain.contexts.artifacts._shared.errors import (
+    ArtifactStorageError,
+    CollectedArtifactsNotReadableError,
+)
 from syn_domain.contexts.artifacts._shared.value_objects import ContentType, PhaseOutputFile
 
 logger = logging.getLogger(__name__)
@@ -98,12 +102,20 @@ def _injection_rank(artifact: ArtifactSummary) -> tuple[int, int, datetime, str]
     return (primary, 0, instant, artifact.id)
 
 
+class _PhaseRows(NamedTuple):
+    """The rows each phase hands forward, and the named ids the read could not see."""
+
+    rows: dict[str, list[ArtifactSummary]]
+    #: phase id -> ids its collection named that are not in the projection (#2417).
+    unreadable: dict[str, tuple[str, ...]]
+
+
 def _rows_by_phase(
     artifacts: list[ArtifactSummary],
     completed_phase_ids: Sequence[str],
     collected_artifact_ids: Mapping[str, Sequence[str]],
     keep: Callable[[ArtifactSummary], bool],
-) -> dict[str, list[ArtifactSummary]]:
+) -> _PhaseRows:
     """The rows each completed phase hands forward, its alias at the head (#1006).
 
     A phase in ``collected_artifact_ids`` IS its latest collection: exactly the
@@ -111,18 +123,48 @@ def _rows_by_phase(
     attempt's draft, a partial or an external writer's row never takes part.
     A phase absent from it predates the event, and falls back to its rows
     ranked by ``_injection_rank`` (#997), as it was always injected.
+
+    A named id with no row is reported, never skipped (#2417): skipping the
+    head would make the next file the alias. A row ``keep`` rejects is read and
+    is not missing.
     """
     by_id = {artifact.id: artifact for artifact in artifacts}
     rows: dict[str, list[ArtifactSummary]] = {}
+    unreadable: dict[str, tuple[str, ...]] = {}
     for phase_id in completed_phase_ids:
         if phase_id in collected_artifact_ids:
-            named = [by_id[i] for i in collected_artifact_ids[phase_id] if i in by_id]
+            ids = collected_artifact_ids[phase_id]
+            if absent := tuple(i for i in ids if i not in by_id):
+                unreadable[phase_id] = absent
+                continue
+            named = [by_id[i] for i in ids]
         else:
             named = sorted((a for a in artifacts if a.phase_id == phase_id), key=_injection_rank)
         kept = [artifact for artifact in named if keep(artifact)]
         if kept:
             rows[phase_id] = kept
-    return rows
+    return _PhaseRows(rows, unreadable)
+
+
+def _rows_by_artifact(
+    artifacts: list[ArtifactSummary], phase_artifact_ids: Mapping[str, Sequence[str]]
+) -> _PhaseRows:
+    """Exactly the named rows with content, under the phase that named them."""
+    by_id = {artifact.id: artifact for artifact in artifacts}
+    rows: dict[str, list[ArtifactSummary]] = {}
+    unreadable: dict[str, tuple[str, ...]] = {}
+    for phase_id, ids in phase_artifact_ids.items():
+        if absent := tuple(i for i in ids if i not in by_id):
+            unreadable[phase_id] = absent
+        elif kept := [by_id[i] for i in dict.fromkeys(ids) if _has_content(by_id[i])]:
+            rows[phase_id] = kept
+    return _PhaseRows(rows, unreadable)
+
+
+#: How many times a read missing a named id is repeated before the provision
+#: fails, and the first wait; each wait doubles. Bounds the stall to ~8s (#2417).
+PROJECTION_REREADS: Final[int] = 5
+PROJECTION_REREAD_DELAY_SECONDS: Final[float] = 0.25
 
 
 class _ArtifactProjection(Protocol):
@@ -232,6 +274,9 @@ class ArtifactQueryService:
         self,
         projection: _ArtifactProjection,
         content_storage: ArtifactContentStoragePort | None = None,
+        *,
+        rereads: int = PROJECTION_REREADS,
+        reread_delay_seconds: float = PROJECTION_REREAD_DELAY_SECONDS,
     ) -> None:
         """Initialize with an artifact projection.
 
@@ -240,9 +285,43 @@ class ArtifactQueryService:
             content_storage: Where a binary artifact's bytes are (#990). The
                 read model holds text only, so without it a binary file is
                 not handed forward on the restart path - and is logged.
+            rereads: Extra reads when a named id is not readable yet (#2417).
+            reread_delay_seconds: The first wait between reads; each doubles.
         """
         self._projection = projection
         self._content_storage = content_storage
+        self._rereads = rereads
+        self._reread_delay_seconds = reread_delay_seconds
+
+    async def _read_named(
+        self,
+        execution_id: str,
+        select: Callable[[list[ArtifactSummary]], _PhaseRows],
+    ) -> dict[str, list[ArtifactSummary]]:
+        """``select`` over the projection, re-read until every named id is in it (#2417).
+
+        Raises:
+            CollectedArtifactsNotReadableError: still missing after the last read.
+        """
+        delay = self._reread_delay_seconds
+        selected = select(await self._projection.get_by_execution(execution_id))
+        for _ in range(self._rereads):
+            if not selected.unreadable:
+                break
+            logger.info(
+                "Execution %s: named artifact(s) not readable yet %s; re-reading in %.2fs",
+                execution_id,
+                selected.unreadable,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            delay *= 2
+            selected = select(await self._projection.get_by_execution(execution_id))
+        if selected.unreadable:
+            raise CollectedArtifactsNotReadableError(
+                execution_id=execution_id, missing=selected.unreadable
+            )
+        return selected.rows
 
     async def _files(self, rows: list[ArtifactSummary]) -> list[PhaseOutputFile]:
         """The rows as files to hand forward, in the order given.
@@ -311,11 +390,10 @@ class ArtifactQueryService:
         """
         # Empty content is not a deliverable (`CreateArtifactCommand` rejects it,
         # the live cache and the tree skip it), so it is never the alias either.
-        rows = _rows_by_phase(
-            await self._projection.get_by_execution(execution_id),
-            completed_phase_ids,
-            collected_artifact_ids or {},
-            keep=_is_prompt_text,
+        collected = collected_artifact_ids or {}
+        rows = await self._read_named(
+            execution_id,
+            lambda found: _rows_by_phase(found, completed_phase_ids, collected, _is_prompt_text),
         )
         contents: dict[str, str] = {}
         for phase_id, (head, *_) in rows.items():
@@ -352,11 +430,10 @@ class ArtifactQueryService:
         Returns:
             Dict mapping phase_id -> every file that phase handed forward.
         """
-        rows = _rows_by_phase(
-            await self._projection.get_by_execution(execution_id),
-            completed_phase_ids,
-            collected_artifact_ids or {},
-            keep=_has_content,
+        collected = collected_artifact_ids or {}
+        rows = await self._read_named(
+            execution_id,
+            lambda found: _rows_by_phase(found, completed_phase_ids, collected, _has_content),
         )
         return {phase_id: await self._files(phase_rows) for phase_id, phase_rows in rows.items()}
 
@@ -371,16 +448,11 @@ class ArtifactQueryService:
         each list is the artifact a live run would have handed forward as that
         phase's alias. The phase an artifact counts for is the one it was
         NAMED under, not the one its row records.
+
+        A named id missing from the projection is re-read and then raised, as
+        for a collection (#2417): ranking the rest would promote a substitute head.
         """
-        phase_of = {
-            artifact_id: phase_id
-            for phase_id, artifact_ids in phase_artifact_ids.items()
-            for artifact_id in artifact_ids
-        }
-        by_phase: dict[str, list[ArtifactSummary]] = {}
-        for artifact in await self._projection.get_by_execution(execution_id):
-            phase_id = phase_of.get(artifact.id)
-            if phase_id is None or not _has_content(artifact):
-                continue
-            by_phase.setdefault(phase_id, []).append(artifact)
+        by_phase = await self._read_named(
+            execution_id, lambda found: _rows_by_artifact(found, phase_artifact_ids)
+        )
         return {p: await self._files(sorted(r, key=_injection_rank)) for p, r in by_phase.items()}

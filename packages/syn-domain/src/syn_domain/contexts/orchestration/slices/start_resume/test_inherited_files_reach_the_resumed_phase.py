@@ -742,7 +742,9 @@ class TestARefusalNamesTheExecutionItAsked:
             ],
             resume_phase_id="plan",
         )
-        empty = ArtifactQueryService(ArtifactListProjection(InMemoryProjectionStore()))
+        empty = ArtifactQueryService(
+            ArtifactListProjection(InMemoryProjectionStore()), reread_delay_seconds=0
+        )
 
         with pytest.raises(InheritanceUnavailableError) as refused:
             await inherited_outputs(empty, origin)
