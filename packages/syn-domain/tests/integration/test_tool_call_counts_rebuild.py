@@ -422,9 +422,10 @@ async def _hand_migrated_database(admin_url: str) -> AsyncIterator[tuple[str, as
     running the real migration file, and so do the rollups startup validates
     (``_ROLLUP_MIGRATIONS``). The TimescaleDB extension is created
     too, as a privileged role, because ``002_agent_events.sql`` creates it on
-    every real deploy and startup issues ``CREATE EXTENSION IF NOT EXISTS``
-    unconditionally: present, that is a no-op any role may run; absent, it
-    needs CREATE on the database. A database without it is one no deploy
+    every real deploy and a schema-owning startup issues ``CREATE EXTENSION IF
+    NOT EXISTS`` (one with auto-create off runs no DDL at all, #2412):
+    present, that is a no-op any role may run; absent, it needs CREATE on the
+    database. A database without it is one no deploy
     produces, and the no-CREATE-privilege test below would fail on the
     extension instead of measuring the tally. Nothing else is prepared: what
     happens next is whatever the test does, and then entirely

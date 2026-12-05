@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -115,8 +116,15 @@ async def _production_schema(dsn: str) -> None:
         await conn.close()
 
 
+@dataclass(frozen=True)
+class _Server:
+    container: object
+    #: Reachable from the test process; append ``/DATABASE``.
+    dsn: str
+
+
 @pytest.fixture(scope="module")
-def timescaledb() -> Iterator[object]:
+def server() -> Iterator[_Server]:
     from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(_IMAGE, username="syn", password=_PASSWORD, dbname="syn")
@@ -124,10 +132,15 @@ def timescaledb() -> Iterator[object]:
     with container:
         dsn = (
             f"postgresql://syn:{_PASSWORD}@{container.get_container_host_ip()}:"
-            f"{container.get_exposed_port(5432)}/syn"
+            f"{container.get_exposed_port(5432)}"
         )
-        asyncio.run(_production_schema(dsn))
-        yield container.get_wrapped_container()
+        asyncio.run(_production_schema(f"{dsn}/syn"))
+        yield _Server(container.get_wrapped_container(), dsn)
+
+
+@pytest.fixture(scope="module")
+def timescaledb(server: _Server) -> object:
+    return server.container
 
 
 def _sh(
@@ -237,12 +250,12 @@ def _chunk_evidence(container, *databases: str) -> str:
     return "\n".join(one(db) for db in databases)
 
 
-def _compressed_chunks(container, database: str) -> int:
+def _compressed_chunks(container, database: str, hypertable: str = "agent_events") -> int:
     return int(
         _sql(
             container,
             "select count(*) from timescaledb_information.chunks"
-            " where hypertable_name = 'agent_events' and is_compressed",
+            f" where hypertable_name = '{hypertable}' and is_compressed",
             database,
         )
     )
@@ -394,6 +407,216 @@ class TestRoundTrip:
         assert len(dumps) == 1, listing
         assert f"{dumps[0]}.manifest" in listing.split()
         assert not _databases(timescaledb, "syn\\_restore\\_%"), "staging database left behind"
+
+
+#: One uncompressed day of a compressible hypertable, in its own database so
+#: compressing it touches nothing the other tests compare.
+_RACE_SEED = """
+create extension if not exists timescaledb;
+create table public.ev (time timestamptz not null, n int not null);
+select create_hypertable('public.ev', 'time', chunk_time_interval => interval '1 day');
+alter table public.ev set (timescaledb.compress);
+insert into public.ev select timestamptz '2026-10-01' + g * interval '1 hour', g
+    from generate_series(0, 23) g;
+"""
+_LOCK_WAITERS = (
+    "select count(*) from pg_stat_activity where datname = $1 and wait_event_type = 'Lock'"
+)
+
+
+class TestConsistentSnapshot:
+    """A chunk compressed during a backup is in the archive (#2356).
+
+    Compression copies a chunk's rows into a new table and truncates the
+    original. pg_dump snapshots first and locks each table after, and a
+    truncate committed in between reads back empty: one restore lost exactly
+    one day of agent_events (96 of 120 rows). Here the compression holds the
+    chunk's lock until the backup is blocked on it, then commits, which is that
+    window made certain rather than hoped for.
+    """
+
+    @staticmethod
+    async def _backup_while_compressing(server: _Server, db: str, chunk: str) -> str:
+        import asyncpg
+
+        compressor = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            tx = compressor.transaction()
+            await tx.start()
+            await compressor.execute("select compress_chunk($1::regclass)", chunk)
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/race", database=db)
+            )
+            deadline = time.monotonic() + 30
+            while not await watcher.fetchval(_LOCK_WAITERS, db):
+                assert not backup.done(), await backup
+                assert time.monotonic() < deadline, "the backup never waited on the chunk"
+                await asyncio.sleep(0.1)
+            await tx.commit()
+            code, out = await backup
+        finally:
+            await compressor.close()
+            await watcher.close()
+        assert code == 0, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    @pytest.mark.parametrize(
+        ("db", "isolation"),
+        [("syn_race", "read committed"), ("syn_race_rr", "repeatable read")],
+        ids=["default-isolation", "repeatable-read-default"],
+    )
+    def test_a_chunk_compressed_while_the_backup_waits_is_kept(
+        self, server: _Server, db: str, isolation: str
+    ):
+        """Whatever isolation the database defaults to: under repeatable read an
+        inherited BEGIN would snapshot before the locks."""
+        container = server.container
+        _sql(container, f"create database {db}", "postgres")
+        _sql(container, f"alter database {db} set default_transaction_isolation = '{isolation}'")
+        code, out = _sh(
+            container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", _RACE_SEED, database=db
+        )
+        assert code == 0, out
+        chunk = _sql(container, "select show_chunks('public.ev')", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/race")[0] == 0
+
+        backup = asyncio.run(self._backup_while_compressing(server, db, chunk))
+
+        assert _compressed_chunks(container, db, "ev") == 1
+        _restore(container, backup, f"{db}_restored")
+        assert _sql(container, "select count(*) from public.ev", f"{db}_restored") == "24"
+
+    async def _backup_past_a_chunk_created_while_locking(self, server: _Server, db: str) -> str:
+        """A chunk created while the backup locks, compressed while it dumps.
+
+        Holding ``late`` (created after ``ev``) stops the backup's lock loop
+        after it has listed the tables. A new day then makes a new chunk, which
+        the list does not have, and a compression of it is started and held.
+        """
+        import asyncpg
+
+        holder = await asyncpg.connect(f"{server.dsn}/{db}")
+        compressor = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            held = holder.transaction()
+            await held.start()
+            await holder.execute("lock table public.late in access exclusive mode")
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/newchunk", database=db)
+            )
+            await self._wait_for_lock_waiters(watcher, db, 1, backup)
+            await compressor.execute(
+                "insert into public.ev select timestamptz '2026-10-02' + g * interval '1 hour', g"
+                " from generate_series(0, 23) g"
+            )
+            chunk = await compressor.fetchval(
+                "select format('%I.%I', chunk_schema, chunk_name)"
+                " from timescaledb_information.chunks where hypertable_name = 'ev'"
+                " order by range_start desc limit 1"
+            )
+            compressing = compressor.transaction()
+            await compressing.start()
+            await compressor.execute("select compress_chunk($1::regclass)", chunk)
+            await held.commit()
+            # Something now waits on the new chunk: pg_dump, unless the backup
+            # saw the chunk was not locked and its retry is locking it.
+            deadline = time.monotonic() + 30
+            while not await compressor.fetchval(
+                "select count(*) from pg_locks where relation = $1::regclass and not granted",
+                chunk,
+            ):
+                assert not backup.done(), await backup
+                assert time.monotonic() < deadline, "nothing waited on the new chunk"
+                await asyncio.sleep(0.1)
+            await compressing.commit()
+            code, out = await asyncio.wait_for(backup, 60)
+        finally:
+            await holder.close()
+            await compressor.close()
+            await watcher.close()
+        assert code == 0, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    def test_a_chunk_created_while_the_backup_locks_is_kept(self, server: _Server):
+        container, db = server.container, "syn_newchunk"
+        _sql(container, f"create database {db}", "postgres")
+        code, out = _sh(
+            container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", _RACE_SEED, database=db
+        )
+        assert code == 0, out
+        _sql(container, "create table public.late (n int)", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/newchunk")[0] == 0
+
+        backup = asyncio.run(self._backup_past_a_chunk_created_while_locking(server, db))
+
+        assert _compressed_chunks(container, db, "ev") == 1
+        _restore(container, backup, "syn_newchunk_restored")
+        assert _sql(container, "select count(*) from public.ev", "syn_newchunk_restored") == "48"
+
+    @staticmethod
+    async def _wait_for_lock_waiters(watcher, db: str, n: int, backup) -> None:
+        deadline = time.monotonic() + 30
+        while await watcher.fetchval(_LOCK_WAITERS, db) < n:
+            assert not backup.done(), await backup
+            assert time.monotonic() < deadline, f"never saw {n} lock waiters"
+            await asyncio.sleep(0.1)
+
+    async def _backup_past_a_queued_exclusive_lock(self, server: _Server, db: str) -> str:
+        """An ACCESS EXCLUSIVE queued after the backup's locks, before pg_dump's.
+
+        ``late`` is created after ``early``, so the backup locks it later:
+        holding ``late`` stops the backup between its two locks, which is when
+        the exclusive request on ``early`` is queued.
+        """
+        import asyncpg
+
+        holder = await asyncpg.connect(f"{server.dsn}/{db}")
+        exclusive = await asyncpg.connect(f"{server.dsn}/{db}")
+        watcher = await asyncpg.connect(f"{server.dsn}/postgres")
+        try:
+            held = holder.transaction()
+            await held.start()
+            await holder.execute("lock table public.late in access exclusive mode")
+            backup = asyncio.ensure_future(
+                asyncio.to_thread(_script, server.container, "backup", "/tmp/cycle", database=db)
+            )
+            await self._wait_for_lock_waiters(watcher, db, 1, backup)
+            queued = exclusive.transaction()
+            await queued.start()
+            granted = asyncio.ensure_future(
+                exclusive.execute("lock table public.early in access exclusive mode")
+            )
+            await self._wait_for_lock_waiters(watcher, db, 2, backup)
+            await held.commit()
+            # Granted only once the backup lets go of early: without a bound
+            # on pg_dump's wait, never.
+            await asyncio.wait_for(granted, 60)
+            await queued.commit()
+            code, out = await asyncio.wait_for(backup, 60)
+        finally:
+            await holder.close()
+            await exclusive.close()
+            await watcher.close()
+        assert code == 0, out
+        assert "attempt 2 of 3" in out, out
+        line = next(line for line in out.splitlines() if line.startswith("backup ok: "))
+        return line.removeprefix("backup ok: ").split(" ")[0]
+
+    def test_an_exclusive_lock_queued_during_the_backup_does_not_hang_it(self, server: _Server):
+        container, db = server.container, "syn_cycle"
+        _sql(container, f"create database {db}", "postgres")
+        _sql(container, "create table public.early (n int); create table public.late (n int)", db)
+        _sql(container, "insert into public.early select generate_series(1, 7)", db)
+        assert _sh(container, "mkdir", "-p", "/tmp/cycle")[0] == 0
+
+        backup = asyncio.run(self._backup_past_a_queued_exclusive_lock(server, db))
+
+        _restore(container, backup, "syn_cycle_restored")
+        assert _sql(container, "select count(*) from public.early", "syn_cycle_restored") == "7"
 
 
 class TestNothingIsLost:

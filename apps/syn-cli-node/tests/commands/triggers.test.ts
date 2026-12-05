@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { triggersGroup } from "../../src/commands/triggers.js";
+import { CLI } from "../../src/framework/cli.js";
 import { CLIError } from "../../src/framework/errors.js";
 import type { components } from "../../src/generated/api-types.js";
 
@@ -304,5 +305,45 @@ describe("triggers commands", () => {
     expect(stdout()).toContain("resumed");
     // Only one fetch call (PATCH) — no follow-up GET that would read stale projection
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  describe("list --status choices (#1871)", () => {
+    // run() calls process.exit; a no-op spy lets it fall through to a second
+    // exit(2), so assertions read the first call only.
+    function runCli(...argv: string[]): Promise<void> {
+      const cli = new CLI({ name: "syn", description: "test", version: "0" });
+      cli.addGroup(triggersGroup);
+      return cli.run(["triggers", "list", ...argv]);
+    }
+
+    function stderr(): string {
+      return (process.stderr.write as ReturnType<typeof vi.fn>).mock.calls
+        .map((c: unknown[]) => String(c[0]))
+        .join("");
+    }
+
+    it("refuses an unknown status with exit 2, naming every allowed value, without calling the API", async () => {
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as unknown as (code?: number) => never);
+      await runCli("--status", "bogus");
+      expect(exit.mock.calls[0]).toEqual([2]);
+      expect(stderr()).toContain('Invalid value "bogus" for --status. Expected one of: active, paused, deleted.');
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("sends an allowed status to the API unchanged", async () => {
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as unknown as (code?: number) => never);
+      mockFetch.mockResolvedValue(jsonResponse({ triggers: [], total: 0 }));
+      await runCli("--status", "paused");
+      expect(exit).not.toHaveBeenCalled();
+      const url = new URL((mockFetch.mock.calls[0]![0] as Request).url);
+      expect(url.pathname).toMatch(/\/triggers$/);
+      expect(url.searchParams.get("status")).toBe("paused");
+    });
+
+    it("lists the allowed values under --help", async () => {
+      vi.spyOn(process, "exit").mockImplementation((() => {}) as unknown as (code?: number) => never);
+      await runCli("--help");
+      expect(stdout()).toContain("Filter by status (one of: active, paused, deleted)");
+    });
   });
 });

@@ -148,7 +148,7 @@ syn workflow install <source> [options]
 
 ## `syn workflow list`
 
-List all workflows
+List workflows, one page at a time
 
 ```bash
 syn workflow list [options]
@@ -159,6 +159,10 @@ syn workflow list [options]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--include-archived` | `boolean` | `false` | Include archived workflows |
+| `--page` | `text` | `1` | Page number |
+| `--page-size` | `text` | `20` | Workflows per page (max 100) |
+| `--all` | `boolean` | `false` | List every workflow (ignores --page and --page-size) |
+| `--json` | `boolean` | `false` | Print the API response as JSON |
 
 ---
 

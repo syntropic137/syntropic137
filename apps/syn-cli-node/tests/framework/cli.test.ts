@@ -103,6 +103,44 @@ describe("CLI", () => {
     expect(errOutput).toContain("Something broke");
   });
 
+  describe("option choices (#1871)", () => {
+    function cliWithChoices(handler: () => void): CLI {
+      const cli = createCli();
+      cli.addCommand({
+        name: "list",
+        description: "List",
+        options: { kind: { type: "string", multiple: true, description: "Kind", choices: ["a", "b"] } },
+        handler,
+      });
+      return cli;
+    }
+
+    // run() falls through to exit(2) when the mocked exit returns, so only the
+    // FIRST exit is the code the CLI chose.
+    it("refuses a value outside choices with exit 2, before the handler", async () => {
+      const handler = vi.fn();
+      await cliWithChoices(handler).run(["list", "--kind", "c"]);
+      expect(exitSpy.mock.calls[0]).toEqual([2]);
+      expect(handler).not.toHaveBeenCalled();
+      const errOutput = stderrSpy.mock.calls.map((c) => String(c[0])).join("");
+      expect(errOutput).toContain('Invalid value "c" for --kind. Expected one of: a, b.');
+    });
+
+    it("checks every value of a multiple option, not just the first", async () => {
+      const handler = vi.fn();
+      await cliWithChoices(handler).run(["list", "--kind", "a", "--kind", "c"]);
+      expect(exitSpy.mock.calls[0]).toEqual([2]);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it("passes values inside choices to the handler", async () => {
+      const handler = vi.fn();
+      await cliWithChoices(handler).run(["list", "--kind", "b", "--kind", "a"]);
+      expect(exitSpy).not.toHaveBeenCalled();
+      expect(handler).toHaveBeenCalledWith({ positionals: [], values: { help: false, kind: ["b", "a"] } });
+    });
+  });
+
   it("parses command options", async () => {
     const handler = vi.fn();
     const cli = createCli();

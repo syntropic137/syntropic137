@@ -10,6 +10,12 @@ export interface OptionDef {
   description: string;
   multiple?: boolean;
   default?: string | boolean;
+  /**
+   * The only values a string option accepts. Any other value is refused with
+   * exit code `EXIT_USAGE` before the handler runs, and `--help` and the
+   * generated docs list them, so the description should not repeat them.
+   */
+  choices?: readonly string[];
 }
 
 export interface ParsedArgs {
