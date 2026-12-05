@@ -30,7 +30,7 @@ from syn_shared.observed_model import REQUESTED_MODEL_KEY
 from syn_shared.pricing import cost_json_number, price_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from contextlib import AbstractAsyncContextManager
 
     from syn_adapters.workspace_backends.agentic.capture_result import (
@@ -64,6 +64,7 @@ __all__ = [
     "DelegateUsageRecorder",
     "capture_and_import_phase",
     "close_phase_workspaces",
+    "leader_recorder",
     "record_workspace_runtime",
     "record_workspace_usage",
     "remember_leader_native_id",
@@ -407,7 +408,11 @@ async def capture_and_import_phase(
     execution_id = getattr(workspace, "execution_id", "") or ""
     leader_native_session_id = leader_native_ids.get((execution_id, phase_id))
     capture = await capture_phase_session(
-        capture_port, workspace, session_id=session_id, phase_id=phase_id
+        capture_port,
+        workspace,
+        session_id=session_id,
+        phase_id=phase_id,
+        leader_native_session_id=leader_native_session_id,
     )
     disposition = await import_delegates_for_phase(
         capture,
@@ -592,6 +597,27 @@ async def close_phase_workspaces(
     workspace_cms.clear()
     session_ids.clear()
     leader_native_ids.clear()
+
+
+def leader_recorder(
+    leader_native_ids: dict[tuple[str, str], str],
+    workspace: ManagedWorkspace,
+    phase_id: str,
+) -> Callable[[str], None]:
+    """Record the leader id the moment the run ends, not only when it returns (#859).
+
+    `remember_leader_native_id` runs only after the agent RETURNS. A cancelled
+    or raising run skipped it, so teardown capture probed with no expected id
+    and a decoy sweep read as CAPTURED. Keyed exactly as
+    `capture_and_import_phase` reads it, from the same workspace.
+    """
+    key = (getattr(workspace, "execution_id", "") or "", phase_id)
+
+    def _record(announced: str) -> None:
+        if announced:
+            leader_native_ids[key] = announced
+
+    return _record
 
 
 def remember_leader_native_id(

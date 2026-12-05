@@ -73,6 +73,7 @@ class SessionCapturePort(Protocol):
         workspace_id: str,
         phase_id: str,
         expect_sessions: bool,
+        expected_agent_session_id: str | None,
     ) -> AuthoritativeCapture: ...
 
     async def record_capability(
@@ -122,7 +123,13 @@ class SessionCaptureService:
         """
         # With no store configured the capability is not active, there is no
         # row, and an execution that captures nothing by design shows nothing.
-        if build_expectations(self._settings, self._app_environment, expect_sessions=True) is None:
+        configured = build_expectations(
+            self._settings,
+            self._app_environment,
+            expect_sessions=True,
+            expected_agent_session_id=None,
+        )
+        if configured is None:
             return None
         verdict = await self._capability_reader.read(execute, SESSION_STORE_CAPABILITY)
         if verdict is not None:
@@ -145,6 +152,7 @@ class SessionCaptureService:
         workspace_id: str,
         phase_id: str,
         expect_sessions: bool,
+        expected_agent_session_id: str | None,
     ) -> AuthoritativeCapture:
         """Ask the exporter, interpret the answer, record it.
 
@@ -171,7 +179,10 @@ class SessionCaptureService:
         # off here" is exactly what the indicator exists to show, and it does
         # not request a backfill, so it costs a row and cries no wolf.
         expectations = build_expectations(
-            self._settings, self._app_environment, expect_sessions=expect_sessions
+            self._settings,
+            self._app_environment,
+            expect_sessions=expect_sessions,
+            expected_agent_session_id=expected_agent_session_id,
         )
         outcome = await probe_capture(execute, expectations=expectations)
 

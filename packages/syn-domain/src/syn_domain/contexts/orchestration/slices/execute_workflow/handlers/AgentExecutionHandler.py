@@ -502,6 +502,7 @@ class AgentExecutionHandler:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: Callable[[str], None] | None = None,
     ) -> AgentExecutionResult:
         """Run agent in workspace and stream output.
 
@@ -514,6 +515,10 @@ class AgentExecutionHandler:
 
         ``on_push`` is told of each push the agent's workspace reports
         (PC-128); claude streams only - codex's stream carries no hook output.
+
+        ``on_leader`` is told the id the harness announced on EVERY exit from
+        the stream, a raise or a cancellation included, so teardown capture can
+        still bind its verdict to the right session (#859).
         """
         assert todo.phase_id is not None
 
@@ -535,6 +540,7 @@ class AgentExecutionHandler:
             on_launch=on_launch,
             cost_limit=cost_limit,
             on_push=on_push,
+            on_leader=on_leader,
         )
 
     def _select_stream_processor(
@@ -604,6 +610,7 @@ class AgentExecutionHandler:
         on_launch: AgentLaunchObserver | None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: Callable[[str], None] | None = None,
     ) -> AgentExecutionResult:
         """Stream a headless (claude -p / codex exec) phase and build its result."""
         assert todo.phase_id is not None
@@ -621,16 +628,27 @@ class AgentExecutionHandler:
         )
 
         launch = AgentLaunchEvidence(on_launch)
-        stream_result = await _stream_observing_launch(
-            processor,
-            workspace,
-            launch,
-            claude_cmd=claude_cmd,
-            timeout_seconds=timeout_seconds,
-            agent_env=agent_env,
-            phase_id=todo.phase_id,
-            collector=collector,
-        )
+        try:
+            stream_result = await _stream_observing_launch(
+                processor,
+                workspace,
+                launch,
+                claude_cmd=claude_cmd,
+                timeout_seconds=timeout_seconds,
+                agent_env=agent_env,
+                phase_id=todo.phase_id,
+                collector=collector,
+            )
+        finally:
+            # `finally`: a run cancelled or broken after the harness announced
+            # itself still has a transcript to capture, and without its id a
+            # decoy left in the spool reads as CAPTURED (#859). A cancel inside
+            # the launch marker's await never delivered the first line, which
+            # is where the id is, so it is read from what the marker held.
+            if launch.unforwarded_line is not None:
+                processor.note_unforwarded_line(launch.unforwarded_line)
+            if on_leader is not None and processor.leader_native_session_id:
+                on_leader(processor.leader_native_session_id)
 
         exit_code = _detect_exit_code(stream_result, workspace, todo.phase_id, tokens)
         exit_code = await _exit_code_after_codex_verdict(

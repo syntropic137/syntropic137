@@ -197,6 +197,7 @@ class _RawStreamHandler:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         self.granted_timeouts.append(timeout_seconds)
         self.collectors.append(collector)

@@ -234,6 +234,7 @@ class _RawJsonlAgent:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         self.runners.append(runner)
         lines = self.attempts[len(self.runners) - 1]
@@ -330,6 +331,7 @@ class _ProductionHandlerAgent(_RawJsonlAgent):
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,
     ) -> AgentExecutionResult:
         self.runners.append(runner)
         attempt = len(self.runners) - 1

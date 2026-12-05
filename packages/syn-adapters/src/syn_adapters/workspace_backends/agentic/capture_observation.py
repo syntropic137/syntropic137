@@ -159,10 +159,11 @@ class CaptureObservationData(BaseModel):
     partition: str | None = None
     """The spool partition this execution wrote to.
 
-    What a retry needs to find the transcripts again. Note the spool is
-    container-local today, so a post-teardown backfill cannot reach it: this
-    field records the identity a durable archive will need, and does not by
-    itself make backfill possible."""
+    What a retry needs to find the transcripts again. This field records the
+    identity only; it does not itself retry anything. Post-teardown recovery
+    is done by session inventory, which mounts a per-session spool volume on
+    Docker-backed workspaces and drains it later
+    (session_inventory/recovery_worker.py)."""
 
 
 #: The observation schema that introduced `agent_session_ids`. Below this the
@@ -250,6 +251,7 @@ def build_expectations(
     app_environment: str,
     *,
     expect_sessions: bool,
+    expected_agent_session_id: str | None,
 ) -> CaptureExpectations | None:
     """What this execution's capture SHOULD look like, or None if disabled.
 
@@ -260,7 +262,9 @@ def build_expectations(
     `expect_sessions` is the caller's, because only the caller knows whether an
     agent actually ran. It is what stops a deleted spool reading as a clean
     sweep: an exporter that discovers nothing is honest, and only the caller can
-    say whether nothing is the right answer.
+    say whether nothing is the right answer. `expected_agent_session_id` is the
+    caller's for the same reason, one level finer: it stops a decoy left in the
+    spool reading as the session the host wanted (#859).
     """
     if not settings.is_enabled or not settings.url:
         return None
@@ -274,6 +278,7 @@ def build_expectations(
         store_url=settings.url.strip(),
         deployment=deployment_identity(app_environment, settings.display_deployment),
         expect_sessions=expect_sessions,
+        expected_agent_session_id=expected_agent_session_id,
     )
 
 

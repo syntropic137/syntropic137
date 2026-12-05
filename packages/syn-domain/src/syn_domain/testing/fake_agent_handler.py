@@ -182,6 +182,7 @@ class FakeAgentExecutionHandler:
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
+        on_leader: object = None,  # noqa: ARG002 - real handler only (#859)
     ) -> AgentExecutionResult:
         self.calls.append(todo)
         self.cost_limits.append(cost_limit)
