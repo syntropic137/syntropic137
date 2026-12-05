@@ -547,6 +547,27 @@ verdict it fails ("verify produced no verdict") instead of advancing by
 `order`, because for a review, silence and `blocked` would otherwise look the
 same. A Phase without the declaration keeps the rule above.
 
+## Head Verdict
+
+A Review Verdict as given on one commit (`head_sha`), by the Execution that
+gave it (#2057). A verdict says nothing about a commit pushed after it. The
+head is a full 40-hex commit id, lowercased; a blank or abbreviated SHA is
+refused, never matched loosely.
+
+## Ready Override
+
+A recorded decision to clear one head without a `certified` Head Verdict on it:
+the head, a reason and the evidence it rests on, none blank. The only way past
+a `blocked` or unreviewed head; a PR comment is not one.
+
+## Ready Clearance
+
+Whether a PR head may be marked ready and merged (`clear_for_ready`). Only Head
+Verdicts and Ready Overrides on that head count, and the latest recorded one
+decides: `certified` or an override clears, `blocked` or nothing refuses
+(`no_verdict`). Read in recorded order, never by timestamp. "Ready" means
+cleared; it does not mean "finalize ran".
+
 ## Skipped Phase
 
 A Phase the Execution decided will never run, because a Review Verdict made it
