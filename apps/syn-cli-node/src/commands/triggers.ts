@@ -117,12 +117,16 @@ const enablePresetCommand: CommandDef = {
   },
 };
 
+// The API declares trigger status as a plain string, so there is no generated
+// enum to derive this from. Mirrors the domain's TriggerStatus.
+const TRIGGER_STATUSES = ["active", "paused", "deleted"] as const;
+
 const listCommand: CommandDef = {
   name: "list",
   description: "List trigger rules",
   options: {
     repo: { type: "string", short: "r", description: "Filter by repository" },
-    status: { type: "string", short: "s", description: "Filter by status (active, paused, deleted)" },
+    status: { type: "string", short: "s", description: "Filter by status", choices: TRIGGER_STATUSES },
     all: { type: "boolean", short: "a", description: "Include deleted triggers", default: false },
   },
   handler: async (parsed: ParsedArgs) => {
