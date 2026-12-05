@@ -646,10 +646,11 @@ class EventStoreSchema:
         Args:
             conn: Active database connection
         """
-        # Enable TimescaleDB extension (always needed)
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;")
-
         if not self._skip_auto_create:
+            # A store that does not own the schema runs no DDL at all, this
+            # included: the owner created the extension with the tables
+            # (002_agent_events.sql does too). See #2412.
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;")
             await self._create_table(conn)
             await self._create_indexes(conn)
             await self._configure_compression(conn)

@@ -30,12 +30,12 @@ type ExecutionDetail = components["schemas"]["ExecutionDetailResponse"];
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 /** The stream's terminal events (realtime.py, `terminal=True`), as the status
- * each one ends in. `WorkflowInterrupted` is not forwarded to the stream, so an
- * interrupt is only seen through the GET. */
+ * each one ends in. `WorkflowInterrupted` is forwarded since #2409. */
 const TERMINAL_EVENTS: Record<string, string> = {
   WorkflowCompleted: "completed",
   WorkflowFailed: "failed",
   ExecutionCancelled: "cancelled",
+  WorkflowInterrupted: "interrupted",
 };
 
 /** Report how the execution ended; anything but completed exits 1. */
