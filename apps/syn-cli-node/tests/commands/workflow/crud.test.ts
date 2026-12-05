@@ -392,6 +392,124 @@ describe("workflow crud commands", () => {
 
       expect(stdout()).toContain("No workflows found");
     });
+
+    // Issue #1871: a fake API that pages the way the real one does, so a list
+    // that sends no page/page_size, or stops early, shows the wrong rows.
+    const originalTTY = process.stdout.isTTY;
+    const originalColumns = process.stdout.columns;
+    afterEach(() => {
+      Object.defineProperty(process.stdout, "isTTY", { value: originalTTY, configurable: true });
+      Object.defineProperty(process.stdout, "columns", { value: originalColumns, configurable: true });
+    });
+    function setTerminal(isTTY: boolean, columns?: number): void {
+      Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
+      Object.defineProperty(process.stdout, "columns", { value: columns, configurable: true });
+    }
+
+    const workflowId = (i: number): string => `wf-${String(i).padStart(3, "0")}-0000-4000-8000-123456789abc`;
+    function servePaged(count: number): void {
+      const all = Array.from({ length: count }, (_, i) => ({
+        id: workflowId(i + 1),
+        name: `Flow ${i + 1}`,
+        workflow_type: "custom",
+        phase_count: 1,
+      }));
+      mockFetch.mockImplementation(async (input: Request | string) => {
+        const url = new URL(typeof input === "string" ? input : input.url);
+        const page = Number(url.searchParams.get("page") ?? "1");
+        const pageSize = Number(url.searchParams.get("page_size") ?? "20");
+        const start = (page - 1) * pageSize;
+        return jsonResponse({ workflows: all.slice(start, start + pageSize), total: count, page, page_size: pageSize });
+      });
+    }
+    const rows = (): string[] => stdout().split("\n").filter((line) => line.startsWith("wf-"));
+
+    it("shows the first page of 20 and says how many there are", async () => {
+      servePaged(51);
+      setTerminal(false);
+
+      await listCommand.handler({ positionals: [], values: {} });
+
+      expect(rows()).toHaveLength(20);
+      expect(stdout()).toContain("Showing 1-20 of 51");
+      expect(stdout()).toContain("syn workflow list --page 2 --page-size 20");
+    });
+
+    it("sends --page and --page-size to the API", async () => {
+      servePaged(51);
+      setTerminal(false);
+
+      await listCommand.handler({ positionals: [], values: { page: "3", "page-size": "25" } });
+
+      expect(rows()).toEqual([workflowId(51)].map((id) => expect.stringContaining(id)));
+      expect(stdout()).toContain("Showing 51-51 of 51");
+      expect(stdout()).not.toContain("Next page");
+    });
+
+    it.each([51, 150])("--all lists all %i workflows", async (count) => {
+      servePaged(count);
+      setTerminal(false);
+
+      await listCommand.handler({ positionals: [], values: { all: true } });
+
+      expect(rows()).toHaveLength(count);
+      expect(stdout()).toContain(`Showing 1-${count} of ${count}`);
+    });
+
+    it("refuses --page-size above the API's cap before calling it", async () => {
+      servePaged(51);
+
+      const run = listCommand.handler({ positionals: [], values: { "page-size": "101" } });
+
+      await expect(run).rejects.toMatchObject({ exitCode: 1, message: '--page-size must be an integer from 1 to 100, got "101"' });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("prints full ids when stdout is not a TTY", async () => {
+      servePaged(3);
+      setTerminal(false, 20);
+
+      await listCommand.handler({ positionals: [], values: {} });
+
+      expect(rows().map((line) => line.split(/\s+/)[0])).toEqual([workflowId(1), workflowId(2), workflowId(3)]);
+    });
+
+    it("shortens ids only for a terminal the full table would overflow", async () => {
+      servePaged(1);
+      setTerminal(true, 40);
+      await listCommand.handler({ positionals: [], values: {} });
+      expect(stdout()).toContain("wf-001-0000-...");
+      expect(stdout()).not.toContain(workflowId(1));
+
+      vi.mocked(process.stdout.write).mockClear();
+      setTerminal(true, 200);
+      await listCommand.handler({ positionals: [], values: {} });
+      expect(stdout()).toContain(workflowId(1));
+    });
+
+    it("--json prints the API response", async () => {
+      const response = {
+        workflows: [{ id: workflowId(7), name: "Seven", workflow_type: "custom", phase_count: 2, runs_count: 4 }],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      };
+      mockFetch.mockResolvedValue(jsonResponse(response));
+
+      await listCommand.handler({ positionals: [], values: { json: true } });
+
+      expect(JSON.parse(stdout())).toEqual(response);
+    });
+
+    it("--all --json prints every workflow and the total", async () => {
+      servePaged(150);
+
+      await listCommand.handler({ positionals: [], values: { all: true, json: true } });
+
+      const out = JSON.parse(stdout()) as { workflows: { id: string }[]; total: number };
+      expect(out.total).toBe(150);
+      expect(out.workflows.map((w) => w.id)).toEqual(Array.from({ length: 150 }, (_, i) => workflowId(i + 1)));
+    });
   });
 
   describe("show", () => {

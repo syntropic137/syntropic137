@@ -9,9 +9,9 @@ import { api, unwrap } from "../../client/typed.js";
 import type { components } from "../../generated/api-types.js";
 import { postYaml } from "../../client/yaml-upload.js";
 import { printError, printSuccess, print, printDim, printWarning } from "../../output/console.js";
-import { style, BOLD, CYAN, DIM, GREEN, YELLOW } from "../../output/ansi.js";
+import { style, stripAnsi, BOLD, CYAN, DIM, GREEN, YELLOW } from "../../output/ansi.js";
 import { Table } from "../../output/table.js";
-import { resolveWorkflow } from "./resolver.js";
+import { listAllWorkflows, PAGE_SIZE, resolveWorkflow } from "./resolver.js";
 import { detectFormat, resolvePackage } from "../../packages/resolver.js";
 import { printSkippedFiles } from "./install.js";
 import fs from "node:fs";
@@ -180,44 +180,85 @@ async function createFromYaml(
 // list
 // ---------------------------------------------------------------------------
 
+type WorkflowSummaryResponse = components["schemas"]["WorkflowSummaryResponse"];
+
+/** Parses a paging option, refusing anything outside 1..max (issue #1871). */
+function pagingOption(parsed: ParsedArgs, name: string, fallback: string, max: number): number {
+  const raw = (parsed.values[name] as string | undefined) ?? fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    const range = max === Number.MAX_SAFE_INTEGER ? "a positive integer" : `an integer from 1 to ${max}`;
+    throw new CLIError(`--${name} must be ${range}, got "${raw}"`, 1);
+  }
+  return value;
+}
+
+function renderWorkflowTable(workflows: WorkflowSummaryResponse[], shortIds: boolean): string {
+  const table = new Table({ title: "Workflows" });
+  table.addColumn("ID", { style: DIM });
+  table.addColumn("Name", { style: CYAN });
+  table.addColumn("Type", { style: GREEN });
+  table.addColumn("Phases", { align: "right" });
+  for (const w of workflows) {
+    table.addRow(shortIds ? w.id.slice(0, 12) + "..." : w.id, w.name, w.workflow_type, String(w.phase_count));
+  }
+  return table.render();
+}
+
 export const listCommand: CommandDef = {
   name: "list",
-  description: "List all workflows",
+  description: "List workflows, one page at a time",
   options: {
     "include-archived": { type: "boolean", description: "Include archived workflows", default: false },
+    page: { type: "string", description: "Page number", default: "1" },
+    "page-size": { type: "string", description: `Workflows per page (max ${PAGE_SIZE})`, default: "20" },
+    all: { type: "boolean", description: "List every workflow (ignores --page and --page-size)", default: false },
+    json: { type: "boolean", description: "Print the API response as JSON", default: false },
   },
   handler: async (parsed: ParsedArgs) => {
     const includeArchived = parsed.values["include-archived"] === true;
+    const page = pagingOption(parsed, "page", "1", Number.MAX_SAFE_INTEGER);
+    const pageSize = pagingOption(parsed, "page-size", "20", PAGE_SIZE);
+    const all = parsed.values["all"] === true;
 
-    const data = unwrap(
-      await api.GET("/workflows", {
-        params: { query: { include_archived: includeArchived } },
-      }),
-      "Failed to list workflows",
-    );
-    const workflows = data.workflows ?? [];
+    const data = all
+      ? await listAllWorkflows(includeArchived)
+      : unwrap(
+          await api.GET("/workflows", {
+            params: { query: { include_archived: includeArchived, page, page_size: pageSize } },
+          }),
+          "Failed to list workflows",
+        );
+    if (parsed.values["json"] === true) {
+      print(JSON.stringify(data, null, 2));
+      return;
+    }
+    const { workflows, total } = data;
 
+    if (workflows.length === 0 && page > 1 && !all) {
+      printDim(`No workflows on page ${page}; there are ${total} in all.`);
+      return;
+    }
     if (workflows.length === 0) {
       printDim("No workflows found. Create one with:");
       print(`  ${style('syn workflow create "My Workflow"', CYAN)}`);
       return;
     }
 
-    const table = new Table({ title: "Workflows" });
-    table.addColumn("ID", { style: DIM });
-    table.addColumn("Name", { style: CYAN });
-    table.addColumn("Type", { style: GREEN });
-    table.addColumn("Phases", { align: "right" });
+    // Full ids are what scripts and `syn workflow show` need; shorten them
+    // only for a terminal the full table would overflow.
+    const full = renderWorkflowTable(workflows, false);
+    const width = Math.max(...full.split("\n").map((line) => stripAnsi(line).length));
+    const fits = !process.stdout.isTTY || width <= (process.stdout.columns ?? Infinity);
+    print(fits ? full : renderWorkflowTable(workflows, true));
 
-    for (const w of workflows) {
-      table.addRow(
-        w.id.slice(0, 12) + "...",
-        w.name,
-        w.workflow_type,
-        String(w.phase_count),
-      );
+    const first = all ? 1 : (page - 1) * pageSize + 1;
+    const last = first + workflows.length - 1;
+    printDim(`Showing ${first}-${last} of ${total}`);
+    if (last < total) {
+      const archived = includeArchived ? " --include-archived" : "";
+      printDim(`Next page: syn workflow list --page ${page + 1} --page-size ${pageSize}${archived}`);
     }
-    table.print();
   },
 };
 
