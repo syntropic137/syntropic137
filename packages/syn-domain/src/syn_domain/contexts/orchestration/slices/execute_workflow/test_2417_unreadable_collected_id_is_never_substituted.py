@@ -33,7 +33,6 @@ pytestmark = pytest.mark.unit
 _T0 = datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
 _PHASE = "research"
 _ALIAS = f"artifacts/input/{_PHASE}.md"
-_REREADS = 2
 _COLLECTED = {_PHASE: ("head", "notes")}
 
 
@@ -57,14 +56,10 @@ _HEAD = _row("head", "the deliverable", 0)
 _NOTES = _row("notes", "side notes", 1)
 
 
-def _query(*reads: list[ArtifactSummary]) -> tuple[ArtifactQueryService, AsyncMock]:
-    """A service over a projection answering ``reads`` in turn, the last one forever."""
-    answers = [*reads, *([reads[-1]] * (_REREADS + 1))]
-    read = AsyncMock(side_effect=answers)
-    service = ArtifactQueryService(
-        Mock(get_by_execution=read), rereads=_REREADS, reread_delay_seconds=0
-    )
-    return service, read
+def _query(rows: list[ArtifactSummary]) -> tuple[ArtifactQueryService, AsyncMock]:
+    """A service over a projection that holds exactly ``rows``."""
+    read = AsyncMock(return_value=rows)
+    return ArtifactQueryService(Mock(get_by_execution=read)), read
 
 
 async def _inject(query: ArtifactQueryService) -> tuple[dict[str, bytes], Mock]:
@@ -84,15 +79,15 @@ async def test_an_unreadable_head_fails_by_name_and_injects_no_substitute() -> N
             workspace, [_PHASE], {}, execution_id="exec-1", collected_artifact_ids=_COLLECTED
         )
     assert raised.value.missing == {_PHASE: ("head",)}
-    assert read.await_count == _REREADS + 1
+    assert read.await_count == 1  # read once, never polled
     workspace.inject_files.assert_not_awaited()
 
 
-async def test_a_head_that_appears_on_a_reread_is_the_alias() -> None:
-    query, read = _query([_NOTES], [_HEAD, _NOTES])
+async def test_a_readable_head_is_the_alias_whatever_the_row_order() -> None:
+    query, read = _query([_NOTES, _HEAD])
     injected, _ = await _inject(query)
     assert injected[_ALIAS] == b"the deliverable"
-    assert read.await_count == 2
+    assert read.await_count == 1
 
 
 async def test_an_unreadable_non_head_fails_rather_than_shortening_the_tree() -> None:
@@ -126,4 +121,4 @@ async def test_a_resume_refuses_an_inheritance_missing_its_head() -> None:
     )
     with pytest.raises(InheritanceUnavailableError, match=r"research: head"):
         await inherited_outputs(query, origin)
-    assert read.await_count == _REREADS + 1
+    assert read.await_count == 1

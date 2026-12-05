@@ -8,10 +8,9 @@ See ADR-012: Artifact Storage Architecture
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 from syn_domain.contexts.artifacts._shared.errors import (
     ArtifactStorageError,
@@ -161,12 +160,6 @@ def _rows_by_artifact(
     return _PhaseRows(rows, unreadable)
 
 
-#: How many times a read missing a named id is repeated before the provision
-#: fails, and the first wait; each wait doubles. Bounds the stall to ~8s (#2417).
-PROJECTION_REREADS: Final[int] = 5
-PROJECTION_REREAD_DELAY_SECONDS: Final[float] = 0.25
-
-
 class _ArtifactProjection(Protocol):
     """Protocol for the artifact projection dependency."""
 
@@ -274,9 +267,6 @@ class ArtifactQueryService:
         self,
         projection: _ArtifactProjection,
         content_storage: ArtifactContentStoragePort | None = None,
-        *,
-        rereads: int = PROJECTION_REREADS,
-        reread_delay_seconds: float = PROJECTION_REREAD_DELAY_SECONDS,
     ) -> None:
         """Initialize with an artifact projection.
 
@@ -285,38 +275,24 @@ class ArtifactQueryService:
             content_storage: Where a binary artifact's bytes are (#990). The
                 read model holds text only, so without it a binary file is
                 not handed forward on the restart path - and is logged.
-            rereads: Extra reads when a named id is not readable yet (#2417).
-            reread_delay_seconds: The first wait between reads; each doubles.
         """
         self._projection = projection
         self._content_storage = content_storage
-        self._rereads = rereads
-        self._reread_delay_seconds = reread_delay_seconds
 
     async def _read_named(
         self,
         execution_id: str,
         select: Callable[[list[ArtifactSummary]], _PhaseRows],
     ) -> dict[str, list[ArtifactSummary]]:
-        """``select`` over the projection, re-read until every named id is in it (#2417).
+        """``select`` over one read of the projection, every named id in it (#2417).
+
+        Read once, never polled: a provision that fails here is retried or
+        resumed, and that re-reads.
 
         Raises:
-            CollectedArtifactsNotReadableError: still missing after the last read.
+            CollectedArtifactsNotReadableError: a named id has no row.
         """
-        delay = self._reread_delay_seconds
         selected = select(await self._projection.get_by_execution(execution_id))
-        for _ in range(self._rereads):
-            if not selected.unreadable:
-                break
-            logger.info(
-                "Execution %s: named artifact(s) not readable yet %s; re-reading in %.2fs",
-                execution_id,
-                selected.unreadable,
-                delay,
-            )
-            await asyncio.sleep(delay)
-            delay *= 2
-            selected = select(await self._projection.get_by_execution(execution_id))
         if selected.unreadable:
             raise CollectedArtifactsNotReadableError(
                 execution_id=execution_id, missing=selected.unreadable
@@ -449,7 +425,7 @@ class ArtifactQueryService:
         phase's alias. The phase an artifact counts for is the one it was
         NAMED under, not the one its row records.
 
-        A named id missing from the projection is re-read and then raised, as
+        A named id missing from the projection is raised, not skipped, as
         for a collection (#2417): ranking the rest would promote a substitute head.
         """
         by_phase = await self._read_named(

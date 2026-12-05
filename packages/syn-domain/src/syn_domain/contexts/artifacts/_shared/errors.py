@@ -25,8 +25,9 @@ class CollectedArtifactsNotReadableError(Exception):
     The projection is eventually consistent, so an id the execution recorded
     can be briefly unreadable. Dropping it would make the next file the head,
     and so the phase's ``<phase-id>.md`` alias: a wrong deliverable, not a
-    missing one. So the query re-reads within a bound and then raises this,
-    and the provision fails naming the ids, instead of injecting a substitute.
+    missing one. So the query raises this on the read that misses one, never
+    polling the projection to wait, and the provision fails naming the ids
+    instead of injecting a substitute. A retry or resume reads again.
 
     ``missing`` maps phase id -> the ids it named that could not be read.
     """
@@ -35,7 +36,7 @@ class CollectedArtifactsNotReadableError(Exception):
         listed = "; ".join(f"{phase}: {', '.join(ids)}" for phase, ids in sorted(missing.items()))
         super().__init__(
             f"Execution {execution_id}: collected artifact(s) not readable from the "
-            f"artifact projection after bounded re-reads ({listed}). The phase is not "
+            f"artifact projection ({listed}). The phase is not "
             f"provisioned with a substitute deliverable; resume once the projection "
             f"has caught up."
         )

@@ -101,7 +101,7 @@ An artifact id a Phase's collection (or a resume's inheritance) named that the
 read model has no row for. The read model lags, so this is not evidence the
 Artifact is missing, and it is never resolved by handing forward the rows that
 ARE there: dropping the head would make the next file the Phase's alias, a
-wrong deliverable. The injection query re-reads within a bound and then raises
+wrong deliverable. The injection query reads once, never polls, and raises
 `CollectedArtifactsNotReadableError` naming each Phase and id, which fails the
 provision (#2417). A row that IS read but has no content is not this: it was
 never a deliverable.
