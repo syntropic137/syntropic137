@@ -704,6 +704,13 @@ completed it. Carries the artifact ids that Phase produced, and the id of the
 Execution that actually produced them - which may be an ancestor further up a
 chain of Resumes, not the immediate predecessor.
 
+## Latest Collection
+
+The ordered artifact ids a Phase's latest `ArtifactsCollectedForPhase` named
+(`collected_artifact_ids`, #1006): exactly what it hands forward after a restart,
+head first as the alias. A newer collection replaces it, a retry discards it;
+a Phase without one predates the event, and its artifact rows are ranked.
+
 ## Declared Phase
 
 A Phase an Execution set out to do, as its `WorkflowExecutionStarted` stated
@@ -2006,8 +2013,10 @@ it is off by default.
 
 What the host tells collection about Evidence Gates: that they are on, and over
 which repositories (`EvidenceGatePolicy` on `ArtifactsCollectedCommand`).
-Absent is off. The aggregate reads no settings, so this is how the flag
-`SYN_EVIDENCE_GATE_ENABLED` reaches it.
+Absent is off. The aggregate reads no settings, so this is how a host-side
+flag will reach it. That flag, `SYN_EVIDENCE_GATE_ENABLED`, is planned and does
+not exist yet: no production code builds a policy, so the gate is always off
+until plan PR 6 adds the setting and the adapters (#2085).
 
 ## Predetermined Step
 

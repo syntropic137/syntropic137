@@ -27,6 +27,8 @@ class ArtifactQueryServicePort(Protocol):
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        *,
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, str]:
         """Get artifact content for injecting into phase prompts.
 
@@ -70,6 +72,8 @@ class ArtifactQueryServicePort(Protocol):
         self,
         execution_id: str,
         completed_phase_ids: list[str],
+        *,
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> dict[str, list[PhaseOutputFile]]:
         """Get EVERY file each completed phase produced, with its source path.
 
@@ -82,6 +86,8 @@ class ArtifactQueryServicePort(Protocol):
         Args:
             execution_id: The execution ID to query artifacts for.
             completed_phase_ids: List of phase IDs that have completed.
+            collected_artifact_ids: phase_id -> its latest collection's ordered ids,
+                exactly the files returned; absent means legacy, ranked (#1006).
 
         Returns:
             Dictionary mapping phase_id to that phase's files. A file created

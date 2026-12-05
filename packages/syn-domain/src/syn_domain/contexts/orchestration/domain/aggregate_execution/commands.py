@@ -552,8 +552,9 @@ class ArtifactsCollectedCommand:
         self.artifact_ids = artifact_ids
         #: Output files the provider refused to read, by path and reason (#1913).
         self.refused_files = tuple(refused_files)
-        #: None is the gate OFF (plan §A.3, `SYN_EVIDENCE_GATE_ENABLED`): the
-        #: aggregate reads no settings, so the host says it here.
+        #: None is the gate OFF (plan §A.3): the aggregate reads no settings,
+        #: so the host says it here. No host passes one yet: the planned
+        #: `SYN_EVIDENCE_GATE_ENABLED` setting does not exist (A.15 PR 6, #2085).
         self.evidence_gate = evidence_gate
         self.first_content_preview = first_content_preview
         self.session_id = session_id
