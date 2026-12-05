@@ -7,10 +7,17 @@ one: the event store tables, a projection table with its checkpoint, and
 - hypertable, compression settings, rollup tables and their triggers - with
 its older chunks actually compressed.
 
-Listing the archive is not enough. A hypertable restored without
-``timescaledb_pre_restore()`` / ``timescaledb_post_restore()`` can come back as
-a catalog that no longer routes inserts to chunks, so this restores, compares
-every table's row count, and then writes and reads the hypertable.
+Listing the archive is not enough, so this restores, compares every table's
+row count, and then writes and reads the hypertable.
+
+The restore runs between ``timescaledb_pre_restore()`` and
+``timescaledb_post_restore()`` because TimescaleDB's docs require it, not
+because this schema has been seen to break without both. Observed on
+TimescaleDB 2.29.2/pg16 (#1813): skipping BOTH calls still restored a working
+hypertable; skipping only ``post_restore()`` failed, because the database is
+left in restore mode (``timescaledb.restoring = on``). No schema or version
+where skipping both breaks inserts has been found. The calls stay; the test
+below pins that restore mode is off afterwards.
 
 A restore never destroys the database it replaces: a damaged archive is
 refused before anything changes, a restore that does not verify leaves the
