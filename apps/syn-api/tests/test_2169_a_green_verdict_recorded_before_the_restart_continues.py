@@ -73,6 +73,8 @@ from syn_domain.contexts.orchestration.slices.execution_todo.projection import (
 from syn_domain.testing.stored_replay import stored_envelopes
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from syn_domain.contexts.artifacts.domain.aggregate_artifact.ArtifactAggregate import (
         ArtifactAggregate,
     )
@@ -124,7 +126,7 @@ class _ArtifactQuery:
         self._artifacts = artifacts
 
     async def get_files_for_phase_injection(
-        self, execution_id: str, completed_phase_ids: list[str]
+        self, execution_id: str, completed_phase_ids: list[str], **_: object
     ) -> dict[str, list[PhaseOutputFile]]:
         files: dict[str, list[PhaseOutputFile]] = {}
         for a in self._artifacts.saved:
@@ -291,13 +293,14 @@ async def test_a_green_verdict_dispatches_the_next_phase(
         phase_outputs: dict[str, str],
         execution_id: str = "",
         phase_files: dict[str, list[PhaseOutputFile]] | None = None,
+        **kwargs: Mapping[str, Sequence[str]] | None,
     ) -> None:
         resolved.append(list(completed_phase_ids))
         workspace.inject_files = AsyncMock(
             side_effect=lambda files: injected.extend(path for path, _ in files)
         )
         await real_inject(
-            self, workspace, completed_phase_ids, phase_outputs, execution_id, phase_files
+            self, workspace, completed_phase_ids, phase_outputs, execution_id, phase_files, **kwargs
         )
         raise _StopAfterInjection
 

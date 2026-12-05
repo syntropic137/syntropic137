@@ -25,6 +25,9 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.branch_continu
     LeftBranches,
     PushedCommit,
 )
+from syn_domain.contexts.orchestration.domain.aggregate_execution.collection_record import (
+    CollectionRecord,
+)
 from syn_domain.contexts.orchestration.domain.aggregate_execution.command_gate import (
     CommandGateRecord,
     RecordedCommands,
@@ -242,6 +245,7 @@ class WorkflowExecutionAggregate(
     EvidenceGateHandlers,
     FileRefusalHandlers,
     retention_handlers.WorkspaceRetentionHandlers,
+    CollectionRecord,
 ):
     """Aggregate for tracking workflow execution lifecycle."""
 
@@ -987,7 +991,7 @@ class WorkflowExecutionAggregate(
         inherits an artifact from an attempt that was given up.
         """
         self._running_phase_id = None
-        self._phase_artifact_ids.pop(evt(event, "phase_id"), None)
+        self._forget_attempt(evt(event, "phase_id"))
 
     @event_sourcing_handler("WorkspaceProvisionedForPhase")
     def on_workspace_provisioned_for_phase(self, event: WorkspaceProvisionedForPhaseEvent) -> None:
@@ -1038,7 +1042,7 @@ class WorkflowExecutionAggregate(
         """Apply ArtifactsCollectedForPhaseEvent."""
         self._artifact_ids.extend(evt(event, "artifact_ids", []))
         phase_id = evt(event, "phase_id")
-        self._phase_artifact_ids.setdefault(phase_id, []).extend(evt(event, "artifact_ids", []))
+        self._record_collection(phase_id, evt(event, "artifact_ids", []))
         if evt(event, "deliverable_recovered", False):
             self._recovered_phases.add(phase_id)
         self._refused_files[phase_id] = read_refusals(evt(event, "refused_files", []))

@@ -351,6 +351,7 @@ class WorkspaceProvisionHandler:
         artifacts: ArtifactCollector | None = None,
         completed_phase_ids: list[str] | None = None,
         phase_outputs: PhaseOutputCache | None = None,
+        collected_artifact_ids: Mapping[str, Sequence[str]] | None = None,
         inputs: dict[str, object] | None = None,
         pinned_commits: Sequence[SourceCommit] = (),
         continued_branches: Mapping[str, str] | None = None,
@@ -370,6 +371,8 @@ class WorkspaceProvisionHandler:
             phase_outputs: What each previous phase produced - the primary
                 deliverable for prompt substitution, and every file it wrote so
                 the previous phases' output TREES can be rebuilt (#988).
+            collected_artifact_ids: phase_id -> its latest collection's ids:
+                what a phase missing from ``phase_outputs`` hands forward (#1006).
             inputs: Workflow execution inputs dict.
             pinned_commits: The commits to check ``repos`` out at instead of
                 their default branches' heads - the run's recorded commits, a
@@ -430,7 +433,12 @@ class WorkspaceProvisionHandler:
             )
             await self._prepare_for_agent(workspace, phase)
             await self._inject_phase_artifacts(
-                workspace, artifacts, completed_phase_ids or [], outputs, todo
+                workspace,
+                artifacts,
+                completed_phase_ids or [],
+                outputs,
+                todo,
+                collected_artifact_ids or {},
             )
             return await self._build_provision_result(
                 workspace,
@@ -653,6 +661,7 @@ class WorkspaceProvisionHandler:
         completed_ids: list[str],
         outputs: PhaseOutputCache,
         todo: TodoItem,
+        collected_artifact_ids: Mapping[str, Sequence[str]],
     ) -> None:
         """Inject artifacts from previous phases into the workspace."""
         if artifacts is not None:
@@ -662,6 +671,7 @@ class WorkspaceProvisionHandler:
                 outputs.primary,
                 execution_id=todo.execution_id,
                 phase_files=outputs.files,
+                collected_artifact_ids=collected_artifact_ids,
             )
 
     async def _prepare_for_agent(self, workspace: ManagedWorkspace, phase: ExecutablePhase) -> None:

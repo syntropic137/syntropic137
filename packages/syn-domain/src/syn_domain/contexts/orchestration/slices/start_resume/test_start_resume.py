@@ -121,13 +121,13 @@ class _ArtifactQuery:
     asked: list[tuple[str, dict[str, list[str]]]] = field(default_factory=list)
 
     async def get_for_phase_injection(
-        self, execution_id: str, completed_phase_ids: list[str]
+        self, execution_id: str, completed_phase_ids: list[str], **_: object
     ) -> dict[str, str]:
         del execution_id, completed_phase_ids
         return {}
 
     async def get_files_for_phase_injection(
-        self, execution_id: str, completed_phase_ids: list[str]
+        self, execution_id: str, completed_phase_ids: list[str], **_: object
     ) -> dict[str, list[PhaseOutputFile]]:
         del execution_id, completed_phase_ids
         return {}
