@@ -111,9 +111,35 @@ class TestTheVerdictIsBoundToTheExpectedSession:
         assert out.needs_backfill
         assert _REAL in (out.reason or "")
 
-    def test_no_announced_id_falls_back_to_expect_sessions(self) -> None:
-        # The harness announced nothing, so there is nothing to bind to.
+    def test_no_announced_id_fails_closed(self) -> None:
+        # The race shape: a session was expected, but a cancel lost the id's
+        # handoff, so only a clean decoy sweep is left to judge. With nothing
+        # binding the sweep to the real session it must not read CAPTURED.
         out = parse_capture_result(_clean_sweep([_DECOY]), 0, expectations=_expect(None))
+
+        assert out.state is not CaptureState.CAPTURED
+        assert out.state is CaptureState.UNKNOWN
+        assert out.needs_backfill
+        assert "no announced session id" in (out.reason or "")
+
+    def test_no_announced_id_fails_closed_on_schema_1_too(self) -> None:
+        out = parse_capture_result(
+            _clean_sweep(None, schema_version=1), 0, expectations=_expect(None)
+        )
+
+        assert out.state is CaptureState.UNKNOWN
+        assert out.needs_backfill
+
+    def test_nothing_expected_and_nothing_announced_is_still_captured(self) -> None:
+        # The only path that skips binding: the caller expected no session.
+        unbound = CaptureExpectations(
+            store_url=_STORE,
+            deployment=_DEPLOYMENT,
+            expect_sessions=False,
+            expected_agent_session_id=None,
+        )
+
+        out = parse_capture_result(_clean_sweep([_DECOY]), 0, expectations=unbound)
 
         assert out.state is CaptureState.CAPTURED
 

@@ -160,10 +160,14 @@ _CONFIG_ERROR_V2 = json.dumps(
     }
 )
 
+#: `expect_sessions=False` on the two CLEAN expectations keeps the tests here
+#: about parsing, versions and destinations, not session binding. With a
+#: session expected, a clean sweep is CAPTURED only when its announced id is
+#: confirmed (#859); that is covered in test_capture_decoy.py.
 _CLEAN_V2_EXPECT = CaptureExpectations(
     store_url="http://127.0.0.1:8797",
     deployment=None,
-    expect_sessions=True,
+    expect_sessions=False,
     expected_agent_session_id=None,
 )
 
@@ -172,7 +176,7 @@ _CLEAN_V2_EXPECT = CaptureExpectations(
 _CLEAN_EXPECT = CaptureExpectations(
     store_url="http://host.docker.internal:8799",
     deployment="syntropic137__dev",
-    expect_sessions=True,
+    expect_sessions=False,
     expected_agent_session_id=None,
 )
 _REJECTED_EXPECT = CaptureExpectations(
@@ -625,7 +629,16 @@ class TestSuccessIsHardToReachByAccident:
                 "counters": {"discovered": 0, "uploaded": 0, "accepted": 0},
             }
         )
-        out = _parse(doc, 0)
+        out = _parse(
+            doc,
+            0,
+            expectations=CaptureExpectations(
+                store_url="http://host.docker.internal:8799",
+                deployment="syntropic137__dev",
+                expect_sessions=True,
+                expected_agent_session_id=None,
+            ),
+        )
         assert out.state is CaptureState.UNKNOWN
         assert out.needs_backfill
         assert "discovered none" in (out.reason or "")

@@ -41,9 +41,12 @@ _EMPTY_SWEEP = json.dumps(
     }
 )
 
+_LEADER = "leader-session"
+
 _CLEAN = json.dumps(
     {
-        "schema_version": 1,
+        "schema_version": 2,
+        "sessions": [_LEADER],
         "captured_everything": True,
         "store_url": _STORE,
         "origin": {"environment": "container", "deployment": "syntropic137__dev"},
@@ -137,7 +140,7 @@ async def _run(
         workspace_id="w-1",
         phase_id="p-1",
         expect_sessions=True,
-        expected_agent_session_id=None,
+        expected_agent_session_id=_LEADER,
     )
     monkeypatch.setattr("syn_api.routes.capture.get_event_store", lambda: recorder)
     return await get_capture_status(limit=50, needs_backfill=False, execution_id="e-1")

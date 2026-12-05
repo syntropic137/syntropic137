@@ -140,9 +140,10 @@ class CaptureExpectations(BaseModel):
     agent cannot rewrite, NOT from the agent-writable spool. syn137's own
     `session_id` is a host uuid4 in a disjoint namespace, so it cannot be used.
 
-    None means the harness announced no id, so there is nothing to bind to and
-    only `expect_sessions` applies. Required, with no default, so a caller
-    cannot get the weaker check by forgetting to pass one.
+    None means no id reached the host. With `expect_sessions` True that FAILS
+    CLOSED: a clean sweep reads UNKNOWN, because a cancel racing the id's
+    handoff would otherwise reopen the decoy. Required, with no default, so a
+    caller cannot get the weaker check by forgetting to pass one.
 
     LIMIT: membership proves the id reached the store, not that the bytes are
     the ones the agent produced. An agent that knows its own id can write a
@@ -412,12 +413,12 @@ def _judge_claimed_success(
         # Still recorded rather than flattened, so it stays distinguishable
         # from a sweep that actually stored something.
         return CaptureState.CAPTURED, "nothing to capture (discovered=0)"
-    return _judge_expected_session(confirmed_ids, expectations.expected_agent_session_id)
+    return _judge_expected_session(confirmed_ids, expectations)
 
 
 def _judge_expected_session(
     confirmed_ids: tuple[str, ...] | None,
-    expected: str | None,
+    expectations: CaptureExpectations,
 ) -> tuple[CaptureState, str | None]:
     """A clean sweep is CAPTURED only if it confirmed the session the host wanted (#859).
 
@@ -425,8 +426,20 @@ def _judge_expected_session(
     agent-writable, so what it saw may be a decoy left in place of the real
     transcript; only the host-announced id ties the verdict to the right one.
     """
+    expected = expectations.expected_agent_session_id
     if expected is None:
-        return CaptureState.CAPTURED, None
+        if not expectations.expect_sessions:
+            return CaptureState.CAPTURED, None
+        # FAIL CLOSED. A session was expected but no id reached the host: the
+        # harness never announced one, or a cancel raced the handoff that
+        # carries it. Either way nothing binds this sweep to the real session,
+        # so a clean sweep may be a decoy. Each such race is a hole; this makes
+        # all of them ask for a backfill instead of reading CAPTURED.
+        return (
+            CaptureState.UNKNOWN,
+            "no announced session id reached the host, so the sweep cannot be "
+            "bound to this phase's session",
+        )
     if confirmed_ids is None:
         # Schema 1 cannot name sessions. Every pinned image emits schema 2, so
         # this is skew or a broken document, and a verdict we cannot bind to the

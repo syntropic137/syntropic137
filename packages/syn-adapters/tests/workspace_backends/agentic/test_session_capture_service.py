@@ -24,9 +24,12 @@ from syn_shared.settings.session_store import SessionStoreSettings
 
 _STORE = "http://store:8799"
 
+_LEADER = "leader-session"
+
 _CLEAN = json.dumps(
     {
-        "schema_version": 1,
+        "schema_version": 2,
+        "sessions": [_LEADER],
         "captured_everything": True,
         "store_url": _STORE,
         "origin": {"environment": "container", "deployment": "syntropic137__dev"},
@@ -76,7 +79,7 @@ class TestItRecordsWhatItFound:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.CAPTURED
         assert len(writer.calls) == 1
@@ -103,7 +106,7 @@ class TestItRecordsWhatItFound:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.DISABLED
         assert writer.calls == []
@@ -124,7 +127,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.UNKNOWN
         assert outcome.needs_backfill
@@ -141,7 +144,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.CAPTURED
 
@@ -154,7 +157,7 @@ class TestNothingHereCanFailAPhase:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.CAPTURED
 
@@ -173,7 +176,7 @@ class TestNothingHereCanFailAPhase:
                 workspace_id="w-1",
                 phase_id="p-1",
                 expect_sessions=True,
-                expected_agent_session_id=None,
+                expected_agent_session_id=_LEADER,
             )
 
 
@@ -198,7 +201,7 @@ class TestExpectSessionsReachesTheVerdict:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.UNKNOWN
         assert outcome.needs_backfill
@@ -244,7 +247,7 @@ class TestUnprovisionedWorkspacesAreNotProbed:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         # FAILED, not DISABLED. The binary is baked in, so this workspace was
         # meant to capture and its injection broke. Calling that "off" would
@@ -267,7 +270,7 @@ class TestUnprovisionedWorkspacesAreNotProbed:
             workspace_id="w-1",
             phase_id="p-1",
             expect_sessions=True,
-            expected_agent_session_id=None,
+            expected_agent_session_id=_LEADER,
         )
         assert outcome.state is CaptureState.DISABLED
         assert not outcome.needs_backfill
