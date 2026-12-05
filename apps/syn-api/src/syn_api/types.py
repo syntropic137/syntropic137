@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime  # noqa: TC003 — needed at runtime for Pydantic
 from decimal import Decimal
 from enum import StrEnum
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
 
 from pydantic import (
     AliasChoices,
@@ -3345,6 +3345,9 @@ class _OmitsAbsentFields(BaseModel):
     correct.
     """
 
+    #: Fields whose ``None`` is an answer, sent as null rather than omitted.
+    _SENDS_NULL: ClassVar[frozenset[str]] = frozenset()
+
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler: SerializerFunctionWrapHandler):
         """Deliberately unannotated. Pydantic builds the SERIALIZATION schema from
@@ -3356,7 +3359,7 @@ class _OmitsAbsentFields(BaseModel):
         asserts the schema stays closed and named, which is what would catch an
         annotation being helpfully added back.
         """
-        return {key: value for key, value in handler(self).items() if value is not None}
+        return {k: v for k, v in handler(self).items() if v is not None or k in self._SENDS_NULL}
 
 
 #: Every value ``subscription.status`` can take. The first four are
@@ -3670,6 +3673,21 @@ class DbPoolHealth(BaseModel):
         return [cls.model_validate(stats, from_attributes=True) for stats in pool_stats()]
 
 
+class WorkspaceImageHealth(BaseModel):
+    """The workspace image against the pinned one (#951), credentials redacted."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    configured: str = Field(
+        description="The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset."
+    )
+    pinned: str = Field(description="The digest-pinned default this build ships.")
+    overridden: bool = Field(
+        description="True when the configured image is not the pinned one. Compared by "
+        "@sha256: digest when both references carry one, otherwise by the exact reference."
+    )
+
+
 class HealthResponse(_OmitsAbsentFields):
     """Payload of ``GET /health``.
 
@@ -3752,6 +3770,13 @@ class HealthResponse(_OmitsAbsentFields):
         description="The GitHub Events API poller (#1870). Omitted when it is not running, "
         "e.g. with no GitHub App configured or polling disabled.",
     )
+    workspace_image: WorkspaceImageHealth | None = Field(
+        default=None,
+        description="The configured workspace image against the pinned one (#951). null "
+        "when the workspace settings could not be read.",
+    )
+
+    _SENDS_NULL: ClassVar[frozenset[str]] = frozenset({"workspace_image"})
 
 
 # ---------------------------------------------------------------------------

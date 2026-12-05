@@ -1930,7 +1930,8 @@ export interface paths {
          *     Sends a ``connected`` handshake frame on connect, then forwards every
          *     domain event emitted by the RealTimeProjection for this execution.
          *     Closes automatically when a terminal event (WorkflowCompleted /
-         *     WorkflowFailed) is broadcast, or when the client disconnects.
+         *     WorkflowFailed / ExecutionCancelled / WorkflowInterrupted) is broadcast,
+         *     or when the client disconnects.
          */
         get: operations["execution_sse_sse_executions__execution_id__get"];
         put?: never;
@@ -6220,6 +6221,8 @@ export interface components {
             session_store?: components["schemas"]["SessionStoreHealth"] | null;
             /** @description The GitHub Events API poller (#1870). Omitted when it is not running, e.g. with no GitHub App configured or polling disabled. */
             event_poller?: components["schemas"]["EventPollerHealth"] | null;
+            /** @description The configured workspace image against the pinned one (#951). null when the workspace settings could not be read. */
+            workspace_image?: components["schemas"]["WorkspaceImageHealth"] | null;
         };
         /**
          * HeatmapDayBucketResponse
@@ -11089,6 +11092,27 @@ export interface components {
         WorkflowTrendsResponse: {
             /** Trends */
             trends: components["schemas"]["WorkflowCardTrendResponse"][];
+        };
+        /**
+         * WorkspaceImageHealth
+         * @description The workspace image against the pinned one (#951), credentials redacted.
+         */
+        WorkspaceImageHealth: {
+            /**
+             * Configured
+             * @description The image workspaces run: SYN_WORKSPACE_DOCKER_IMAGE, or the pin when unset.
+             */
+            configured: string;
+            /**
+             * Pinned
+             * @description The digest-pinned default this build ships.
+             */
+            pinned: string;
+            /**
+             * Overridden
+             * @description True when the configured image is not the pinned one. Compared by @sha256: digest when both references carry one, otherwise by the exact reference.
+             */
+            overridden: boolean;
         };
         /**
          * WorkspaceReclaimHealth

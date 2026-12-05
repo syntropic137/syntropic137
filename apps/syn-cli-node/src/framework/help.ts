@@ -143,8 +143,13 @@ function renderOptions(
   for (const { flag, opt } of formatted) {
     const def =
       opt.default !== undefined ? ` ${style(`(default: ${String(opt.default)})`, DIM)}` : "";
-    lines.push(`  ${style(flag.padEnd(maxLen), CYAN)}  ${opt.description}${def}`);
+    lines.push(`  ${style(flag.padEnd(maxLen), CYAN)}  ${describeOption(opt)}${def}`);
   }
+}
+
+/** An option's description, followed by its choices when it has any. */
+export function describeOption(opt: OptionDef): string {
+  return opt.choices ? `${opt.description} (one of: ${opt.choices.join(", ")})` : opt.description;
 }
 
 function maxNameLength(

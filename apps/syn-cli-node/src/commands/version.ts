@@ -16,10 +16,23 @@ export const versionCommand: CommandDef = {
   name: "version",
   description: "Show CLI and server version",
   skipPreflight: true,
-  handler: async () => {
-    print(`${style("Syntropic137", BOLD)} v${CLI_VERSION}`);
+  options: {
+    json: {
+      type: "boolean",
+      description:
+        "Print one JSON object: cli_version, server ({kind, build} or {kind, reason}) and skew ({kind: match|mismatch|undetermined, ...})",
+      default: false,
+    },
+  },
+  handler: async ({ values }) => {
     const server = await probeServerBuild();
+    const skew = compareReleases(CLI_VERSION, server);
+    if (values["json"] === true) {
+      print(JSON.stringify({ cli_version: CLI_VERSION, server, skew }));
+      return;
+    }
+    print(`${style("Syntropic137", BOLD)} v${CLI_VERSION}`);
     print(style(describeServerBuild(server, api.deployment), DIM));
-    warnIfReleasesDiffer(compareReleases(CLI_VERSION, server));
+    warnIfReleasesDiffer(skew);
   },
 };

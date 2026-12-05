@@ -20,6 +20,7 @@ from syn_api.types import (
     RetainedWorkspaceDir,
     RetainedWorkspaceDirs,
     SessionStoreHealth,
+    WorkspaceImageHealth,
     WorkspaceReclaimHealth,
     format_bytes,
 )
@@ -207,3 +208,29 @@ def _measure_session_store(root: Path, now: float) -> SessionStoreHealth | None:
         days_until_full=runway,
         detail=detail,
     )
+
+
+def describe_workspace_image() -> WorkspaceImageHealth | None:
+    """The workspace image against the pin (#951). Never raises, and never logs the
+    exception: a settings error can echo a credential-bearing input."""
+    try:
+        from syn_api.services.workspace_image_status import current_workspace_image_status
+
+        status = current_workspace_image_status()
+    except Exception:
+        logger.warning("workspace image probe could not read the workspace settings")
+        return None
+    return WorkspaceImageHealth(
+        configured=status.configured, pinned=status.pinned, overridden=status.overridden
+    )
+
+
+def warn_if_workspace_image_overridden() -> None:
+    """One startup WARNING when the image is not the pinned one (#951): visible, not refused."""
+    if (image := describe_workspace_image()) and image.overridden:
+        logger.warning(
+            "SYN_WORKSPACE_DOCKER_IMAGE overrides the pinned workspace image: "
+            "workspaces run %s, not the pinned %s.",
+            image.configured,
+            image.pinned,
+        )
