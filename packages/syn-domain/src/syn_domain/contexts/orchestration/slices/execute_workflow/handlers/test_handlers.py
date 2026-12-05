@@ -2213,10 +2213,13 @@ class TestWorkspaceProvisionHandlerInjectsTheWholeTree:
             ["p-1"],
             cache,
             todo,
+            {"p-1": ("art-final", "art-notes")},
         )
 
         kwargs = collector.inject_from_previous_phases_explicit.await_args.kwargs
         assert kwargs["phase_files"] == {"p-1": files}
+        # The collection the aggregate recorded is what a restart selects by (#1006).
+        assert kwargs["collected_artifact_ids"] == {"p-1": ("art-final", "art-notes")}
         assert collector.inject_from_previous_phases_explicit.await_args.args[2] == {"p-1": "r"}
 
 
