@@ -8,6 +8,7 @@ import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM, GREEN, RED, YELLOW } from "../output/ansi.js";
 import { formatCost, formatDuration, formatTimestamp } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -43,7 +44,7 @@ const toolTimelineCommand: CommandDef = {
     const entries: ToolTimelineEntry[] = data.executions ?? [];
     if (entries.length === 0) { printDim("No tool timeline entries."); return; }
 
-    const table = new Table({ title: `Tool Timeline: ${sid.slice(0, 12)}` });
+    const table = new Table({ title: `Tool Timeline: ${displayId(sid)}` });
     table.addColumn("Time");
     table.addColumn("Tool", { style: CYAN });
     table.addColumn("Duration", { align: "right" });

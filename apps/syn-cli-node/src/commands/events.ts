@@ -8,6 +8,7 @@ import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim, printUnpricedNote } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM, GREEN, RED } from "../output/ansi.js";
 import { formatDuration, formatTimestamp } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -55,8 +56,8 @@ const recentCommand: CommandDef = {
       table.addRow(
         formatTimestamp(String(ev.time ?? "")),
         ev.event_type,
-        (ev.session_id ?? "").slice(0, 12),
-        (ev.execution_id ?? "").slice(0, 12),
+        displayId(ev.session_id ?? ""),
+        displayId(ev.execution_id ?? ""),
       );
     }
     table.print();
@@ -92,7 +93,7 @@ const sessionEventsCommand: CommandDef = {
 
     if (data.events.length === 0) { printDim(`No events for session ${sid}.`); return; }
 
-    const table = new Table({ title: `Events: ${sid.slice(0, 12)}` });
+    const table = new Table({ title: `Events: ${displayId(sid)}` });
     table.addColumn("Time");
     table.addColumn("Type", { style: CYAN });
     table.addColumn("Phase", { style: DIM });
@@ -101,7 +102,7 @@ const sessionEventsCommand: CommandDef = {
       table.addRow(
         formatTimestamp(String(ev.time ?? "")),
         ev.event_type,
-        (ev.phase_id ?? "").slice(0, 12),
+        displayId(ev.phase_id ?? ""),
       );
     }
     table.print();
@@ -129,7 +130,7 @@ const timelineCommand: CommandDef = {
 
     if (entries.length === 0) { printDim("No timeline entries."); return; }
 
-    const table = new Table({ title: `Timeline: ${sid.slice(0, 12)}` });
+    const table = new Table({ title: `Timeline: ${displayId(sid)}` });
     table.addColumn("Time");
     table.addColumn("Event", { style: CYAN });
     table.addColumn("Tool");
@@ -186,7 +187,7 @@ const toolsCommand: CommandDef = {
 
     if (tools.length === 0) { printDim("No tool usage recorded."); return; }
 
-    const table = new Table({ title: `Tool Usage: ${sid.slice(0, 12)}` });
+    const table = new Table({ title: `Tool Usage: ${displayId(sid)}` });
     table.addColumn("Tool", { style: CYAN });
     table.addColumn("Calls", { align: "right" });
     table.addColumn("Success", { align: "right" });
