@@ -292,11 +292,18 @@ services:
   #   Agent (agent-net only) → envoy-proxy → token-injector (ext_authz) → external APIs
   envoy-proxy:
     build:
-      context: ./sidecar-proxy
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: sidecar-proxy/Dockerfile
     environment:
       # Opens the workspace -> API route (ADR-072). Same switch as the API's.
       SYN_PLATFORM_ACCESS_ENABLED: ${SYN_PLATFORM_ACCESS_ENABLED:-false}
+    volumes:
+      - type: bind
+        source: ${SYN_TOOLS_DIR:-./tools-config}
+        target: /etc/syn-tools
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - default
       - agent-net
@@ -311,18 +318,32 @@ services:
       start_period: 5s
 
   # =============================================================================
-  # TOKEN INJECTOR - ext_authz gRPC service (ISS-43)
+  # TOKEN INJECTOR - ext_authz HTTP service (ISS-43, ADR-080)
   # =============================================================================
-  # Implements Envoy's ext_authz protocol. Receives auth check requests from
-  # Envoy, looks up credentials from its own environment, and returns the real
-  # headers to inject. Credentials live ONLY here — not in agent containers.
+  # Implements Envoy's HTTP ext_authz protocol. Receives auth check requests from
+  # Envoy, looks up credentials from env (Anthropic) or mounted secret files
+  # (external tools), and returns the real headers to inject. Credentials live
+  # ONLY here — not in agent containers or envoy-proxy.
   token-injector:
     build:
-      context: ./token-injector
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: token-injector/Dockerfile
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+    volumes:
+      - type: bind
+        source: ${SYN_TOOLS_DIR:-./tools-config}
+        target: /etc/syn-tools
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SYN_TOOLS_SECRETS_DIR:-./tools-secrets}
+        target: /run/syn-tool-secrets
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - default
 

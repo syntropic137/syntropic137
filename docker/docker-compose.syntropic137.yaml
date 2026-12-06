@@ -13,7 +13,9 @@
 #   1. Copy this file to ~/.syntropic137/
 #   2. Copy selfhost-entrypoint.sh to ~/.syntropic137/
 #   3. Copy .env.example to ~/.syntropic137/.env and configure
-#   4. Create secrets: mkdir -p secrets/ && openssl rand -hex 32 > secrets/db-password.secret
+#   4. Create dirs & secrets:
+#        mkdir -p secrets/ tools-config/ && mkdir -m 700 -p tools-secrets/
+#        openssl rand -hex 32 > secrets/db-password.secret
 #   5. docker compose -f docker-compose.syntropic137.yaml up -d
 #
 # See: https://docs.syntropic137.dev/self-host
@@ -923,6 +925,13 @@ services:
   envoy-proxy:
     environment:
       SYN_PLATFORM_ACCESS_ENABLED: ${SYN_PLATFORM_ACCESS_ENABLED:-false}
+    volumes:
+    - type: bind
+      source: ${SYN_TOOLS_DIR:-./tools-config}
+      target: /etc/syn-tools
+      read_only: true
+      bind:
+        create_host_path: false
     networks:
     - syn-internal
     - agent-net
@@ -954,6 +963,19 @@ services:
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+    volumes:
+    - type: bind
+      source: ${SYN_TOOLS_DIR:-./tools-config}
+      target: /etc/syn-tools
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SYN_TOOLS_SECRETS_DIR:-./tools-secrets}
+      target: /run/syn-tool-secrets
+      read_only: true
+      bind:
+        create_host_path: false
     networks:
     - syn-internal
     container_name: syn137-token-injector

@@ -13,12 +13,12 @@ Standard: ADR-062 (docs/adrs/ADR-062-architectural-fitness-function-standard.md)
 from __future__ import annotations
 
 import ast
+import json
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
-import yaml
 
 
 def _repo_root() -> Path:
@@ -26,10 +26,9 @@ def _repo_root() -> Path:
 
 
 def _envoy_anthropic_domains() -> set[str]:
-    """Parse envoy.yaml and extract domains from the 'anthropic' virtual host."""
-    envoy_yaml = _repo_root() / "docker" / "sidecar-proxy" / "envoy.yaml"
-    with envoy_yaml.open() as f:
-        config = yaml.safe_load(f)
+    """Parse envoy.base.json and extract domains from the 'anthropic' virtual host."""
+    envoy_json = _repo_root() / "docker" / "sidecar-proxy" / "envoy.base.json"
+    config = json.loads(envoy_json.read_text(encoding="utf-8"))
 
     # Walk: static_resources -> listeners -> filter_chains -> filters -> route_config
     listeners = config.get("static_resources", {}).get("listeners", [])
@@ -48,7 +47,7 @@ def _envoy_anthropic_domains() -> set[str]:
 def _token_injector_anthropic_hosts() -> set[str]:
     """Parse token_injector.py and extract the _ANTHROPIC_HOSTS tuple literal."""
     injector_py = _repo_root() / "docker" / "token-injector" / "token_injector.py"
-    tree = ast.parse(injector_py.read_text())
+    tree = ast.parse(injector_py.read_text(encoding="utf-8"))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -91,16 +90,16 @@ def test_proxy_hostname_agreement() -> None:
     injector_hosts = _token_injector_anthropic_hosts()
     proxy_hostname = _default_proxy_hostname()
 
-    assert envoy_domains, "Could not parse any domains from envoy.yaml anthropic virtual host"
+    assert envoy_domains, "Could not parse any domains from envoy.base.json anthropic virtual host"
     assert injector_hosts, "Could not parse _ANTHROPIC_HOSTS from token_injector.py"
     assert proxy_hostname, "Could not extract hostname from DEFAULT_PROXY_URL"
 
     # The proxy service hostname must appear in envoy's virtual host domain list
     assert proxy_hostname in envoy_domains, (
-        f"DEFAULT_PROXY_URL hostname '{proxy_hostname}' not found in envoy.yaml domains: "
+        f"DEFAULT_PROXY_URL hostname '{proxy_hostname}' not found in envoy.base.json domains: "
         f"{sorted(envoy_domains)}. "
         "Agents routing to this hostname will not match any virtual host — "
-        "update envoy.yaml domains to include the service name."
+        "update envoy.base.json domains to include the service name."
     )
 
     # The proxy service hostname must appear in the token injector allowlist

@@ -64,13 +64,13 @@ jobs:
           # serves both archs identically at runtime)
           - { image: syn-dashboard-ui, dockerfile: apps/syn-dashboard-ui/Dockerfile, context: ".", arch: amd64, runner: ubuntu-latest, platform: linux/amd64 }
 
-          # sidecar-proxy — multi-arch
-          - { image: sidecar-proxy, dockerfile: docker/sidecar-proxy/Dockerfile, context: docker/sidecar-proxy, arch: amd64, runner: ubuntu-latest, platform: linux/amd64 }
-          - { image: sidecar-proxy, dockerfile: docker/sidecar-proxy/Dockerfile, context: docker/sidecar-proxy, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
+          # sidecar-proxy — multi-arch (shared docker/ context for syn_tools_schema.py, ADR-080)
+          - { image: sidecar-proxy, dockerfile: docker/sidecar-proxy/Dockerfile, context: docker, arch: amd64, runner: ubuntu-latest, platform: linux/amd64 }
+          - { image: sidecar-proxy, dockerfile: docker/sidecar-proxy/Dockerfile, context: docker, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
 
-          # token-injector — multi-arch
-          - { image: token-injector, dockerfile: docker/token-injector/Dockerfile, context: docker/token-injector, arch: amd64, runner: ubuntu-latest, platform: linux/amd64 }
-          - { image: token-injector, dockerfile: docker/token-injector/Dockerfile, context: docker/token-injector, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
+          # token-injector — multi-arch (shared docker/ context for syn_tools_schema.py, ADR-080)
+          - { image: token-injector, dockerfile: docker/token-injector/Dockerfile, context: docker, arch: amd64, runner: ubuntu-latest, platform: linux/amd64 }
+          - { image: token-injector, dockerfile: docker/token-injector/Dockerfile, context: docker, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
 
           # agentic-workspace uses build-provider.py staging - validated
           # separately in e2e-container.yml, skip in gate to save CI time.

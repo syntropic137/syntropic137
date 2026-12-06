@@ -106,11 +106,11 @@ jobs:
           # (ghcr.io/syntropic137/event-store). Digest is resolved in release-assets.
           - image: sidecar-proxy
             dockerfile: docker/sidecar-proxy/Dockerfile
-            context: docker/sidecar-proxy
+            context: docker
             platforms: linux/amd64,linux/arm64
           - image: token-injector
             dockerfile: docker/token-injector/Dockerfile
-            context: docker/token-injector
+            context: docker
             platforms: linux/amd64,linux/arm64
           # agentic-workspace images are built and published by the agentic-workspace repo
           # (ghcr.io/agentparadise/agentic-workspace-claude-cli). See ADR-056.

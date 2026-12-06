@@ -1,29 +1,14 @@
-"""The token injector must answer an ext_authz check for any HTTP method (#1080).
-
-Envoy's HTTP ext_authz client forwards the *downstream* request's ``:method``
-to the check server: ``allowed_headers`` is built with ``add_http_headers=true``
-for an ``http_service`` config, which auto-includes ``:method``/``:path``/
-``host`` (envoy ``check_request_utils.cc``), and the client then copies those
-headers verbatim onto the check request (``ext_authz_http_impl.cc``). So a
-``HEAD /api/hello`` from the Claude CLI arrives here as a HEAD.
-
-Anything this handler cannot answer becomes a 501, and envoy maps a 5xx from
-the check server to ``CheckStatus::Error`` -> a bodyless 403 for the agent
-(``failure_mode_allow: false``). That is the exact failure in #1080.
-
-These tests drive a real server over a real socket, because the defect lives in
-``http.server``'s ``do_<METHOD>`` dispatch - not in anything observable on the
-handler object itself.
-"""
+"""Unit and security tests for docker/token-injector/token_injector.py (ISS-1080, ADR-080)."""
 
 from __future__ import annotations
 
 import http.client
 import importlib.util
+import json
 import socket
 import sys
 import threading
-from http.server import HTTPServer
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,23 +18,22 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from types import ModuleType
 
-API_KEY = "sk-test-not-a-real-key"
+pytestmark = pytest.mark.unit
 
-#: Methods envoy will route to us. Its virtual hosts match ``prefix: "/"`` with
-#: no method condition, so this list is illustrative, not exhaustive - the
-#: contract is "any method", which is what ``test_unknown_method_is_answered``
-#: pins.
+API_KEY = "sk-test-not-a-real-key"
+TOOL_SECRET = "build-tool-secret-token-value"
+CUSTOM_SECRET = "custom-header-secret-value"
+
 FORWARDED_METHODS = ("GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE")
 
 
 @pytest.fixture(scope="module")
 def injector(monkeypatch_session: pytest.MonkeyPatch) -> ModuleType:
-    """Import token_injector.py by path with a credential in the environment.
-
-    The module builds ``REGISTRY`` at import time, so the environment has to be
-    set before the import rather than after it.
-    """
+    """Import token_injector.py by path with a credential in the environment."""
     monkeypatch_session.setenv("ANTHROPIC_API_KEY", API_KEY)
+    docker_dir = str(Path(__file__).resolve().parents[2])
+    if docker_dir not in sys.path:
+        sys.path.insert(0, docker_dir)
     path = Path(__file__).resolve().parents[1] / "token_injector.py"
     spec = importlib.util.spec_from_file_location("token_injector_under_test", path)
     assert spec is not None and spec.loader is not None
@@ -67,89 +51,156 @@ def monkeypatch_session() -> Iterator[pytest.MonkeyPatch]:
 
 
 @pytest.fixture(scope="module")
-def server(injector: ModuleType) -> Iterator[tuple[str, int]]:
-    httpd = HTTPServer(("127.0.0.1", 0), injector.TokenInjectorHandler)
+def tools_env(tmp_path_factory: pytest.TempPathFactory, injector: ModuleType) -> tuple[object, str]:
+    """Create a tools.json + secrets dir with healthy, custom-header, none, and broken tools."""
+    tmp_path = tmp_path_factory.mktemp("token-injector-tools")
+    tools_dir = tmp_path / "tools-config"
+    secrets_dir = tmp_path / "tools-secrets"
+    tools_dir.mkdir()
+    secrets_dir.mkdir(mode=0o700)
+
+    (secrets_dir / "build-service").write_text(f"{TOOL_SECRET}\n", encoding="utf-8")
+    (secrets_dir / "build-service").chmod(0o600)
+
+    (secrets_dir / "docs-search").write_text(f"{CUSTOM_SECRET}\n", encoding="utf-8")
+    (secrets_dir / "docs-search").chmod(0o600)
+
+    # Broken secret (symlink) for broken-tool -> must fail closed ONLY for broken-tool.
+    target = tmp_path / "outside-secret"
+    target.write_text("should-never-load", encoding="utf-8")
+    (secrets_dir / "broken-sym").symlink_to(target)
+
+    tools_json = tools_dir / "tools.json"
+    tools_json.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tools": [
+                    {
+                        "name": "build-service",
+                        "upstream": {"class": "tailscale_http", "url": "http://100.64.0.10:7878"},
+                        "allowed_paths": ["/v1/jobs", "/v1/health"],
+                        "allowed_methods": ["GET", "POST"],
+                        "timeout_seconds": 60,
+                        "auth": {"type": "bearer", "secret_file": "build-service"},
+                    },
+                    {
+                        "name": "docs-search",
+                        "upstream": {"class": "public_https", "url": "https://api.example.com"},
+                        "allowed_paths": ["/v1/search"],
+                        "allowed_methods": ["POST"],
+                        "timeout_seconds": 15,
+                        "auth": {
+                            "type": "header",
+                            "header_name": "x-docs-token",
+                            "scheme": "Token",
+                            "secret_file": "docs-search",
+                        },
+                    },
+                    {
+                        "name": "open-tool",
+                        "upstream": {"class": "public_https", "url": "https://open.example.com"},
+                        "allowed_paths": ["/v1/ping"],
+                        "allowed_methods": ["GET"],
+                        "timeout_seconds": 10,
+                        "auth": {"type": "none"},
+                    },
+                    {
+                        "name": "broken-tool",
+                        "upstream": {"class": "tailscale_http", "url": "http://100.64.0.11:7878"},
+                        "allowed_paths": ["/v1/health"],
+                        "allowed_methods": ["GET"],
+                        "timeout_seconds": 10,
+                        "auth": {"type": "bearer", "secret_file": "broken-sym"},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = injector.build_injector_state(
+        tools_path=tools_json,
+        secrets_dir=secrets_dir,
+        env={"ANTHROPIC_API_KEY": API_KEY},
+    )
+    return state, state.tools_generation_sha256
+
+
+@pytest.fixture(scope="module")
+def server(
+    injector: ModuleType, tools_env: tuple[object, str]
+) -> Iterator[tuple[tuple[str, int], str]]:
+    state, generation = tools_env
+    httpd = injector.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        injector.TokenInjectorHandler,
+        max_workers=8,
+        max_queued=8,
+        state=state,
+    )
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
-        yield httpd.server_address[0], httpd.server_address[1]
+        yield (httpd.server_address[0], httpd.server_address[1]), generation
     finally:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
 
 
-def _check(server: tuple[str, int], method: str, host: str) -> http.client.HTTPResponse:
-    """Send one ext_authz check request, shaped the way envoy sends it."""
-    conn = http.client.HTTPConnection(*server, timeout=5)
-    # Envoy forwards the original Host as x-forwarded-host; the connection's own
-    # Host header addresses the injector itself.
-    conn.request(method, "/api/hello", headers={"x-forwarded-host": host})
+def _check(
+    addr: tuple[str, int],
+    method: str,
+    host: str,
+    path: str = "/api/hello",
+    extra_headers: dict[str, str] | None = None,
+) -> http.client.HTTPResponse:
+    """Send one ext_authz check request with explicit Host header."""
+    conn = http.client.HTTPConnection(*addr, timeout=5)
+    headers = {"Host": host}
+    if extra_headers:
+        headers.update(extra_headers)
+    conn.request(method, path, headers=headers)
     return conn.getresponse()
 
 
-@pytest.mark.unit
+# ---------------------------------------------------------------------------
+# Static routes & method-agnostic regression (#1080)
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.regression
 @pytest.mark.parametrize("method", FORWARDED_METHODS)
-def test_every_method_gets_the_credential(server: tuple[str, int], method: str) -> None:
-    """Every method envoy forwards must be authorized AND get the credential.
-
-    Asserting only the status would pass a handler that answers the method but
-    injects nothing - envoy copies ``x-api-key`` upstream, so that header is
-    what the agent's request actually depends on.
-    """
-    response = _check(server, method, "envoy-proxy:8081")
-
-    assert response.status == 200, (
-        f"{method} check returned {response.status}; envoy turns a 5xx from the "
-        f"check server into a bodyless 403 for the agent (#1080)"
-    )
-    assert response.getheader("x-api-key") == API_KEY
-
-
-@pytest.mark.unit
-def test_unknown_method_is_answered(server: tuple[str, int]) -> None:
-    """The contract is "any method", not "these seven".
-
-    Envoy's routes carry no method condition, so a method nobody has thought of
-    yet still reaches the injector. Enumerating methods here is what created
-    #1080 in the first place.
-    """
-    response = _check(server, "PROPFIND", "envoy-proxy:8081")
-
+def test_every_method_gets_the_credential(server: tuple[tuple[str, int], str], method: str) -> None:
+    addr, _ = server
+    response = _check(addr, method, "envoy-proxy:8081")
     assert response.status == 200
     assert response.getheader("x-api-key") == API_KEY
 
 
-@pytest.mark.unit
-def test_disallowed_host_is_still_denied(server: tuple[str, int]) -> None:
-    """Answering every method must not turn the host allowlist off."""
-    response = _check(server, "GET", "evil.example.com")
-
-    assert response.status == 403
-    assert b"evil.example.com" in response.read()
+def test_unknown_method_is_answered(server: tuple[tuple[str, int], str]) -> None:
+    addr, _ = server
+    response = _check(addr, "PROPFIND", "envoy-proxy:8081")
+    assert response.status == 200
+    assert response.getheader("x-api-key") == API_KEY
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FORWARDED_METHODS)
-def test_disallowed_host_is_denied_for_every_method(server: tuple[str, int], method: str) -> None:
-    response = _check(server, method, "evil.example.com")
-
+def test_disallowed_host_is_denied_for_every_method(
+    server: tuple[tuple[str, int], str], method: str
+) -> None:
+    addr, _ = server
+    response = _check(addr, method, "evil.example.com")
     assert response.status == 403
+    assert response.getheader("x-api-key") is None
 
 
-@pytest.mark.unit
-def test_head_denial_sends_no_body(server: tuple[str, int]) -> None:
-    """A HEAD response carries no body (RFC 9110 s9.3.2).
-
-    Read raw off the socket rather than through ``http.client``, which would
-    hide a stray body by not reading one. Envoy's HTTP/1 codec does the same:
-    bytes after the headers of a HEAD response are parsed as the start of the
-    NEXT response, desyncing a pooled connection.
-    """
-    host, port = server
+def test_head_denial_sends_no_body(server: tuple[tuple[str, int], str]) -> None:
+    addr, _ = server
+    host, port = addr
     with socket.create_connection((host, port), timeout=5) as sock:
-        sock.sendall(b"HEAD /api/hello HTTP/1.0\r\nx-forwarded-host: evil.example.com\r\n\r\n")
+        sock.sendall(b"HEAD /api/hello HTTP/1.0\r\nHost: evil.example.com\r\n\r\n")
         raw = b""
         while chunk := sock.recv(4096):
             raw += chunk
@@ -157,7 +208,294 @@ def test_head_denial_sends_no_body(server: tuple[str, int]) -> None:
     head, separator, body = raw.partition(b"\r\n\r\n")
     assert separator, f"malformed response: {raw!r}"
     assert head.startswith(b"HTTP/1.0 403"), head
-    # The headers still describe the body the equivalent GET would return...
     assert b"Content-Length: " in head
-    # ...but no body is on the wire.
     assert body == b"", f"HEAD response carried {len(body)} bytes of body: {body!r}"
+
+
+# ---------------------------------------------------------------------------
+# G1: Host-only authorization (X-Forwarded-Host never trusted)
+# ---------------------------------------------------------------------------
+
+
+def test_x_forwarded_host_cannot_spoof_anthropic_from_disallowed_host(
+    server: tuple[tuple[str, int], str],
+) -> None:
+    addr, _ = server
+    response = _check(
+        addr,
+        "GET",
+        "evil.example.com",
+        extra_headers={"X-Forwarded-Host": "envoy-proxy:8081"},
+    )
+    assert response.status == 403
+    assert response.getheader("x-api-key") is None
+
+
+def test_x_forwarded_host_cannot_spoof_across_tool_and_anthropic(
+    server: tuple[tuple[str, int], str],
+) -> None:
+    addr, generation = server
+
+    # Tool route with spoofed X-Forwarded-Host: api.anthropic.com -> only tool secret, never API_KEY.
+    resp1 = _check(
+        addr,
+        "GET",
+        "build-service.tool.syn",
+        path="/v1/health",
+        extra_headers={
+            "x-syn-tools-generation": generation,
+            "X-Forwarded-Host": "api.anthropic.com",
+        },
+    )
+    assert resp1.status == 200
+    assert resp1.getheader("authorization") == f"Bearer {TOOL_SECRET}"
+    assert resp1.getheader("x-api-key") is None
+
+    # Anthropic route with spoofed X-Forwarded-Host: build-service.tool.syn -> only API_KEY.
+    resp2 = _check(
+        addr,
+        "POST",
+        "api.anthropic.com",
+        path="/v1/messages",
+        extra_headers={
+            "x-syn-tools-generation": generation,
+            "X-Forwarded-Host": "build-service.tool.syn",
+        },
+    )
+    assert resp2.status == 200
+    assert resp2.getheader("x-api-key") == API_KEY
+    assert resp2.getheader("authorization") is None
+
+
+@pytest.mark.parametrize(
+    "raw_request",
+    [
+        b"GET /v1/health HTTP/1.0\r\n\r\n",  # missing Host
+        b"GET /v1/health HTTP/1.0\r\nHost: api.anthropic.com\r\nHost: evil.example.com\r\n\r\n",
+        b"GET /v1/health HTTP/1.0\r\nHost: envoy-proxy:443\r\n\r\n",  # wrong port
+        b"GET /v1/health HTTP/1.0\r\nHost: api.anthropic.com:8081\r\n\r\n",  # wrong port
+        b"GET /v1/health HTTP/1.0\r\nHost: build-service.tool.syn:443\r\n\r\n",  # wrong port
+        b"GET /v1/health HTTP/1.0\r\nHost: api.anthropic.com evil\r\n\r\n",  # whitespace
+    ],
+)
+def test_malformed_duplicate_or_wrong_port_host_is_denied(
+    server: tuple[tuple[str, int], str], raw_request: bytes
+) -> None:
+    addr, _ = server
+    with socket.create_connection(addr, timeout=5) as sock:
+        sock.sendall(raw_request)
+        raw = b""
+        while chunk := sock.recv(4096):
+            raw += chunk
+    assert raw.startswith(b"HTTP/1.0 403"), raw
+    assert API_KEY.encode() not in raw
+    assert TOOL_SECRET.encode() not in raw
+
+
+# ---------------------------------------------------------------------------
+# External Tool Connectors: generation, method, path, secrets
+# ---------------------------------------------------------------------------
+
+
+def test_external_tool_authorization_happy_paths(server: tuple[tuple[str, int], str]) -> None:
+    addr, generation = server
+
+    # Bearer tool with default & explicit :80 port
+    for host in ("build-service.tool.syn", "build-service.tool.syn:80"):
+        resp = _check(
+            addr,
+            "POST",
+            host,
+            path="/v1/jobs/123?wait=true",
+            extra_headers={"x-syn-tools-generation": generation},
+        )
+        assert resp.status == 200
+        assert resp.getheader("authorization") == f"Bearer {TOOL_SECRET}"
+
+    # Custom header + scheme tool
+    resp_custom = _check(
+        addr,
+        "POST",
+        "docs-search.tool.syn",
+        path="/v1/search",
+        extra_headers={"x-syn-tools-generation": generation},
+    )
+    assert resp_custom.status == 200
+    assert resp_custom.getheader("x-docs-token") == f"Token {CUSTOM_SECRET}"
+
+    # Unauthenticated ("none") tool
+    resp_none = _check(
+        addr,
+        "GET",
+        "open-tool.tool.syn",
+        path="/v1/ping",
+        extra_headers={"x-syn-tools-generation": generation},
+    )
+    assert resp_none.status == 200
+    assert resp_none.getheader("authorization") is None
+    assert resp_none.getheader("x-api-key") is None
+
+
+def test_external_tool_generation_mismatch_fails_closed(
+    server: tuple[tuple[str, int], str],
+) -> None:
+    addr, _ = server
+    # Missing generation header
+    resp_missing = _check(addr, "GET", "build-service.tool.syn", path="/v1/health")
+    assert resp_missing.status == 403
+    assert resp_missing.getheader("authorization") is None
+
+    # Wrong generation digest
+    resp_wrong = _check(
+        addr,
+        "GET",
+        "build-service.tool.syn",
+        path="/v1/health",
+        extra_headers={"x-syn-tools-generation": "0" * 64},
+    )
+    assert resp_wrong.status == 403
+    assert resp_wrong.getheader("authorization") is None
+
+
+def test_external_tool_method_path_and_broken_secret_fail_closed(
+    server: tuple[tuple[str, int], str],
+) -> None:
+    addr, generation = server
+
+    # Disallowed method
+    resp_method = _check(
+        addr,
+        "DELETE",
+        "build-service.tool.syn",
+        path="/v1/jobs",
+        extra_headers={"x-syn-tools-generation": generation},
+    )
+    assert resp_method.status == 403
+    assert resp_method.getheader("authorization") is None
+
+    # Disallowed / traversal / sibling-prefix paths
+    for bad_path in (
+        "/admin",
+        "/v1/jobs2",
+        "/v1/jobs/../admin",
+        "/v1/jobs/%2e%2e/admin",
+        "/v1%2fjobs",
+    ):
+        resp = _check(
+            addr,
+            "GET",
+            "build-service.tool.syn",
+            path=bad_path,
+            extra_headers={"x-syn-tools-generation": generation},
+        )
+        assert resp.status == 403, f"expected 403 for {bad_path}"
+        assert resp.getheader("authorization") is None
+
+    # Broken secret (symlink) fails closed ONLY for broken-tool
+    resp_broken = _check(
+        addr,
+        "GET",
+        "broken-tool.tool.syn",
+        path="/v1/health",
+        extra_headers={"x-syn-tools-generation": generation},
+    )
+    assert resp_broken.status == 403
+    assert resp_broken.getheader("authorization") is None
+
+
+# ---------------------------------------------------------------------------
+# Bounded concurrency & absolute request-header wall-clock deadline
+# ---------------------------------------------------------------------------
+
+
+def test_bounded_concurrency_rejects_excess_connections_with_503(
+    injector: ModuleType, tools_env: tuple[object, str]
+) -> None:
+    state, _ = tools_env
+
+    class _ShortDeadlineHandler(injector.TokenInjectorHandler):
+        header_deadline_seconds = 2.0
+
+    httpd = injector.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        _ShortDeadlineHandler,
+        max_workers=2,
+        max_queued=0,
+        state=state,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    addr = (httpd.server_address[0], httpd.server_address[1])
+    held_sockets: list[socket.socket] = []
+    try:
+        # Hold both worker slots open with incomplete requests.
+        for _ in range(2):
+            s = socket.create_connection(addr, timeout=2)
+            s.sendall(b"GET /api/hello HTTP/1.0\r\n")
+            held_sockets.append(s)
+        time.sleep(0.1)
+
+        # Third concurrent connection exceeds max_workers + max_queued -> immediate 503.
+        with socket.create_connection(addr, timeout=2) as overflow:
+            overflow.sendall(b"GET /api/hello HTTP/1.0\r\nHost: envoy-proxy:8081\r\n\r\n")
+            raw = overflow.recv(4096)
+        assert raw.startswith(b"HTTP/1.0 503"), raw
+    finally:
+        for s in held_sockets:
+            s.close()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_absolute_header_deadline_terminates_slowloris_trickle(
+    injector: ModuleType, tools_env: tuple[object, str]
+) -> None:
+    state, _ = tools_env
+
+    class _FastDeadlineHandler(injector.TokenInjectorHandler):
+        timeout = 2.0
+        header_deadline_seconds = 0.35
+
+    httpd = injector.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        _FastDeadlineHandler,
+        max_workers=4,
+        max_queued=0,
+        state=state,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    addr = (httpd.server_address[0], httpd.server_address[1])
+    try:
+        start = time.monotonic()
+        with socket.create_connection(addr, timeout=2) as sock:
+            sock.settimeout(1.0)
+            sock.sendall(b"GET /api/hello HTTP/1.0\r\n")
+            # Trickle header bytes faster than per-read timeout (2.0s) but past
+            # the absolute wall-clock deadline (0.35s).
+            closed = False
+            for i in range(15):
+                time.sleep(0.08)
+                try:
+                    sock.sendall(f"X-Slow-{i}: a\r\n".encode())
+                except OSError:
+                    closed = True
+                    break
+                # Check if server already closed connection.
+                sock.settimeout(0.01)
+                try:
+                    data = sock.recv(16)
+                    if data == b"":
+                        closed = True
+                        break
+                except TimeoutError:
+                    pass
+                sock.settimeout(1.0)
+        elapsed = time.monotonic() - start
+        assert closed, "slowloris connection was not closed by absolute header deadline"
+        assert elapsed < 1.5, f"deadline took too long: {elapsed:.2f}s"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)

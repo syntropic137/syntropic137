@@ -54,9 +54,9 @@
 /packages/syn-shared/src/syn_shared/logging/redaction.py                        @NeuralEmpowerment
 /scripts/op_env_export.py                                                       @NeuralEmpowerment
 /scripts/resolve_infra_env.py                                                   @NeuralEmpowerment
+/docker/syn_tools_schema.py                                                     @NeuralEmpowerment
 /docker/token-injector/                                                         @NeuralEmpowerment
-/docker/sidecar-proxy/Dockerfile                                                @NeuralEmpowerment
-/docker/sidecar-proxy/*.yaml                                                    @NeuralEmpowerment
+/docker/sidecar-proxy/                                                          @NeuralEmpowerment
 /infra/docker/secrets/                                                          @NeuralEmpowerment
 # selfhost-env.sh loads credentials into the selfhost environment.
 /infra/scripts/selfhost-env.sh                                                  @NeuralEmpowerment

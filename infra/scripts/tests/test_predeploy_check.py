@@ -590,3 +590,23 @@ def test_the_three_exit_codes_survive_the_credential_guards(
 ) -> None:
     """The guards added for the leaks must not have changed what the gate decides."""
     assert _run(urlopen) == expected
+
+
+def test_ensure_tool_directories_creates_expected_modes(tmp_path: object) -> None:
+    """Fresh/upgraded install directories get tools-config (0755) and tools-secrets (0700)."""
+    import stat
+    from pathlib import Path
+
+    install_dir = Path(str(tmp_path)) / "syntropic137-install"
+    install_dir.mkdir()
+
+    with patch.object(predeploy._OPENER, "open", _FakeApi(pages=[[]])):
+        exit_code = predeploy.main(["--ensure-tools-dirs", str(install_dir)])
+
+    assert exit_code == predeploy.EXIT_CLEAR
+    tools_config = install_dir / "tools-config"
+    tools_secrets = install_dir / "tools-secrets"
+    assert tools_config.is_dir()
+    assert tools_secrets.is_dir()
+    assert stat.S_IMODE(tools_config.stat().st_mode) == 0o755
+    assert stat.S_IMODE(tools_secrets.stat().st_mode) == 0o700

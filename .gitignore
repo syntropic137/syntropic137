@@ -108,6 +108,12 @@ Thumbs.db
 # Docker volumes
 docker/data/
 
+# External tool connector local config & secrets (ADR-080)
+docker/tools-config/*
+!docker/tools-config/.gitkeep
+docker/tools-secrets/*
+!docker/tools-secrets/.gitkeep
+
 # Custom workflow definitions (local development)
 workflows/custom/*.yaml
 workflows/custom/*.yml

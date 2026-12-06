@@ -1,0 +1,16 @@
+# Build context for sidecar-proxy and token-injector is `docker/` (ADR-080).
+# Deny by default so unrelated compose files, runtime dirs, tests, and local
+# host secret directories never enter the Docker build context.
+*
+!syn_tools_schema.py
+!sidecar-proxy/
+!sidecar-proxy/**
+!token-injector/
+!token-injector/**
+
+# Exclude test suites, bytecode caches, and docs from production images
+**/tests/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.md

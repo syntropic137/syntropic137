@@ -41,8 +41,8 @@ release-local version:
         # array under `set -u` does not.
         build_args=""
         case "$image" in
-            token-injector)   dockerfile="docker/token-injector/Dockerfile"; context="docker/token-injector" ;;
-            sidecar-proxy)    dockerfile="docker/sidecar-proxy/Dockerfile"; context="docker/sidecar-proxy" ;;
+            token-injector)   dockerfile="docker/token-injector/Dockerfile"; context="docker" ;;
+            sidecar-proxy)    dockerfile="docker/sidecar-proxy/Dockerfile"; context="docker" ;;
             syn-collector)    dockerfile="packages/syn-collector/Dockerfile"; context="." ;;
             syn-dashboard-ui) dockerfile="apps/syn-dashboard-ui/Dockerfile"; context="." ;;
             syn-api)          dockerfile="infra/docker/images/syn-api/Dockerfile"; context="."

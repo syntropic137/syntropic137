@@ -95,7 +95,9 @@ FILE_HEADER = """\
 #   1. Copy this file to ~/.syntropic137/
 #   2. Copy selfhost-entrypoint.sh to ~/.syntropic137/
 #   3. Copy .env.example to ~/.syntropic137/.env and configure
-#   4. Create secrets: mkdir -p secrets/ && openssl rand -hex 32 > secrets/db-password.secret
+#   4. Create dirs & secrets:
+#        mkdir -p secrets/ tools-config/ && mkdir -m 700 -p tools-secrets/
+#        openssl rand -hex 32 > secrets/db-password.secret
 #   5. docker compose -f docker-compose.syntropic137.yaml up -d
 #
 # See: https://docs.syntropic137.dev/self-host
@@ -145,17 +147,43 @@ def _deep_merge(base: dict, overlay: dict) -> dict:
     return result
 
 
-def _merge_volume_mounts(base: list[str], overlay: list[str]) -> list[str]:
-    """Compose short-form mounts merge by container target, not by whole list."""
-    by_target: dict[str, str] = {}
-    for mount in (*base, *overlay):
-        if not isinstance(mount, str):
-            raise ValueError("published compose currently requires short-form volume mounts")
+_SUPPORTED_LONG_MOUNT_TYPES = frozenset({"bind", "volume", "tmpfs"})
+
+
+def _volume_target(mount: str | dict) -> str:
+    """Extract container target path from a short-form or long-form volume mount."""
+    if isinstance(mount, str):
         parts = mount.split(":")
         if len(parts) > 3:
             raise ValueError("unsupported published volume mount syntax")
-        target = parts[1] if len(parts) > 1 else parts[0]
-        by_target[target] = mount
+        return parts[1] if len(parts) > 1 else parts[0]
+    if isinstance(mount, dict):
+        mount_type = mount.get("type")
+        if mount_type not in _SUPPORTED_LONG_MOUNT_TYPES:
+            raise ValueError(f"unsupported long-form volume mount type: {mount_type!r}")
+        target = mount.get("target")
+        if not isinstance(target, str) or not target:
+            raise ValueError("long-form volume mount requires a non-empty string 'target'")
+        return target
+    raise ValueError(f"unsupported volume mount entry type: {type(mount).__name__}")
+
+
+def _volume_source(mount: str | dict) -> str:
+    """Extract source string from a short-form or long-form volume mount."""
+    if isinstance(mount, str):
+        return mount
+    if isinstance(mount, dict):
+        source = mount.get("source")
+        return str(source) if source is not None else ""
+    return ""
+
+
+def _merge_volume_mounts(base: list[str | dict], overlay: list[str | dict]) -> list[str | dict]:
+    """Compose mounts (short-form or long-form) merge by container target."""
+    by_target: dict[str, str | dict] = {}
+    for mount in (*base, *overlay):
+        target = _volume_target(mount)
+        by_target[target] = copy.deepcopy(mount)
     return list(by_target.values())
 
 
@@ -224,7 +252,7 @@ def _drop_repo_only_handoffs(services: dict, base_services: dict) -> None:
         volumes = svc.get("volumes")
         if not volumes:
             continue
-        kept = [v for v in volumes if not str(v).startswith(REPO_ONLY_MOUNT_SOURCES)]
+        kept = [v for v in volumes if not _volume_source(v).startswith(REPO_ONLY_MOUNT_SOURCES)]
         if len(kept) == len(volumes):
             continue
         svc["volumes"] = kept
@@ -258,6 +286,9 @@ def _rewrite_paths(services: dict) -> None:
         for v in volumes:
             if isinstance(v, str):
                 v = v.replace("../workspaces", "./workspaces")
+            elif isinstance(v, dict) and isinstance(v.get("source"), str):
+                v = copy.deepcopy(v)
+                v["source"] = v["source"].replace("../workspaces", "./workspaces")
             rewritten.append(v)
         svc["volumes"] = rewritten
 

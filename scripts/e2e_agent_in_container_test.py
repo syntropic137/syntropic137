@@ -64,13 +64,15 @@ async def build_images() -> bool:
 
     logger.info("✅ Workspace image built")
 
-    # Build sidecar image
+    # Build sidecar image (context is docker/ for shared syn_tools_schema.py, ADR-080)
     sidecar_build = await asyncio.create_subprocess_exec(
         "docker",
         "build",
+        "-f",
+        "docker/sidecar-proxy/Dockerfile",
         "-t",
         "syn-sidecar:latest",
-        "docker/sidecar-proxy/",
+        "docker/",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -640,7 +642,9 @@ async def main() -> int:
             logger.error(error)
             logger.info("Run with --build to build images, or build manually:")
             logger.info("  ./docker/workspace/build.sh")
-            logger.info("  docker build -t syn-sidecar:latest docker/sidecar-proxy/")
+            logger.info(
+                "  docker build -f docker/sidecar-proxy/Dockerfile -t syn-sidecar:latest docker/"
+            )
             return 1
 
     # Run E2E test
