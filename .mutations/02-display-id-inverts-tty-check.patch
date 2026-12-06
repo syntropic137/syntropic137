@@ -1,0 +1,12 @@
+diff --git a/apps/syn-cli-node/src/output/ids.ts b/apps/syn-cli-node/src/output/ids.ts
+index 0eaf9dac5..cce22a487 100644
+--- a/apps/syn-cli-node/src/output/ids.ts
++++ b/apps/syn-cli-node/src/output/ids.ts
+@@ -7,6 +7,6 @@ export const ID_ELLIPSIS = "...";
+  * piping the output gets ids it can pass back to another command (#1871).
+  */
+ export function displayId(id: string, short = 12): string {
+-  if (process.stdout.isTTY !== true || id.length <= short) return id;
++  if (process.stdout.isTTY === true || id.length <= short) return id;
+   return id.slice(0, short) + ID_ELLIPSIS;
+ }

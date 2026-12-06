@@ -6,6 +6,7 @@
 import { CLIError } from "../../framework/errors.js";
 import { api, unwrap } from "../../client/typed.js";
 import { printError, print, printDim } from "../../output/console.js";
+import { displayId } from "../../output/ids.js";
 import { style, YELLOW, DIM as DIM_CODE } from "../../output/ansi.js";
 import type { components } from "../../generated/api-types.js";
 import type { WorkflowSummary } from "./models.js";
@@ -90,7 +91,7 @@ export async function resolveWorkflow(
   if (matching.length > 1) {
     print(style(`Multiple workflows match '${partialId}':`, YELLOW));
     for (const w of matching.slice(0, 5)) {
-      print(`  ${style(w.id.slice(0, 12) + "...", DIM_CODE)} - ${w.name}`);
+      print(`  ${style(displayId(w.id), DIM_CODE)} - ${w.name}`);
     }
     printDim("Please provide a more specific ID");
     throw new CLIError("Ambiguous workflow ID", 1);

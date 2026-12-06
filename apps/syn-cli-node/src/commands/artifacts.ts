@@ -8,6 +8,7 @@ import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import type { components } from "../generated/api-types.js";
 import { print, printError, printDim } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM, GREEN } from "../output/ansi.js";
 import { formatTimestamp } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -62,7 +63,7 @@ const listCommand: CommandDef = {
       const size = a.size_bytes;
       const sizeStr = size < 1024 ? `${size}B` : `${Math.floor(size / 1024)}KB`;
       table.addRow(
-        a.id.slice(0, 12),
+        displayId(a.id),
         a.artifact_type,
         a.title ?? "\u2014",
         sizeStr,

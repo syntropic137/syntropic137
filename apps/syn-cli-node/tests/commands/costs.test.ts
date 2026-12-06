@@ -177,7 +177,8 @@ describe("costs commands", () => {
     const out = stdout();
     expect(out).toContain("gpt-6-sol");
     expect(out).toContain("$4.00");
-    expect(out).toContain("sess-expensi...");
+    // Not a TTY under vitest, so the whole id a script can pass back (#1871).
+    expect(out).toContain("sess-expensive-1");
     expect(out).toContain("$3.25");
     expect(out).toContain("unknown");
     expect(out).not.toContain("unattributed-model");

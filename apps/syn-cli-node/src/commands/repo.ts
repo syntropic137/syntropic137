@@ -7,6 +7,7 @@ import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/com
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import { print, printError, printDim, printSuccess, printUnpricedNote } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM } from "../output/ansi.js";
 import { formatCost, formatCostModelKey, formatDuration, formatStatus, formatTimestamp, formatTokens } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -233,7 +234,7 @@ const activityCommand: CommandDef = {
 
     for (const e of items) {
       table.addRow(
-        e.execution_id.slice(0, 12),
+        displayId(e.execution_id),
         e.workflow_name,
         formatStatus(e.status),
         formatTimestamp(e.started_at),
@@ -266,7 +267,7 @@ const failuresCommand: CommandDef = {
 
     for (const e of items) {
       table.addRow(
-        e.execution_id.slice(0, 12),
+        displayId(e.execution_id),
         e.workflow_name,
         e.error_message.slice(0, 60) || "\u2014",
         formatTimestamp(e.failed_at),
@@ -299,7 +300,7 @@ const sessionsCommand: CommandDef = {
 
     for (const s of items) {
       table.addRow(
-        s.id.slice(0, 12),
+        displayId(s.id),
         formatStatus(s.status),
         formatTimestamp(s.started_at),
         formatTokens(s.total_tokens),

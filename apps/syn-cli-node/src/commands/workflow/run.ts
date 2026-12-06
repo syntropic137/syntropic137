@@ -7,6 +7,7 @@ import type { CommandDef, ParsedArgs } from "../../framework/command.js";
 import { CLIError } from "../../framework/errors.js";
 import { api, unwrap } from "../../client/typed.js";
 import { printError, print, printDim } from "../../output/console.js";
+import { displayId } from "../../output/ids.js";
 import { printStarted } from "../../output/started.js";
 import { style, BOLD, CYAN, DIM, GREEN, RED, YELLOW } from "../../output/ansi.js";
 import { formatCost, formatTokens } from "../../output/format.js";
@@ -403,7 +404,7 @@ export const statusCommand: CommandDef = {
 
     for (const run of runs) {
       table.addRow(
-        run.workflow_execution_id.slice(0, 12) + "...",
+        displayId(run.workflow_execution_id),
         run.status,
         run.phase_progress.display,
         formatTokens(run.total_tokens),

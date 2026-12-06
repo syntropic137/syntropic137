@@ -166,6 +166,29 @@ describe("triggers commands", () => {
     expect(stdout()).toContain("trig-1");
   });
 
+  describe("list ids (#1871)", () => {
+    const originalTTY = process.stdout.isTTY;
+    const LONG_ID = "trig-0a129131-8d27-4b6e-9f3c-5d1e2a7b8c90";
+    afterEach(() => Object.defineProperty(process.stdout, "isTTY", { value: originalTTY, configurable: true }));
+
+    async function listWithTTY(isTTY: boolean): Promise<string> {
+      Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
+      mockFetch.mockResolvedValue(jsonResponse({ triggers: [{ ...canFire, trigger_id: LONG_ID }], total: 1 }));
+      await triggersGroup.getCommand("list")!.handler({ positionals: [], values: {} });
+      return stdout();
+    }
+
+    it("prints full trigger ids when stdout is not a TTY", async () => {
+      expect(await listWithTTY(false)).toContain(LONG_ID);
+    });
+
+    it("shortens trigger ids for a terminal", async () => {
+      const out = await listWithTTY(true);
+      expect(out).toContain("trig-0a12913...");
+      expect(out).not.toContain(LONG_ID);
+    });
+  });
+
   function stderr(): string {
     return (process.stderr.write as ReturnType<typeof vi.fn>).mock.calls
       .map((c: unknown[]) => String(c[0]))
