@@ -543,25 +543,25 @@ def test_accept_time_deadline_includes_queue_residence(
         blocker.sendall(b"GET /api/hello HTTP/1.0\r\n")
         time.sleep(0.05)
 
-        # Queue a second connection while worker 1 is occupied; it sends headers
-        # slowly after worker 1 releases, so if its deadline started at accept()
-        # it must be closed well before 2 * 0.35s = 0.70s.
+        # Queue a second connection while worker 1 is occupied, keeping its
+        # headers INCOMPLETE so the only way it closes before 0.55s is via the
+        # accept-time deadline (a bug that reset the deadline at worker start
+        # would keep it open until ~0.70s).
         start_queued = time.monotonic()
         queued = socket.create_connection(addr, timeout=2)
         try:
             queued.settimeout(1.0)
-            queued.sendall(b"GET /api/hello HTTP/1.0\r\nHost: envoy-proxy:8081\r\n\r\n")
-            data = queued.recv(4096)
+            queued.sendall(b"GET /api/hello HTTP/1.0\r\n")
+            try:
+                data = queued.recv(4096)
+            except OSError:
+                data = b""
         finally:
             queued.close()
             blocker.close()
         elapsed = time.monotonic() - start_queued
-        # Because blocker held worker 1 for ~0.35s, queued connection's accept-time
-        # deadline expired (or nearly expired) in queue -> closed with empty reply or fast 200,
-        # NEVER held for a second full 0.35s window.
-        assert elapsed < 0.65, f"queued connection exceeded accept-time deadline: {elapsed:.2f}s"
-        if data:
-            assert b"200 OK" in data
+        assert data == b"", f"expected server to close expired queued socket, got {data!r}"
+        assert elapsed < 0.55, f"queued connection exceeded accept-time deadline: {elapsed:.2f}s"
     finally:
         httpd.shutdown()
         httpd.server_close()

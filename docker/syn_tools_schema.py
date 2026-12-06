@@ -358,6 +358,20 @@ def _validate_tailscale_host(raw_host: str, field_path: str) -> str:
     return raw_host
 
 
+def _validate_dns_labels(host: str, field_path: str) -> None:
+    labels = host.split(".")
+    if len(labels) < 2:
+        raise ToolsSchemaError(
+            f"{field_path} hostname must be a multi-label public DNS name (got {host!r})"
+        )
+    for label in labels:
+        if not _DNS_LABEL_RE.fullmatch(label):
+            raise ToolsSchemaError(f"{field_path} contains invalid DNS label {label!r}")
+    tld = labels[-1]
+    if len(tld) < 2 or tld.isdigit():
+        raise ToolsSchemaError(f"{field_path} has invalid public TLD {tld!r}")
+
+
 def _validate_public_hostname(raw_host: str, field_path: str) -> str:
     if not raw_host.isascii():
         raise ToolsSchemaError(f"{field_path} hostname must be ASCII")
@@ -376,18 +390,57 @@ def _validate_public_hostname(raw_host: str, field_path: str) -> str:
     ):
         raise ToolsSchemaError(f"{field_path} hostname is forbidden for public_https: {host!r}")
 
-    labels = host.split(".")
-    if len(labels) < 2:
-        raise ToolsSchemaError(
-            f"{field_path} hostname must be a multi-label public DNS name (got {host!r})"
-        )
-    for label in labels:
-        if not _DNS_LABEL_RE.fullmatch(label):
-            raise ToolsSchemaError(f"{field_path} contains invalid DNS label {label!r}")
-    tld = labels[-1]
-    if len(tld) < 2 or tld.isdigit():
-        raise ToolsSchemaError(f"{field_path} has invalid public TLD {tld!r}")
+    _validate_dns_labels(host, field_path)
     return host
+
+
+def _parse_clean_url(url: str, field_path: str) -> tuple[str, str, int | None]:
+    if not url or any(ch.isspace() for ch in url):
+        raise ToolsSchemaError(f"{field_path} must be a non-empty URL without whitespace")
+    if any(ch in url for ch in ("?", "#", "\\")):
+        raise ToolsSchemaError(
+            f"{field_path} must not contain query strings, fragments, or backslashes"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        raise ToolsSchemaError(f"{field_path} must not contain userinfo")
+    if parts.query or parts.fragment:
+        raise ToolsSchemaError(f"{field_path} must not contain query or fragment")
+    if parts.path not in ("", "/"):
+        raise ToolsSchemaError(
+            f"{field_path} must not contain a base path (configure allowed_paths instead)"
+        )
+    raw_host, port = _split_authority(parts.netloc, field_path)
+    return parts.scheme, raw_host, port
+
+
+def _build_tailscale_upstream(
+    url: str, scheme: str, raw_host: str, port: int | None, field_path: str
+) -> ToolUpstream:
+    if scheme != "http" or not url.startswith("http://"):
+        raise ToolsSchemaError(f"{field_path} must use lowercase http:// scheme")
+    if port is None:
+        raise ToolsSchemaError(f"{field_path} must specify an explicit port 1..65535")
+    host = _validate_tailscale_host(raw_host, field_path)
+    return ToolUpstream(
+        upstream_class="tailscale_http", url=url, scheme="http", host=host, port=port
+    )
+
+
+def _build_public_https_upstream(
+    url: str, scheme: str, raw_host: str, port: int | None, field_path: str
+) -> ToolUpstream:
+    if scheme != "https" or not url.startswith("https://"):
+        raise ToolsSchemaError(f"{field_path} must use lowercase https:// scheme")
+    host = _validate_public_hostname(raw_host, field_path)
+    effective_port = 443 if port is None else port
+    return ToolUpstream(
+        upstream_class="public_https",
+        url=url,
+        scheme="https",
+        host=host,
+        port=effective_port,
+    )
 
 
 def _validate_upstream(raw: JsonValue, field_path: str) -> ToolUpstream:
@@ -400,50 +453,31 @@ def _validate_upstream(raw: JsonValue, field_path: str) -> ToolUpstream:
             f"{field_path}.class must be 'tailscale_http' or 'public_https' "
             f"(got {upstream_class!r})"
         )
-    if not url or any(ch.isspace() for ch in url):
-        raise ToolsSchemaError(f"{field_path}.url must be a non-empty URL without whitespace")
-    if "?" in url or "#" in url or "\\" in url:
-        raise ToolsSchemaError(
-            f"{field_path}.url must not contain query strings, fragments, or backslashes"
-        )
-
-    parts = urllib.parse.urlsplit(url)
-    if parts.username is not None or parts.password is not None:
-        raise ToolsSchemaError(f"{field_path}.url must not contain userinfo")
-    if parts.query or parts.fragment:
-        raise ToolsSchemaError(f"{field_path}.url must not contain query or fragment")
-    if parts.path not in ("", "/"):
-        raise ToolsSchemaError(
-            f"{field_path}.url must not contain a base path (configure allowed_paths instead)"
-        )
-
-    raw_host, port = _split_authority(parts.netloc, f"{field_path}.url")
-
+    scheme, raw_host, port = _parse_clean_url(url, f"{field_path}.url")
     if upstream_class == "tailscale_http":
-        if parts.scheme != "http" or not url.startswith("http://"):
-            raise ToolsSchemaError(f"{field_path}.url must use lowercase http:// scheme")
-        if port is None:
-            raise ToolsSchemaError(f"{field_path}.url must specify an explicit port 1..65535")
-        host = _validate_tailscale_host(raw_host, f"{field_path}.url")
-        return ToolUpstream(
-            upstream_class="tailscale_http",
-            url=url,
-            scheme="http",
-            host=host,
-            port=port,
-        )
+        return _build_tailscale_upstream(url, scheme, raw_host, port, f"{field_path}.url")
+    return _build_public_https_upstream(url, scheme, raw_host, port, f"{field_path}.url")
 
-    if parts.scheme != "https" or not url.startswith("https://"):
-        raise ToolsSchemaError(f"{field_path}.url must use lowercase https:// scheme")
-    host = _validate_public_hostname(raw_host, f"{field_path}.url")
-    effective_port = 443 if port is None else port
-    return ToolUpstream(
-        upstream_class="public_https",
-        url=url,
-        scheme="https",
-        host=host,
-        port=effective_port,
-    )
+
+def _validate_single_allowed_path(item: JsonValue, field_path: str) -> str:
+    path = _expect_str(item, field_path)
+    if not path.startswith("/"):
+        raise ToolsSchemaError(f"{field_path} must start with '/'")
+    if any(ch.isspace() for ch in path):
+        raise ToolsSchemaError(f"{field_path} must not contain whitespace")
+    if any(ch in path for ch in ("%", "?", "#", "\\")):
+        raise ToolsSchemaError(
+            f"{field_path} must not contain percent-encoding, query, fragment, or '\\'"
+        )
+    if "//" in path:
+        raise ToolsSchemaError(f"{field_path} must not contain '//'")
+    if path == "/":
+        return path
+    if path.endswith("/"):
+        raise ToolsSchemaError(f"{field_path} must not have a trailing '/'")
+    if any(seg in ("", ".", "..") for seg in path.split("/")[1:]):
+        raise ToolsSchemaError(f"{field_path} must not contain '.' or '..' segments")
+    return path
 
 
 def _validate_allowed_paths(raw: JsonValue, field_path: str) -> tuple[str, ...]:
@@ -455,23 +489,7 @@ def _validate_allowed_paths(raw: JsonValue, field_path: str) -> tuple[str, ...]:
     seen: set[str] = set()
     result: list[str] = []
     for idx, item in enumerate(raw):
-        path = _expect_str(item, f"{field_path}[{idx}]")
-        if not path.startswith("/"):
-            raise ToolsSchemaError(f"{field_path}[{idx}] must start with '/'")
-        if any(ch.isspace() for ch in path):
-            raise ToolsSchemaError(f"{field_path}[{idx}] must not contain whitespace")
-        if any(ch in path for ch in ("%", "?", "#", "\\")):
-            raise ToolsSchemaError(
-                f"{field_path}[{idx}] must not contain percent-encoding, query, fragment, or '\\'"
-            )
-        if "//" in path:
-            raise ToolsSchemaError(f"{field_path}[{idx}] must not contain '//'")
-        if path != "/":
-            if path.endswith("/"):
-                raise ToolsSchemaError(f"{field_path}[{idx}] must not have a trailing '/'")
-            segments = path.split("/")[1:]
-            if any(seg in ("", ".", "..") for seg in segments):
-                raise ToolsSchemaError(f"{field_path}[{idx}] must not contain '.' or '..' segments")
+        path = _validate_single_allowed_path(item, f"{field_path}[{idx}]")
         if path in seen:
             raise ToolsSchemaError(f"{field_path} contains duplicate path: {path!r}")
         seen.add(path)
@@ -711,27 +729,14 @@ def load_tools_manifest(path: Path = DEFAULT_TOOLS_JSON_PATH) -> ToolsManifest:
     return parse_tools_json_bytes(raw_bytes)
 
 
-def load_tool_secret(secrets_dir: Path, secret_file: str) -> LoadedSecret:
-    """Safely read a tool secret from ``secrets_dir / secret_file`` (ADR-080 D2).
-
-    Opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``, verifies ``S_ISREG`` and
-    size <= 4 KiB via ``fstat``, strips at most one trailing ``\\n``, and rejects
-    empty values or any remaining control characters. Never embeds secret bytes
-    in exceptions.
-    """
-    try:
-        safe_name = validate_secret_file_name(secret_file)
-    except ToolsSchemaError as exc:
-        raise SecretLoadError("invalid_secret_filename", str(exc)) from exc
-
-    path = secrets_dir / safe_name
+def _open_secret_fd(path: Path, safe_name: str) -> int:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(path, flags)
+        return os.open(path, flags)
     except FileNotFoundError as exc:
-        raise SecretLoadError("missing_secret_file", f"secret file {safe_name!r} not found") from (
-            exc
-        )
+        raise SecretLoadError(
+            "missing_secret_file", f"secret file {safe_name!r} not found"
+        ) from exc
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise SecretLoadError(
@@ -745,43 +750,41 @@ def load_tool_secret(secrets_dir: Path, secret_file: str) -> LoadedSecret:
             "open_failed", f"cannot open secret file {safe_name!r} (errno={exc.errno})"
         ) from exc
 
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise SecretLoadError(
-                "non_regular_file", f"secret file {safe_name!r} must be a regular file"
-            )
-        if st.st_size > MAX_SECRET_FILE_BYTES:
+
+def _read_regular_secret_fd(fd: int, safe_name: str) -> tuple[bytes, int]:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SecretLoadError(
+            "non_regular_file", f"secret file {safe_name!r} must be a regular file"
+        )
+    if st.st_size > MAX_SECRET_FILE_BYTES:
+        raise SecretLoadError(
+            "secret_too_large",
+            f"secret file {safe_name!r} exceeds {MAX_SECRET_FILE_BYTES} bytes",
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_SECRET_FILE_BYTES:
             raise SecretLoadError(
                 "secret_too_large",
                 f"secret file {safe_name!r} exceeds {MAX_SECRET_FILE_BYTES} bytes",
             )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_SECRET_FILE_BYTES:
-                raise SecretLoadError(
-                    "secret_too_large",
-                    f"secret file {safe_name!r} exceeds {MAX_SECRET_FILE_BYTES} bytes",
-                )
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-        mode = stat.S_IMODE(st.st_mode)
-        insecure_permissions = bool(mode & 0o077)
-    finally:
-        os.close(fd)
+        chunks.append(chunk)
+    return b"".join(chunks), stat.S_IMODE(st.st_mode)
 
+
+def _decode_secret_bytes(raw: bytes, safe_name: str) -> str:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SecretLoadError(
             "invalid_utf8", f"secret file {safe_name!r} is not valid UTF-8"
         ) from exc
-
     if text.endswith("\n"):
         text = text[:-1]
     if not text:
@@ -796,8 +799,30 @@ def load_tool_secret(secrets_dir: Path, secret_file: str) -> LoadedSecret:
             "control_char_in_secret",
             f"secret file {safe_name!r} contains disallowed control characters",
         )
+    return text
 
-    return LoadedSecret(value=text, insecure_permissions=insecure_permissions, mode=mode)
+
+def load_tool_secret(secrets_dir: Path, secret_file: str) -> LoadedSecret:
+    """Safely read a tool secret from ``secrets_dir / secret_file`` (ADR-080 D2).
+
+    Opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``, verifies ``S_ISREG`` and
+    size <= 4 KiB via ``fstat``, strips at most one trailing ``\\n``, and rejects
+    empty, non-ASCII, or control-character values. Never embeds secret bytes in
+    exceptions.
+    """
+    try:
+        safe_name = validate_secret_file_name(secret_file)
+    except ToolsSchemaError as exc:
+        raise SecretLoadError("invalid_secret_filename", str(exc)) from exc
+
+    fd = _open_secret_fd(secrets_dir / safe_name, safe_name)
+    try:
+        raw, mode = _read_regular_secret_fd(fd, safe_name)
+    finally:
+        os.close(fd)
+
+    text = _decode_secret_bytes(raw, safe_name)
+    return LoadedSecret(value=text, insecure_permissions=bool(mode & 0o077), mode=mode)
 
 
 def format_auth_header_value(auth: ToolAuth, secret: str) -> str:
@@ -819,6 +844,27 @@ def format_auth_header_value(auth: ToolAuth, secret: str) -> str:
     return secret
 
 
+def _is_global_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    forbidden_nets: tuple[ipaddress.IPv4Network, ...] | tuple[ipaddress.IPv6Network, ...],
+) -> bool:
+    if any(ip in net for net in forbidden_nets):
+        return False
+    return bool(
+        ip.is_global
+        and not any(
+            (
+                ip.is_private,
+                ip.is_loopback,
+                ip.is_link_local,
+                ip.is_multicast,
+                ip.is_reserved,
+                ip.is_unspecified,
+            )
+        )
+    )
+
+
 def is_public_routable_ip(raw_ip: str) -> bool:
     """Return True iff ``raw_ip`` is a globally routable public IP address."""
     try:
@@ -830,29 +876,8 @@ def is_public_routable_ip(raw_ip: str) -> bool:
         ip = ip.ipv4_mapped
 
     if isinstance(ip, ipaddress.IPv4Address):
-        if any(ip in net for net in _NON_PUBLIC_IPV4_NETS):
-            return False
-        return (
-            ip.is_global
-            and not ip.is_private
-            and not ip.is_loopback
-            and not ip.is_link_local
-            and not ip.is_multicast
-            and not ip.is_reserved
-            and not ip.is_unspecified
-        )
-
-    if any(ip in net for net in _NON_PUBLIC_IPV6_NETS):
-        return False
-    return (
-        ip.is_global
-        and not ip.is_private
-        and not ip.is_loopback
-        and not ip.is_link_local
-        and not ip.is_multicast
-        and not ip.is_reserved
-        and not ip.is_unspecified
-    )
+        return _is_global_address(ip, _NON_PUBLIC_IPV4_NETS)
+    return _is_global_address(ip, _NON_PUBLIC_IPV6_NETS)
 
 
 def _default_dns_resolver(host: str, port: int) -> list[str]:
@@ -906,6 +931,17 @@ def validate_public_https_dns(
     return tuple(dict.fromkeys(resolved))
 
 
+def _segment_is_unsafe(seg: str) -> bool:
+    if seg in (".", ".."):
+        return True
+    decoded = urllib.parse.unquote(seg)
+    return decoded in (".", "..") or "/" in decoded or "\\" in decoded or has_control_chars(decoded)
+
+
+def _prefix_matches(path: str, prefix: str) -> bool:
+    return prefix == "/" or path == prefix or path.startswith(f"{prefix}/")
+
+
 def path_matches_allowed_prefix(raw_request_path: str, allowed_paths: tuple[str, ...]) -> bool:
     """Defense-in-depth path-boundary matcher shared by ``token-injector`` (ADR-080 D5).
 
@@ -919,30 +955,11 @@ def path_matches_allowed_prefix(raw_request_path: str, allowed_paths: tuple[str,
         return False
 
     path = raw_request_path.split("?", 1)[0]
-    if not path.startswith("/") or "//" in path:
-        return False
-
     lowered = path.lower()
-    if "%2f" in lowered or "%5c" in lowered:
+    if not path.startswith("/") or "//" in path or "%2f" in lowered or "%5c" in lowered:
         return False
 
-    # Reject dot-segments both raw and percent-decoded (e.g. /v1/%2e%2e/admin).
-    raw_segments = path.split("/")[1:]
-    for seg in raw_segments:
-        if seg in (".", ".."):
-            return False
-        decoded = urllib.parse.unquote(seg)
-        if (
-            decoded in (".", "..")
-            or "/" in decoded
-            or "\\" in decoded
-            or has_control_chars(decoded)
-        ):
-            return False
+    if any(_segment_is_unsafe(seg) for seg in path.split("/")[1:]):
+        return False
 
-    for prefix in allowed_paths:
-        if prefix == "/":
-            return True
-        if path == prefix or path.startswith(f"{prefix}/"):
-            return True
-    return False
+    return any(_prefix_matches(path, prefix) for prefix in allowed_paths)

@@ -1052,7 +1052,7 @@ def test_request_headers_timeout_terminates_slow_headers(wire_stack: dict[str, o
             except TimeoutError:
                 pass
     elapsed = time.monotonic() - start
-    assert b"408 Request Timeout" in resp or elapsed < 14.0
+    assert b"408 Request Timeout" in resp, f"expected explicit 408 Request Timeout, got {resp!r}"
     assert b"200 OK" not in resp
     assert 8.5 <= elapsed < 14.0, f"request_headers_timeout=10s fired at {elapsed:.2f}s"
 

@@ -245,32 +245,59 @@ def _build_tool_cluster(tool: ToolConfig) -> dict[str, JsonValue]:
     }
 
 
+def _require_dict(value: JsonValue, label: str) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise ToolsSchemaError(f"envoy.base.json missing {label} object")
+    return value
+
+
+def _require_list(value: JsonValue, label: str) -> list[JsonValue]:
+    if not isinstance(value, list):
+        raise ToolsSchemaError(f"envoy.base.json missing {label} list")
+    return value
+
+
 def _locate_http_proxy_hcm(config: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    static_resources = config.get("static_resources")
-    if not isinstance(static_resources, dict):
-        raise ToolsSchemaError("envoy.base.json missing static_resources object")
-    listeners = static_resources.get("listeners")
-    if not isinstance(listeners, list):
-        raise ToolsSchemaError("envoy.base.json missing static_resources.listeners list")
-    for listener in listeners:
-        if not isinstance(listener, dict) or listener.get("name") != "http_proxy":
-            continue
-        chains = listener.get("filter_chains")
-        if not isinstance(chains, list) or not chains:
-            break
-        first_chain = chains[0]
-        if not isinstance(first_chain, dict):
-            break
-        filters = first_chain.get("filters")
-        if not isinstance(filters, list) or not filters:
-            break
-        first_filter = filters[0]
-        if not isinstance(first_filter, dict):
-            break
-        typed_config = first_filter.get("typed_config")
-        if isinstance(typed_config, dict):
-            return typed_config
-    raise ToolsSchemaError("envoy.base.json missing http_proxy HttpConnectionManager")
+    static_resources = _require_dict(config.get("static_resources"), "static_resources")
+    listeners = _require_list(static_resources.get("listeners"), "static_resources.listeners")
+    http_proxy = next(
+        (item for item in listeners if isinstance(item, dict) and item.get("name") == "http_proxy"),
+        None,
+    )
+    if http_proxy is None:
+        raise ToolsSchemaError("envoy.base.json missing http_proxy listener")
+    chains = _require_list(http_proxy.get("filter_chains"), "http_proxy.filter_chains")
+    if not chains:
+        raise ToolsSchemaError("envoy.base.json http_proxy has empty filter_chains")
+    first_chain = _require_dict(chains[0], "http_proxy.filter_chains[0]")
+    filters = _require_list(first_chain.get("filters"), "http_proxy.filters")
+    if not filters:
+        raise ToolsSchemaError("envoy.base.json http_proxy has empty filters")
+    first_filter = _require_dict(filters[0], "http_proxy.filters[0]")
+    return _require_dict(first_filter.get("typed_config"), "http_proxy.typed_config")
+
+
+def _locate_ext_authz_response_patterns(hcm: dict[str, JsonValue]) -> list[JsonValue]:
+    http_filters = _require_list(hcm.get("http_filters"), "http_filters")
+    ext_filter = next(
+        (
+            filt
+            for filt in http_filters
+            if isinstance(filt, dict) and filt.get("name") == "envoy.filters.http.ext_authz"
+        ),
+        None,
+    )
+    if ext_filter is None:
+        raise ToolsSchemaError("envoy.base.json missing envoy.filters.http.ext_authz filter")
+    typed_config = _require_dict(ext_filter.get("typed_config"), "ext_authz.typed_config")
+    http_service = _require_dict(typed_config.get("http_service"), "ext_authz.http_service")
+    auth_resp = _require_dict(
+        http_service.get("authorization_response"), "ext_authz.authorization_response"
+    )
+    allowed = _require_dict(
+        auth_resp.get("allowed_upstream_headers"), "ext_authz.allowed_upstream_headers"
+    )
+    return _require_list(allowed.get("patterns"), "ext_authz.allowed_upstream_headers.patterns")
 
 
 def _extend_ext_authz_allowed_headers(
@@ -278,39 +305,29 @@ def _extend_ext_authz_allowed_headers(
 ) -> None:
     if not custom_headers:
         return
-    http_filters = hcm.get("http_filters")
-    if not isinstance(http_filters, list):
-        raise ToolsSchemaError("envoy.base.json missing http_filters list")
-    for filt in http_filters:
-        if not isinstance(filt, dict) or filt.get("name") != "envoy.filters.http.ext_authz":
-            continue
-        typed_config = filt.get("typed_config")
-        if not isinstance(typed_config, dict):
-            raise ToolsSchemaError("ext_authz filter missing typed_config")
-        http_service = typed_config.get("http_service")
-        if not isinstance(http_service, dict):
-            raise ToolsSchemaError("ext_authz filter missing http_service")
-        auth_resp = http_service.get("authorization_response")
-        if not isinstance(auth_resp, dict):
-            raise ToolsSchemaError("ext_authz filter missing authorization_response")
-        allowed = auth_resp.get("allowed_upstream_headers")
-        if not isinstance(allowed, dict):
-            raise ToolsSchemaError("ext_authz filter missing allowed_upstream_headers")
-        patterns = allowed.get("patterns")
-        if not isinstance(patterns, list):
-            raise ToolsSchemaError("ext_authz allowed_upstream_headers missing patterns")
+    patterns = _locate_ext_authz_response_patterns(hcm)
+    existing = {
+        p["exact"].lower()
+        for p in patterns
+        if isinstance(p, dict) and isinstance(p.get("exact"), str)
+    }
+    for header_name in custom_headers:
+        if header_name not in existing:
+            patterns.append({"exact": header_name})
+            existing.add(header_name)
 
-        existing = {
-            p["exact"].lower()
-            for p in patterns
-            if isinstance(p, dict) and isinstance(p.get("exact"), str)
-        }
-        for header_name in custom_headers:
-            if header_name not in existing:
-                patterns.append({"exact": header_name})
-                existing.add(header_name)
+
+def _validate_manifest_dns(
+    manifest: ToolsManifest,
+    *,
+    skip_dns_check: bool,
+    dns_resolver: DnsResolver | None,
+) -> None:
+    if skip_dns_check:
         return
-    raise ToolsSchemaError("envoy.base.json missing envoy.filters.http.ext_authz filter")
+    for tool in manifest.tools:
+        if tool.upstream.upstream_class == "public_https":
+            validate_public_https_dns(tool, resolver=dns_resolver)
 
 
 def render_envoy_config(
@@ -321,19 +338,12 @@ def render_envoy_config(
     dns_resolver: DnsResolver | None = None,
 ) -> dict[str, JsonValue]:
     """Merge ``base_config`` with ``manifest`` into a complete Envoy v3 JSON config."""
-    if not skip_dns_check:
-        for tool in manifest.tools:
-            if tool.upstream.upstream_class == "public_https":
-                validate_public_https_dns(tool, resolver=dns_resolver)
+    _validate_manifest_dns(manifest, skip_dns_check=skip_dns_check, dns_resolver=dns_resolver)
 
     rendered = copy.deepcopy(base_config)
     hcm = _locate_http_proxy_hcm(rendered)
-    route_config = hcm.get("route_config")
-    if not isinstance(route_config, dict):
-        raise ToolsSchemaError("envoy.base.json missing route_config")
-    virtual_hosts = route_config.get("virtual_hosts")
-    if not isinstance(virtual_hosts, list):
-        raise ToolsSchemaError("envoy.base.json missing virtual_hosts")
+    route_config = _require_dict(hcm.get("route_config"), "route_config")
+    virtual_hosts = _require_list(route_config.get("virtual_hosts"), "virtual_hosts")
 
     blocked_idx = next(
         (
@@ -346,18 +356,13 @@ def render_envoy_config(
     if blocked_idx is None:
         raise ToolsSchemaError("envoy.base.json missing catch-all 'blocked' virtual host")
 
-    static_resources = rendered.get("static_resources")
-    if not isinstance(static_resources, dict):
-        raise ToolsSchemaError("envoy.base.json missing static_resources")
-    clusters = static_resources.get("clusters")
-    if not isinstance(clusters, list):
-        raise ToolsSchemaError("envoy.base.json missing clusters")
+    static_resources = _require_dict(rendered.get("static_resources"), "static_resources")
+    clusters = _require_list(static_resources.get("clusters"), "clusters")
 
-    tool_vhosts: list[JsonValue] = []
-    tool_clusters: list[JsonValue] = []
-    for tool in manifest.tools:
-        tool_vhosts.append(_build_tool_virtual_host(tool, manifest.generation_sha256))
-        tool_clusters.append(_build_tool_cluster(tool))
+    tool_vhosts: list[JsonValue] = [
+        _build_tool_virtual_host(tool, manifest.generation_sha256) for tool in manifest.tools
+    ]
+    tool_clusters: list[JsonValue] = [_build_tool_cluster(tool) for tool in manifest.tools]
 
     virtual_hosts[blocked_idx:blocked_idx] = tool_vhosts
     clusters.extend(tool_clusters)

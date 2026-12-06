@@ -196,6 +196,34 @@ def _build_registry(env: Mapping[str, str] | None = None) -> dict[str, ServiceEn
     return registry
 
 
+def _load_tool_entry(tool: ToolConfig, secrets_dir: Path) -> LoadedToolEntry:
+    if tool.auth.auth_type == "none":
+        return LoadedToolEntry(config=tool, inject_headers={})
+
+    assert tool.auth.secret_file is not None
+    assert tool.auth.header_name is not None
+    try:
+        loaded = load_tool_secret(secrets_dir, tool.auth.secret_file)
+        header_value = format_auth_header_value(tool.auth, loaded.value)
+    except SecretLoadError as exc:
+        # Fail-closed per tool: mark only this tool unavailable; never log values.
+        logger.error(
+            "External tool unavailable (fail-closed): tool=%s reason=%s",
+            tool.name,
+            exc.reason,
+        )
+        return LoadedToolEntry(config=tool, inject_headers={}, unavailable_reason=exc.reason)
+
+    if loaded.insecure_permissions:
+        logger.warning(
+            "Secret file has overly broad permissions: tool=%s file=%s mode=0o%03o (recommended 0600)",
+            tool.name,
+            tool.auth.secret_file,
+            loaded.mode,
+        )
+    return LoadedToolEntry(config=tool, inject_headers={tool.auth.header_name: header_value})
+
+
 def build_injector_state(
     *,
     tools_path: Path | None = None,
@@ -217,43 +245,9 @@ def build_injector_state(
 
     anthropic_registry = _build_registry(source)
     manifest = load_tools_manifest(resolved_tools_path)
-
-    tools_by_host: dict[str, LoadedToolEntry] = {}
-    for tool in manifest.tools:
-        if tool.auth.auth_type == "none":
-            tools_by_host[tool.synthetic_host] = LoadedToolEntry(config=tool, inject_headers={})
-            continue
-
-        assert tool.auth.secret_file is not None
-        assert tool.auth.header_name is not None
-        try:
-            loaded = load_tool_secret(resolved_secrets_dir, tool.auth.secret_file)
-            header_value = format_auth_header_value(tool.auth, loaded.value)
-        except SecretLoadError as exc:
-            # Fail-closed per tool: mark only this tool unavailable; never log values.
-            logger.error(
-                "External tool unavailable (fail-closed): tool=%s reason=%s",
-                tool.name,
-                exc.reason,
-            )
-            tools_by_host[tool.synthetic_host] = LoadedToolEntry(
-                config=tool,
-                inject_headers={},
-                unavailable_reason=exc.reason,
-            )
-            continue
-
-        if loaded.insecure_permissions:
-            logger.warning(
-                "Secret file has overly broad permissions: tool=%s file=%s mode=0o%03o (recommended 0600)",
-                tool.name,
-                tool.auth.secret_file,
-                loaded.mode,
-            )
-        tools_by_host[tool.synthetic_host] = LoadedToolEntry(
-            config=tool,
-            inject_headers={tool.auth.header_name: header_value},
-        )
+    tools_by_host = {
+        tool.synthetic_host: _load_tool_entry(tool, resolved_secrets_dir) for tool in manifest.tools
+    }
 
     logger.info(
         "Loaded external tools manifest: count=%d tools_json_sha256=%s",
@@ -276,6 +270,37 @@ REGISTRY = STATE.anthropic_registry
 # ---------------------------------------------------------------------------
 
 
+def _parse_port(port_part: str) -> int | None:
+    if not _PORT_RE.fullmatch(port_part):
+        return None
+    port = int(port_part)
+    return port if 1 <= port <= 65535 else None
+
+
+def _split_host_and_port(raw: str) -> tuple[str, int | None] | None:
+    if not raw or has_control_chars(raw) or any(ch.isspace() for ch in raw):
+        return None
+    if any(ch in raw for ch in ("@", "/", "\\", "[", "]")) or raw.count(":") > 1:
+        return None
+    if ":" not in raw:
+        return raw.lower(), None
+    host_part, port_part = raw.split(":", 1)
+    port = _parse_port(port_part)
+    if not host_part or port is None:
+        return None
+    return host_part.lower(), port
+
+
+def _expected_ports_for_host(hostname: str) -> tuple[int | None, ...] | None:
+    if hostname == "envoy-proxy":
+        return (None, 8081)
+    if hostname in ("api.anthropic.com", "claude.ai") or hostname in PASSTHROUGH_HOSTS:
+        return (None, 443)
+    if hostname.endswith(TOOL_HOST_SUFFIX):
+        return (None, 80)
+    return None
+
+
 def parse_authorized_host(raw_hosts: list[str] | None) -> str | None:
     """Validate and normalize the ``Host`` header strictly (ADR-080 D5).
 
@@ -286,35 +311,14 @@ def parse_authorized_host(raw_hosts: list[str] | None) -> str | None:
     """
     if not raw_hosts or len(raw_hosts) != 1:
         return None
-    raw = raw_hosts[0]
-    if not raw or has_control_chars(raw) or any(ch.isspace() for ch in raw):
+    parsed = _split_host_and_port(raw_hosts[0])
+    if parsed is None:
         return None
-    if any(ch in raw for ch in ("@", "/", "\\", "[", "]")):
+    hostname, port = parsed
+    allowed_ports = _expected_ports_for_host(hostname)
+    if allowed_ports is None or port not in allowed_ports:
         return None
-
-    colon_count = raw.count(":")
-    if colon_count > 1:
-        return None
-
-    port: int | None = None
-    if colon_count == 1:
-        host_part, port_part = raw.split(":", 1)
-        if not host_part or not _PORT_RE.fullmatch(port_part):
-            return None
-        port = int(port_part)
-        if port < 1 or port > 65535:
-            return None
-    else:
-        host_part = raw
-
-    hostname = host_part.lower()
-    if hostname == "envoy-proxy":
-        return hostname if port in (None, 8081) else None
-    if hostname in ("api.anthropic.com", "claude.ai") or hostname in PASSTHROUGH_HOSTS:
-        return hostname if port in (None, 443) else None
-    if hostname.endswith(TOOL_HOST_SUFFIX):
-        return hostname if port in (None, 80) else None
-    return None
+    return hostname
 
 
 # ---------------------------------------------------------------------------
