@@ -71,6 +71,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -341,6 +342,24 @@ def _report(executions: list[RunningExecution], *, force: bool) -> int:
     return EXIT_IN_FLIGHT
 
 
+def ensure_tool_directories(install_dir: Path) -> tuple[Path, Path]:
+    """Ensure ``tools-config/`` (0755) and ``tools-secrets/`` (0700) exist (ADR-080 D2).
+
+    ``docker-compose.syntropic137.yaml`` mounts both directories with
+    ``create_host_path: false`` so Docker never silently creates root-owned
+    directories on a misconfigured host. Calling this before ``docker compose up``
+    on fresh or upgraded deployments ensures both host mount targets exist with
+    safe permissions.
+    """
+    tools_config = install_dir / "tools-config"
+    tools_secrets = install_dir / "tools-secrets"
+    tools_config.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tools_config.chmod(0o755)
+    tools_secrets.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tools_secrets.chmod(0o700)
+    return tools_config, tools_secrets
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Refuse to deploy while agent executions are in flight (#1179).",
@@ -365,7 +384,24 @@ Exit codes:
     parser.add_argument(
         "--timeout", type=float, default=15.0, help="Per-request timeout in seconds"
     )
+    parser.add_argument(
+        "--ensure-tools-dirs",
+        type=Path,
+        default=None,
+        metavar="INSTALL_DIR",
+        help="Ensure tools-config/ (0755) and tools-secrets/ (0700) exist under INSTALL_DIR (ADR-080)",
+    )
     args = parser.parse_args(argv)
+
+    if args.ensure_tools_dirs is not None:
+        try:
+            ensure_tool_directories(args.ensure_tools_dirs)
+        except OSError as exc:
+            print(
+                f"❌ Cannot prepare external tool directories in {args.ensure_tools_dirs}: {exc}",
+                file=sys.stderr,
+            )
+            return EXIT_UNAVAILABLE
 
     try:
         executions = running_executions(

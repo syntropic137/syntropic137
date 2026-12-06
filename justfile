@@ -1633,6 +1633,11 @@ _selfhost-preflight:
         fi
     done
 
+    # --- External tool connector mount directories (ADR-080) ---
+    mkdir -p docker/tools-config && chmod 0755 docker/tools-config
+    mkdir -m 0700 -p docker/tools-secrets && chmod 0700 docker/tools-secrets
+    echo "  ✅ docker/tools-config (0755) & docker/tools-secrets (0700)"
+
     # --- Agent credentials (needed for workflow execution) ---
     source infra/scripts/selfhost-env.sh 2>/dev/null || true
     if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then

@@ -340,7 +340,8 @@ EOF
 if [ "$VERIFY_ONLY" = 0 ]; then
 # --- prepare ----------------------------------------------------------------
 step "prepare $WORK (from $FROM, to $TO_REF)"
-mkdir -p from to secrets workspaces
+mkdir -p from to secrets workspaces tools-config
+mkdir -m 700 -p tools-secrets
 gh release download "$FROM" -R syntropic137/syntropic137 --clobber -D from \
     -p docker-compose.syntropic137.yaml -p selfhost-entrypoint.sh
 git -C "$REPO" fetch -q origin

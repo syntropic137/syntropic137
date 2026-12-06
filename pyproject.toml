@@ -171,6 +171,7 @@ testpaths = [
     # import it by path - but it is production code on the request path of
     # every agent, and it was untested when #1080 broke every method but
     # GET and POST.
+    "docker/sidecar-proxy/tests",
     "docker/token-injector/tests",
 ]
 pythonpath = [
