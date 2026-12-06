@@ -482,6 +482,7 @@ def test_load_tool_secret_rejects_symlink_fifo_dir_oversized_and_control_chars(
         ("two-nl", b"abc\n\n", "control_char_in_secret"),
         ("crlf", b"abc\r\n", "control_char_in_secret"),
         ("nul", b"abc\x00def", "control_char_in_secret"),
+        ("non-ascii", "tokën-秘密".encode(), "non_ascii_secret"),
         ("bad-utf8", b"\xff\xfe", "invalid_utf8"),
     ):
         (tmp_path / name).write_bytes(content)

@@ -786,6 +786,11 @@ def load_tool_secret(secrets_dir: Path, secret_file: str) -> LoadedSecret:
         text = text[:-1]
     if not text:
         raise SecretLoadError("empty_secret", f"secret file {safe_name!r} is empty")
+    if not text.isascii():
+        raise SecretLoadError(
+            "non_ascii_secret",
+            f"secret file {safe_name!r} contains non-ASCII characters not valid in HTTP headers",
+        )
     if has_control_chars(text):
         raise SecretLoadError(
             "control_char_in_secret",
@@ -803,8 +808,10 @@ def format_auth_header_value(auth: ToolAuth, secret: str) -> str:
     """
     if auth.auth_type == "none":
         raise SecretLoadError("no_auth", "Cannot format header value for auth type 'none'")
-    if not secret or has_control_chars(secret):
-        raise SecretLoadError("invalid_secret", "Secret value is empty or contains control chars")
+    if not secret or not secret.isascii() or has_control_chars(secret):
+        raise SecretLoadError(
+            "invalid_secret", "Secret value is empty, non-ASCII, or contains control chars"
+        )
     if auth.scheme is not None:
         if not auth.scheme or not _SCHEME_TOKEN_RE.fullmatch(auth.scheme):
             raise SecretLoadError("invalid_scheme", "Auth scheme contains invalid characters")

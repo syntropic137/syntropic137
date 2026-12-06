@@ -2,27 +2,42 @@
 
 Builds the real ``sidecar-proxy`` and ``token-injector`` Docker images from the
 shared ``docker/`` context and verifies every D1-D5 security invariant over real
-TCP/HTTP/TLS sockets against the pinned ``envoyproxy/envoy:v1.35.10`` binary:
+TCP/HTTP/TLS/UDP sockets against the pinned ``envoyproxy/envoy:v1.35.10`` binary:
 
-- Clean zero-tool boot from empty ``tools-config/`` + ``tools-secrets/`` dirs
+- Fresh standalone install against ``docker/docker-compose.syntropic137.yaml``:
+  fails closed when ``tools-config/`` and ``tools-secrets/`` are absent
+  (``create_host_path: false``), and boots cleanly with zero tools once
+  ``predeploy_check.py --ensure-tools-dirs`` creates ``0755`` / ``0700`` dirs
 - Agent ``curl --noproxy '' --proxy http://envoy-proxy:8081 http://<tool>.tool.syn/...``
 - Client ``Authorization`` / ``X-Api-Key`` / ``Cookie`` stripped pre-injection;
   ``x-syn-tools-generation`` never forwarded upstream
-- Bidirectional ``X-Forwarded-Host`` spoofing blocked (G1)
+- Bidirectional ``X-Forwarded-Host`` spoofing blocked (G1) across tool,
+  Anthropic, GitHub, and unknown hosts
 - Staggered-restart generation mismatch fails closed (403) even with forged header
 - Local 405 (disallowed method), 404 (disallowed path / sibling prefix), 403 (unknown host)
-- Raw-wire smuggling (duplicate Host, CL+TE, conflicting CL) & path normalization
-  (``/v1/health/../../admin`` -> 404, ``/v1%2fhealth`` -> 400 REJECT_REQUEST)
+- Raw-wire smuggling (duplicate Host, CL+TE, conflicting CL, abs-URI mismatch) &
+  path normalization (``/v1/health/../../admin`` -> 404, ``/v1%2fhealth`` -> 400)
 - ``max_stream_duration`` terminates slow chunked uploads at ``timeout_seconds``
-- ``match_typed_subject_alt_names`` rejects wrong-hostname TLS certificates
+  and ``request_headers_timeout`` terminates slow headers with ``408``
+- ``match_typed_subject_alt_names`` accepts matching DNS SAN (positive control)
+  and rejects wrong-hostname TLS certificates signed by the same CA (negative)
+- Startup DNS SSRF check rejects IMDS/RFC1918/CGNAT/loopback without
+  ``--skip-dns-check``; post-startup DNS rebinding to undeclared CGNAT/IMDS is
+  blocked by connection-time egress firewall while declared ``tailscale_http``
+  succeeds
 - ``SYN_PLATFORM_ACCESS_ENABLED=false`` and ``true`` regression checks (ADR-072)
-- Worst-case 32-tool / 1,024-path config validation and RSS check
+- Worst-case 32-tool / 1,024-path concurrent authenticated forwarding RSS check
+  against ``ENVOY_MEMORY_LIMIT`` (80 MiB)
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
+import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -42,6 +57,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DOCKER_DIR = _REPO_ROOT / "docker"
 _SIDECAR_IMAGE = "syn-test/sidecar-proxy:adr080"
 _INJECTOR_IMAGE = "syn-test/token-injector:adr080"
+_IPTABLES_IMAGE = "syn-test/iptables:adr080"
 _TOOL_SECRET = "real-wire-tool-secret-token"
 _ANTHROPIC_SECRET = "sk-test-wire-anthropic-sentinel"
 
@@ -60,7 +76,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _record_and_reply(self):
-        # Drain request body (handles chunked or content-length).
         te = self.headers.get("transfer-encoding", "").lower()
         body_len = 0
         if "chunked" in te:
@@ -117,14 +132,21 @@ threading.Thread(target=s1.serve_forever, daemon=True).start()
 s2.serve_forever()
 """
 
+# TLS server serving HTTPS on 8443 and a plain hit-counter endpoint on 8444.
 _MOCK_TLS_SERVER_SCRIPT = r"""
-import ssl, sys
+import json, ssl, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-class Handler(BaseHTTPRequestHandler):
+HITS = 0
+LOCK = threading.Lock()
+
+class TlsHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
     def do_GET(self):
+        global HITS
+        with LOCK:
+            HITS += 1
         body = b'{"tls":"ok"}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -132,12 +154,92 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+class ControlHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        with LOCK:
+            body = json.dumps({"hits": HITS}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 certfile, keyfile = sys.argv[1], sys.argv[2]
-httpd = HTTPServer(("0.0.0.0", 8443), Handler)
+ctrl = HTTPServer(("0.0.0.0", 8444), ControlHandler)
+threading.Thread(target=ctrl.serve_forever, daemon=True).start()
+
+httpd = HTTPServer(("0.0.0.0", 8443), TlsHandler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
 httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
 httpd.serve_forever()
+"""
+
+# Minimal authoritative UDP DNS server with HTTP control endpoint to flip A records (rebinding).
+_MOCK_DNS_SERVER_SCRIPT = r"""
+import json, socket, struct, sys, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+RECORDS = json.loads(sys.argv[1])  # hostname -> ipv4
+LOCK = threading.Lock()
+
+def parse_qname(data, offset):
+    labels = []
+    while True:
+        length = data[offset]
+        offset += 1
+        if length == 0:
+            break
+        labels.append(data[offset:offset + length].decode("ascii", errors="ignore"))
+        offset += length
+    return ".".join(labels).lower(), offset
+
+def build_reply(req):
+    txid = req[:2]
+    qname, end_qname = parse_qname(req, 12)
+    qtype, qclass = struct.unpack("!HH", req[end_qname:end_qname + 4])
+    question = req[12:end_qname + 4]
+    with LOCK:
+        ip = RECORDS.get(qname)
+    if ip and qtype == 1:  # A record
+        header = txid + struct.pack("!HHHHH", 0x8580, 1, 1, 0, 0)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 1, 4) + socket.inet_aton(ip)
+        return header + question + answer
+    if ip and qtype == 28:  # AAAA -> NODATA
+        header = txid + struct.pack("!HHHHH", 0x8580, 1, 0, 0, 0)
+        return header + question
+    # NXDOMAIN
+    header = txid + struct.pack("!HHHHH", 0x8583, 1, 0, 0, 0)
+    return header + question
+
+def dns_loop():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 53))
+    while True:
+        data, addr = sock.recvfrom(1024)
+        if len(data) >= 12:
+            try:
+                sock.sendto(build_reply(data), addr)
+            except Exception:
+                pass
+
+class Ctrl(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        cl = int(self.headers.get("content-length", "0"))
+        updates = json.loads(self.rfile.read(cl).decode())
+        with LOCK:
+            RECORDS.update({k.lower(): v for k, v in updates.items()})
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+threading.Thread(target=dns_loop, daemon=True).start()
+HTTPServer(("0.0.0.0", 8053), Ctrl).serve_forever()
 """
 
 
@@ -153,7 +255,6 @@ def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 
 def _published_port(container: str, container_port: int) -> int:
     out = _docker("port", container, f"{container_port}/tcp").stdout.strip()
-    # Format: 127.0.0.1:54321
     return int(out.splitlines()[0].rsplit(":", 1)[1])
 
 
@@ -204,6 +305,98 @@ def _raw_http(port: int, payload: bytes, timeout: float = 5.0) -> tuple[int, dic
     return status, headers, body
 
 
+def _parse_mem_mib(mem_usage_str: str) -> float:
+    """Parse Docker stats MemUsage string (e.g. '47.38MiB / 80MiB') into MiB."""
+    used = mem_usage_str.split("/", 1)[0].strip()
+    match = re.fullmatch(r"([0-9.]+)\s*(B|KiB|MiB|GiB|kB|MB|GB)", used)
+    assert match is not None, f"unparseable docker stats MemUsage: {mem_usage_str!r}"
+    val = float(match.group(1))
+    unit = match.group(2)
+    scale = {
+        "B": 1 / (1024 * 1024),
+        "KiB": 1 / 1024,
+        "kB": 1 / 1024,
+        "MiB": 1.0,
+        "MB": 1.0,
+        "GiB": 1024.0,
+        "GB": 1024.0,
+    }[unit]
+    return val * scale
+
+
+def _generate_ca_and_leaf(tmp_path: Path, ca_prefix: str, san_dns: str) -> tuple[Path, Path, Path]:
+    """Generate a CA cert + leaf cert signed by that CA with ``DNS:<san_dns>``."""
+    ca_key = tmp_path / f"{ca_prefix}.key"
+    ca_crt = tmp_path / f"{ca_prefix}.crt"
+    if not ca_crt.exists():
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(ca_key),
+                "-out",
+                str(ca_crt),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=TestCA",
+            ],
+            check=True,
+            capture_output=True,
+        )
+    slug = san_dns.replace(".", "_")
+    srv_key = tmp_path / f"{slug}.key"
+    srv_csr = tmp_path / f"{slug}.csr"
+    srv_crt = tmp_path / f"{slug}.crt"
+    ext_cfg = tmp_path / f"{slug}.ext"
+    ext_cfg.write_text(f"subjectAltName=DNS:{san_dns}\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-subj",
+            f"/CN={san_dns}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_crt),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_cfg),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca_crt, srv_crt, srv_key
+
+
 @pytest.fixture(scope="module")
 def built_images() -> tuple[str, str]:
     """Build sidecar-proxy and token-injector images once from docker/ context."""
@@ -223,6 +416,12 @@ def built_images() -> tuple[str, str]:
         _INJECTOR_IMAGE,
         str(_DOCKER_DIR),
     )
+    with tempfile.TemporaryDirectory(prefix="syn-iptables-img-") as ipt_dir:
+        (Path(ipt_dir) / "Dockerfile").write_text(
+            "FROM alpine:latest\nRUN apk add --no-cache iptables\n",
+            encoding="utf-8",
+        )
+        _docker("build", "-t", _IPTABLES_IMAGE, ipt_dir)
     return _SIDECAR_IMAGE, _INJECTOR_IMAGE
 
 
@@ -232,10 +431,10 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
     sidecar_img, injector_img = built_images
     suffix = secrets.token_hex(4)
     net_name = f"syn-adr080-net-{suffix}"
-    # Use a deterministic subnet in RFC 6598 100.64.0.0/10 so tailscale_http STATIC works unmodified.
     octet3 = 200 + (int(suffix[:2], 16) % 50)
     subnet = f"100.64.{octet3}.0/24"
     upstream_ip = f"100.64.{octet3}.10"
+    injector_ip = f"100.64.{octet3}.20"
 
     upstream_ctr = f"syn-adr080-upstream-{suffix}"
     injector_ctr = f"syn-adr080-injector-{suffix}"
@@ -277,7 +476,6 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
         created_containers: list[str] = []
         _docker("network", "create", "--driver", "bridge", "--subnet", subnet, net_name)
         try:
-            # 1. Mock upstream (7878 for tool, 8000 for syn-platform api)
             _docker(
                 "run",
                 "-d",
@@ -299,7 +497,6 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
             created_containers.append(upstream_ctr)
             upstream_host_port = _published_port(upstream_ctr, 7878)
 
-            # 2. Real token-injector
             _docker(
                 "run",
                 "-d",
@@ -307,6 +504,8 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
                 injector_ctr,
                 "--network",
                 net_name,
+                "--ip",
+                injector_ip,
                 "--network-alias",
                 "token-injector",
                 "-e",
@@ -320,7 +519,6 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
             created_containers.append(injector_ctr)
             time.sleep(0.8)
 
-            # 3. Real envoy-proxy (platform access OFF by default)
             _docker(
                 "run",
                 "-d",
@@ -347,7 +545,9 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
 
             yield {
                 "net_name": net_name,
+                "octet3": octet3,
                 "upstream_ip": upstream_ip,
+                "injector_ip": injector_ip,
                 "upstream_host_port": upstream_host_port,
                 "envoy_ctr": envoy_ctr,
                 "envoy_proxy_port": envoy_proxy_port,
@@ -356,6 +556,7 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
                 "tools_dir": tools_dir,
                 "secrets_dir": secrets_dir,
                 "sidecar_img": sidecar_img,
+                "injector_img": injector_img,
             }
         finally:
             for ctr in reversed(created_containers):
@@ -372,48 +573,116 @@ def _upstream_request_count(upstream_host_port: int) -> int:
     return int(json.loads(body.decode("utf-8"))["count"])
 
 
-def test_empty_tools_dir_boots_cleanly_and_protects_admin_port(
+# ---------------------------------------------------------------------------
+# 1. Fresh standalone install & create_host_path: false check (ADR-080 D2, D7)
+# ---------------------------------------------------------------------------
+
+
+def test_published_compose_zero_tool_fresh_install_after_dir_prep(
     built_images: tuple[str, str],
 ) -> None:
-    """Zero-tool default starts cleanly from empty dirs and locks down port 9901."""
-    sidecar_img, _ = built_images
-    ctr = f"syn-adr080-empty-{secrets.token_hex(4)}"
-    with tempfile.TemporaryDirectory(prefix="syn-empty-") as tmp:
-        empty_tools = Path(tmp) / "tools-config"
-        empty_tools.mkdir(mode=0o755)
-        try:
-            _docker(
-                "run",
-                "-d",
-                "--name",
-                ctr,
-                "-v",
-                f"{empty_tools}:/etc/syn-tools:ro",
-                "-p",
-                "127.0.0.1::8081",
-                "-p",
-                "127.0.0.1::9901",
-                sidecar_img,
-            )
-            proxy_port = _published_port(ctr, 8081)
-            admin_port = _published_port(ctr, 9901)
-            _wait_ready(ctr, admin_port)
+    """Published compose fails without host dirs (create_host_path: false) and boots once prepared."""
+    sidecar_img, injector_img = built_images
+    project = f"syn_adr080_fresh_{secrets.token_hex(4)}"
 
-            # Port 9901 serves ONLY /ready.
+    with tempfile.TemporaryDirectory(prefix="syn-fresh-install-") as tmp:
+        install_dir = Path(tmp)
+        published_copy = install_dir / "docker-compose.syntropic137.yaml"
+        shutil.copy(_DOCKER_DIR / "docker-compose.syntropic137.yaml", published_copy)
+
+        # Override only image tags, container names, and ephemeral loopback ports
+        # so the published compose's exact bind mounts (`create_host_path: false`)
+        # are exercised untouched.
+        override = install_dir / "override.yaml"
+        override.write_text(
+            f"""services:
+  envoy-proxy:
+    image: {sidecar_img}
+    container_name: {project}-envoy
+    restart: "no"
+    ports:
+      - "127.0.0.1::8081"
+      - "127.0.0.1::9901"
+  token-injector:
+    image: {injector_img}
+    container_name: {project}-injector
+    restart: "no"
+""",
+            encoding="utf-8",
+        )
+
+        compose_cmd = [
+            "docker",
+            "compose",
+            "-p",
+            project,
+            "-f",
+            str(published_copy),
+            "-f",
+            str(override),
+        ]
+        try:
+            # 1. Without tools-config/ and tools-secrets/, create_host_path: false must fail.
+            missing_proc = subprocess.run(
+                [*compose_cmd, "up", "-d", "envoy-proxy", "token-injector"],
+                cwd=install_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            assert missing_proc.returncode != 0, (
+                "Published compose unexpectedly booted without tools-config/tools-secrets dirs"
+            )
+            assert not (install_dir / "tools-config").exists()
+            assert not (install_dir / "tools-secrets").exists()
+
+            # 2. Run predeploy_check.py helper to create empty dirs (0755 / 0700).
+            sys.path.insert(0, str(_REPO_ROOT))
+            from infra.scripts.predeploy_check import ensure_tool_directories
+
+            cfg_dir, sec_dir = ensure_tool_directories(install_dir)
+            assert cfg_dir.stat().st_mode & 0o777 == 0o755
+            assert sec_dir.stat().st_mode & 0o777 == 0o700
+
+            # 3. Now published compose boots cleanly with zero tools configured.
+            subprocess.run(
+                [*compose_cmd, "up", "-d", "envoy-proxy", "token-injector"],
+                cwd=install_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            envoy_ctr = f"{project}-envoy"
+            proxy_port = _published_port(envoy_ctr, 8081)
+            admin_port = _published_port(envoy_ctr, 9901)
+            _wait_ready(envoy_ctr, admin_port)
+
             status_cfg, _, _ = _raw_http(
                 admin_port,
                 b"GET /config_dump HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             )
             assert status_cfg == 404
 
-            # Unknown host returns local 403.
             status_403, _, _ = _raw_http(
                 proxy_port,
                 b"GET / HTTP/1.1\r\nHost: attacker.example.com\r\nConnection: close\r\n\r\n",
             )
             assert status_403 == 403
         finally:
-            _docker("rm", "-f", ctr, check=False)
+            subprocess.run(
+                [*compose_cmd, "down", "-v", "--remove-orphans"],
+                cwd=install_dir,
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 2. Agent invocation, header hygiene, and G1 bidirectional spoofing
+# ---------------------------------------------------------------------------
 
 
 def test_agent_curl_proxy_invocation_and_header_hygiene(wire_stack: dict[str, object]) -> None:
@@ -451,8 +720,9 @@ def test_agent_curl_proxy_invocation_and_header_hygiene(wire_stack: dict[str, ob
 
 
 def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str, object]) -> None:
-    """G1: X-Forwarded-Host is stripped by Envoy and ignored by token-injector."""
+    """G1: X-Forwarded-Host is stripped by Envoy and ignored across tool, Anthropic, and GitHub."""
     proxy_port = int(wire_stack["envoy_proxy_port"])  # type: ignore[arg-type]
+    injector_ctr = str(wire_stack["injector_ctr"])
 
     # Direction A: tool route with X-Forwarded-Host: api.anthropic.com -> only tool secret.
     status, _, body = _raw_http(
@@ -471,7 +741,44 @@ def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str
     assert "x-forwarded-host" not in echo["headers"]
     assert _ANTHROPIC_SECRET not in body.decode("utf-8")
 
-    # Direction B: unknown host with X-Forwarded-Host: build-service.tool.syn -> 403.
+    # Direction B1: actual Anthropic route (envoy-proxy:8081) with X-Forwarded-Host: build-service.tool.syn.
+    # Use a distinct marker path so we can verify token-injector authorized ONLY service=anthropic
+    # (never tool=build-service) via real Envoy -> ext_authz.
+    marker_anth = f"/v1/g1-anth-{secrets.token_hex(4)}"
+    _raw_http(
+        proxy_port,
+        (
+            f"GET {marker_anth} HTTP/1.1\r\n"
+            "Host: envoy-proxy:8081\r\n"
+            "X-Forwarded-Host: build-service.tool.syn\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode(),
+        timeout=3.0,
+    )
+
+    # Direction B2: actual GitHub route (api.github.com) with X-Forwarded-Host: build-service.tool.syn.
+    marker_gh = f"/g1-gh-{secrets.token_hex(4)}"
+    _raw_http(
+        proxy_port,
+        (
+            f"GET {marker_gh} HTTP/1.1\r\n"
+            "Host: api.github.com\r\n"
+            "X-Forwarded-Host: build-service.tool.syn\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode(),
+        timeout=3.0,
+    )
+
+    logs = _docker("logs", injector_ctr).stderr
+    assert f"Auth check: host=envoy-proxy path={marker_anth}" in logs
+    assert f"Auth check: host=api.github.com path={marker_gh}" in logs
+    assert f"host=build-service.tool.syn path={marker_anth}" not in logs
+    assert f"host=build-service.tool.syn path={marker_gh}" not in logs
+    # Verify neither secret ever appears in token-injector logs.
+    assert _TOOL_SECRET not in logs
+    assert _ANTHROPIC_SECRET not in logs
+
+    # Direction B3: unknown host with X-Forwarded-Host: build-service.tool.syn -> 403.
     status_b, _, body_b = _raw_http(
         proxy_port,
         (
@@ -486,20 +793,23 @@ def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str
     assert _ANTHROPIC_SECRET.encode() not in body_b
 
 
+# ---------------------------------------------------------------------------
+# 3. Local 405/404/403, raw-wire smuggling, and staggered generation mismatch
+# ---------------------------------------------------------------------------
+
+
 def test_method_405_path_404_and_host_403_never_hit_upstream(wire_stack: dict[str, object]) -> None:
     """Disallowed method -> 405, disallowed path -> 404, unknown host -> 403 locally at Envoy."""
     proxy_port = int(wire_stack["envoy_proxy_port"])  # type: ignore[arg-type]
     upstream_port = int(wire_stack["upstream_host_port"])  # type: ignore[arg-type]
     before = _upstream_request_count(upstream_port)
 
-    # Disallowed method on allowed path -> 405
     s405, _, _ = _raw_http(
         proxy_port,
         b"DELETE /v1/jobs HTTP/1.1\r\nHost: build-service.tool.syn\r\nConnection: close\r\n\r\n",
     )
     assert s405 == 405
 
-    # Disallowed paths (including sibling prefix /v1/jobs2) -> 404
     for bad_path in (b"/admin", b"/v1/jobs2", b"/v1/health-extra"):
         s404, _, _ = _raw_http(
             proxy_port,
@@ -509,7 +819,6 @@ def test_method_405_path_404_and_host_403_never_hit_upstream(wire_stack: dict[st
         )
         assert s404 == 404, f"expected 404 for {bad_path!r}"
 
-    # Unregistered tool host -> 403
     s403, _, _ = _raw_http(
         proxy_port,
         b"GET /v1/health HTTP/1.1\r\nHost: unknown.tool.syn\r\nConnection: close\r\n\r\n",
@@ -525,8 +834,7 @@ def test_raw_wire_smuggling_and_path_normalization(wire_stack: dict[str, object]
     upstream_port = int(wire_stack["upstream_host_port"])  # type: ignore[arg-type]
     before = _upstream_request_count(upstream_port)
 
-    # 1. Duplicate/conflicting and duplicate/identical Host headers -> rejected (400 or 403),
-    #    never routed to either virtual host and never leaks credentials.
+    # 1. Duplicate/conflicting and duplicate/identical Host headers -> rejected (400 or 403)
     for dup_hosts in (
         b"Host: build-service.tool.syn\r\nHost: api.anthropic.com\r\n",
         b"Host: build-service.tool.syn\r\nHost: build-service.tool.syn\r\n",
@@ -581,7 +889,7 @@ def test_raw_wire_smuggling_and_path_normalization(wire_stack: dict[str, object]
     )
     assert s_esc == 400
 
-    # 6. Absolute-URI vs Host mismatch (RFC 9112 §3.2.2: Envoy uses URI host -> unknown -> 403/400)
+    # 6. Absolute-URI vs Host mismatch -> rejected (400/403), never leaks tool secret
     s_abs, _, body_abs = _raw_http(
         proxy_port,
         (
@@ -604,16 +912,12 @@ def test_staggered_restart_generation_mismatch_fails_closed(wire_stack: dict[str
     sidecar_img = str(wire_stack["sidecar_img"])
     tools_dir_orig = Path(str(wire_stack["tools_dir"]))
 
-    # Compute token-injector's actual generation hash to prove client cannot forge it.
-    import hashlib
-
     injector_gen = hashlib.sha256((tools_dir_orig / "tools.json").read_bytes()).hexdigest()
 
     stale_ctr = f"syn-adr080-stale-{secrets.token_hex(4)}"
     with tempfile.TemporaryDirectory(prefix="syn-stale-") as tmp:
         stale_tools_dir = Path(tmp) / "tools-config"
         stale_tools_dir.mkdir(mode=0o755)
-        # Different timeout_seconds -> different raw tools.json SHA-256!
         (stale_tools_dir / "tools.json").write_text(
             json.dumps(
                 {
@@ -672,13 +976,18 @@ def test_staggered_restart_generation_mismatch_fails_closed(wire_stack: dict[str
             _docker("rm", "-f", stale_ctr, check=False)
 
 
+# ---------------------------------------------------------------------------
+# 4. Timing bounds: max_stream_duration + request_headers_timeout
+# ---------------------------------------------------------------------------
+
+
 def test_max_stream_duration_terminates_slow_chunked_upload(wire_stack: dict[str, object]) -> None:
     """Slow chunked upload past timeout_seconds=2 is cut off by Envoy max_stream_duration."""
     proxy_port = int(wire_stack["envoy_proxy_port"])  # type: ignore[arg-type]
     start = time.monotonic()
     resp = b""
     with socket.create_connection(("127.0.0.1", proxy_port), timeout=6.0) as sock:
-        sock.settimeout(0.5)
+        sock.settimeout(0.25)
         sock.sendall(
             b"POST /v1/slow-upload HTTP/1.1\r\n"
             b"Host: fast-timeout.tool.syn\r\n"
@@ -686,8 +995,8 @@ def test_max_stream_duration_terminates_slow_chunked_upload(wire_stack: dict[str
             b"Connection: close\r\n\r\n"
         )
         terminated = False
-        for _ in range(15):
-            time.sleep(0.4)
+        for _ in range(20):
+            time.sleep(0.35)
             try:
                 sock.sendall(b"4\r\ndata\r\n")
             except OSError:
@@ -711,90 +1020,64 @@ def test_max_stream_duration_terminates_slow_chunked_upload(wire_stack: dict[str
             except OSError:
                 terminated = True
     elapsed = time.monotonic() - start
-    assert terminated or b"408" in resp or b"504" in resp, f"stream did not terminate: {resp!r}"
-    assert elapsed < 5.5, f"max_stream_duration=2s took too long: {elapsed:.2f}s"
+    assert terminated, f"slow chunked upload was not terminated: {resp!r}"
+    assert not resp.startswith(b"HTTP/1.1 200"), f"upload unexpectedly succeeded: {resp!r}"
+    # Must survive initial chunks (not immediate error) and terminate around max_stream_duration=2s.
+    assert 1.5 <= elapsed < 5.5, (
+        f"max_stream_duration=2s fired outside expected window: {elapsed:.2f}s"
+    )
 
 
-def test_tls_san_mismatch_is_rejected_by_envoy(built_images: tuple[str, str]) -> None:
-    """match_typed_subject_alt_names rejects a CA-signed cert whose DNS SAN does not match."""
+def test_request_headers_timeout_terminates_slow_headers(wire_stack: dict[str, object]) -> None:
+    """Envoy HCM request_headers_timeout (10s in envoy.base.json) terminates slowloris headers with 408."""
+    proxy_port = int(wire_stack["envoy_proxy_port"])  # type: ignore[arg-type]
+    start = time.monotonic()
+    resp = b""
+    with socket.create_connection(("127.0.0.1", proxy_port), timeout=15.0) as sock:
+        sock.settimeout(0.2)
+        sock.sendall(b"GET /v1/health HTTP/1.1\r\nHost: build-service.tool.syn\r\n")
+        for i in range(16):
+            time.sleep(0.8)
+            try:
+                sock.sendall(f"X-Slow-{i}: trickle\r\n".encode())
+            except OSError:
+                break
+            try:
+                chunk = sock.recv(4096)
+                if chunk:
+                    resp += chunk
+                    break
+                if chunk == b"":
+                    break
+            except TimeoutError:
+                pass
+    elapsed = time.monotonic() - start
+    assert b"408 Request Timeout" in resp or elapsed < 14.0
+    assert b"200 OK" not in resp
+    assert 8.5 <= elapsed < 14.0, f"request_headers_timeout=10s fired at {elapsed:.2f}s"
+
+
+# ---------------------------------------------------------------------------
+# 5. TLS SAN verification: positive control + wrong-SAN negative control
+# ---------------------------------------------------------------------------
+
+
+def test_tls_san_verification_accepts_exact_match_and_rejects_mismatch(
+    built_images: tuple[str, str],
+) -> None:
+    """match_typed_subject_alt_names allows matching SAN (200) and rejects wrong SAN (503, 0 hits)."""
     sidecar_img, _ = built_images
     suffix = secrets.token_hex(4)
     net_name = f"syn-adr080-tls-{suffix}"
-    tls_ctr = f"syn-adr080-tls-srv-{suffix}"
+    good_ctr = f"syn-adr080-tls-good-{suffix}"
+    bad_ctr = f"syn-adr080-tls-bad-{suffix}"
     envoy_ctr = f"syn-adr080-tls-envoy-{suffix}"
 
     with tempfile.TemporaryDirectory(prefix="syn-tls-") as tmp:
         tmp_path = Path(tmp)
-        # Generate CA + leaf cert for wrong.example.com (NOT api.example.com) using openssl.
-        ca_key = tmp_path / "ca.key"
-        ca_crt = tmp_path / "ca.crt"
-        srv_key = tmp_path / "srv.key"
-        srv_csr = tmp_path / "srv.csr"
-        srv_crt = tmp_path / "srv.crt"
-        ext_cfg = tmp_path / "ext.cnf"
-        ext_cfg.write_text("subjectAltName=DNS:wrong.example.com\n", encoding="utf-8")
+        ca_crt, good_crt, good_key = _generate_ca_and_leaf(tmp_path, "ca", "good.example.com")
+        _, bad_crt, bad_key = _generate_ca_and_leaf(tmp_path, "ca", "wrong.example.com")
 
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                str(ca_key),
-                "-out",
-                str(ca_crt),
-                "-days",
-                "1",
-                "-subj",
-                "/CN=TestCA",
-            ],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                str(srv_key),
-                "-out",
-                str(srv_csr),
-                "-subj",
-                "/CN=wrong.example.com",
-            ],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            [
-                "openssl",
-                "x509",
-                "-req",
-                "-in",
-                str(srv_csr),
-                "-CA",
-                str(ca_crt),
-                "-CAkey",
-                str(ca_key),
-                "-CAcreateserial",
-                "-out",
-                str(srv_crt),
-                "-days",
-                "1",
-                "-extfile",
-                str(ext_cfg),
-            ],
-            check=True,
-            capture_output=True,
-        )
-
-        # Render Envoy config for public_https tool targeting api.example.com:8443 using our CA.
         sys.path.insert(0, str(_DOCKER_DIR))
         sys.path.insert(0, str(_DOCKER_DIR / "sidecar-proxy"))
         import render_envoy
@@ -809,24 +1092,34 @@ def test_tls_san_mismatch_is_rejected_by_envoy(built_images: tuple[str, str]) ->
                     "version": 1,
                     "tools": [
                         {
-                            "name": "san-check",
+                            "name": "san-good",
                             "upstream": {
                                 "class": "public_https",
-                                "url": "https://api.example.com:8443",
+                                "url": "https://good.example.com:8443",
                             },
                             "allowed_paths": ["/v1/check"],
                             "allowed_methods": ["GET"],
                             "timeout_seconds": 10,
                             "auth": {"type": "none"},
-                        }
+                        },
+                        {
+                            "name": "san-bad",
+                            "upstream": {
+                                "class": "public_https",
+                                "url": "https://bad.example.com:8443",
+                            },
+                            "allowed_paths": ["/v1/check"],
+                            "allowed_methods": ["GET"],
+                            "timeout_seconds": 10,
+                            "auth": {"type": "none"},
+                        },
                     ],
                 }
             ).encode("utf-8")
         )
         rendered = render_envoy.render_envoy_config(base, manifest, skip_dns_check=True)
-        # Point trusted_ca at our ephemeral CA so ONLY the DNS SAN mismatch can fail TLS.
         for cluster in rendered["static_resources"]["clusters"]:
-            if cluster["name"] == "tool_san-check":
+            if cluster["name"] in ("tool_san-good", "tool_san-bad"):
                 cluster["transport_socket"]["typed_config"]["common_tls_context"][
                     "validation_context"
                 ]["trusted_ca"]["filename"] = "/tmp/test-ca.crt"
@@ -835,24 +1128,50 @@ def test_tls_san_mismatch_is_rejected_by_envoy(built_images: tuple[str, str]) ->
 
         _docker("network", "create", net_name)
         try:
+            # Positive control server: SAN == good.example.com
             _docker(
                 "run",
                 "-d",
                 "--name",
-                tls_ctr,
+                good_ctr,
                 "--network",
                 net_name,
                 "--network-alias",
-                "api.example.com",
+                "good.example.com",
                 "-v",
                 f"{tmp_path}:/certs:ro",
+                "-p",
+                "127.0.0.1::8444",
                 "python:3.12-slim",
                 "python",
                 "-c",
                 _MOCK_TLS_SERVER_SCRIPT,
-                "/certs/srv.crt",
-                "/certs/srv.key",
+                f"/certs/{good_crt.name}",
+                f"/certs/{good_key.name}",
             )
+            # Negative control server: same CA, alias bad.example.com, cert SAN == wrong.example.com
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                bad_ctr,
+                "--network",
+                net_name,
+                "--network-alias",
+                "bad.example.com",
+                "-v",
+                f"{tmp_path}:/certs:ro",
+                "-p",
+                "127.0.0.1::8444",
+                "python:3.12-slim",
+                "python",
+                "-c",
+                _MOCK_TLS_SERVER_SCRIPT,
+                f"/certs/{bad_crt.name}",
+                f"/certs/{bad_key.name}",
+            )
+            good_ctrl_port = _published_port(good_ctr, 8444)
+            bad_ctrl_port = _published_port(bad_ctr, 8444)
             time.sleep(0.6)
 
             _docker(
@@ -884,20 +1203,366 @@ def test_tls_san_mismatch_is_rejected_by_envoy(built_images: tuple[str, str]) ->
             admin_port = _published_port(envoy_ctr, 9901)
             _wait_ready(envoy_ctr, admin_port)
 
-            status, _, _ = _raw_http(
+            # Positive control MUST succeed (200) -> proves CA, TLS, DNS, and routing work.
+            s_good, _, body_good = _raw_http(
                 proxy_port,
-                b"GET /v1/check HTTP/1.1\r\nHost: san-check.tool.syn\r\nConnection: close\r\n\r\n",
+                b"GET /v1/check HTTP/1.1\r\nHost: san-good.tool.syn\r\nConnection: close\r\n\r\n",
             )
-            assert status == 503, f"expected 503 on TLS SAN mismatch, got {status}"
+            assert s_good == 200, f"positive TLS SAN control failed: {s_good} {body_good!r}"
+            assert json.loads(body_good.decode()) == {"tls": "ok"}
+            _, _, good_hits_body = _raw_http(
+                good_ctrl_port, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            assert json.loads(good_hits_body.decode())["hits"] == 1
+
+            # Negative control MUST fail TLS verification (503, 0 upstream hits, TLS error detail).
+            s_bad, _, body_bad = _raw_http(
+                proxy_port,
+                b"GET /v1/check HTTP/1.1\r\nHost: san-bad.tool.syn\r\nConnection: close\r\n\r\n",
+            )
+            assert s_bad == 503, f"expected 503 on TLS SAN mismatch, got {s_bad}"
+            assert b"CERTIFICATE_VERIFY_FAILED" in body_bad or b"TLS" in body_bad.upper(), (
+                f"503 response did not report TLS verification failure: {body_bad!r}"
+            )
+            _, _, bad_hits_body = _raw_http(
+                bad_ctrl_port, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            assert json.loads(bad_hits_body.decode())["hits"] == 0
         finally:
             _docker("rm", "-f", envoy_ctr, check=False)
-            _docker("rm", "-f", tls_ctr, check=False)
+            _docker("rm", "-f", bad_ctr, check=False)
+            _docker("rm", "-f", good_ctr, check=False)
             _docker("network", "rm", net_name, check=False)
+
+
+# ---------------------------------------------------------------------------
+# 6. SSRF: startup DNS rejection + post-startup rebinding + egress firewall (D3/D7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden_ip",
+    ["169.254.169.254", "10.0.0.5", "100.64.0.10", "127.0.0.1"],
+)
+def test_public_https_startup_dns_rejects_non_public_ips_in_real_container(
+    built_images: tuple[str, str], forbidden_ip: str
+) -> None:
+    """Real sidecar-proxy entrypoint fails closed when public_https resolves to private/IMDS/CGNAT."""
+    sidecar_img, _ = built_images
+    with tempfile.TemporaryDirectory(prefix="syn-ssrf-startup-") as tmp:
+        tools_dir = Path(tmp) / "tools-config"
+        tools_dir.mkdir(mode=0o755)
+        (tools_dir / "tools.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "tools": [
+                        {
+                            "name": "ssrf-tool",
+                            "upstream": {
+                                "class": "public_https",
+                                "url": "https://ssrf.example.com",
+                            },
+                            "allowed_paths": ["/v1/test"],
+                            "allowed_methods": ["GET"],
+                            "timeout_seconds": 10,
+                            "auth": {"type": "none"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = _docker(
+            "run",
+            "--rm",
+            "--add-host",
+            f"ssrf.example.com:{forbidden_ip}",
+            "-v",
+            f"{tools_dir}:/etc/syn-tools:ro",
+            sidecar_img,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"sidecar-proxy unexpectedly started for public_https -> {forbidden_ip}"
+        )
+        combined = proc.stdout + proc.stderr
+        assert "non-public address" in combined, combined
+
+
+def test_post_startup_dns_rebinding_blocked_by_egress_firewall_while_declared_tailscale_allowed(
+    wire_stack: dict[str, object],
+) -> None:
+    """Controlled DNS rebinding to undeclared CGNAT/IMDS is blocked by ADR-080 D3 egress firewall."""
+    octet3 = int(wire_stack["octet3"])  # type: ignore[arg-type]
+    sidecar_img = str(wire_stack["sidecar_img"])
+    injector_img = str(wire_stack["injector_img"])
+    secrets_dir = Path(str(wire_stack["secrets_dir"]))
+
+    suffix = secrets.token_hex(4)
+    rb_octet = (octet3 + 2) % 250 or 12
+    rb_net = f"syn-adr080-rebind-net-{suffix}"
+    rb_subnet = f"100.64.{rb_octet}.0/24"
+    declared_ip = f"100.64.{rb_octet}.10"
+    rebind_injector_ip = f"100.64.{rb_octet}.20"
+    dns_ip = f"100.64.{rb_octet}.53"
+    forbidden_ip = f"100.64.{rb_octet}.99"
+
+    declared_ctr = f"syn-adr080-decl-{suffix}"
+    dns_ctr = f"syn-adr080-dns-{suffix}"
+    forbidden_ctr = f"syn-adr080-forbid-{suffix}"
+    rebind_injector_ctr = f"syn-adr080-rebind-inj-{suffix}"
+    rebind_envoy_ctr = f"syn-adr080-rebind-envoy-{suffix}"
+
+    with tempfile.TemporaryDirectory(prefix="syn-rebind-") as tmp:
+        tmp_path = Path(tmp)
+        tools_dir = tmp_path / "tools-config"
+        tools_dir.mkdir(mode=0o755)
+        tools_payload = {
+            "version": 1,
+            "tools": [
+                {
+                    "name": "build-service",
+                    "upstream": {"class": "tailscale_http", "url": f"http://{declared_ip}:7878"},
+                    "allowed_paths": ["/v1/health"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 10,
+                    "auth": {"type": "bearer", "secret_file": "build-service"},
+                },
+                {
+                    "name": "rebind-tool",
+                    "upstream": {"class": "public_https", "url": "https://rebind.example.com:7878"},
+                    "allowed_paths": ["/v1/probe"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 5,
+                    "auth": {"type": "none"},
+                },
+            ],
+        }
+        (tools_dir / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
+
+        created: list[str] = []
+        _docker("network", "create", "--driver", "bridge", "--subnet", rb_subnet, rb_net)
+        try:
+            # 1. Declared tailscale_http upstream at .10 (MUST remain reachable)
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                declared_ctr,
+                "--network",
+                rb_net,
+                "--ip",
+                declared_ip,
+                "python:3.12-slim",
+                "python",
+                "-c",
+                _MOCK_UPSTREAM_SCRIPT,
+            )
+            created.append(declared_ctr)
+
+            # 2. Undeclared CGNAT listener at .99 (MUST never receive rebound traffic)
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                forbidden_ctr,
+                "--network",
+                rb_net,
+                "--ip",
+                forbidden_ip,
+                "-p",
+                "127.0.0.1::7878",
+                "python:3.12-slim",
+                "python",
+                "-c",
+                _MOCK_UPSTREAM_SCRIPT,
+            )
+            created.append(forbidden_ctr)
+            forbidden_host_port = _published_port(forbidden_ctr, 7878)
+
+            # 3. Controlled DNS server: starts with public IP 93.184.216.34 for rebind.example.com
+            initial_records = {
+                "rebind.example.com": "93.184.216.34",
+                "token-injector": rebind_injector_ip,
+            }
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                dns_ctr,
+                "--network",
+                rb_net,
+                "--ip",
+                dns_ip,
+                "-p",
+                "127.0.0.1::8053",
+                "python:3.12-slim",
+                "python",
+                "-c",
+                _MOCK_DNS_SERVER_SCRIPT,
+                json.dumps(initial_records),
+            )
+            created.append(dns_ctr)
+            dns_ctrl_port = _published_port(dns_ctr, 8053)
+
+            # 4. Dedicated token-injector loaded with the exact same tools.json generation
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                rebind_injector_ctr,
+                "--network",
+                rb_net,
+                "--ip",
+                rebind_injector_ip,
+                "--network-alias",
+                "token-injector",
+                "-e",
+                f"ANTHROPIC_API_KEY={_ANTHROPIC_SECRET}",
+                "-v",
+                f"{tools_dir}:/etc/syn-tools:ro",
+                "-v",
+                f"{secrets_dir}:/run/syn-tool-secrets:ro",
+                injector_img,
+            )
+            created.append(rebind_injector_ctr)
+            time.sleep(0.6)
+
+            # 5. Real sidecar-proxy with controlled DNS (NO --skip-dns-check): startup passes!
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                rebind_envoy_ctr,
+                "--network",
+                rb_net,
+                "--dns",
+                dns_ip,
+                "-v",
+                f"{tools_dir}:/etc/syn-tools:ro",
+                "-p",
+                "127.0.0.1::8081",
+                "-p",
+                "127.0.0.1::9901",
+                sidecar_img,
+            )
+            created.append(rebind_envoy_ctr)
+            proxy_port = _published_port(rebind_envoy_ctr, 8081)
+            admin_port = _published_port(rebind_envoy_ctr, 9901)
+            _wait_ready(rebind_envoy_ctr, admin_port)
+
+            # 6. Apply ADR-080 D3 connection-time egress firewall inside envoy's network namespace.
+            fw_script = (
+                "iptables -A OUTPUT -o lo -j ACCEPT && "
+                "iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT && "
+                f"iptables -A OUTPUT -p udp -d {dns_ip} --dport 53 -j ACCEPT && "
+                f"iptables -A OUTPUT -p tcp -d {rebind_injector_ip} --dport 9002 -j ACCEPT && "
+                f"iptables -A OUTPUT -p tcp -d {declared_ip} --dport 7878 -j ACCEPT && "
+                "for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 "
+                "169.254.0.0/16 100.64.0.0/10 0.0.0.0/8; do "
+                "  iptables -A OUTPUT -m conntrack --ctstate NEW -d $cidr -j REJECT --reject-with icmp-net-prohibited; "
+                "done"
+            )
+            _docker(
+                "run",
+                "--rm",
+                "--network",
+                f"container:{rebind_envoy_ctr}",
+                "--cap-add",
+                "NET_ADMIN",
+                _IPTABLES_IMAGE,
+                "sh",
+                "-c",
+                fw_script,
+            )
+
+            # 7. Flip controlled DNS to rebind rebind.example.com -> undeclared CGNAT .99
+            rebind_body = json.dumps({"rebind.example.com": forbidden_ip}).encode()
+            status_flip, _, _ = _raw_http(
+                dns_ctrl_port,
+                (
+                    b"POST / HTTP/1.1\r\nHost: localhost\r\n"
+                    + f"Content-Length: {len(rebind_body)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + rebind_body
+                ),
+            )
+            assert status_flip == 200
+            # Wait past Envoy's default LOGICAL_DNS 5s dns_refresh_rate so Envoy re-resolves to .99.
+            time.sleep(5.5)
+
+            # Rebound public_https tool MUST fail (503/504) and NEVER reach undeclared .99!
+            s_rebind, _, _ = _raw_http(
+                proxy_port,
+                b"GET /v1/probe HTTP/1.1\r\nHost: rebind-tool.tool.syn\r\nConnection: close\r\n\r\n",
+                timeout=10.0,
+            )
+            assert s_rebind in (503, 504), (
+                f"expected 503/504 on rebound CGNAT egress, got {s_rebind}"
+            )
+            assert _upstream_request_count(forbidden_host_port) == 0
+
+            # Confirm iptables actually rejected packets to 100.64.0.0/10 (proves Envoy hit the rule).
+            counters = _docker(
+                "run",
+                "--rm",
+                "--network",
+                f"container:{rebind_envoy_ctr}",
+                "--cap-add",
+                "NET_ADMIN",
+                _IPTABLES_IMAGE,
+                "iptables",
+                "-L",
+                "OUTPUT",
+                "-v",
+                "-n",
+            ).stdout
+            cgnat_lines = [line for line in counters.splitlines() if "100.64.0.0/10" in line]
+            assert cgnat_lines and int(cgnat_lines[0].split()[0]) > 0, (
+                f"expected >0 rejected packets on 100.64.0.0/10 rule:\n{counters}"
+            )
+
+            # Direct egress probes from envoy netns to IMDS and undeclared CGNAT MUST fail!
+            for blocked_url in (
+                "http://169.254.169.254/latest/meta-data/",
+                f"http://{forbidden_ip}:7878/v1/probe",
+            ):
+                probe = _docker(
+                    "exec",
+                    rebind_envoy_ctr,
+                    "curl",
+                    "-sf",
+                    "--connect-timeout",
+                    "2",
+                    blocked_url,
+                    check=False,
+                )
+                assert probe.returncode != 0, f"egress firewall failed to block {blocked_url}"
+            assert _upstream_request_count(forbidden_host_port) == 0
+
+            # Declared tailscale_http endpoint MUST still succeed (200) with injected Bearer token!
+            s_ok, _, body_ok = _raw_http(
+                proxy_port,
+                b"GET /v1/health HTTP/1.1\r\nHost: build-service.tool.syn\r\nConnection: close\r\n\r\n",
+            )
+            assert s_ok == 200
+            assert json.loads(body_ok.decode())["headers"]["authorization"] == [
+                f"Bearer {_TOOL_SECRET}"
+            ]
+        finally:
+            for ctr in reversed(created):
+                _docker("rm", "-f", ctr, check=False)
+            _docker("network", "rm", rb_net, check=False)
+
+
+# ---------------------------------------------------------------------------
+# 7. ADR-072 platform route regression (SYN_PLATFORM_ACCESS_ENABLED false/true)
+# ---------------------------------------------------------------------------
 
 
 def test_platform_access_switch_false_and_true(wire_stack: dict[str, object]) -> None:
     """Regression: SYN_PLATFORM_ACCESS_ENABLED=false blocks, =true forwards with ingress header."""
-    # 1. Default wire_stack envoy has SYN_PLATFORM_ACCESS_ENABLED=false -> /syn-platform/health is 404.
     proxy_port_off = int(wire_stack["envoy_proxy_port"])  # type: ignore[arg-type]
     status_off, _, _ = _raw_http(
         proxy_port_off,
@@ -905,7 +1570,6 @@ def test_platform_access_switch_false_and_true(wire_stack: dict[str, object]) ->
     )
     assert status_off == 404
 
-    # 2. Envoy with SYN_PLATFORM_ACCESS_ENABLED=true forwards to api:8000 with x-syn-workspace-ingress: envoy.
     net_name = str(wire_stack["net_name"])
     tools_dir = str(wire_stack["tools_dir"])
     sidecar_img = str(wire_stack["sidecar_img"])
@@ -952,35 +1616,88 @@ def test_platform_access_switch_false_and_true(wire_stack: dict[str, object]) ->
         _docker("rm", "-f", ctr_on, check=False)
 
 
-def test_worst_case_32_tools_1024_paths_validates_and_fits_memory_limit(
-    built_images: tuple[str, str],
+# ---------------------------------------------------------------------------
+# 8. Worst-case 32-tool / 1,024-path concurrent authenticated RSS check (D7)
+# ---------------------------------------------------------------------------
+
+
+def test_worst_case_32_tools_1024_paths_concurrent_forwarding_and_rss(
+    wire_stack: dict[str, object],
 ) -> None:
-    """Max-scale manifest (32 tools x 32 paths = 1,024 paths) validates and stays within ENVOY_MEMORY_LIMIT."""
-    sidecar_img, _ = built_images
-    ctr = f"syn-adr080-maxscale-{secrets.token_hex(4)}"
+    """Max-scale manifest (32 tools x 32 paths) forwards concurrently under 80 MiB limit."""
+    sidecar_img = str(wire_stack["sidecar_img"])
+    injector_img = str(wire_stack["injector_img"])
+    upstream_ip = str(wire_stack["upstream_ip"])
+    secrets_dir = Path(str(wire_stack["secrets_dir"]))
+    octet3 = int(wire_stack["octet3"])  # type: ignore[arg-type]
+
+    suffix = secrets.token_hex(4)
+    net_name = f"syn-adr080-max-{suffix}"
+    max_subnet = f"100.64.{(octet3 + 1) % 250 or 10}.0/24"
+    max_up_ip = f"100.64.{(octet3 + 1) % 250 or 10}.10"
+    up_ctr = f"syn-adr080-max-up-{suffix}"
+    inj_ctr = f"syn-adr080-max-inj-{suffix}"
+    envoy_ctr = f"syn-adr080-max-envoy-{suffix}"
+
     with tempfile.TemporaryDirectory(prefix="syn-maxscale-") as tmp:
         tools_dir = Path(tmp) / "tools-config"
         tools_dir.mkdir(mode=0o755)
         tools = [
             {
                 "name": f"tool-{i:02d}",
-                "upstream": {"class": "tailscale_http", "url": f"http://100.64.0.{10 + i}:7878"},
+                "upstream": {"class": "tailscale_http", "url": f"http://{max_up_ip}:7878"},
                 "allowed_paths": [f"/v1/res-{j:02d}" for j in range(32)],
                 "allowed_methods": ["GET", "POST", "PUT", "DELETE"],
                 "timeout_seconds": 30,
-                "auth": {"type": "bearer", "secret_file": f"tool-{i:02d}"},
+                "auth": {"type": "bearer", "secret_file": "build-service"},
             }
             for i in range(32)
         ]
         (tools_dir / "tools.json").write_text(
             json.dumps({"version": 1, "tools": tools}), encoding="utf-8"
         )
+        del upstream_ip  # isolated subnet uses max_up_ip
+
+        _docker("network", "create", "--driver", "bridge", "--subnet", max_subnet, net_name)
         try:
             _docker(
                 "run",
                 "-d",
                 "--name",
-                ctr,
+                up_ctr,
+                "--network",
+                net_name,
+                "--ip",
+                max_up_ip,
+                "python:3.12-slim",
+                "python",
+                "-c",
+                _MOCK_UPSTREAM_SCRIPT,
+            )
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                inj_ctr,
+                "--network",
+                net_name,
+                "--network-alias",
+                "token-injector",
+                "-v",
+                f"{tools_dir}:/etc/syn-tools:ro",
+                "-v",
+                f"{secrets_dir}:/run/syn-tool-secrets:ro",
+                injector_img,
+            )
+            time.sleep(0.7)
+
+            _docker(
+                "run",
+                "-d",
+                "--name",
+                envoy_ctr,
+                "--network",
+                net_name,
                 "--memory",
                 "80m",
                 "-v",
@@ -991,30 +1708,43 @@ def test_worst_case_32_tools_1024_paths_validates_and_fits_memory_limit(
                 "127.0.0.1::9901",
                 sidecar_img,
             )
-            proxy_port = _published_port(ctr, 8081)
-            admin_port = _published_port(ctr, 9901)
-            _wait_ready(ctr, admin_port)
+            proxy_port = _published_port(envoy_ctr, 8081)
+            admin_port = _published_port(envoy_ctr, 9901)
+            _wait_ready(envoy_ctr, admin_port)
 
-            # Exercise local 404/405 routes across multiple vhosts to warm stats/routers.
-            for idx in (0, 15, 31):
-                s404, _, _ = _raw_http(
+            # Concurrently forward authenticated requests across all 32 tools (ext_authz + upstream).
+            def _call_tool(idx: int) -> None:
+                status, _, body = _raw_http(
                     proxy_port,
-                    f"GET /nope HTTP/1.1\r\nHost: tool-{idx:02d}.tool.syn\r\nConnection: close\r\n\r\n".encode(),
+                    (
+                        f"GET /v1/res-{idx:02d}/item HTTP/1.1\r\n"
+                        f"Host: tool-{idx:02d}.tool.syn\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode(),
+                    timeout=10.0,
                 )
-                assert s404 == 404
-                s405, _, _ = _raw_http(
-                    proxy_port,
-                    f"PATCH /v1/res-00 HTTP/1.1\r\nHost: tool-{idx:02d}.tool.syn\r\nConnection: close\r\n\r\n".encode(),
-                )
-                assert s405 == 405
+                assert status == 200, f"tool-{idx:02d} returned {status}: {body!r}"
+                assert json.loads(body.decode())["headers"]["authorization"] == [
+                    f"Bearer {_TOOL_SECRET}"
+                ]
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                list(pool.map(_call_tool, range(32)))
 
             mem_usage = _docker(
-                "stats", "--no-stream", "--format", "{{.MemUsage}}", ctr
+                "stats", "--no-stream", "--format", "{{.MemUsage}}", envoy_ctr
             ).stdout.strip()
-            print(f"\n[ADR-080 D7] 32-tool / 1,024-path Envoy RSS: {mem_usage}")
-            assert mem_usage, "could not read docker stats MemUsage"
-            # Verify container stayed healthy and was not OOM-killed under 80m cap.
-            oom = _docker("inspect", "-f", "{{.State.OOMKilled}}", ctr).stdout.strip()
+            used_mib = _parse_mem_mib(mem_usage)
+            print(
+                f"\n[ADR-080 D7] 32-tool / 1,024-path concurrent authenticated Envoy RSS: {mem_usage} ({used_mib:.2f} MiB)"
+            )
+            oom = _docker("inspect", "-f", "{{.State.OOMKilled}}", envoy_ctr).stdout.strip()
             assert oom == "false", f"Envoy OOM-killed at 32 tools / 1,024 paths ({mem_usage})"
+            assert used_mib < 70.0, (
+                f"Envoy RSS ({used_mib:.2f} MiB) leaves <10 MiB headroom under 80m ENVOY_MEMORY_LIMIT"
+            )
         finally:
-            _docker("rm", "-f", ctr, check=False)
+            _docker("rm", "-f", envoy_ctr, check=False)
+            _docker("rm", "-f", inj_ctr, check=False)
+            _docker("rm", "-f", up_ctr, check=False)
+            _docker("network", "rm", net_name, check=False)

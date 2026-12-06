@@ -70,6 +70,10 @@ def tools_env(tmp_path_factory: pytest.TempPathFactory, injector: ModuleType) ->
     target.write_text("should-never-load", encoding="utf-8")
     (secrets_dir / "broken-sym").symlink_to(target)
 
+    # Non-ASCII secret for non-ascii-tool -> must fail closed at startup, never 500 on send_header.
+    (secrets_dir / "non-ascii-secret").write_text("tokën-秘密\n", encoding="utf-8")
+    (secrets_dir / "non-ascii-secret").chmod(0o600)
+
     tools_json = tools_dir / "tools.json"
     tools_json.write_text(
         json.dumps(
@@ -112,6 +116,14 @@ def tools_env(tmp_path_factory: pytest.TempPathFactory, injector: ModuleType) ->
                         "allowed_methods": ["GET"],
                         "timeout_seconds": 10,
                         "auth": {"type": "bearer", "secret_file": "broken-sym"},
+                    },
+                    {
+                        "name": "non-ascii-tool",
+                        "upstream": {"class": "tailscale_http", "url": "http://100.64.0.12:7878"},
+                        "allowed_paths": ["/v1/health"],
+                        "allowed_methods": ["GET"],
+                        "timeout_seconds": 10,
+                        "auth": {"type": "bearer", "secret_file": "non-ascii-secret"},
                     },
                 ],
             }
@@ -391,16 +403,17 @@ def test_external_tool_method_path_and_broken_secret_fail_closed(
         assert resp.status == 403, f"expected 403 for {bad_path}"
         assert resp.getheader("authorization") is None
 
-    # Broken secret (symlink) fails closed ONLY for broken-tool
-    resp_broken = _check(
-        addr,
-        "GET",
-        "broken-tool.tool.syn",
-        path="/v1/health",
-        extra_headers={"x-syn-tools-generation": generation},
-    )
-    assert resp_broken.status == 403
-    assert resp_broken.getheader("authorization") is None
+    # Broken secrets (symlink, non-ASCII) fail closed ONLY for those tools
+    for broken_host in ("broken-tool.tool.syn", "non-ascii-tool.tool.syn"):
+        resp_broken = _check(
+            addr,
+            "GET",
+            broken_host,
+            path="/v1/health",
+            extra_headers={"x-syn-tools-generation": generation},
+        )
+        assert resp_broken.status == 403
+        assert resp_broken.getheader("authorization") is None
 
 
 # ---------------------------------------------------------------------------
@@ -491,10 +504,64 @@ def test_absolute_header_deadline_terminates_slowloris_trickle(
                         break
                 except TimeoutError:
                     pass
+                except OSError:
+                    closed = True
+                    break
                 sock.settimeout(1.0)
         elapsed = time.monotonic() - start
         assert closed, "slowloris connection was not closed by absolute header deadline"
         assert elapsed < 1.5, f"deadline took too long: {elapsed:.2f}s"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_accept_time_deadline_includes_queue_residence(
+    injector: ModuleType, tools_env: tuple[object, str]
+) -> None:
+    """Queued connections expire against their accept timestamp, not worker start (ADR-080 D5)."""
+    state, _ = tools_env
+
+    class _ShortQueueDeadlineHandler(injector.TokenInjectorHandler):
+        timeout = 2.0
+        header_deadline_seconds = 0.35
+
+    httpd = injector.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        _ShortQueueDeadlineHandler,
+        max_workers=1,
+        max_queued=1,
+        state=state,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    addr = (httpd.server_address[0], httpd.server_address[1])
+    try:
+        # Hold the single worker until its 0.35s deadline expires.
+        blocker = socket.create_connection(addr, timeout=2)
+        blocker.sendall(b"GET /api/hello HTTP/1.0\r\n")
+        time.sleep(0.05)
+
+        # Queue a second connection while worker 1 is occupied; it sends headers
+        # slowly after worker 1 releases, so if its deadline started at accept()
+        # it must be closed well before 2 * 0.35s = 0.70s.
+        start_queued = time.monotonic()
+        queued = socket.create_connection(addr, timeout=2)
+        try:
+            queued.settimeout(1.0)
+            queued.sendall(b"GET /api/hello HTTP/1.0\r\nHost: envoy-proxy:8081\r\n\r\n")
+            data = queued.recv(4096)
+        finally:
+            queued.close()
+            blocker.close()
+        elapsed = time.monotonic() - start_queued
+        # Because blocker held worker 1 for ~0.35s, queued connection's accept-time
+        # deadline expired (or nearly expired) in queue -> closed with empty reply or fast 200,
+        # NEVER held for a second full 0.35s window.
+        assert elapsed < 0.65, f"queued connection exceeded accept-time deadline: {elapsed:.2f}s"
+        if data:
+            assert b"200 OK" in data
     finally:
         httpd.shutdown()
         httpd.server_close()

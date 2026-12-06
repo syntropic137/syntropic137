@@ -371,6 +371,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.max_workers = max_workers
         self.max_queued = max_queued
         self.state = STATE if state is None else state
+        self.header_deadline_seconds = float(
+            handler_class.header_deadline_seconds
+            if issubclass(handler_class, TokenInjectorHandler)
+            else DEFAULT_HEADER_DEADLINE_SECONDS
+        )
+        self._deadline_lock = threading.Lock()
+        self._request_deadlines: dict[int, float] = {}
         self._slot_semaphore = threading.BoundedSemaphore(max_workers + max_queued)
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
@@ -378,17 +385,25 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         )
         super().__init__(server_address, handler_class)
 
+    def pop_request_deadline(self, request: socket.socket) -> float | None:
+        with self._deadline_lock:
+            return self._request_deadlines.pop(id(request), None)
+
     def process_request(  # type: ignore[override]
         self, request: socket.socket, client_address: tuple[str, int]
     ) -> None:
+        accepted_deadline = time.monotonic() + self.header_deadline_seconds
         if not self._slot_semaphore.acquire(blocking=False):
             logger.warning("Token injector concurrency limit reached; rejecting connection")
             self._reject_overloaded(request)
             self.shutdown_request(request)
             return
+        with self._deadline_lock:
+            self._request_deadlines[id(request)] = accepted_deadline
         try:
-            self._executor.submit(self._run_worker, request, client_address)
+            self._executor.submit(self._run_worker, request, client_address, accepted_deadline)
         except Exception:
+            self.pop_request_deadline(request)
             self._slot_semaphore.release()
             self.shutdown_request(request)
 
@@ -405,12 +420,21 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         except OSError:
             pass
 
-    def _run_worker(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+    def _run_worker(
+        self,
+        request: socket.socket,
+        client_address: tuple[str, int],
+        accepted_deadline: float,
+    ) -> None:
         try:
+            if time.monotonic() >= accepted_deadline:
+                logger.warning("Queued connection expired past header deadline; closing")
+                return
             self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
+            self.pop_request_deadline(request)
             self.shutdown_request(request)
             self._slot_semaphore.release()
 
@@ -432,9 +456,12 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.connection = self.request
         self.connection.settimeout(self.timeout)
-        self._deadline_raw = _DeadlineRawIO(
-            self.connection, time.monotonic() + self.header_deadline_seconds
-        )
+        deadline: float | None = None
+        if isinstance(self.server, BoundedThreadingHTTPServer):
+            deadline = self.server.pop_request_deadline(self.connection)
+        if deadline is None:
+            deadline = time.monotonic() + self.header_deadline_seconds
+        self._deadline_raw = _DeadlineRawIO(self.connection, deadline)
         self.rfile = io.BufferedReader(self._deadline_raw, buffer_size=4096)  # type: ignore[assignment]
         self.wfile = self.connection.makefile("wb", self.wbufsize)
 
@@ -505,7 +532,6 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
         return True
 
     def handle_one_request(self) -> None:
-        self._deadline_raw.reset_deadline(time.monotonic() + self.header_deadline_seconds)
         try:
             self.raw_requestline = self.rfile.readline(self.max_request_line_bytes + 1)
             if len(self.raw_requestline) > self.max_request_line_bytes:

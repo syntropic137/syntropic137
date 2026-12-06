@@ -822,6 +822,10 @@ apply_staged() {
         remote "cat $COMPOSE_DIR/$COMPOSE" | cmp -s - "$TMP/compose.want" \
             || die "the compose on $HOST is not the one staged; the backup is $COMPOSE.bak-$BAK"
         echo "   backed up to $COMPOSE.bak-$BAK"
+        # Ensure ADR-080 external tool bind-mount directories exist with safe
+        # modes before compose runs against create_host_path: false.
+        remote "mkdir -p '$COMPOSE_DIR/tools-config' && chmod 0755 '$COMPOSE_DIR/tools-config' && mkdir -m 0700 -p '$COMPOSE_DIR/tools-secrets' && chmod 0700 '$COMPOSE_DIR/tools-secrets'" \
+            || die "could not prepare tools-config/tools-secrets directories in $COMPOSE_DIR"
     fi
 }
 

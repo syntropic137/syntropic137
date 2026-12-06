@@ -374,3 +374,18 @@ def test_the_stage_adds_null_env_keys_to_the_live_compose_with_a_backup(
     assert len(backups) == 1 and backups[0].read_text() == live
     assert not (host / f"{_COMPOSE}.pit-stop-keys").exists()
     assert (host / _STAGED).exists()
+
+
+def test_apply_staged_creates_external_tool_directories(dirs: tuple[Path, Path]) -> None:
+    """ADR-080 D2: live pit-stop apply prepares tools-config (0755) and tools-secrets (0700)."""
+    host, tmp = dirs
+    assert _run_stage("compose-digest.yaml", host, tmp, _FULL).returncode == 0
+    assert not (host / "tools-config").exists()
+    assert not (host / "tools-secrets").exists()
+
+    proc = _run_stage("", host, tmp, _FULL, apply=True)
+    assert proc.returncode == 0, proc.stderr
+    assert (host / "tools-config").is_dir()
+    assert (host / "tools-secrets").is_dir()
+    assert (host / "tools-config").stat().st_mode & 0o777 == 0o755
+    assert (host / "tools-secrets").stat().st_mode & 0o777 == 0o700
