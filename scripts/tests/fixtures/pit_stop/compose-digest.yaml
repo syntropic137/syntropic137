@@ -8,5 +8,8 @@ services:
   gateway:
     container_name: syn137-gateway
     image: ghcr.io/syntropic137/syn-gateway@sha256:6b416d4a25dd8bd5e53f712485eb07db91fd4605101f1f7ce1d284d550d1f7bd
+  collector:
+    container_name: syn137-collector
+    image: ghcr.io/syntropic137/syn-collector@sha256:325978ec4fccd1734b0fd1ce2fd73005625a2033efb27eedbdcad0a94035fe31
   token-injector:
     image: ghcr.io/syntropic137/token-injector@sha256:a8ad87e8b5a0d2e1f3c4b5a6d7e8f90123456789abcdef0123456789abcdef01

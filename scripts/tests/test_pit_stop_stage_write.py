@@ -116,7 +116,7 @@ def _run_stage(
         shutil.copy(_FIXTURES / published, tmp / "compose.published")
     elif fixture or compose is not None:
         shutil.copy(host / _COMPOSE, tmp / "compose.published")
-    n, swapped = {"all": (2, "api gateway"), "gateway": (1, "gateway")}[service]
+    n, swapped = {"all": (3, "api gateway collector"), "gateway": (1, "gateway")}[service]
     preamble = f"""
 set -euo pipefail
 TAG={_TAG}; REF=origin/main; MODE=stage; DRY=0; HOST=fake-host; SERVICE={service}; REPOINTS=pins; ALREADY="pins already on the tag"; N={n}; SWAPPED="{swapped}"

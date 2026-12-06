@@ -43,7 +43,7 @@ def _stage(
     return proc, staged
 
 
-def _precheck_count(compose: Path, tag: str = _TAG, swapped: str = "api gateway") -> int:
+def _precheck_count(compose: Path, tag: str = _TAG, swapped: str = "api gateway collector") -> int:
     """Run the `--swap-only` precheck's own `pins_on_tag`, as written in pit_stop.sh."""
     text = _SCRIPT.read_text()
     start = text.index("pins_on_tag() {")
@@ -85,9 +85,11 @@ class TestStagesEveryPinForm:
         assert proc.stdout.strip() == backup
         assert f"image: ghcr.io/syntropic137/syn-api:{_TAG}" in staged.read_text()
         assert f"ghcr.io/syntropic137/syn-gateway:{_TAG}" in staged.read_text()
-        assert _precheck_count(staged) == 2
+        # `all` ships the collector from the same ref (#2412).
+        assert f"image: ghcr.io/syntropic137/syn-collector:{_TAG}" in staged.read_text()
+        assert _precheck_count(staged) == 3
 
-    def test_only_the_two_pins_change(self, tmp_path: Path) -> None:
+    def test_only_the_three_shipped_pins_change(self, tmp_path: Path) -> None:
         """Every other line, including the other digest-pinned images, is byte-identical."""
         _, staged = _stage("compose-digest.yaml", tmp_path)
 
@@ -97,7 +99,16 @@ class TestStagesEveryPinForm:
         assert [b.strip() for _, b in changed] == [
             f"image: ghcr.io/syntropic137/syn-api:{_TAG}",
             f"image: ghcr.io/syntropic137/syn-gateway:{_TAG}",
+            f"image: ghcr.io/syntropic137/syn-collector:{_TAG}",
         ]
+
+    def test_an_all_stage_without_a_collector_is_refused(self, tmp_path: Path) -> None:
+        """`all` ships the collector, so a compose with no collector line is not guessed at."""
+        proc, staged = _stage("compose-no-collector.yaml", tmp_path)
+
+        assert proc.returncode == 1
+        assert "expected one image line for service collector, found 0" in proc.stderr
+        assert not staged.exists()
 
     def test_the_backup_name_is_filesystem_safe(self, tmp_path: Path) -> None:
         proc, _ = _stage("compose-digest.yaml", tmp_path)
@@ -119,6 +130,20 @@ class TestGatewayOnly:
         assert changed == [f"image: ghcr.io/syntropic137/syn-gateway:{_TAG}"]
         # The one pin a gateway-only swap precheck counts, which is what it requires.
         assert _precheck_count(staged, swapped="gateway") == 1
+
+    @pytest.mark.parametrize("service", ["api", "gateway"])
+    def test_a_single_service_stage_leaves_the_collector_pin(
+        self, tmp_path: Path, service: str
+    ) -> None:
+        """Only `all` ships the collector; `api` and `gateway` never move its pin."""
+        proc, staged = _stage("compose-digest.yaml", tmp_path, _TAG, "--service", service)
+
+        assert proc.returncode == 0, proc.stderr
+        collector = [line for line in _image_lines(staged) if "syn-collector" in line]
+        assert collector == [
+            "image: ghcr.io/syntropic137/syn-collector@sha256:"
+            "325978ec4fccd1734b0fd1ce2fd73005625a2033efb27eedbdcad0a94035fe31"
+        ]
 
     def test_the_backup_is_named_for_the_gateway_pin(self, tmp_path: Path) -> None:
         proc, _ = _stage("compose-digest.yaml", tmp_path, _TAG, "--service", "gateway")
@@ -219,6 +244,7 @@ class TestTheExecutorPinIsNeverMoved:
         "  api:\n    image: ghcr.io/syntropic137/syn-api@sha256:" + "b" * 64 + "\n"
         '  executor:\n    profiles: ["run-queue"]\n    ' + _OLD_EXECUTOR + "\n"
         "  gateway:\n    image: ghcr.io/syntropic137/syn-gateway:v1\n"
+        "  collector:\n    image: ghcr.io/syntropic137/syn-collector:v1\n"
     )
 
     @pytest.mark.parametrize("service", ["all", "gateway"])
@@ -242,14 +268,20 @@ class TestTheExecutorPinIsNeverMoved:
             if service == "all"
             else "image: ghcr.io/syntropic137/syn-api@sha256:" + "b" * 64
         )
+        collector = (
+            f"image: ghcr.io/syntropic137/syn-collector:{_TAG}"
+            if service == "all"
+            else "image: ghcr.io/syntropic137/syn-collector:v1"
+        )
         assert _image_lines(staged) == [
             api,
             self._OLD_EXECUTOR,
             f"image: ghcr.io/syntropic137/syn-gateway:{_TAG}",
+            collector,
         ]
         # The count the stage and --swap-only trust reads the api SERVICE, so
         # the executor's old pin neither fails it nor stands in for api.
-        swapped = "api gateway" if service == "all" else "gateway"
+        swapped = "api gateway collector" if service == "all" else "gateway"
         assert _precheck_count(staged, swapped=swapped) == len(swapped.split())
 
     def test_the_next_stage_over_a_split_api_and_executor_succeeds(self, tmp_path: Path) -> None:
@@ -260,6 +292,7 @@ class TestTheExecutorPinIsNeverMoved:
             "services:\n  api:\n    image: ghcr.io/syntropic137/syn-api:v2\n"
             "  executor:\n    image: ghcr.io/syntropic137/syn-api:v1\n"
             "  gateway:\n    image: ghcr.io/syntropic137/syn-gateway:v2\n"
+            "  collector:\n    image: ghcr.io/syntropic137/syn-collector:v1\n"
         )
         staged = tmp_path / "compose.yaml"
         proc = subprocess.run(
@@ -304,7 +337,7 @@ class TestBlankLinesDoNotMoveOwnership:
         return services
 
     @pytest.mark.parametrize("gap", ["\n", "  \n", "\n\n"])
-    @pytest.mark.parametrize("service", ["api", "gateway"])
+    @pytest.mark.parametrize("service", ["api", "gateway", "collector"])
     def test_a_blank_line_before_an_image_still_stages(
         self, tmp_path: Path, service: str, gap: str
     ) -> None:
@@ -325,10 +358,10 @@ class TestBlankLinesDoNotMoveOwnership:
 
         assert proc.returncode == 0, proc.stderr
         after = self._services(staged)
-        for name in ("api", "gateway"):
+        for name in ("api", "gateway", "collector"):
             assert after[name]["image"] == f"ghcr.io/syntropic137/syn-{name}:{_TAG}"
         assert after["executor"] == self._services(deployed)["executor"]
-        assert _precheck_count(staged) == 2
+        assert _precheck_count(staged) == 3
 
     def test_an_executor_label_named_api_never_owns_the_api_pin(self, tmp_path: Path) -> None:
         source = self._release()
@@ -361,7 +394,7 @@ class TestBlankLinesDoNotMoveOwnership:
         after = self._services(staged)
         assert after["executor"]["image"] == "ghcr.io/syntropic137/syn-api:v1"
         assert after["api"]["image"] == f"ghcr.io/syntropic137/syn-api:{_TAG}"
-        assert _precheck_count(staged) == 2
+        assert _precheck_count(staged) == 3
 
 
 def _drift(tmp_path: Path, published: str, deployed: str) -> tuple[int, str]:
@@ -617,6 +650,7 @@ class TestTheExecutorMovesOnlyWithAllWithExecutor:
         '  executor:\n    profiles: ["run-queue"]\n'
         "    image: ghcr.io/syntropic137/syn-api:v1\n"
         "  gateway:\n    image: ghcr.io/syntropic137/syn-gateway:v1\n"
+        "  collector:\n    image: ghcr.io/syntropic137/syn-collector:v1\n"
     )
 
     def _moved(self, tmp_path: Path, service: str) -> set[str]:
@@ -631,19 +665,28 @@ class TestTheExecutorMovesOnlyWithAllWithExecutor:
         services = yaml.safe_load(staged.read_text())["services"]
         return {name for name, svc in services.items() if svc["image"].endswith(f":{_TAG}")}
 
-    def test_all_with_executor_moves_all_three(self, tmp_path: Path) -> None:
-        assert self._moved(tmp_path, "all-with-executor") == {"api", "executor", "gateway"}
+    def test_all_with_executor_moves_all_four(self, tmp_path: Path) -> None:
+        assert self._moved(tmp_path, "all-with-executor") == {
+            "api",
+            "executor",
+            "gateway",
+            "collector",
+        }
 
-    def test_all_leaves_it(self, tmp_path: Path) -> None:
-        assert self._moved(tmp_path, "all") == {"api", "gateway"}
+    def test_all_leaves_the_executor_and_moves_the_collector(self, tmp_path: Path) -> None:
+        assert self._moved(tmp_path, "all") == {"api", "gateway", "collector"}
 
     def test_api_moves_only_the_api(self, tmp_path: Path) -> None:
         assert self._moved(tmp_path, "api") == {"api"}
 
+    def test_gateway_moves_only_the_gateway(self, tmp_path: Path) -> None:
+        assert self._moved(tmp_path, "gateway") == {"gateway"}
+
 
 class TestTheCollectorIsReportedNeverRefused:
     """`--collector` says when the deployed collector is not the newest stable
-    release's, and exits 0 whatever it finds: a pit stop never moves it (#2144)."""
+    release's, and exits 0 whatever it finds (#2144). Only `--service api` and
+    `gateway` leave the collector where it is; `all` ships it (#2412)."""
 
     _RELEASE_REF = (
         "ghcr.io/syntropic137/syn-collector@sha256:"
@@ -690,8 +733,8 @@ class TestTheCollectorIsReportedNeverRefused:
     @pytest.mark.parametrize(
         ("deployed", "release", "side"),
         [
-            ("compose-digest.yaml", "compose-release.yaml", "the deployed compose"),
-            ("compose-release.yaml", "compose-digest.yaml", "v1.0.5's compose"),
+            ("compose-no-collector.yaml", "compose-release.yaml", "the deployed compose"),
+            ("compose-release.yaml", "compose-no-collector.yaml", "v1.0.5's compose"),
         ],
     )
     def test_a_missing_collector_cannot_be_compared(

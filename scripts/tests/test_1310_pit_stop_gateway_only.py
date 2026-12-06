@@ -9,7 +9,9 @@ These run the WHOLE script with `--dry-run`, as an operator would, with `ssh`
 and `curl` on PATH standing in for the host and the API. The default path is
 held to the dry-run output the two-image script printed before the flag
 existed (`fixtures/pit_stop/dry-run-all.txt`), so adding the flag can be shown
-not to have moved it.
+not to have moved it. Since #2412 `all` also ships syn-collector from the same
+ref, and the golden files were regenerated for exactly that: a third build,
+three pins, and the collector in the swap.
 """
 
 from __future__ import annotations
@@ -43,6 +45,8 @@ _GOLDEN_STAGED = _FIXTURES / "dry-run-all-staged.txt"
 #: every real beta leaves one behind, so a real-looking version failed this
 #: whole file locally (0.33.2-beta.9 did).
 _VERSION = "0.0.0-beta.1310"
+#: `--service api` refuses a host without the Run Queue and an executor.
+_SPLIT_HOST = {"PIT_RUN_QUEUE": "true", "PIT_EXECUTOR_ID": "abc123"}
 
 #: The first read of the deployed compose returns $PIT_COMPOSE; every later one
 #: returns $PIT_COMPOSE_LATER when it is set: the host's file edited mid-build.
@@ -161,7 +165,7 @@ def _lines(out: str, needle: str) -> list[str]:
 
 
 class TestTheDefaultIsUnchanged:
-    def test_dry_run_output_is_what_the_two_image_script_printed(self, tmp_path: Path) -> None:
+    def test_dry_run_output_is_the_golden_all_run(self, tmp_path: Path) -> None:
         out, _, _ = _dry_run(tmp_path)
         assert out == _GOLDEN.read_text()
 
@@ -170,7 +174,7 @@ class TestTheDefaultIsUnchanged:
         assert out == _GOLDEN.read_text()
 
     @pytest.mark.parametrize("flags", [(), ("--service", "all")])
-    def test_an_already_staged_host_prints_what_the_two_image_script_printed(
+    def test_an_already_staged_host_prints_the_golden_staged_run(
         self, tmp_path: Path, flags: tuple[str, ...]
     ) -> None:
         out, _, _ = _dry_run(tmp_path, *flags, compose="compose-staged.yaml")
@@ -495,12 +499,20 @@ def test_dry_run_is_independent_of_the_checkout_location(
 
 
 class TestTheCollectorIsReported:
-    """The precheck warns when the deployed collector is not the newest stable
-    release's, and the pit stop carries on: report only (#2144)."""
+    """When the pit stop leaves the collector as deployed (`--service api` or
+    `gateway`), the precheck warns if it is not the newest stable release's,
+    and carries on: report only (#2144). `all` ships the collector from the
+    same ref (#2412), so it has nothing to compare and never checks."""
 
-    def test_a_stale_collector_is_warned_about_and_the_run_goes_on(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("service", ["api", "gateway"])
+    def test_a_stale_collector_is_warned_about_and_the_run_goes_on(
+        self, tmp_path: Path, service: str
+    ) -> None:
         out, err, log = _dry_run(
-            tmp_path, extra_env={"PIT_RELEASE": str(_FIXTURES / "compose-release.yaml")}
+            tmp_path,
+            "--service",
+            service,
+            extra_env={**_SPLIT_HOST, "PIT_RELEASE": str(_FIXTURES / "compose-release.yaml")},
         )
         (warning,) = _lines(err, "WARNING: collector ")
         assert "syn-collector:v0.33.1-beta.2 is not " in warning
@@ -509,10 +521,29 @@ class TestTheCollectorIsReported:
             "/releases/download/v9.9.9/docker-compose.syntropic137.yaml"
             in (log / "curl").read_text()
         )
-        assert out == _GOLDEN.read_text()
+        # Report only: the run is the one an unreachable release gets.
+        (tmp_path / "offline").mkdir()
+        offline, _, _ = _dry_run(tmp_path / "offline", "--service", service, extra_env=_SPLIT_HOST)
+        assert out == offline
 
-    def test_an_unreachable_release_skips_the_check_once(self, tmp_path: Path) -> None:
-        out, err, _ = _dry_run(tmp_path)
+    @pytest.mark.parametrize("service", ["api", "gateway"])
+    def test_an_unreachable_release_skips_the_check_once(
+        self, tmp_path: Path, service: str
+    ) -> None:
+        _, err, _ = _dry_run(tmp_path, "--service", service, extra_env=_SPLIT_HOST)
         assert len(_lines(err, "WARNING: skipped the collector check")) == 1
         assert _lines(err, "WARNING: collector ") == []
+
+    def test_service_all_ships_the_collector_and_never_checks_it(self, tmp_path: Path) -> None:
+        out, err, log = _dry_run(
+            tmp_path, extra_env={"PIT_RELEASE": str(_FIXTURES / "compose-release.yaml")}
+        )
+        assert _lines(err, "WARNING: collector ") == []
+        assert _lines(err, "collector check") == []
+        # What it does instead: repoint the collector to the shipped tag.
+        assert (
+            "   syn-collector: ghcr.io/syntropic137/syn-collector:v0.33.1-beta.2"
+            f" -> ghcr.io/syntropic137/syn-collector:v{_VERSION}"
+        ) in err.splitlines()
+        assert "/releases/" not in (log / "curl").read_text()
         assert out == _GOLDEN.read_text()

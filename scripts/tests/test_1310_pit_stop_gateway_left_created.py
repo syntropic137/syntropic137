@@ -40,6 +40,7 @@ with open(os.environ["HAZARD_CALLS"], "a") as f:
 if a[0] == "images":
     print(f"ghcr.io/syntropic137/syn-api:v{os.environ['HAZARD_VERSION']}")
     print(f"ghcr.io/syntropic137/syn-gateway:v{os.environ['HAZARD_VERSION']}")
+    print(f"ghcr.io/syntropic137/syn-collector:v{os.environ['HAZARD_VERSION']}")
 elif a[0] == "compose" and "up" in a:
     state.write_text(os.environ["HAZARD_UP"])
     print(" Container syn137-gateway  " + os.environ["HAZARD_UP"].capitalize())
@@ -58,13 +59,14 @@ elif a[:2] == ["start", "syn137-gateway"]:
         state.write_text("running")
     print("syn137-gateway")
 elif a[:2] == ["image", "inspect"]:
-    print("sha256:gateway" if "syn-gateway:" in a[2] else "sha256:api")
+    print("sha256:" + a[2].split("/syn-")[1].split(":")[0])
 elif a[0] == "inspect":
     svc, fmt = a[1], a[-1]
     if ".Image" in fmt:
-        print("sha256:gateway" if svc.endswith("gateway") else "sha256:api")
+        print("sha256:" + svc.removeprefix("syn137-"))
     elif ".State.Running" in fmt:
-        print("true" if svc.endswith("api") or state.read_text() == "running" else "false")
+        # Only the gateway can be left `Created`: the hazard under test.
+        print("true" if not svc.endswith("gateway") or state.read_text() == "running" else "false")
     elif ".State.Status" in fmt:
         print("running 0 healthy")
     else:
@@ -135,6 +137,8 @@ def _pit_stop(
     compose = (
         f"services:\n  api:\n    image: ghcr.io/syntropic137/syn-api:v{_VERSION}\n"
         f"  gateway:\n    image: ghcr.io/syntropic137/syn-gateway:v{_VERSION}{digest}\n"
+        # `all` ships the collector too (#2412), so the host pins it like the others.
+        f"  collector:\n    image: ghcr.io/syntropic137/syn-collector:v{_VERSION}\n"
     )
     # --swap-only counts the staged file (#1511); live and staged agree, as a
     # replayed stage leaves them.
@@ -213,6 +217,12 @@ def test_a_gateway_left_created_is_started_verified_and_reported(
     assert len([c for c in run.calls if c.startswith("docker compose")]) == 1 + compose_fails
     # Routing works through the started gateway.
     assert any(c.endswith("/health") for c in run.calls[start:])
+    if service == "all":
+        # The collector rides the same swap (#2412) and is verified like the
+        # others; joining it to the swap does not displace the gateway start.
+        ups = [c for c in run.calls if c.startswith("docker compose") and " up " in c]
+        assert all(c.endswith("up -d api gateway collector") for c in ups)
+        assert "syn137-collector: running=true image=sha256:collector" in run.proc.stdout
 
 
 def test_the_gateway_alone_still_never_touches_the_api_or_admission(tmp_path: Path) -> None:
@@ -272,7 +282,7 @@ def test_a_target_tag_qualified_by_an_old_digest_is_refused_before_any_swap(
     from the OLD bytes. The precheck must stop it before compose runs."""
     run = _pit_stop(tmp_path, service, up="running", digest="@sha256:" + "0" * 64)
     assert run.proc.returncode == 1
-    pins = {"gateway": "0/1", "all": "1/2"}[service]
+    pins = {"gateway": "0/1", "all": "2/3"}[service]
     assert f"pins {pins} services to v{_VERSION}; stage it first" in run.proc.stderr
     assert not [c for c in run.calls if c.startswith("docker compose")]
     assert not [c for c in run.calls if '"active": true' in c]
