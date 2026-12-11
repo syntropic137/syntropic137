@@ -482,13 +482,16 @@ class StepConfig:
     run_tag: str
     label: str
     coordinator: Coordinator | None
+    store_root: Path = Path("/workspace/.bs-store")
 
 
 def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult:
     started = time.monotonic()
     deadline = started + cfg.timeout_s
     cfg.out.mkdir(parents=True, exist_ok=True)
-    store = cfg.out / "store"
+    # bs's own store (markers, empty files) stays out of artifacts/output: the
+    # platform refuses an empty collected file. The step copies what matters.
+    store = cfg.store_root / cfg.label
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
     with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline) as slot:
         if slot is None:
@@ -515,7 +518,18 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
             for pump in pumps:
                 pump.join(timeout=5)
         result_dir = Path(seen.result_dir) if seen.result_dir else _newest_result_dir(store)
+        _keep_evidence(result_dir, cfg.out)
         return _result(cfg, argv, status, exit_code, started, seen, slot, cleanup, result_dir)
+
+
+def _keep_evidence(result_dir: Path | None, out: Path) -> None:
+    """Copy bs's non-empty result files next to bs-result.json."""
+    if result_dir is None:
+        return
+    for name in ("result.json", "tests.jsonl"):
+        src = result_dir / name
+        if src.is_file() and src.stat().st_size > 0:
+            (out / f"bs-{name}").write_bytes(src.read_bytes())
 
 
 def _store_args(bs_args: list[str], store: Path) -> list[str]:
@@ -653,6 +667,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--bs", default=os.environ.get("BS_BIN", "bs"))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--slots-dir", type=Path, default=Path("/workspace/.bs-slots"))
+    p.add_argument("--store-root", type=Path, default=Path("/workspace/.bs-store"))
     p.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENT_CEILING)
     p.add_argument("--timeout", type=float, required=True, help="seconds for slot wait + job")
     p.add_argument("--grace", type=float, default=10.0)
@@ -687,6 +702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bs_args=enforce_contract(raw),
             out=out,
             slots_dir=ns.slots_dir,
+            store_root=ns.store_root,
             max_concurrent=ns.max_concurrent,
             timeout_s=ns.timeout,
             grace_s=ns.grace,

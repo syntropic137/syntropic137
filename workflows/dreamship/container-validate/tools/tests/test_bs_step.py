@@ -198,6 +198,8 @@ def _start_step(
         str(tmp_path / "out"),
         "--slots-dir",
         str(tmp_path / "slots"),
+        "--store-root",
+        str(tmp_path / "bs-store"),
         "--timeout",
         str(timeout),
         "--grace",
@@ -334,6 +336,12 @@ def test_a_passing_job_writes_the_structured_result_and_sends_no_delete(
     assert bs_argv[:2] == ["remote", "test"]
     assert bs_argv[bs_argv.index("--place") + 1] == "not-tower"
     assert fake.requests == []
+    # The platform refuses an empty collected file: bs's store stays outside the
+    # output dir, and only its non-empty evidence is copied in.
+    out = tmp_path / "out"
+    assert bs_argv[bs_argv.index("--store") + 1] == str(tmp_path / "bs-store" / "bs")
+    assert json.loads((out / "bs-result.json").read_text())["job_id"] == _JOB_ID
+    assert all(f.stat().st_size > 0 for f in out.rglob("*") if f.is_file())
 
 
 def test_a_refused_argument_starts_nothing(
