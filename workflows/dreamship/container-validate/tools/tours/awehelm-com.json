@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "url": "https://awehelm.com/",
+  "url": "https://www.awehelm.com/",
   "viewport": { "width": 1280, "height": 720 },
   "steps": [
     { "goto": "/" },
