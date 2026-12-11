@@ -46,13 +46,14 @@ phases:
           mkdir -p "$T/tours"
           cd "$T"
           cat > SHA256SUMS <<'SUMS'
-          5ed0034f4229bd4bc967cbcee3031ef059d4c1c9c7aa8bbdadcc89f6ad814cfa  bs_step.py
+          db1dd8dae2d38046b13adf0721a33af132c1d630523def679eb31ee89ea5f227  bs_step.py
           681205481940bf0f25e4baf4287383766147a2c8fdce87d4c8229c4824a1f2e5  walkthrough.mjs
           b260eb8f6a8e9447e533367bfb4d7618115e7c265319a790aad7d0b4b09b8041  verdict.py
           617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          66ba9b29007c1528b24340c49edd96fb6c2cd4ab4c4399c11036a9d608d8e62d  tours/awehelm-com.json
           SUMS
           if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
-            B=https://raw.githubusercontent.com/syntropic137/syntropic137/a5a3776b203aa895ecfe08eb5395268a150e1ac4/workflows/dreamship/container-validate/tools
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/46663f0fa388a9eb12078a7f87d95cb19e935269/workflows/dreamship/container-validate/tools
             for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
             sha256sum -c SHA256SUMS
           fi

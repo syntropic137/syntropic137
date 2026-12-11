@@ -17,14 +17,23 @@ from pathlib import Path
 from typing import Final
 
 HERE: Final = Path(__file__).resolve().parent
-WORKFLOW: Final = HERE / "workflow.yaml"
-TOOLS: Final = ("bs_step.py", "walkthrough.mjs", "verdict.py", "tours/awehelm-site.json")
+WORKFLOWS: Final = (
+    HERE / "workflow.yaml",
+    HERE.parent / "container-validate-probe" / "workflow.yaml",
+)
+TOOLS: Final = (
+    "bs_step.py",
+    "walkthrough.mjs",
+    "verdict.py",
+    "tours/awehelm-site.json",
+    "tours/awehelm-com.json",
+)
 _SUMS: Final = re.compile(r"(cat > SHA256SUMS <<'SUMS'\n)(.*?)(\n\s*SUMS\n)", re.S)
 _COMMIT: Final = re.compile(r"(syntropic137/syntropic137/)([^/]+)(/workflows/dreamship/)")
 
 
 def sums(indent: str) -> str:
-    lines = []
+    lines: list[str] = []
     for name in TOOLS:
         digest = hashlib.sha256((HERE / "tools" / name).read_bytes()).hexdigest()
         lines.append(f"{indent}{digest}  {name}")
@@ -45,15 +54,15 @@ def pinned(text: str, commit: str | None) -> str:
 
 
 def main(argv: list[str]) -> int:
-    text = WORKFLOW.read_text()
     if argv == ["--check"]:
-        ok = pinned(text, None) == text
-        print("tools pinned" if ok else "tools NOT pinned: run pin_tools.py <commit>")
-        return 0 if ok else 1
+        stale = [w for w in WORKFLOWS if pinned(w.read_text(), None) != w.read_text()]
+        print("tools pinned" if not stale else f"tools NOT pinned in {stale}: run pin_tools.py")
+        return 0 if not stale else 1
     if len(argv) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    WORKFLOW.write_text(pinned(text, argv[0]))
+    for workflow in WORKFLOWS:
+        workflow.write_text(pinned(workflow.read_text(), argv[0]))
     return 0
 
 

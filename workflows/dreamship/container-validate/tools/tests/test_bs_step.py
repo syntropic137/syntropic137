@@ -334,3 +334,23 @@ def test_a_refused_argument_starts_nothing(
     proc.wait(timeout=20)
     assert proc.returncode == step.REFUSED_EXIT
     assert not pids_file.exists()
+
+
+# --- the route to the build service --------------------------------------------
+
+
+def test_with_no_coordinator_configured_the_adr080_connector_is_used(tmp_path: Path) -> None:
+    env = step.with_connector_defaults({"PATH": "/bin"}, tmp_path)
+    assert env["BS_COORDINATOR"] == "http://envoy-proxy:8081"
+    assert env["BS_HOST"] == "build-service.tool.syn"
+    assert env["BS_AUTH"] == "proxy"
+    coordinator = step.Coordinator.from_env(env, tmp_path)
+    assert (coordinator.host, coordinator.port, coordinator.bearer) == ("envoy-proxy", 8081, None)
+
+
+def test_a_configured_coordinator_is_left_alone(tmp_path: Path) -> None:
+    env = step.with_connector_defaults({"BS_COORDINATOR": "100.68.235.109:7878"}, tmp_path)
+    assert env == {"BS_COORDINATOR": "100.68.235.109:7878"}
+    (tmp_path / ".config" / "bs").mkdir(parents=True)
+    (tmp_path / ".config" / "bs" / "coordinator").write_text("10.0.0.1:7878\n")
+    assert step.with_connector_defaults({}, tmp_path) == {}

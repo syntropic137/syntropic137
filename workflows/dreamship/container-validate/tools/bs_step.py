@@ -607,6 +607,21 @@ def write_refusal(out: Path, bs_args: list[str], reason: str) -> None:
     (out / RESULT_FILE).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
 
 
+#: The Syntropic137 external tool connector route to the build service (ADR-080):
+#: no token in the workspace, the host-side proxy injects it.
+CONNECTOR_DEFAULTS: Final = {
+    "BS_COORDINATOR": "http://envoy-proxy:8081",
+    "BS_HOST": "build-service.tool.syn",
+    "BS_AUTH": "proxy",
+}
+
+
+def with_connector_defaults(env: Mapping[str, str], home: Path) -> dict[str, str]:
+    """The ADR-080 route unless the deployment configured a coordinator itself."""
+    configured = env.get("BS_COORDINATOR", "").strip() or _read(home / ".config/bs/coordinator")
+    return dict(env) if configured else {**env, **CONNECTOR_DEFAULTS}
+
+
 def default_execution_id() -> str:
     host = socket.gethostname().strip()
     return f"ws-{host}" if host else ""
@@ -638,6 +653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = raw[1:]
     out: Path = ns.out
     stop = _Stop()
+    env = with_connector_defaults(os.environ, Path.home())
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, stop)
     try:
@@ -655,13 +671,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             grace_s=ns.grace,
             run_tag=run_tag_for(ns.execution_id),
             label=ns.label,
-            coordinator=Coordinator.from_env(os.environ, Path.home()),
+            coordinator=Coordinator.from_env(env, Path.home()),
         )
     except RefusedArgs as exc:
         print(f"bs_step: refused: {exc}", file=sys.stderr)
         write_refusal(out, raw, str(exc))
         return REFUSED_EXIT
-    result = run_step(cfg, os.environ, stop)
+    result = run_step(cfg, env, stop)
     write_result(out, result)
     print(
         f"bs_step: {result.status} job={result.job_id} outcome={result.outcome} "
