@@ -82,6 +82,10 @@ class ContentType(StrEnum):
     IMAGE_GIF = "image/gif"
     IMAGE_WEBP = "image/webp"
     APPLICATION_PDF = "application/pdf"
+    # Walkthrough evidence a workspace records (screenshots' moving form):
+    # Playwright writes WebM; MP4 is the common converted form.
+    VIDEO_WEBM = "video/webm"
+    VIDEO_MP4 = "video/mp4"
     APPLICATION_OCTET_STREAM = "application/octet-stream"
 
     @property
@@ -113,6 +117,8 @@ _BINARY_CONTENT_TYPES: frozenset[ContentType] = frozenset(
         ContentType.IMAGE_GIF,
         ContentType.IMAGE_WEBP,
         ContentType.APPLICATION_PDF,
+        ContentType.VIDEO_WEBM,
+        ContentType.VIDEO_MP4,
         ContentType.APPLICATION_OCTET_STREAM,
     }
 )
@@ -132,7 +138,13 @@ _BINARY_EXTENSIONS: dict[str, ContentType] = {
     "gif": ContentType.IMAGE_GIF,
     "webp": ContentType.IMAGE_WEBP,
     "pdf": ContentType.APPLICATION_PDF,
+    "webm": ContentType.VIDEO_WEBM,
+    "mp4": ContentType.VIDEO_MP4,
 }
+
+#: EBML magic: the container WebM (and Matroska) files open with. Only a
+#: `webm` DocType in the header makes it WebM; a `.mkv` stays octet-stream.
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
 
 
 def _is_text(data: bytes) -> bool:
@@ -149,6 +161,10 @@ def _is_text(data: bytes) -> bool:
 def _by_signature(data: bytes) -> ContentType | None:
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ContentType.IMAGE_WEBP
+    if data.startswith(_EBML_MAGIC) and b"webm" in data[:64]:
+        return ContentType.VIDEO_WEBM
+    if data[4:8] == b"ftyp":
+        return ContentType.VIDEO_MP4
     return next((ct for sig, ct in _BINARY_SIGNATURES if data.startswith(sig)), None)
 
 

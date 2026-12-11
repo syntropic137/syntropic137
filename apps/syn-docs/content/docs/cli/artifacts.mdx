@@ -41,6 +41,28 @@ syn artifacts create [options]
 
 ---
 
+## `syn artifacts download`
+
+Save an artifact's exact bytes (screenshots, walkthrough videos, PDFs) to a file
+
+```bash
+syn artifacts download <artifact-id> [options]
+```
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `artifact-id` | `text` | Yes | Artifact ID |
+
+**Options:**
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--output`, `-o` | `text` | --- | File to write (default: &lt;id&gt;.&lt;ext&gt; from its content type) |
+
+---
+
 ## `syn artifacts list`
 
 List artifacts

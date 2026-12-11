@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { artifactsGroup } from "../../src/commands/artifacts.js";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { artifactsGroup, defaultDownloadName } from "../../src/commands/artifacts.js";
 import { CLIError } from "../../src/framework/errors.js";
 
 describe("artifacts commands", () => {
@@ -193,6 +196,64 @@ describe("artifacts commands", () => {
 
     it("throws on missing artifact-id", async () => {
       await expect(handler({ positionals: [], values: {} })).rejects.toThrow(CLIError);
+    });
+  });
+
+  describe("download", () => {
+    const handler = artifactsGroup.getCommand("download")!.handler;
+    // EBML magic + DocType "webm": the first bytes of a Playwright walkthrough video.
+    const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x77, 0x65, 0x62, 0x6d, 0x00, 0xff]);
+
+    function rawResponse(bytes: Uint8Array, contentType: string, status = 200): Response {
+      return new Response(bytes, { status, headers: { "Content-Type": contentType } });
+    }
+
+    it("writes the exact bytes from /raw, named by the served video type", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "syn-dl-"));
+      const cwd = process.cwd();
+      process.chdir(dir);
+      try {
+        mockFetch.mockResolvedValue(rawResponse(webm, "video/webm"));
+        await handler({ positionals: ["art-vid-1"], values: {} });
+        const url = String((mockFetch.mock.calls[0]![0] as Request).url);
+        expect(url).toMatch(/\/artifacts\/art-vid-1\/raw$/);
+        expect(new Uint8Array(readFileSync(join(dir, "art-vid-1.webm")))).toEqual(webm);
+        expect(stdout()).toContain("11 bytes (video/webm)");
+      } finally {
+        process.chdir(cwd);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("honours --output", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "syn-dl-"));
+      try {
+        mockFetch.mockResolvedValue(rawResponse(webm, "video/webm"));
+        const out = join(dir, "walk.webm");
+        await handler({ positionals: ["art-vid-1"], values: { output: out } });
+        expect(new Uint8Array(readFileSync(out))).toEqual(webm);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("fails on a missing artifact instead of writing an error page", async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ detail: "not found" }, 404));
+      await expect(handler({ positionals: ["nope"], values: { output: "/nonexistent/x" } })).rejects.toThrow(CLIError);
+    });
+
+    it("throws on missing artifact-id", async () => {
+      await expect(handler({ positionals: [], values: {} })).rejects.toThrow(CLIError);
+    });
+
+    it.each([
+      ["video/webm", ".webm"],
+      ["video/mp4", ".mp4"],
+      ["image/png; charset=binary", ".png"],
+      ["application/octet-stream", ".bin"],
+      [null, ".bin"],
+    ])("names %s as %s", (type, ext) => {
+      expect(defaultDownloadName("a1", type)).toBe(`a1${ext}`);
     });
   });
 

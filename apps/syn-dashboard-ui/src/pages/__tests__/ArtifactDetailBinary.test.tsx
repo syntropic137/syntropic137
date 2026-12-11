@@ -84,6 +84,20 @@ describe('ArtifactDetail with a binary artifact', () => {
     expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute('href', RAW_URL)
   })
 
+  it.each(['video/webm', 'video/mp4'])('plays a %s walkthrough from its raw bytes', async (type) => {
+    served = artifact({ content_type: type, title: 'walkthrough.webm' })
+    const { container } = renderPage()
+
+    await screen.findByRole('link', { name: 'Download' })
+    const video = container.querySelector('video')
+    expect(video).not.toBeNull()
+    expect(video).toHaveAttribute('src', RAW_URL)
+    expect(video).toHaveAttribute('controls')
+    expect(container.querySelector('pre')).toBeNull()
+    expect(screen.queryByText(/No preview for/)).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute('href', RAW_URL)
+  })
+
   it('offers a PDF for download from its raw bytes, with no preview', async () => {
     served = artifact({ content_type: 'application/pdf', title: 'report.pdf' })
     const { container } = renderPage()
