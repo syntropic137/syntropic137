@@ -77,6 +77,16 @@ def test_all_green_evidence_passes(tmp_path: Path) -> None:
         (lambda p: (_bs(p, "t"), _walk(p, video=False)), "without screenshots or video"),
         (lambda p: _walk(p), "no bs job ran"),
         (lambda p: _bs(p, "t"), "no walkthrough ran"),
+        # The exec stream was cut and docker exec said 0: the step dir has a log, no result.
+        (
+            lambda p: (
+                _bs(p, "t"),
+                (p / "bs" / "cut").mkdir(),
+                (p / "bs" / "cut" / "bs.log").write_text("queued\n"),
+                _walk(p),
+            ),
+            "bs cut: no bs-result.json",
+        ),
     ],
 )
 def test_missing_or_red_evidence_fails(tmp_path: Path, setup: object, reason: str) -> None:

@@ -283,6 +283,18 @@ def test_a_timeout_reports_a_leased_job_as_still_running(
     assert len(fake.requests) == 1
 
 
+def test_a_quiet_wait_still_prints_a_heartbeat(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    """A queued job prints nothing; the socket proxy cuts an exec stream silent for 10 min."""
+    _, port = coordinator
+    proc, _ = _start_step(tmp_path, port, "hang", 2.5, "--heartbeat", "0.5")
+    _, stderr = proc.communicate(timeout=20)
+    beats = [line for line in stderr.splitlines() if line.startswith("bs_step: waiting")]
+    assert len(beats) >= 3, stderr
+    assert f"label=bs job={_JOB_ID}" in beats[-1]
+
+
 @pytest.mark.parametrize(
     ("coordinator", "outcome"), [(200, "cancelled"), (404, "no_job")], indirect=["coordinator"]
 )
@@ -342,6 +354,10 @@ def test_a_passing_job_writes_the_structured_result_and_sends_no_delete(
     assert bs_argv[bs_argv.index("--store") + 1] == str(tmp_path / "bs-store" / "bs")
     assert json.loads((out / "bs-result.json").read_text())["job_id"] == _JOB_ID
     assert all(f.stat().st_size > 0 for f in out.rglob("*") if f.is_file())
+    # bs's own result survives beside the step's record instead of being overwritten by it.
+    job = json.loads((out / "job-result.json").read_text())
+    assert "schema" not in job and job != result
+    assert (out / "job-tests.jsonl").stat().st_size > 0
 
 
 def test_a_refused_argument_starts_nothing(

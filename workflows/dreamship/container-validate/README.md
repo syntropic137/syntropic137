@@ -13,6 +13,7 @@ change inside the workspace container. Design and gaps:
 
 | Path | What |
 |---|---|
+| `bs/<label>/job-result.json`, `job-tests.jsonl` | bs's own result and per-test lines, copied out of its store |
 | `bs/<label>/bs-result.json` | `job_id`, `snapshot_sha`, `status`, `outcome`, `duration_s`, `cache_hits`, `log_uri`, `counts`, `worker`, `run_tag`, `cleanup` |
 | `bs/<label>/bs.log` | the `bs` client's output |
 | `walkthrough/NN-<name>.png` | one screenshot per tour step, each checked non-blank |

@@ -123,10 +123,23 @@ def read_walk(path: Path) -> Walk:
 
 def judge(artifacts: Path) -> Validation:
     jobs = [read_bs(p) for p in sorted((artifacts / "bs").glob("*/bs-result.json"))]
+    unfinished = _unfinished(artifacts)
     walk_file = artifacts / "walkthrough" / "walkthrough.json"
     walk = read_walk(walk_file) if walk_file.is_file() else None
-    reasons = [*_bs_reasons(jobs), *_walk_reasons(walk)]
+    reasons = [*_bs_reasons(jobs), *unfinished, *_walk_reasons(walk)]
     return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
+
+
+def _unfinished(artifacts: Path) -> list[str]:
+    """A bs step dir with no bs-result.json never finished, whatever its exit code said."""
+    root = artifacts / "bs"
+    if not root.is_dir():
+        return []
+    return [
+        f"bs {d.name}: no bs-result.json (the step never finished)"
+        for d in sorted(root.iterdir())
+        if d.is_dir() and not (d / "bs-result.json").is_file()
+    ]
 
 
 def _bs_reasons(jobs: list[BsJob]) -> list[str]:

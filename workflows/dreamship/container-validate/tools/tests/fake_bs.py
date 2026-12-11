@@ -57,6 +57,7 @@ def _pass(argv: list[str]) -> None:
         "counts": {"passed": 20, "failed": 0, "ignored": 1},
     }
     (out / "result.json").write_text(json.dumps(record))
+    (out / "tests.jsonl").write_text(json.dumps({"name": "log_safe::t", "ok": True}) + "\n")
     print(f'bs: PASS {{"passed":20}} in 12.5 s (remote burst-test, job {JOB_ID}) -> {out}')
     Path(os.environ["FAKE_BS_ARGV"]).write_text(json.dumps(argv))
 

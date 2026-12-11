@@ -22,7 +22,13 @@ Contract (docs/plans/20261211_dreamship-container-validation.md):
   bs never printed its id, with ``DELETE /v1/jobs`` + ``X-Syn-Run: <run tag>``.
   An older coordinator answers 409 for a leased job: that is recorded as
   ``remote_still_running``, never hidden.
-* Writes ``<out>/bs-result.json`` whatever happens.
+* Writes ``<out>/bs-result.json`` whatever happens, and keeps bs's own
+  ``result.json`` / ``tests.jsonl`` beside it as ``job-result.json`` /
+  ``job-tests.jsonl``.
+* Prints a ``bs_step: waiting`` line every ``--heartbeat`` seconds while bs is
+  quiet (a queued job prints nothing): a silent exec stream is cut by the
+  workspace's docker socket proxy after 10 minutes, and the platform then
+  reads ``docker exec``'s exit 0 as a pass.
 
 Run it with ``exec`` (``run: exec python3 .../bs_step.py ...``) so the signal a
 cancelled phase sends reaches this process and not a parent shell.
@@ -483,6 +489,7 @@ class StepConfig:
     label: str
     coordinator: Coordinator | None
     store_root: Path = Path("/workspace/.bs-store")
+    heartbeat_s: float = 60.0
 
 
 def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult:
@@ -523,19 +530,40 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
 
 
 def _keep_evidence(result_dir: Path | None, out: Path) -> None:
-    """Copy bs's non-empty result files next to bs-result.json."""
+    """Copy bs's non-empty result files next to bs-result.json, as ``job-*``."""
     if result_dir is None:
         return
     for name in ("result.json", "tests.jsonl"):
         src = result_dir / name
         if src.is_file() and src.stat().st_size > 0:
-            (out / f"bs-{name}").write_bytes(src.read_bytes())
+            (out / f"job-{name}").write_bytes(src.read_bytes())
 
 
 def _store_args(bs_args: list[str], store: Path) -> list[str]:
     """``--store`` goes right after the op so the step can always find result.json."""
     head = 2 if bs_args[0] == "remote" else 1
     return [*bs_args[1:head], "--store", str(store), *bs_args[head:]]
+
+
+class _Heartbeat:
+    """One stderr line per interval, so the exec stream carrying the step is never silent."""
+
+    def __init__(self, label: str, interval_s: float, seen: _Seen) -> None:
+        self.label, self.interval_s, self.seen = label, interval_s, seen
+        self.started = self.last = time.monotonic()
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if self.interval_s <= 0 or now - self.last < self.interval_s:
+            return
+        self.last = now
+        with self.seen.lock:
+            job = self.seen.job_id or "-"
+        print(
+            f"bs_step: waiting label={self.label} job={job} elapsed={now - self.started:.0f}s",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _wait(
@@ -545,9 +573,11 @@ def _wait(
     stop: _Stop,
     seen: _Seen,
 ) -> tuple[StepStatus, int | None, Cleanup]:
+    beat = _Heartbeat(cfg.label, cfg.heartbeat_s, seen)
     while proc.poll() is None:
         if stop.signum is not None or time.monotonic() >= deadline:
             break
+        beat.tick()
         time.sleep(0.1)
     else:
         code = proc.returncode
@@ -672,6 +702,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, required=True, help="seconds for slot wait + job")
     p.add_argument("--grace", type=float, default=10.0)
     p.add_argument(
+        "--heartbeat", type=float, default=60.0, help="seconds between waiting lines; 0 = off"
+    )
+    p.add_argument(
         "--execution-id",
         default=os.environ.get("SYN_EXECUTION_ID", "") or default_execution_id(),
         help="defaults to $SYN_EXECUTION_ID, else ws-<workspace hostname> (a command phase "
@@ -706,6 +739,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_concurrent=ns.max_concurrent,
             timeout_s=ns.timeout,
             grace_s=ns.grace,
+            heartbeat_s=ns.heartbeat,
             run_tag=run_tag_for(ns.execution_id),
             label=ns.label,
             coordinator=Coordinator.from_env(env, Path.home()),
