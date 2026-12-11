@@ -304,7 +304,7 @@ def main() -> int:
         report.phase_passed = len(report.steps) == len(validate.commands) and all(
             s.outcome == "passed" for s in report.steps
         )
-        built = workspace / "repos/dream-ship-os/ws_apps/awehelm-site/dist/site/dreamship.html"
+        built = workspace / "repos/dream-ship-os/ws_apps/awehelm-site/dist/site/dreamship/index.html"
         report.change_reached_build = built.exists() and AGENT_CHANGE_PROOF in built.read_text()
         if not ns.skip_cancel:
             report.cancel = cancel_probe(name, workspace, ns.token_file)

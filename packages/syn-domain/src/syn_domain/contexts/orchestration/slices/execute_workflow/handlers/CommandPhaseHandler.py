@@ -34,6 +34,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.command_report im
     CommandsReport,
     CommandStepReport,
 )
+from syn_shared.env_constants import ENV_SYN_EXECUTION_ID, ENV_SYN_PHASE_ID
 from syn_shared.workspace_paths import WORKSPACE_ROOT
 
 if TYPE_CHECKING:
@@ -63,6 +64,15 @@ _ENDED: Final = {
     CommandTerminal.INTERRUPTED: CommandStepOutcome.INTERRUPTED,
     CommandTerminal.FAILED_TO_START: CommandStepOutcome.FAILED_TO_START,
 }
+
+
+def step_env(execution_id: str, phase_id: str) -> tuple[str, ...]:
+    """What every step is told about where it runs, as ``env`` assignments.
+
+    Prefixed onto the argv (``env K=V ... sh -c <run>``) so the transport needs
+    no environment channel. Ids are platform-minted, never author or input text.
+    """
+    return (f"{ENV_SYN_EXECUTION_ID}={execution_id}", f"{ENV_SYN_PHASE_ID}={phase_id}")
 
 
 def step_outcome(result: BoundedCommandResult) -> CommandStepOutcome:
@@ -102,7 +112,13 @@ class CommandPhaseHandler:
         poller = CancelSignalPoller(
             self.controller, todo.execution_id, poll_seconds=self.poll_seconds
         )
-        steps = _Steps(self, workspace, poller, budget=phase.effective_timeout_seconds)
+        steps = _Steps(
+            self,
+            workspace,
+            poller,
+            budget=phase.effective_timeout_seconds,
+            env=step_env(todo.execution_id, todo.phase_id),
+        )
         for step in phase.commands:
             await steps.run(step)
         report = steps.report(todo.phase_id)
@@ -132,6 +148,7 @@ class _Steps:
     workspace: CommandWorkspacePort
     poller: CancelSignalPoller
     budget: int
+    env: tuple[str, ...] = ()
     results: list[CommandStepReport] = field(default_factory=list)
     timed_out: bool = False
     cancelled: str | None = None
@@ -190,7 +207,7 @@ class _Steps:
     ) -> BoundedCommandResult:
         task = asyncio.ensure_future(
             self.workspace.run_bounded(
-                ["sh", "-c", step.run],
+                ["env", *self.env, "sh", "-c", step.run],
                 timeout_seconds=allowed,
                 working_directory=_STEP_DIRECTORY,
                 phase_deadline=self.h.wall_clock() + timedelta(seconds=remaining),
