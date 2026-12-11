@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+# pyright: strict
+"""Bundle the validate phase's evidence into one pass/fail record.
+
+Reads every ``bs-result.json`` under ``<artifacts>/bs/`` and
+``<artifacts>/walkthrough/walkthrough.json``, and writes
+``<artifacts>/validation.json`` plus ``<artifacts>/validate.md`` (the phase's
+readable deliverable). Exit 0 only when every `bs` job passed, the walkthrough
+passed, and no `bs` process survived. A skipped walkthrough is not a pass.
+
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+VALIDATION_FILE: Final = "validation.json"
+SUMMARY_FILE: Final = "validate.md"
+
+
+@dataclass(frozen=True)
+class BsJob:
+    label: str
+    status: str
+    outcome: str | None
+    job_id: str | None
+    snapshot_sha: str | None
+    worker: str | None
+    duration_s: float | None
+    survivors: int
+    remote_cancel: str
+
+
+@dataclass(frozen=True)
+class Walk:
+    status: str
+    shots: list[str]
+    video: str | None
+    errors: int
+    failures: list[str]
+
+
+@dataclass(frozen=True)
+class Validation:
+    schema: int
+    passed: bool
+    reasons: list[str]
+    bs: list[BsJob]
+    walkthrough: Walk | None
+
+
+def _load(path: Path) -> Mapping[str, object]:
+    loaded: object = json.loads(path.read_text())
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path}: not a JSON object")
+    return cast("Mapping[str, object]", loaded)
+
+
+def _s(rec: Mapping[str, object], key: str) -> str | None:
+    value = rec.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _obj(value: object) -> Mapping[str, object]:
+    empty: Mapping[str, object] = {}
+    return cast("Mapping[str, object]", value) if isinstance(value, dict) else empty
+
+
+def _list(value: object) -> list[object]:
+    return cast("list[object]", value) if isinstance(value, list) else []
+
+
+def read_bs(path: Path) -> BsJob:
+    rec = _load(path)
+    cleanup = _obj(rec.get("cleanup"))
+    survivors = cleanup.get("survivors")
+    duration = rec.get("duration_s")
+    return BsJob(
+        label=_s(rec, "label") or path.parent.name,
+        status=_s(rec, "status") or "unknown",
+        outcome=_s(rec, "outcome"),
+        job_id=_s(rec, "job_id"),
+        snapshot_sha=_s(rec, "snapshot_sha"),
+        worker=_s(rec, "worker"),
+        duration_s=float(duration) if isinstance(duration, int | float) else None,
+        survivors=survivors if isinstance(survivors, int) else 0,
+        remote_cancel=_s(cleanup, "remote_cancel") or "not_needed",
+    )
+
+
+def read_walk(path: Path) -> Walk:
+    rec = _load(path)
+    shots: list[str] = []
+    for shot in _list(rec.get("shots")):
+        if isinstance(shot, dict):
+            name = cast("Mapping[str, object]", shot).get("file")
+            if isinstance(name, str):
+                shots.append(name)
+    video_raw = rec.get("video")
+    video = None
+    if isinstance(video_raw, dict):
+        video = _s(cast("Mapping[str, object]", video_raw), "file")
+    errors = sum(
+        len(_list(rec.get(k))) for k in ("console_errors", "page_errors", "failed_requests")
+    )
+    return Walk(
+        status=_s(rec, "status") or "unknown",
+        shots=shots,
+        video=video,
+        errors=errors,
+        failures=[f for f in _list(rec.get("failures")) if isinstance(f, str)],
+    )
+
+
+def judge(artifacts: Path) -> Validation:
+    reasons: list[str] = []
+    jobs = [read_bs(p) for p in sorted((artifacts / "bs").glob("*/bs-result.json"))]
+    if not jobs:
+        reasons.append("no bs job ran")
+    for job in jobs:
+        if job.status != "passed":
+            reasons.append(f"bs {job.label}: {job.status} ({job.outcome})")
+        if job.survivors:
+            reasons.append(f"bs {job.label}: {job.survivors} process group(s) survived")
+    walk_file = artifacts / "walkthrough" / "walkthrough.json"
+    walk = read_walk(walk_file) if walk_file.is_file() else None
+    if walk is None:
+        reasons.append("no walkthrough ran")
+    elif walk.status != "passed":
+        reasons.append(f"walkthrough: {walk.status}")
+    elif not walk.shots or walk.video is None:
+        reasons.append("walkthrough passed without screenshots or video")
+    return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
+
+
+def summary(v: Validation) -> str:
+    lines = [f"# DreamShip container validation: {'PASS' if v.passed else 'FAIL'}", ""]
+    lines += [f"- {r}" for r in v.reasons] or ["- every gate passed"]
+    lines += ["", "## bs jobs (off-tower, caller syn:<execution>)", ""]
+    lines += [
+        "| label | status | outcome | job | worker | s | survivors |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for j in v.bs:
+        lines.append(
+            f"| {j.label} | {j.status} | {j.outcome} | {j.job_id} | {j.worker} "
+            f"| {j.duration_s} | {j.survivors} |"
+        )
+    if v.walkthrough:
+        w = v.walkthrough
+        lines += ["", f"## Walkthrough: {w.status}", "", f"- video: `walkthrough/{w.video}`"]
+        lines += [f"- screenshot: `walkthrough/{s}`" for s in w.shots]
+        lines += [f"- errors: {w.errors}"] + [f"- {f}" for f in w.failures]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--artifacts", type=Path, required=True)
+    ns = p.parse_args(argv)
+    artifacts: Path = ns.artifacts
+    v = judge(artifacts)
+    (artifacts / VALIDATION_FILE).write_text(json.dumps(asdict(v), indent=2, sort_keys=True) + "\n")
+    (artifacts / SUMMARY_FILE).write_text(summary(v))
+    print(f"verdict: {'PASS' if v.passed else 'FAIL'} {'; '.join(v.reasons)}", file=sys.stderr)
+    return 0 if v.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

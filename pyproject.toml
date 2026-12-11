@@ -173,6 +173,9 @@ testpaths = [
     # GET and POST.
     "docker/sidecar-proxy/tests",
     "docker/token-injector/tests",
+    # DreamShip container validation tools (bs step, walkthrough verdict):
+    # stdlib scripts a command phase fetches into the workspace; imported by path.
+    "workflows/dreamship/container-validate/tools/tests",
 ]
 pythonpath = [
     "apps/syn-api/src",
