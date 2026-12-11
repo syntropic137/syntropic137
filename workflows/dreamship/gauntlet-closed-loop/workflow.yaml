@@ -1,0 +1,213 @@
+id: dreamship-gauntlet-closed-loop
+name: dreamship-gauntlet-closed-loop
+description: >
+  One DreamShip rendering-gauntlet gap carried from a frozen hypothesis to an
+  ADMIT/HOLD merge-admission verdict, as one closed workflow (KMS handoff
+  20261209, sections 4B and 7). Phases map to the handoff's five: 1 freeze;
+  2 implement + validate (bs off the tower, <=2 jobs, caller syn:<execution>);
+  3 before/after walkthrough capture + clarity veto; 4 integrate (merge main,
+  frozen lockfile, WASM size) + exactly ONE cross-model review; 5 a 0-token
+  admission gate (P0 lock, :00/:30 window, evidence). It never merges: the
+  verdict feeds the merge train. See README.md.
+type: implementation
+classification: complex
+requires_repos: true
+
+phases:
+  # Gauntlet phase 1: Commit-1 freeze.
+  - id: freeze
+    name: Freeze the hypothesis and rubric as Commit 1
+    order: 1
+    execution_type: sequential
+    prompt_file: phases/freeze.md
+    output_artifacts: [markdown]
+    timeout_seconds: 1800
+    max_cost_usd: 4
+    agent:
+      provider: claude
+      model: opus
+
+  # Gauntlet phase 2a: the change. Opus (Fable only for visual-design work,
+  # which a fixed phase cannot route to; run a visual gap on a Fable variant).
+  - id: implement
+    name: Implement the vertical slice behind the frozen rubric
+    order: 2
+    execution_type: sequential
+    prompt_file: phases/implement.md
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    timeout_seconds: 5400
+    max_cost_usd: 15
+    agent:
+      provider: claude
+      model: opus
+
+  # Gauntlet phases 2b + 3 capture: 0 tokens. Compile/lint/test through bs,
+  # then capture the same tour on the base and on the change.
+  - id: validate
+    name: bs off the tower, then before/after walkthrough capture
+    order: 3
+    kind: command
+    clone_repos: true
+    timeout_seconds: 5400
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    resources:
+      memory_mb: 4096
+      pids_limit: 1024
+    commands:
+      - name: install-tools
+        timeout_seconds: 120
+        run: |
+          set -eu
+          T=/workspace/.tools
+          mkdir -p "$T/tours"
+          cd "$T"
+          cat > SHA256SUMS <<'SUMS'
+          96c763844142ff78da7cbc2c55ce5cd2381f614d9b6a6c1dc7faf7849858ef1b  bs_step.py
+          681205481940bf0f25e4baf4287383766147a2c8fdce87d4c8229c4824a1f2e5  walkthrough.mjs
+          b260eb8f6a8e9447e533367bfb4d7618115e7c265319a790aad7d0b4b09b8041  verdict.py
+          43c0b361316b931a514fdd54d661d8c2c5fa3af9298dbdf4b0440297ca1774d3  admission_gate.py
+          617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          66ba9b29007c1528b24340c49edd96fb6c2cd4ab4c4399c11036a9d608d8e62d  tours/awehelm-com.json
+          SUMS
+          if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/db4d655d5e5cc8131bf68fa6c782ba668b64b062/workflows/dreamship/container-validate/tools
+            for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
+            sha256sum -c SHA256SUMS
+          fi
+          command -v bs || test -x "$T/bs" || { echo "bs client absent from the image (design gap G5)"; exit 3; }
+          mkdir -p /workspace/artifacts/output/bs
+
+      - name: bs-clippy-native
+        timeout_seconds: 2400
+        run: >-
+          cd /workspace/repos/dream-ship-os &&
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py
+          --label clippy-native --timeout 2340 --out /workspace/artifacts/output/bs/clippy-native
+          -- remote clippy AweHelm/dream-ship-os@HEAD dream-ship-engine
+
+      - name: bs-clippy-wasm32
+        timeout_seconds: 2400
+        run: >-
+          cd /workspace/repos/dream-ship-os &&
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py
+          --label clippy-wasm32 --timeout 2340 --out /workspace/artifacts/output/bs/clippy-wasm32
+          -- remote clippy AweHelm/dream-ship-os@HEAD dream-ship-engine -- --target wasm32-unknown-unknown
+
+      - name: bs-test-engine
+        timeout_seconds: 2400
+        run: >-
+          cd /workspace/repos/dream-ship-os &&
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py
+          --label test-engine --timeout 2340 --out /workspace/artifacts/output/bs/test-engine
+          -- remote test AweHelm/dream-ship-os@HEAD dream-ship-engine -- --lib
+
+      # The base: the same tour on the merge base, so the clarity phase
+      # compares like with like.
+      - name: walkthrough-before
+        timeout_seconds: 600
+        run: |
+          set -eu
+          R=/workspace/repos/dream-ship-os
+          BASE="$(git -C "$R" merge-base HEAD origin/main)"
+          git -C "$R" worktree add --detach /workspace/base "$BASE"
+          (cd /workspace/base/ws_apps/awehelm-site && node bin/build.ts)
+          node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-site.json \
+            --root /workspace/base --out /workspace/artifacts/output/walkthrough-before
+
+      - name: walkthrough
+        timeout_seconds: 600
+        run: |
+          set -eu
+          (cd /workspace/repos/dream-ship-os/ws_apps/awehelm-site && node bin/build.ts)
+          node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-site.json \
+            --root /workspace/repos/dream-ship-os --out /workspace/artifacts/output/walkthrough
+
+      - name: verdict
+        timeout_seconds: 60
+        run: python3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output
+
+  # Gauntlet phase 3 veto: a visual judge on the two captures.
+  - id: clarity
+    name: Clarity veto on the before/after captures
+    order: 4
+    execution_type: sequential
+    prompt_file: phases/clarity.md
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    timeout_seconds: 1800
+    max_cost_usd: 4
+    agent:
+      provider: claude
+      model: opus
+
+  # Gauntlet phase 4a: integrate on Opus.
+  - id: integrate
+    name: Merge origin/main, frozen lockfile, WASM size gate
+    order: 5
+    execution_type: sequential
+    prompt_file: phases/integrate.md
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    timeout_seconds: 5400
+    max_cost_usd: 10
+    agent:
+      provider: claude
+      model: opus
+
+  # Gauntlet phase 4b: exactly ONE cross-model review, on the integrated diff.
+  - id: review
+    name: The one cross-model review
+    order: 6
+    execution_type: sequential
+    prompt_file: phases/review.md
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    timeout_seconds: 3000
+    delivers_repo_changes: false
+    agent:
+      provider: codex
+      model: gpt-sol
+
+  # Gauntlet phase 5: 0 tokens. ADMIT or HOLD; never a merge.
+  - id: admit
+    name: Admission gate (P0 lock, batch window, evidence)
+    order: 7
+    kind: command
+    clone_repos: true
+    timeout_seconds: 300
+    input_artifacts: [markdown]
+    output_artifacts: [markdown]
+    commands:
+      - name: install-tools
+        timeout_seconds: 120
+        run: |
+          set -eu
+          T=/workspace/.tools
+          mkdir -p "$T/tours"
+          cd "$T"
+          cat > SHA256SUMS <<'SUMS'
+          96c763844142ff78da7cbc2c55ce5cd2381f614d9b6a6c1dc7faf7849858ef1b  bs_step.py
+          681205481940bf0f25e4baf4287383766147a2c8fdce87d4c8229c4824a1f2e5  walkthrough.mjs
+          b260eb8f6a8e9447e533367bfb4d7618115e7c265319a790aad7d0b4b09b8041  verdict.py
+          43c0b361316b931a514fdd54d661d8c2c5fa3af9298dbdf4b0440297ca1774d3  admission_gate.py
+          617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          66ba9b29007c1528b24340c49edd96fb6c2cd4ab4c4399c11036a9d608d8e62d  tours/awehelm-com.json
+          SUMS
+          if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/db4d655d5e5cc8131bf68fa6c782ba668b64b062/workflows/dreamship/container-validate/tools
+            for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
+            sha256sum -c SHA256SUMS
+          fi
+
+      - name: admission
+        timeout_seconds: 120
+        run: |
+          set -eu
+          E=/workspace/artifacts/output/admission
+          mkdir -p "$E"
+          for f in validate/validation.json clarity/clarity.json review/review.json; do
+            cp "/workspace/artifacts/input/$f" "$E/" 2>/dev/null || echo "missing evidence: $f"
+          done
+          python3 /workspace/.tools/admission_gate.py --evidence "$E" --repo /workspace/repos/dream-ship-os

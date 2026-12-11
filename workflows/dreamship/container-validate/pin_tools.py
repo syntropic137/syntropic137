@@ -20,11 +20,13 @@ HERE: Final = Path(__file__).resolve().parent
 WORKFLOWS: Final = (
     HERE / "workflow.yaml",
     HERE.parent / "container-validate-probe" / "workflow.yaml",
+    HERE.parent / "gauntlet-closed-loop" / "workflow.yaml",
 )
 TOOLS: Final = (
     "bs_step.py",
     "walkthrough.mjs",
     "verdict.py",
+    "admission_gate.py",
     "tours/awehelm-site.json",
     "tours/awehelm-com.json",
 )
@@ -45,11 +47,11 @@ def pinned(text: str, commit: str | None) -> str:
     if match is None:
         raise SystemExit("workflow.yaml has no SHA256SUMS heredoc")
     indent = re.match(r"\s*", match.group(3).lstrip("\n")).group(0)  # type: ignore[union-attr]
-    text = _SUMS.sub(lambda m: m.group(1) + sums(indent) + m.group(3), text, count=1)
+    text = _SUMS.sub(lambda m: m.group(1) + sums(indent) + m.group(3), text)
     if commit is not None:
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise SystemExit("commit must be a full 40-hex sha")
-        text = _COMMIT.sub(lambda m: m.group(1) + commit + m.group(3), text, count=1)
+        text = _COMMIT.sub(lambda m: m.group(1) + commit + m.group(3), text)
     return text
 
 
