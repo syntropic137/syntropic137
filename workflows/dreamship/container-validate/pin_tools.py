@@ -21,6 +21,7 @@ WORKFLOWS: Final = (
     HERE / "workflow.yaml",
     HERE.parent / "container-validate-probe" / "workflow.yaml",
     HERE.parent / "gauntlet-closed-loop" / "workflow.yaml",
+    HERE.parent / "walkthrough-probe" / "workflow.yaml",
 )
 TOOLS: Final = (
     "bs_step.py",

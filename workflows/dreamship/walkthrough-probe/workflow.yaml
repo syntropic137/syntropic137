@@ -1,0 +1,51 @@
+id: dreamship-walkthrough-probe
+name: dreamship-walkthrough-probe
+description: >
+  Repo-free, 0-token proof of the walkthrough artifact path on a real
+  Syntropic137 stack: an in-container Playwright tour of the deployed
+  awehelm.com records PNG screenshots and a WebM video, the platform collects
+  them as image/png and video/webm artifacts (gap G8), and
+  `syn artifacts download` returns the exact bytes. No build service, so no
+  queue wait. See ../container-validate/README.md.
+type: custom
+classification: simple
+requires_repos: false
+
+phases:
+  - id: walkthrough
+    name: Walk awehelm.com in the workspace, keep PNG + WebM
+    order: 1
+    kind: command
+    clone_repos: false
+    timeout_seconds: 600
+    resources:
+      memory_mb: 4096
+      pids_limit: 1024
+    commands:
+      - name: install-tools
+        timeout_seconds: 120
+        run: |
+          set -eu
+          T=/workspace/.tools
+          mkdir -p "$T/tours"
+          cd "$T"
+          cat > SHA256SUMS <<'SUMS'
+          867e34646e6ccb6a2854a4d385d261df73fd335232c67e7aee3a9bb6bab29466  bs_step.py
+          681205481940bf0f25e4baf4287383766147a2c8fdce87d4c8229c4824a1f2e5  walkthrough.mjs
+          5c1528a3a914b675397808a1a6da76e0f289be45090e909b64768c68790f30b4  verdict.py
+          43c0b361316b931a514fdd54d661d8c2c5fa3af9298dbdf4b0440297ca1774d3  admission_gate.py
+          617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json
+          SUMS
+          if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/44e7a7289c944bfd12e5db0c40cc9ed947e35a96/workflows/dreamship/container-validate/tools
+            for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
+            sha256sum -c SHA256SUMS
+          fi
+
+      - name: walkthrough
+        timeout_seconds: 300
+        run: >-
+          node /workspace/.tools/walkthrough.mjs
+          --tour /workspace/.tools/tours/awehelm-com.json
+          --out /workspace/artifacts/output/walkthrough

@@ -33,6 +33,8 @@ WORKFLOWS = {
     "container-validate": DREAMSHIP / "container-validate" / "workflow.yaml",
     "container-validate-probe": DREAMSHIP / "container-validate-probe" / "workflow.yaml",
 }
+#: Every workflow that fetches the shared tools by pinned commit + sha256.
+PINNED = {**WORKFLOWS, "walkthrough-probe": DREAMSHIP / "walkthrough-probe" / "workflow.yaml"}
 ORDER = ["freeze", "implement", "validate", "clarity", "integrate", "review", "admit"]
 
 
@@ -122,9 +124,9 @@ def test_every_bs_step_is_exec_off_the_tower_and_outlives_its_own_timeout(name: 
     assert len(labels) == len(set(labels)), "each bs step writes its own evidence dir"
 
 
-@pytest.mark.parametrize("name", sorted(WORKFLOWS))
+@pytest.mark.parametrize("name", sorted(PINNED))
 def test_the_tool_fetch_is_pinned_to_a_commit_and_to_these_bytes(name: str) -> None:
-    text = WORKFLOWS[name].read_text()
+    text = PINNED[name].read_text()
     assert "__TOOLS_" not in text
     commits = set(re.findall(r"syntropic137/syntropic137/([0-9a-f]{40})/", text))
     assert len(commits) == 1, commits
@@ -151,3 +153,12 @@ def test_admission_reads_the_evidence_the_earlier_phases_write() -> None:
     assert "clarity.json" in (HERE / "phases" / "clarity.md").read_text()
     assert "review.json" in (HERE / "phases" / "review.md").read_text()
     assert "admission_gate.py" in run
+
+
+def test_the_walkthrough_probe_is_repo_free_zero_token_and_keeps_the_video() -> None:
+    definition = WorkflowDefinition.from_file(PINNED["walkthrough-probe"])
+    (phase,) = definition.get_domain_phases()
+    assert phase.kind is PhaseKind.COMMAND and phase.clone_repos is False
+    walk = next(s for s in phase.commands if s.name == "walkthrough")
+    assert "--out /workspace/artifacts/output/walkthrough" in " ".join(walk.run.split())
+    assert "bs_step.py --label" not in "\n".join(s.run for s in phase.commands)
