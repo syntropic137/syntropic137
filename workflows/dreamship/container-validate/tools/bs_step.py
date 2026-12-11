@@ -250,20 +250,9 @@ class Coordinator:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str], home: Path) -> Coordinator:
-        cfg = home / ".config" / "bs"
-
-        def setting(name: str, file: str) -> str:
-            return env.get(name, "").strip() or _read(cfg / file)
-
-        addr = setting("BS_COORDINATOR", "coordinator")
-        parts = urlsplit(addr if "://" in addr else f"http://{addr}")
-        if not addr or parts.hostname is None:
-            raise RefusedArgs(f"no readable coordinator ($BS_COORDINATOR, ~/.config/bs): {addr!r}")
-        bearer = None
-        if (setting("BS_AUTH", "auth") or "token") != "proxy":
-            bearer = _read(Path(env.get("BS_TOKEN_FILE", "") or cfg / "token")) or None
-        host_header = setting("BS_HOST", "host") or None
-        return cls(parts.hostname, parts.port or 80, host_header, bearer)
+        cfg = _Settings(env, home / ".config" / "bs")
+        host, port = _address(cfg.get("BS_COORDINATOR", "coordinator"))
+        return cls(host, port, cfg.get("BS_HOST", "host") or None, cfg.bearer())
 
     def cancel(self, job_id: str, timeout_s: float = 15.0) -> tuple[RemoteCancel, str]:
         headers = {"Host": self.host_header or f"{self.host}:{self.port}"}
@@ -285,6 +274,29 @@ class Coordinator:
         if resp.status == 404:
             return RemoteCancel.NOT_FOUND, body
         return RemoteCancel.FAILED, f"HTTP {resp.status}: {body}"
+
+
+@dataclass(frozen=True)
+class _Settings:
+    """`$BS_*`, else the file under ~/.config/bs, exactly as `bs` resolves them."""
+
+    env: Mapping[str, str]
+    cfg: Path
+
+    def get(self, name: str, file: str) -> str:
+        return self.env.get(name, "").strip() or _read(self.cfg / file)
+
+    def bearer(self) -> str | None:
+        if (self.get("BS_AUTH", "auth") or "token") == "proxy":
+            return None
+        return _read(Path(self.env.get("BS_TOKEN_FILE", "") or self.cfg / "token")) or None
+
+
+def _address(addr: str) -> tuple[str, int]:
+    parts = urlsplit(addr if "://" in addr else f"http://{addr}")
+    if not addr or parts.hostname is None:
+        raise RefusedArgs(f"no readable coordinator ($BS_COORDINATOR, ~/.config/bs): {addr!r}")
+    return parts.hostname, parts.port or 80
 
 
 def _read(path: Path) -> str:

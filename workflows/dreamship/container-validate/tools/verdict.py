@@ -122,24 +122,33 @@ def read_walk(path: Path) -> Walk:
 
 
 def judge(artifacts: Path) -> Validation:
-    reasons: list[str] = []
     jobs = [read_bs(p) for p in sorted((artifacts / "bs").glob("*/bs-result.json"))]
+    walk_file = artifacts / "walkthrough" / "walkthrough.json"
+    walk = read_walk(walk_file) if walk_file.is_file() else None
+    reasons = [*_bs_reasons(jobs), *_walk_reasons(walk)]
+    return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
+
+
+def _bs_reasons(jobs: list[BsJob]) -> list[str]:
     if not jobs:
-        reasons.append("no bs job ran")
+        return ["no bs job ran"]
+    reasons: list[str] = []
     for job in jobs:
         if job.status != "passed":
             reasons.append(f"bs {job.label}: {job.status} ({job.outcome})")
         if job.survivors:
             reasons.append(f"bs {job.label}: {job.survivors} process group(s) survived")
-    walk_file = artifacts / "walkthrough" / "walkthrough.json"
-    walk = read_walk(walk_file) if walk_file.is_file() else None
+    return reasons
+
+
+def _walk_reasons(walk: Walk | None) -> list[str]:
     if walk is None:
-        reasons.append("no walkthrough ran")
-    elif walk.status != "passed":
-        reasons.append(f"walkthrough: {walk.status}")
-    elif not walk.shots or walk.video is None:
-        reasons.append("walkthrough passed without screenshots or video")
-    return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
+        return ["no walkthrough ran"]
+    if walk.status != "passed":
+        return [f"walkthrough: {walk.status}"]
+    if not walk.shots or walk.video is None:
+        return ["walkthrough passed without screenshots or video"]
+    return []
 
 
 def summary(v: Validation) -> str:
