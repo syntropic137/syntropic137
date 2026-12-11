@@ -51,10 +51,10 @@ phases:
           b260eb8f6a8e9447e533367bfb4d7618115e7c265319a790aad7d0b4b09b8041  verdict.py
           43c0b361316b931a514fdd54d661d8c2c5fa3af9298dbdf4b0440297ca1774d3  admission_gate.py
           617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
-          66ba9b29007c1528b24340c49edd96fb6c2cd4ab4c4399c11036a9d608d8e62d  tours/awehelm-com.json
+          9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json
           SUMS
           if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
-            B=https://raw.githubusercontent.com/syntropic137/syntropic137/6b079eb6a359ac5210399df2b4048a1c7feeed36/workflows/dreamship/container-validate/tools
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/8b1a2efadc9b51eeb45d58dcb5ffc36e30f6f13a/workflows/dreamship/container-validate/tools
             for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
             sha256sum -c SHA256SUMS
           fi
