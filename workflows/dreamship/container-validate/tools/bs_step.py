@@ -16,10 +16,12 @@ Contract (docs/plans/20261211_dreamship-container-validation.md):
   (never ``--where local``), tagged ``X-Syn-Run: syn:<execution-id>``.
 * `bs` runs in its own session (process group). On SIGTERM, SIGINT, SIGHUP or
   ``--timeout`` the whole group gets SIGTERM, then SIGKILL after ``--grace``,
-  and the step verifies the group is empty. A job `bs` reported queued is then
-  cancelled with ``DELETE /v1/jobs/<id>``. build-service cannot cancel a job a
-  worker already leased (409): that is recorded as ``remote_still_running``,
-  never hidden.
+  and the step verifies the group is empty. The remote job is then cancelled
+  with ``DELETE /v1/jobs/<id>`` (queued or running, on a coordinator with
+  AweHelm/build-service branch feat/bs-cancel-running-and-run-tag), or, when
+  bs never printed its id, with ``DELETE /v1/jobs`` + ``X-Syn-Run: <run tag>``.
+  An older coordinator answers 409 for a leased job: that is recorded as
+  ``remote_still_running``, never hidden.
 * Writes ``<out>/bs-result.json`` whatever happens.
 
 Run it with ``exec`` (``run: exec python3 .../bs_step.py ...``) so the signal a
@@ -254,26 +256,42 @@ class Coordinator:
         host, port = _address(cfg.get("BS_COORDINATOR", "coordinator"))
         return cls(host, port, cfg.get("BS_HOST", "host") or None, cfg.bearer())
 
-    def cancel(self, job_id: str, timeout_s: float = 15.0) -> tuple[RemoteCancel, str]:
-        headers = {"Host": self.host_header or f"{self.host}:{self.port}"}
+    def _delete(self, path: str, extra: Mapping[str, str], timeout_s: float) -> tuple[int, str]:
+        """(HTTP status, first 512 bytes of the body); status 0 when the request never completed."""
+        headers = {"Host": self.host_header or f"{self.host}:{self.port}", **extra}
         if self.bearer:
             headers["Authorization"] = f"Bearer {self.bearer}"
         conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
         try:
-            conn.request("DELETE", f"/v1/jobs/{job_id}", headers=headers)
+            conn.request("DELETE", path, headers=headers)
             resp = conn.getresponse()
-            body = resp.read(512).decode("utf-8", "replace").strip()
+            return resp.status, resp.read(512).decode("utf-8", "replace").strip()
         except OSError as exc:
-            return RemoteCancel.FAILED, f"{type(exc).__name__}: {exc}"
+            return 0, f"{type(exc).__name__}: {exc}"
         finally:
             conn.close()
-        if resp.status in (200, 202, 204):
+
+    def cancel(self, job_id: str, timeout_s: float = 15.0) -> tuple[RemoteCancel, str]:
+        status, body = self._delete(f"/v1/jobs/{job_id}", {}, timeout_s)
+        if status in (200, 202, 204):
             return RemoteCancel.CANCELLED, body
-        if resp.status == 409:
+        if status == 409:
+            # A coordinator without running-job cancel (build-service before cancel-running).
             return RemoteCancel.REMOTE_STILL_RUNNING, body
-        if resp.status == 404:
+        if status == 404:
             return RemoteCancel.NOT_FOUND, body
-        return RemoteCancel.FAILED, f"HTTP {resp.status}: {body}"
+        return RemoteCancel.FAILED, f"HTTP {status}: {body}"
+
+    def cancel_run(self, run_tag: str, timeout_s: float = 15.0) -> tuple[RemoteCancel, str]:
+        """`DELETE /v1/jobs` + `X-Syn-Run`: every live job this caller submitted under the run tag."""
+        status, body = self._delete("/v1/jobs", {"X-Syn-Run": run_tag}, timeout_s)
+        if status == 200:
+            return (
+                RemoteCancel.CANCELLED if '"cancelled":0' not in body else RemoteCancel.NO_JOB
+            ), body
+        if status in (400, 404, 405):
+            return RemoteCancel.NO_JOB, f"coordinator has no cancel-by-run-tag (HTTP {status})"
+        return RemoteCancel.FAILED, f"HTTP {status}: {body}"
 
 
 @dataclass(frozen=True)
@@ -525,7 +543,7 @@ def _wait(
         return status, code, Cleanup(process_group_killed=survivors == 0, survivors=survivors)
     status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
     survivors = kill_group(proc, cfg.grace_s)
-    remote, detail = _cancel_remote(cfg.coordinator, seen)
+    remote, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
     cleanup = Cleanup(
         process_group_killed=survivors == 0,
         survivors=survivors,
@@ -535,13 +553,16 @@ def _wait(
     return status, None, cleanup
 
 
-def _cancel_remote(coordinator: Coordinator | None, seen: _Seen) -> tuple[RemoteCancel, str]:
+def _cancel_remote(
+    coordinator: Coordinator | None, seen: _Seen, run_tag: str
+) -> tuple[RemoteCancel, str]:
+    """By job id when bs printed one; otherwise by run tag, which also catches a job queued unseen."""
     with seen.lock:
         job_id = seen.job_id
-    if job_id is None:
-        return RemoteCancel.NO_JOB, "bs reported no queued job before it stopped"
     if coordinator is None:
         return RemoteCancel.FAILED, "no coordinator configured to cancel through"
+    if job_id is None:
+        return coordinator.cancel_run(run_tag)
     return coordinator.cancel(job_id)
 
 

@@ -25,9 +25,10 @@ change inside the workspace container. Design and gaps:
 - `bs_step.py`: runs one `bs` job. `--place not-tower` enforced, `--where
   local` refused, at most 2 concurrent per workspace (flock slots), run tag
   `syn:<execution-id>`. On cancel or timeout it kills `bs`'s process group
-  (SIGTERM, then SIGKILL), checks nothing survived, and `DELETE`s the queued
-  remote job. A job a worker already leased cannot be cancelled by
-  build-service (409); that is recorded as `remote_still_running`.
+  (SIGTERM, then SIGKILL), checks nothing survived, and `DELETE`s the remote
+  job by id, or every job under its run tag when bs never printed an id. A
+  coordinator without running-job cancel answers 409 for a leased job; that is
+  recorded as `remote_still_running`.
 - `walkthrough.mjs`: serves a built static dir on 127.0.0.1 and drives a JSON
   tour with the image's Playwright. Exit 0 passed, 1 failed, 2 refused, 3
   skipped (WebGPU tour on a software adapter: never a pass).

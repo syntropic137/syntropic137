@@ -130,6 +130,7 @@ def test_the_cap_cannot_exceed_two(tmp_path: Path, cap: int) -> None:
 class FakeCoordinator:
     status: int
     requests: list[tuple[str, str, str | None, str | None]] = field(default_factory=list)
+    run_tags: list[str | None] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -141,7 +142,8 @@ def coordinator(request: pytest.FixtureRequest) -> Iterator[tuple[FakeCoordinato
             fake.requests.append(
                 ("DELETE", self.path, self.headers.get("Host"), self.headers.get("Authorization"))
             )
-            body = b'{"v":1}'
+            fake.run_tags.append(self.headers.get("X-Syn-Run"))
+            body = b'{"v":1,"cancelled":1}' if self.path == "/v1/jobs" else b'{"v":1}'
             self.send_response(fake.status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -279,9 +281,16 @@ def test_a_timeout_reports_a_leased_job_as_still_running(
     assert len(fake.requests) == 1
 
 
-def test_no_delete_is_sent_when_bs_never_queued_a_job(
-    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+@pytest.mark.parametrize(
+    ("coordinator", "outcome"), [(200, "cancelled"), (404, "no_job")], indirect=["coordinator"]
+)
+def test_with_no_job_id_seen_the_run_tag_cancels_whatever_bs_queued(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int], outcome: str
 ) -> None:
+    """bs can queue a job and die before printing its id: the run tag still finds it.
+
+    404 is a coordinator that predates cancel-by-run-tag: nothing to cancel by tag, said so.
+    """
     fake, port = coordinator
     proc, pids_file = _start_step(tmp_path, port, "hang-no-job", timeout=60)
     _, grandchild = (int(p) for p in _wait_for(pids_file).split())
@@ -292,8 +301,9 @@ def test_no_delete_is_sent_when_bs_never_queued_a_job(
     assert not _alive(grandchild)
     cleanup = _result(tmp_path)["cleanup"]
     assert isinstance(cleanup, dict)
-    assert cleanup["remote_cancel"] == "no_job"
-    assert fake.requests == []
+    assert cleanup["remote_cancel"] == outcome
+    assert [r[1] for r in fake.requests] == ["/v1/jobs"]
+    assert fake.run_tags == ["syn:exec-test1"]
 
 
 def test_a_passing_job_writes_the_structured_result_and_sends_no_delete(
