@@ -54,7 +54,7 @@ phases:
           66ba9b29007c1528b24340c49edd96fb6c2cd4ab4c4399c11036a9d608d8e62d  tours/awehelm-com.json
           SUMS
           if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
-            B=https://raw.githubusercontent.com/syntropic137/syntropic137/db4d655d5e5cc8131bf68fa6c782ba668b64b062/workflows/dreamship/container-validate/tools
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/6b079eb6a359ac5210399df2b4048a1c7feeed36/workflows/dreamship/container-validate/tools
             for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
             sha256sum -c SHA256SUMS
           fi
