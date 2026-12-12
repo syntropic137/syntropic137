@@ -5,7 +5,7 @@ import { Card, CardContent, CardHeader } from '../../components'
 import { MarkdownViewer } from '../../components/MarkdownViewer'
 import { artifactRawUrl } from '../../api/artifacts'
 import type { ArtifactResponse } from '../../types'
-import { isBinary, isImage, isMarkdown } from './artifactUtils'
+import { isBinary, isImage, isMarkdown, isVideo } from './artifactUtils'
 
 interface ArtifactContentViewerProps {
   artifact: ArtifactResponse
@@ -64,6 +64,20 @@ function ContentPreview({
         <img
           src={artifactRawUrl(artifact.id)}
           alt={artifact.title ?? `Artifact ${artifact.id.slice(0, 12)}`}
+          className="max-w-full h-auto"
+        />
+      </div>
+    )
+  }
+
+  if (isVideo(artifact)) {
+    return (
+      <div className="p-4 min-w-0">
+        <video
+          src={artifactRawUrl(artifact.id)}
+          controls
+          preload="metadata"
+          aria-label={artifact.title ?? `Artifact ${artifact.id.slice(0, 12)}`}
           className="max-w-full h-auto"
         />
       </div>

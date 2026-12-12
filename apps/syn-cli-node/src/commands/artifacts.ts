@@ -1,8 +1,9 @@
 /**
- * Artifact commands — list, show, content, create.
+ * Artifact commands — list, show, content, download, create.
  * Port of apps/syn-cli/src/syn_cli/commands/artifacts.py
  */
 
+import { writeFileSync } from "node:fs";
 import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/command.js";
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
@@ -172,5 +173,54 @@ const createCommand: CommandDef = {
   },
 };
 
+/** File extension for a binary artifact's served content type; unknown types keep `.bin`. */
+const EXTENSION_FOR_TYPE: Readonly<Record<string, string>> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "application/pdf": ".pdf",
+  "video/webm": ".webm",
+  "video/mp4": ".mp4",
+  "text/markdown": ".md",
+};
+
+export function defaultDownloadName(artifactId: string, contentType: string | null): string {
+  const base = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
+  return `${artifactId}${EXTENSION_FOR_TYPE[base] ?? ".bin"}`;
+}
+
+const downloadCommand: CommandDef = {
+  name: "download",
+  description: "Save an artifact's exact bytes (screenshots, walkthrough videos, PDFs) to a file",
+  args: [{ name: "artifact-id", description: "Artifact ID", required: true }],
+  options: {
+    output: { type: "string", short: "o", description: "File to write (default: <id>.<ext> from its content type)" },
+  },
+  handler: async (parsed: ParsedArgs) => {
+    const id = parsed.positionals[0];
+    if (!id) { printError("Missing artifact-id"); throw new CLIError("Missing argument", 1); }
+
+    const { data, error, response } = await api.GET("/artifacts/{artifact_id}/raw", {
+      params: { path: { artifact_id: id } },
+      parseAs: "arrayBuffer",
+    });
+    if (error !== undefined || !(data instanceof ArrayBuffer)) {
+      printError(`Download artifact failed (${response.status})`);
+      throw new CLIError("Download artifact failed", 1);
+    }
+    const contentType = response.headers.get("content-type");
+    const path = (parsed.values["output"] as string | undefined) ?? defaultDownloadName(id, contentType);
+    const bytes = new Uint8Array(data);
+    writeFileSync(path, bytes);
+    print(`${style("Saved", GREEN)} ${bytes.byteLength} bytes (${contentType ?? "unknown type"}) to ${style(path, CYAN)}`);
+  },
+};
+
 export const artifactsGroup = new CommandGroup("artifacts", "Browse and retrieve workflow artifacts");
-artifactsGroup.command(listCommand).command(showCommand).command(contentCommand).command(createCommand);
+artifactsGroup
+  .command(listCommand)
+  .command(showCommand)
+  .command(contentCommand)
+  .command(downloadCommand)
+  .command(createCommand);
