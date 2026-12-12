@@ -1,0 +1,98 @@
+"""The validate phase passes only on real evidence: every bs job green, 0 survivors, a walked tour."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from types import ModuleType
+
+pytestmark = pytest.mark.unit
+
+
+def _load() -> ModuleType:
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "verdict.py"
+    spec = importlib.util.spec_from_file_location("verdict", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["verdict"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+verdict = _load()
+
+
+def _bs(root: Path, label: str, status: str = "passed", survivors: int = 0) -> None:
+    out = root / "bs" / label
+    out.mkdir(parents=True)
+    record = {
+        "label": label,
+        "status": status,
+        "outcome": "PASS" if status == "passed" else "BUILD_FAIL",
+        "job_id": "0" * 32,
+        "cleanup": {"survivors": survivors, "remote_cancel": "not_needed"},
+    }
+    (out / "bs-result.json").write_text(json.dumps(record))
+
+
+def _walk(root: Path, status: str = "passed", video: bool = True) -> None:
+    out = root / "walkthrough"
+    out.mkdir(parents=True)
+    record = {
+        "status": status,
+        "shots": [{"file": "01-home.png"}],
+        "video": {"file": "walkthrough.webm"} if video else None,
+        "console_errors": [],
+        "page_errors": [],
+        "failed_requests": [],
+        "failures": [],
+    }
+    (out / "walkthrough.json").write_text(json.dumps(record))
+
+
+def test_all_green_evidence_passes(tmp_path: Path) -> None:
+    _bs(tmp_path, "test")
+    _walk(tmp_path)
+    assert verdict.main(["--artifacts", str(tmp_path)]) == 0
+    record = json.loads((tmp_path / "validation.json").read_text())
+    assert record["passed"] is True
+    assert "PASS" in (tmp_path / "validate.md").read_text()
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        (lambda p: (_bs(p, "t", status="failed"), _walk(p)), "bs t: failed"),
+        (lambda p: (_bs(p, "t", survivors=1), _walk(p)), "survived"),
+        (lambda p: (_bs(p, "t"), _walk(p, status="skipped")), "walkthrough: skipped"),
+        (lambda p: (_bs(p, "t"), _walk(p, video=False)), "without screenshots or video"),
+        (lambda p: _walk(p), "no bs job ran"),
+        (lambda p: _bs(p, "t"), "no walkthrough ran"),
+        # The exec stream was cut and docker exec said 0: the step dir has a log, no result.
+        (
+            lambda p: (
+                _bs(p, "t"),
+                (p / "bs" / "cut").mkdir(),
+                (p / "bs" / "cut" / "bs.log").write_text("queued\n"),
+                _walk(p),
+            ),
+            "bs cut: no bs-result.json",
+        ),
+    ],
+)
+def test_missing_or_red_evidence_fails(tmp_path: Path, setup: object, reason: str) -> None:
+    assert callable(setup)
+    setup(tmp_path)
+    assert verdict.main(["--artifacts", str(tmp_path)]) == 1
+    record = json.loads((tmp_path / "validation.json").read_text())
+    assert record["passed"] is False
+    assert any(reason in r for r in record["reasons"])
