@@ -1,0 +1,96 @@
+id: dreamship-container-validate
+name: dreamship-container-validate
+description: >
+  An agent changes DreamShip, then a 0-token command phase proves the change
+  inside the same kind of container: compile and test through the AweHelm
+  build service (bs, off the tower, at most 2 jobs, caller syn:<execution>),
+  build a DreamShip web surface, walk it with the workspace image's Playwright
+  (screenshots + a WebM video, non-blank and zero-console-error checks), and
+  bundle a pass/fail record. See README.md and
+  docs/plans/20261211_dreamship-container-validation.md.
+type: implementation
+classification: standard
+requires_repos: true
+
+phases:
+  - id: implement
+    name: Make the change and commit it
+    order: 1
+    execution_type: sequential
+    prompt_file: phases/implement.md
+    output_artifacts: [markdown]
+    timeout_seconds: 3600
+    agent:
+      provider: claude
+      model: opus
+
+  - id: validate
+    name: Compile, test and walk the change inside the container
+    order: 2
+    kind: command
+    clone_repos: true
+    timeout_seconds: 3600
+    resources:
+      memory_mb: 4096
+      pids_limit: 1024
+    commands:
+      # Tools are fetched from this repository at a pinned commit and checked
+      # by sha256, so the commands below are exactly what was reviewed. A
+      # workspace that already carries matching files (the container E2E
+      # harness mounts them) skips the fetch.
+      - name: install-tools
+        timeout_seconds: 120
+        run: |
+          set -eu
+          T=/workspace/.tools
+          mkdir -p "$T/tours"
+          cd "$T"
+          cat > SHA256SUMS <<'SUMS'
+          867e34646e6ccb6a2854a4d385d261df73fd335232c67e7aee3a9bb6bab29466  bs_step.py
+          681205481940bf0f25e4baf4287383766147a2c8fdce87d4c8229c4824a1f2e5  walkthrough.mjs
+          5c1528a3a914b675397808a1a6da76e0f289be45090e909b64768c68790f30b4  verdict.py
+          43c0b361316b931a514fdd54d661d8c2c5fa3af9298dbdf4b0440297ca1774d3  admission_gate.py
+          617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json
+          SUMS
+          if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/44e7a7289c944bfd12e5db0c40cc9ed947e35a96/workflows/dreamship/container-validate/tools
+            for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
+            sha256sum -c SHA256SUMS
+          fi
+          command -v bs || test -x "$T/bs" || { echo "bs client absent from the image (design gap G5)"; exit 3; }
+          mkdir -p /workspace/artifacts/output/bs
+
+      # exec: a cancelled phase signals this process, which kills bs's process
+      # group and cancels the queued remote job. Never put it behind a shell.
+      - name: bs-test
+        timeout_seconds: 1500
+        run: >-
+          cd /workspace/repos/dream-ship-os &&
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py --label test-log-safe --timeout 1440
+          --out /workspace/artifacts/output/bs/test-log-safe
+          -- remote test AweHelm/dream-ship-os@HEAD dream-ship-log-safe
+
+      - name: bs-check-engine
+        timeout_seconds: 1500
+        run: >-
+          cd /workspace/repos/dream-ship-os &&
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py --label check-engine --timeout 1440
+          --out /workspace/artifacts/output/bs/check-engine
+          -- remote check AweHelm/dream-ship-os@HEAD dream-ship-engine -- --lib
+
+      - name: build-site
+        timeout_seconds: 300
+        run: cd /workspace/repos/dream-ship-os/ws_apps/awehelm-site && node bin/build.ts
+
+      - name: walkthrough
+        timeout_seconds: 300
+        run: >-
+          node /workspace/.tools/walkthrough.mjs
+          --tour /workspace/.tools/tours/awehelm-site.json
+          --root /workspace/repos/dream-ship-os
+          --out /workspace/artifacts/output/walkthrough
+
+      - name: verdict
+        timeout_seconds: 60
+        run: python3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output
