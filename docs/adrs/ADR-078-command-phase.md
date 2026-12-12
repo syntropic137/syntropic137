@@ -58,6 +58,13 @@ and `cd` behave as authors expect. Steps are fixed by the workflow author: no
 into a shell line is an injection path, and no execution inputs reach the
 commands at all (see Not in v1).
 
+Each step is told where it runs: the argv is
+`env SYN_EXECUTION_ID=<execution> SYN_PHASE_ID=<phase> sh -c <run>`
+(2026-12-11). Both ids are platform-minted, never input text, so this is not
+the templating refused above. A step that starts work outside the workspace
+tags it with them (the DreamShip `bs` step sends `X-Syn-Run: syn:<execution>`),
+so that work can be attributed and cleaned up after a cancel.
+
 `name` is unique within the Phase and matches `^[a-z0-9][a-z0-9-]{0,62}$`: it
 names the step's log artifact.
 

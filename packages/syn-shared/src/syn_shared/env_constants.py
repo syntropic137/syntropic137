@@ -102,6 +102,13 @@ ENV_GH_REPO = "GH_REPO"
 ENV_SYN_PHASE_DEADLINE = "SYN_PHASE_DEADLINE"
 ENV_SYN_PHASE_TIMEOUT_SECONDS = "SYN_PHASE_TIMEOUT_SECONDS"
 
+#: Which Execution and Phase a command Phase's step runs for (ADR-078 D1). A
+#: step that calls an external service tags its work with them, e.g. the
+#: build-service run tag ``syn:<execution-id>``, so the service can attribute
+#: and clean up after a cancelled Execution.
+ENV_SYN_EXECUTION_ID = "SYN_EXECUTION_ID"
+ENV_SYN_PHASE_ID = "SYN_PHASE_ID"
+
 
 def phase_deadline_of(environment: Mapping[str, str] | None) -> datetime | None:
     """The phase deadline a launch environment carries, or None if it carries none.
