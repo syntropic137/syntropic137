@@ -19,6 +19,13 @@ _WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x
 _MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41\xff\xfe"
 # Matroska that is not WebM: same magic, DocType "matroska".
 _MKV = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska\xff"
+# Non-WebM EBML with stray "webm" inside a Void (0xEC) element, DocType "matroska".
+_EBML_STRAY = b"\x1a\x45\xdf\xa3\x92\xec\x84webm\x42\x82\x88matroska\xff"
+# Valid WebM whose DocType sits past byte 64 (70-byte Void element first).
+_WEBM_LONG_HDR = b"\x1a\x45\xdf\xa3\x40\x50\xec\xc6" + (b"\x00" * 70) + b"\x42\x82\x84webm\xff"
+# Non-video ISO-BMFF (AVIF) and truncated ftyp box: must not be classified as video/mp4.
+_AVIF = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1miaf\xff\xfe\x00\x00"
+_TRUNC_FTYP = b"\x00\x00\x00\x40ftypisom\x00\x00\x02\x00\xff\xfe"
 
 
 @pytest.mark.parametrize(
@@ -26,10 +33,14 @@ _MKV = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska\xff"
     [
         (_WEBM, "walkthrough/walkthrough.webm", ContentType.VIDEO_WEBM),
         (_WEBM, None, ContentType.VIDEO_WEBM),
+        (_WEBM_LONG_HDR, None, ContentType.VIDEO_WEBM),
         (_MP4, "walkthrough.mp4", ContentType.VIDEO_MP4),
         (_MP4, "renamed.bin", ContentType.VIDEO_MP4),
         (b"\xff\xfe\x00 not a known signature", "clip.webm", ContentType.VIDEO_WEBM),
         (_MKV, "clip.mkv", ContentType.APPLICATION_OCTET_STREAM),
+        (_EBML_STRAY, "clip.bin", ContentType.APPLICATION_OCTET_STREAM),
+        (_AVIF, "photo.avif", ContentType.APPLICATION_OCTET_STREAM),
+        (_TRUNC_FTYP, "trunc.bin", ContentType.APPLICATION_OCTET_STREAM),
     ],
 )
 def test_video_is_recognised_by_signature_then_extension(

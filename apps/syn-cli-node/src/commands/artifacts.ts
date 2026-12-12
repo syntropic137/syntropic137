@@ -3,7 +3,7 @@
  * Port of apps/syn-cli/src/syn_cli/commands/artifacts.py
  */
 
-import { writeFileSync } from "node:fs";
+import { lstatSync, writeFileSync } from "node:fs";
 import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/command.js";
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
@@ -196,6 +196,7 @@ const downloadCommand: CommandDef = {
   args: [{ name: "artifact-id", description: "Artifact ID", required: true }],
   options: {
     output: { type: "string", short: "o", description: "File to write (default: <id>.<ext> from its content type)" },
+    force: { type: "boolean", short: "f", description: "Overwrite an existing file (refuses symlinks)" },
   },
   handler: async (parsed: ParsedArgs) => {
     const id = parsed.positionals[0];
@@ -211,8 +212,25 @@ const downloadCommand: CommandDef = {
     }
     const contentType = response.headers.get("content-type");
     const path = (parsed.values["output"] as string | undefined) ?? defaultDownloadName(id, contentType);
+    const force = Boolean(parsed.values["force"]);
+    try {
+      if (lstatSync(path).isSymbolicLink()) {
+        printError(`Refusing to write through symlink: ${path}`);
+        throw new CLIError("Refusing to write through symlink", 1);
+      }
+    } catch (e) {
+      if (e instanceof CLIError) throw e;
+    }
     const bytes = new Uint8Array(data);
-    writeFileSync(path, bytes);
+    try {
+      writeFileSync(path, bytes, { flag: force ? "w" : "wx" });
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException)?.code === "EEXIST") {
+        printError(`File already exists: ${path} (pass --force to overwrite)`);
+        throw new CLIError("File already exists", 1);
+      }
+      throw e;
+    }
     print(`${style("Saved", GREEN)} ${bytes.byteLength} bytes (${contentType ?? "unknown type"}) to ${style(path, CYAN)}`);
   },
 };

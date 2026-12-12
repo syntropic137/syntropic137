@@ -143,8 +143,61 @@ _BINARY_EXTENSIONS: dict[str, ContentType] = {
 }
 
 #: EBML magic: the container WebM (and Matroska) files open with. Only a
-#: `webm` DocType in the header makes it WebM; a `.mkv` stays octet-stream.
+#: `webm` DocType element (0x4282) in the EBML header makes it WebM.
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+_MP4_BRANDS = frozenset({b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"m4v ", b"mp71", b"dash"})
+
+
+def _read_vint(data: bytes, pos: int, mask_marker: bool) -> tuple[int, int] | None:
+    if pos >= len(data) or data[pos] == 0:
+        return None
+    first = data[pos]
+    width = 1
+    while width <= 4 and not (first & (0x80 >> (width - 1))):
+        width += 1
+    if width > 4 or pos + width > len(data):
+        return None
+    val = (first & ((0x80 >> (width - 1)) - 1)) if mask_marker else first
+    for b in data[pos + 1 : pos + width]:
+        val = (val << 8) | b
+    return val, pos + width
+
+
+def _is_webm(data: bytes) -> bool:
+    if not data.startswith(_EBML_MAGIC):
+        return False
+    hdr = _read_vint(data, 4, mask_marker=True)
+    if hdr is None:
+        return False
+    hdr_size, pos = hdr
+    end = min(len(data), pos + hdr_size, 4096)
+    while pos < end:
+        eid = _read_vint(data, pos, mask_marker=False)
+        if eid is None:
+            return False
+        el_id, pos = eid
+        esz = _read_vint(data, pos, mask_marker=True)
+        if esz is None:
+            return False
+        el_size, pos = esz
+        if pos + el_size > end:
+            return False
+        if el_id == 0x4282:
+            return data[pos : pos + el_size] == b"webm"
+        pos += el_size
+    return False
+
+
+def _is_mp4(data: bytes) -> bool:
+    if len(data) < 16 or data[4:8] != b"ftyp":
+        return False
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size < 16 or box_size > len(data) or (box_size - 16) % 4 != 0:
+        return False
+    if data[8:12] in _MP4_BRANDS:
+        return True
+    end = min(box_size, 64)
+    return any(data[i : i + 4] in _MP4_BRANDS for i in range(16, end, 4))
 
 
 def _is_text(data: bytes) -> bool:
@@ -161,9 +214,9 @@ def _is_text(data: bytes) -> bool:
 def _by_signature(data: bytes) -> ContentType | None:
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ContentType.IMAGE_WEBP
-    if data.startswith(_EBML_MAGIC) and b"webm" in data[:64]:
+    if _is_webm(data):
         return ContentType.VIDEO_WEBM
-    if data[4:8] == b"ftyp":
+    if _is_mp4(data):
         return ContentType.VIDEO_MP4
     return next((ct for sig, ct in _BINARY_SIGNATURES if data.startswith(sig)), None)
 

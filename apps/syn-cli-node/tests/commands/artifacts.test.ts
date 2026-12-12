@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactsGroup, defaultDownloadName } from "../../src/commands/artifacts.js";
@@ -228,10 +228,15 @@ describe("artifacts commands", () => {
     it("honours --output", async () => {
       const dir = mkdtempSync(join(tmpdir(), "syn-dl-"));
       try {
-        mockFetch.mockResolvedValue(rawResponse(webm, "video/webm"));
+        mockFetch.mockImplementation(() => Promise.resolve(rawResponse(webm, "video/webm")));
         const out = join(dir, "walk.webm");
         await handler({ positionals: ["art-vid-1"], values: { output: out } });
         expect(new Uint8Array(readFileSync(out))).toEqual(webm);
+        await expect(handler({ positionals: ["art-vid-1"], values: { output: out } })).rejects.toThrow(CLIError);
+        await handler({ positionals: ["art-vid-1"], values: { output: out, force: true } });
+        const link = join(dir, "link.webm");
+        symlinkSync(out, link);
+        await expect(handler({ positionals: ["art-vid-1"], values: { output: link, force: true } })).rejects.toThrow(CLIError);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
