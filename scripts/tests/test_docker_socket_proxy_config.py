@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from scripts.docker_socket_proxy_config import (
     CAPTURE_VOLUME_ALLOW,
     DEFAULT_BACKEND_ANCHOR,
+    EXEC_STREAM_BACKEND,
+    EXEC_STREAM_ROUTE,
     FINAL_DENY_ANCHOR,
     FRONTEND_ANCHOR,
     GUARD_BACKEND,
@@ -22,7 +26,51 @@ from scripts.docker_socket_proxy_config import (
 
 pytestmark = pytest.mark.unit
 
-_INSERTED = (*IMAGE_NAMING_DENIES, CAPTURE_VOLUME_ALLOW, *GUARD_ROUTES, *GUARD_BACKEND)
+_INSERTED = (
+    *IMAGE_NAMING_DENIES,
+    CAPTURE_VOLUME_ALLOW,
+    *GUARD_ROUTES,
+    EXEC_STREAM_ROUTE,
+    *GUARD_BACKEND,
+    *EXEC_STREAM_BACKEND,
+)
+
+_EXEC_START_PATH = re.compile(
+    EXEC_STREAM_ROUTE.split("-m reg -i ", 1)[1].rsplit(" }", 1)[0], re.IGNORECASE
+)
+
+
+@pytest.mark.parametrize(
+    ("path", "routed"),
+    [
+        (
+            "/v1.53/exec/047e586d42a8fb6ec3dc327a3ac4f9d48c8d2e6932be1a20ca288619896e7938/start",
+            True,
+        ),
+        ("/exec/abc123/start", True),
+        ("/v1.53/exec/abc123/json", False),
+        ("/v1.53/exec/abc123/resize", False),
+        ("/v1.53/containers/abc/exec", False),
+        ("/v1.53/exec/abc/start/../../containers/create", False),
+    ],
+)
+def test_exec_start_streams_take_the_tunnel_backend(path: str, routed: bool) -> None:
+    """#2430: the exec stream must not ride the default backend's 10 minute timeouts."""
+    assert bool(_EXEC_START_PATH.search(path)) is routed
+
+
+def test_the_exec_stream_backend_outlasts_a_quiet_ten_minutes() -> None:
+    """A step silent for 10 min (a queued remote build) was cut at 601 s and read as exit 0."""
+    lines = generate().splitlines()
+    start = lines.index(EXEC_STREAM_BACKEND[0])
+    block = lines[start : start + len(EXEC_STREAM_BACKEND)]
+    assert block == list(EXEC_STREAM_BACKEND)
+    value = block[-1].split()[-1]
+    seconds = int(value[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[value[-1]]
+    assert seconds >= 12 * 3600
+    # The route is a frontend rule: after default_backend, before the appended sections.
+    route = lines.index(EXEC_STREAM_ROUTE)
+    assert lines.index(DEFAULT_BACKEND_ANCHOR) < route < lines.index(GUARD_BACKEND[0]) < start
 
 
 def _lines() -> list[str]:
