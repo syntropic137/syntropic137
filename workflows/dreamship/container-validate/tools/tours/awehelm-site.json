@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "serve": { "dir": "ws_apps/awehelm-site/dist/site" },
+  "viewport": { "width": 1280, "height": 720 },
+  "steps": [
+    { "goto": "/" },
+    { "wait_for": "body" },
+    { "screenshot": "home" },
+    { "scroll": 900 },
+    { "wait_ms": 400 },
+    { "screenshot": "home-scrolled" },
+    { "goto": "/dreamship" },
+    { "wait_for": "body" },
+    { "screenshot": "dreamship" },
+    { "goto": "/join" },
+    { "wait_for": "form" },
+    { "screenshot": "join" },
+    { "goto": "/privacy" },
+    { "screenshot": "privacy" }
+  ]
+}
