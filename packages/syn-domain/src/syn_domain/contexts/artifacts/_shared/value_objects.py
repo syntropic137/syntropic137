@@ -145,7 +145,9 @@ _BINARY_EXTENSIONS: dict[str, ContentType] = {
 #: EBML magic: the container WebM (and Matroska) files open with. Only a
 #: `webm` DocType element (0x4282) in the EBML header makes it WebM.
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
-_MP4_BRANDS = frozenset({b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"m4v ", b"mp71", b"dash"})
+_MP4_BRANDS = frozenset(
+    {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"m4v ", b"mp71", b"dash"}
+)
 
 
 def _read_vint(data: bytes, pos: int, mask_marker: bool) -> tuple[int, int] | None:
