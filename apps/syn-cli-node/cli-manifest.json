@@ -132,6 +132,11 @@
           ],
           "options": [
             {
+              "name": "force",
+              "short": "f",
+              "takes_value": false
+            },
+            {
               "name": "output",
               "short": "o",
               "takes_value": true
