@@ -24,6 +24,7 @@ WORKFLOWS: Final = (
     HERE / "workflow.yaml",
     HERE.parent / "container-validate-probe/workflow.yaml",
     HERE.parent / "walkthrough-probe/workflow.yaml",
+    HERE.parent / "gauntlet-closed-loop/workflow.yaml",
 )
 TOOLS: Final = (
     "bs_contract.py",
@@ -69,27 +70,33 @@ def verify_commit_matches_tree(commit: str) -> None:
             )
 
 
-def _extract_commit(text: str, workflow: Path) -> str:
+def _extract_commit(text: str, workflow: Path) -> tuple[str, int]:
     matches = list(_COMMIT.finditer(text))
-    if len(matches) != 1:
-        raise SystemExit(
-            f"{workflow} must have exactly 1 pinned tool commit URL, found {len(matches)}"
-        )
-    return matches[0].group(2)
+    if not matches:
+        raise SystemExit(f"{workflow} has no pinned tool commit URL")
+    commits = {m.group(2) for m in matches}
+    if len(commits) != 1:
+        raise SystemExit(f"{workflow} has mismatched pinned tool commits: {sorted(commits)}")
+    return next(iter(commits)), len(matches)
 
 
 def pinned(text: str, commit: str | None, workflow: Path) -> str:
-    match = _SUMS.search(text)
-    if match is None:
+    if _SUMS.search(text) is None:
         raise SystemExit(f"{workflow} has no SHA256SUMS heredoc")
-    existing = _extract_commit(text, workflow)
-    indent = re.match(r"\s*", match.group(3).lstrip("\n")).group(0)  # type: ignore[union-attr]
-    text = _SUMS.sub(lambda m: m.group(1) + sums(indent) + m.group(3), text)
+    existing, expected_count = _extract_commit(text, workflow)
+
+    def _replace_sums(m: re.Match[str]) -> str:
+        indent = re.match(r"\s*", m.group(3).lstrip("\n")).group(0)  # type: ignore[union-attr]
+        return m.group(1) + sums(indent) + m.group(3)
+
+    text = _SUMS.sub(_replace_sums, text)
     if commit is not None:
         verify_commit_matches_tree(commit)
         text, count = _COMMIT.subn(lambda m: m.group(1) + commit + m.group(3), text)
-        if count != 1:
-            raise SystemExit(f"{workflow} must have exactly 1 pinned tool commit URL, got {count}")
+        if count != expected_count:
+            raise SystemExit(
+                f"{workflow} expected {expected_count} pinned tool commit URL(s), replaced {count}"
+            )
     else:
         verify_commit_matches_tree(existing)
     return text
