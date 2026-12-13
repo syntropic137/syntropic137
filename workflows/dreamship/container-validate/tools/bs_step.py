@@ -45,6 +45,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -176,29 +177,50 @@ def _op_end(args: list[str]) -> int:
             raise RefusedArgs(f"bs remote op must be one of {sorted(_REMOTE_OPS)}")
         return 2
     if args[0] == "test":
-        local = _LOCAL_ONLY_FLAGS.intersection(args)
+        local = sorted(
+            {
+                flag
+                for flag in _LOCAL_ONLY_FLAGS
+                if flag in args or any(a.startswith(flag + "=") for a in args)
+            }
+        )
         if local:
-            raise RefusedArgs(f"local-only flags refused in a workspace: {sorted(local)}")
+            raise RefusedArgs(f"local-only flags refused in a workspace: {local}")
         return 1
     raise RefusedArgs("only `bs remote <op>` and `bs test` run as a step")
 
 
 def _with_place(args: list[str], insert_at: int) -> list[str]:
-    for i, arg in enumerate(args):
-        value = None
-        if arg == "--place" and i + 1 < len(args):
+    seen_place = 0
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "--place":
+            if i + 1 >= len(args):
+                raise RefusedArgs("--place requires a value")
             value = args[i + 1]
-        elif arg.startswith("--place="):
-            value = arg.split("=", 1)[1]
-        if value is not None:
             if value != REQUIRED_PLACE:
                 raise RefusedArgs(f"--place {value} refused: steps run --place {REQUIRED_PLACE}")
-            return args
+            seen_place += 1
+            i += 2
+            continue
+        if arg.startswith("--place="):
+            value = arg.split("=", 1)[1]
+            if value != REQUIRED_PLACE:
+                raise RefusedArgs(f"--place {value} refused: steps run --place {REQUIRED_PLACE}")
+            seen_place += 1
+        i += 1
+    if seen_place > 1:
+        raise RefusedArgs("duplicate --place flags refused")
+    if seen_place == 1:
+        return args
     return [*args[:insert_at], "--place", REQUIRED_PLACE, *args[insert_at:]]
 
 
-def run_tag_for(execution_id: str) -> str:
-    tag = f"syn:{execution_id}"
+def run_tag_for(execution_id: str, submission_id: str | None = None) -> str:
+    tag = f"syn:{execution_id}" if submission_id is None else f"syn:{execution_id}:{submission_id}"
     if not _RUN_TAG_OK.match(tag):
         raise RefusedArgs("execution id must be printable ASCII without spaces, <= 124 chars")
     return tag
@@ -214,12 +236,16 @@ def acquire_slot(
     deadline: float,
     clock: Callable[[], float] = time.monotonic,
     poll_s: float = 0.5,
+    stop: _Stop | None = None,
 ) -> Iterator[int | None]:
-    """Hold one of ``max_concurrent`` flock slots; yields None if none freed before the deadline."""
+    """Hold one of ``max_concurrent`` flock slots; yields None on deadline or cancellation."""
     if not 1 <= max_concurrent <= MAX_CONCURRENT_CEILING:
         raise RefusedArgs(f"--max-concurrent must be 1..{MAX_CONCURRENT_CEILING}")
     slots_dir.mkdir(parents=True, exist_ok=True)
     while True:
+        if stop is not None and stop.signum is not None:
+            yield None
+            return
         for slot in range(max_concurrent):
             handle = (slots_dir / f"slot-{slot}.lock").open("a")
             try:
@@ -233,10 +259,10 @@ def acquire_slot(
                 fcntl.flock(handle, fcntl.LOCK_UN)
                 handle.close()
             return
-        if clock() >= deadline:
+        if (stop is not None and stop.signum is not None) or clock() >= deadline:
             yield None
             return
-        time.sleep(poll_s)
+        time.sleep(min(poll_s, max(0.01, deadline - clock())))
 
 
 # --- the coordinator, for the one call bs cannot make for us ---------------
@@ -272,7 +298,7 @@ class Coordinator:
             conn.request("DELETE", path, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read(512).decode("utf-8", "replace").strip()
-        except OSError as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             return 0, f"{type(exc).__name__}: {exc}"
         finally:
             conn.close()
@@ -317,10 +343,14 @@ class _Settings:
 
 
 def _address(addr: str) -> tuple[str, int]:
-    parts = urlsplit(addr if "://" in addr else f"http://{addr}")
+    try:
+        parts = urlsplit(addr if "://" in addr else f"http://{addr}")
+        port = parts.port or 80
+    except ValueError as exc:
+        raise RefusedArgs(f"invalid coordinator URL: {addr!r}: {exc}") from exc
     if not addr or parts.hostname is None:
         raise RefusedArgs(f"no readable coordinator ($BS_COORDINATOR, ~/.config/bs): {addr!r}")
-    return parts.hostname, parts.port or 80
+    return parts.hostname, port
 
 
 def _read(path: Path) -> str:
@@ -500,20 +530,37 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
     # platform refuses an empty collected file. The step copies what matters.
     store = cfg.store_root / cfg.label
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
-    with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline) as slot:
+    with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline, stop=stop) as slot:
         if slot is None:
-            return _result(cfg, argv, StepStatus.TIMED_OUT, None, started, _Seen(), None)
+            wait_status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
+            return _result(cfg, argv, wait_status, None, started, _Seen(), None)
+        if stop.signum is not None or time.monotonic() >= deadline:
+            wait_status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
+            return _result(cfg, argv, wait_status, None, started, _Seen(), slot)
         child_env = {**env, "BS_RUN_TAG": cfg.run_tag, "BS_WHERE": "remote"}
         seen = _Seen()
         with (cfg.out / LOG_FILE).open("w") as log:
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=child_env,
-                start_new_session=True,
-                preexec_fn=_set_parent_death_signal,
-            )
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=child_env,
+                    start_new_session=True,
+                    preexec_fn=_set_parent_death_signal,
+                )
+            except OSError as exc:
+                log.write(f"bs_step: failed to spawn {cfg.bs!r}: {exc}\n")
+                return _result(
+                    cfg,
+                    argv,
+                    StepStatus.INFRA,
+                    None,
+                    started,
+                    seen,
+                    slot,
+                    Cleanup(remote_cancel=RemoteCancel.NO_JOB, remote_cancel_detail=str(exc)),
+                )
             assert proc.stdout is not None and proc.stderr is not None
             pumps = [
                 threading.Thread(target=_pump, args=(proc.stdout, (log, sys.stdout), seen)),
@@ -521,11 +568,12 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
             ]
             for pump in pumps:
                 pump.start()
-            status, exit_code, cleanup = _wait(proc, cfg, deadline, stop, seen)
+            status, exit_code, cleanup = _wait(proc, cfg, deadline, stop, seen, store)
             for pump in pumps:
                 pump.join(timeout=5)
         result_dir = Path(seen.result_dir) if seen.result_dir else _newest_result_dir(store)
-        _keep_evidence(result_dir, cfg.out)
+        with contextlib.suppress(OSError):
+            _keep_evidence(result_dir, cfg.out)
         return _result(cfg, argv, status, exit_code, started, seen, slot, cleanup, result_dir)
 
 
@@ -572,6 +620,7 @@ def _wait(
     deadline: float,
     stop: _Stop,
     seen: _Seen,
+    store: Path | None = None,
 ) -> tuple[StepStatus, int | None, Cleanup]:
     beat = _Heartbeat(cfg.label, cfg.heartbeat_s, seen)
     while proc.poll() is None:
@@ -584,7 +633,26 @@ def _wait(
         # bs exited by itself; anything it left in its group is still ours to end.
         survivors = kill_group(proc, cfg.grace_s) if group_alive(proc.pid) else 0
         status = _EXIT_STATUS.get(code, StepStatus.FAILED)
-        return status, code, Cleanup(process_group_killed=survivors == 0, survivors=survivors)
+        rdir = (
+            Path(seen.result_dir)
+            if seen.result_dir
+            else (_newest_result_dir(store) if store else None)
+        )
+        rec = read_bs_record(rdir)
+        remote_cancel = RemoteCancel.NOT_NEEDED
+        detail = ""
+        if code != 0 and rec.outcome is None and (seen.job_id is not None or code < 0):
+            remote_cancel, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
+        return (
+            status,
+            code,
+            Cleanup(
+                process_group_killed=survivors == 0,
+                survivors=survivors,
+                remote_cancel=remote_cancel,
+                remote_cancel_detail=detail,
+            ),
+        )
     status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
     survivors = kill_group(proc, cfg.grace_s)
     remote, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
@@ -740,7 +808,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_s=ns.timeout,
             grace_s=ns.grace,
             heartbeat_s=ns.heartbeat,
-            run_tag=run_tag_for(ns.execution_id),
+            run_tag=run_tag_for(ns.execution_id, secrets.token_hex(4)),
             label=ns.label,
             coordinator=Coordinator.from_env(env, Path.home()),
         )

@@ -317,7 +317,8 @@ def test_with_no_job_id_seen_the_run_tag_cancels_whatever_bs_queued(
     assert isinstance(cleanup, dict)
     assert cleanup["remote_cancel"] == outcome
     assert [r[1] for r in fake.requests] == ["/v1/jobs"]
-    assert fake.run_tags == ["syn:exec-test1"]
+    assert len(fake.run_tags) == 1 and fake.run_tags[0] is not None
+    assert fake.run_tags[0].startswith("syn:exec-test1:")
 
 
 def test_a_passing_job_writes_the_structured_result_and_sends_no_delete(
@@ -336,7 +337,7 @@ def test_a_passing_job_writes_the_structured_result_and_sends_no_delete(
     assert result["worker"] == "burst-test"
     assert result["counts"] == {"passed": 20, "failed": 0, "ignored": 1}
     assert result["cache_hits"] == 0
-    assert result["run_tag"] == "syn:exec-test1"
+    assert isinstance(result["run_tag"], str) and result["run_tag"].startswith("syn:exec-test1:")
     assert result["log_uri"] == f"http://build-service.tool.syn/v1/jobs/{_JOB_ID}/artifacts/log"
     assert result["cleanup"] == {
         "process_group_killed": True,
@@ -388,3 +389,141 @@ def test_a_configured_coordinator_is_left_alone(tmp_path: Path) -> None:
     (tmp_path / ".config" / "bs").mkdir(parents=True)
     (tmp_path / ".config" / "bs" / "coordinator").write_text("10.0.0.1:7878\n")
     assert step.with_connector_defaults({}, tmp_path) == {}
+
+
+# --- Codex p1 regressions ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["remote", "test", "--place", "not-tower", "--place", "tower", "r", "p"],
+        ["remote", "test", "--place", "not-tower", "--place=any", "r", "p"],
+        ["remote", "test", "--place=not-tower", "--place=not-tower", "r", "p"],
+        ["remote", "test", "r", "p", "--place"],
+        ["test", "--threads=4", "p"],
+        ["test", "--source=abc:.", "p"],
+    ],
+)
+def test_duplicate_dangling_place_and_local_flag_equals_are_refused(args: list[str]) -> None:
+    with pytest.raises(step.RefusedArgs):
+        step.enforce_contract(args)
+
+
+def test_cancel_while_slots_are_full_returns_cancelled_without_spawning(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    _, port = coordinator
+    slots = tmp_path / "slots"
+    with (
+        step.acquire_slot(slots, 2, time.monotonic() + 10),
+        step.acquire_slot(slots, 2, time.monotonic() + 10),
+    ):
+        proc, pids_file = _start_step(tmp_path, port, "hang", timeout=60)
+        time.sleep(0.4)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    assert proc.returncode == step.CANCELLED_EXIT
+    assert not pids_file.exists()
+    assert _result(tmp_path)["status"] == "cancelled"
+
+
+def test_client_exit_after_queueing_cancels_the_remote_job(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    fake, port = coordinator
+    disconnect_bs = tmp_path / "fake-disconnect-bs"
+    disconnect_bs.write_text(
+        f"#!/bin/sh\necho 'bs remote: job {_JOB_ID} for AweHelm/dream-ship-os@f309c6ee queued'\nexit 3\n"
+    )
+    disconnect_bs.chmod(0o755)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(_STEP),
+            "--bs",
+            str(disconnect_bs),
+            "--out",
+            str(tmp_path / "out"),
+            "--slots-dir",
+            str(tmp_path / "slots"),
+            "--store-root",
+            str(tmp_path / "bs-store"),
+            "--timeout",
+            "30",
+            "--execution-id",
+            "exec-test1",
+            "--",
+            "remote",
+            "test",
+            "AweHelm/dream-ship-os@HEAD",
+            "dream-ship-log-safe",
+        ],
+        env={
+            **os.environ,
+            "BS_COORDINATOR": f"127.0.0.1:{port}",
+            "BS_HOST": "build-service.tool.syn",
+            "BS_AUTH": "proxy",
+            "HOME": str(tmp_path),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc.wait(timeout=20)
+    assert proc.returncode == 3
+    cleanup = _result(tmp_path)["cleanup"]
+    assert isinstance(cleanup, dict) and cleanup["remote_cancel"] == "cancelled"
+    assert [r[1] for r in fake.requests] == [f"/v1/jobs/{_JOB_ID}"]
+
+
+def test_concurrent_steps_use_distinct_run_tags_so_cancel_never_hits_sibling(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    fake, port = coordinator
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_dir.mkdir()
+    b_dir.mkdir()
+    proc_a, pids_a = _start_step(a_dir, port, "hang-no-id", timeout=60)
+    proc_b, pids_b = _start_step(b_dir, port, "hang", timeout=60)
+    _wait_for(pids_a)
+    _wait_for(pids_b)
+    proc_a.send_signal(signal.SIGTERM)
+    proc_a.wait(timeout=20)
+    proc_b.send_signal(signal.SIGTERM)
+    proc_b.wait(timeout=20)
+    tag_a = _result(a_dir)["run_tag"]
+    tag_b = _result(b_dir)["run_tag"]
+    assert isinstance(tag_a, str) and isinstance(tag_b, str)
+    assert tag_a != tag_b
+    assert fake.run_tags[0] == tag_a
+
+
+def test_missing_executable_and_bad_coordinator_still_write_result(tmp_path: Path) -> None:
+    out_missing = tmp_path / "out-missing"
+    rc = step.main(
+        [
+            "--bs",
+            str(tmp_path / "does-not-exist"),
+            "--out",
+            str(out_missing),
+            "--slots-dir",
+            str(tmp_path / "slots"),
+            "--store-root",
+            str(tmp_path / "store"),
+            "--timeout",
+            "10",
+            "--execution-id",
+            "exec-test1",
+            "--",
+            "remote",
+            "test",
+            "r",
+            "p",
+        ]
+    )
+    assert rc == 1
+    assert json.loads((out_missing / "bs-result.json").read_text())["status"] == "infra"
+
+    with pytest.raises(step.RefusedArgs):
+        step.Coordinator.from_env({"BS_COORDINATOR": "http://127.0.0.1:notaport"}, tmp_path)
