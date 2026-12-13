@@ -226,3 +226,17 @@ def test_concurrent_same_label_steps_isolate_result_stores(
     assert res_fail["outcome"] is None
     assert res_fail["job_id"] is None
     assert fake.run_tags == [res_fail["run_tag"]]
+
+
+def test_retry_reusing_out_clears_stale_job_evidence(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    _, port = coordinator
+    p_ok, _ = _spawn(tmp_path, port, "pass")
+    assert p_ok.wait(timeout=20) == 0
+    assert (tmp_path / "out" / "job-result.json").is_file()
+    p_infra, _ = _spawn(tmp_path, port, "pass", bs=tmp_path / "no-such-bs")
+    assert p_infra.wait(timeout=20) == 1
+    assert _result(tmp_path)["status"] == "infra"
+    assert not (tmp_path / "out" / "job-result.json").exists()
+    assert not (tmp_path / "out" / "job-tests.jsonl").exists()

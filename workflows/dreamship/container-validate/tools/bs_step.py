@@ -207,10 +207,16 @@ def _result(
     )
 
 
+def _clear_evidence(out: Path) -> None:
+    for name in ("job-result.json", "job-tests.jsonl"):
+        (out / name).unlink(missing_ok=True)
+
+
 def run_step(cfg: StepConfig, env: Mapping[str, str], stop: Stop) -> StepResult:
     started = time.monotonic()
     deadline = started + cfg.timeout_s
     cfg.out.mkdir(parents=True, exist_ok=True)
+    _clear_evidence(cfg.out)
     label_store = cfg.store_root / cfg.label
     label_store.mkdir(parents=True, exist_ok=True)
     store = Path(tempfile.mkdtemp(prefix="run-", dir=label_store))
@@ -291,6 +297,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except RefusedArgs as exc:
         print(f"bs_step: refused: {exc}", file=sys.stderr)
+        _clear_evidence(out)
         write_refusal(out, raw, str(exc))
         return REFUSED_EXIT
     result = run_step(cfg, env, stop)
