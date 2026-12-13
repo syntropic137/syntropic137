@@ -256,3 +256,28 @@ def test_the_walkthrough_probe_is_repo_free_zero_token_and_keeps_the_video() -> 
     walk = next(s for s in phase.commands if s.name == "walkthrough")
     assert "--out /workspace/artifacts/output/walkthrough" in " ".join(walk.run.split())
     assert "bs_step.py --label" not in "\n".join(s.run for s in phase.commands)
+
+
+def test_pin_tools_rejects_bad_sha_and_stale_hashes_even_in_shallow_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "pin_tools", DREAMSHIP / "container-validate" / "pin_tools.py"
+    )
+    assert spec is not None and spec.loader is not None
+    pin = importlib.util.module_from_spec(spec)
+    sys.modules["pin_tools"] = pin
+    spec.loader.exec_module(pin)
+
+    # Non-shallow unknown commit still fails closed.
+    with pytest.raises(SystemExit):
+        pin.verify_commit_matches_tree("0" * 40, allow_shallow_absent=True)
+
+    # Shallow clone missing historical commit still rejects invalid SHA format and stale hashes.
+    monkeypatch.setattr(pin, "_commit_absent_in_shallow_clone", lambda _c: True)
+    with pytest.raises(SystemExit):
+        pin.verify_commit_matches_tree("not-a-sha", allow_shallow_absent=True)
+    text = PINNED["gauntlet-closed-loop"].read_text()
+    tampered = re.sub(r"[0-9a-f]{64}  bs_step\.py", f"{'0' * 64}  bs_step.py", text, count=1)
+    assert tampered != text
+    assert pin.pinned(tampered, None, PINNED["gauntlet-closed-loop"]) != tampered

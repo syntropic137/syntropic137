@@ -51,9 +51,28 @@ def sums(indent: str) -> str:
     return "\n".join(lines)
 
 
-def verify_commit_matches_tree(commit: str) -> None:
+def _commit_absent_in_shallow_clone(commit: str) -> bool:
+    shallow = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if shallow.returncode != 0 or shallow.stdout.strip() != "true":
+        return False
+    present = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    return present.returncode != 0
+
+
+def verify_commit_matches_tree(commit: str, *, allow_shallow_absent: bool = False) -> None:
     if not _SHA40.fullmatch(commit):
         raise SystemExit(f"pinned commit must be a full 40-hex sha, got {commit!r}")
+    if allow_shallow_absent and _commit_absent_in_shallow_clone(commit):
+        return
     for name in TOOLS:
         res = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "show", f"{commit}:{TOOLS_REL}/{name}"],
@@ -98,7 +117,7 @@ def pinned(text: str, commit: str | None, workflow: Path) -> str:
                 f"{workflow} expected {expected_count} pinned tool commit URL(s), replaced {count}"
             )
     else:
-        verify_commit_matches_tree(existing)
+        verify_commit_matches_tree(existing, allow_shallow_absent=True)
     return text
 
 
