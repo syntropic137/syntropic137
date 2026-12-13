@@ -112,6 +112,13 @@ def _zero_survivors(validation: Mapping[str, object]) -> bool:
     return True
 
 
+def _review_approved(review: Mapping[str, object] | None) -> bool:
+    if review is None:
+        return False
+    count = review.get("reviews")
+    return type(count) is int and count == 1 and review.get("verdict") == "approve"
+
+
 def evidence_reasons(evidence: Path) -> list[str]:
     try:
         dir_fd = _open_dir(evidence)
@@ -134,12 +141,7 @@ def evidence_reasons(evidence: Path) -> list[str]:
         reasons.append("validate phase did not prove zero surviving bs processes (validation.json)")
     if clarity is None or clarity.get("veto") is not False:
         reasons.append("clarity veto fired or was not recorded (clarity.json veto != false)")
-    if (
-        review is None
-        or type(review.get("reviews")) is not int
-        or review.get("reviews") != 1
-        or review.get("verdict") != "approve"
-    ):
+    if not _review_approved(review):
         reasons.append("not exactly one approving cross-model review (review.json)")
     return reasons
 
