@@ -527,3 +527,66 @@ def test_missing_executable_and_bad_coordinator_still_write_result(tmp_path: Pat
 
     with pytest.raises(step.RefusedArgs):
         step.Coordinator.from_env({"BS_COORDINATOR": "http://127.0.0.1:notaport"}, tmp_path)
+
+
+def test_place_after_double_dash_is_cargo_arg_not_bs_place() -> None:
+    got = step.enforce_contract(["remote", "test", "r", "p", "--", "--place", "tower"])
+    assert got == ["remote", "test", "--place", "not-tower", "r", "p", "--", "--place", "tower"]
+
+
+def test_nonzero_exit_without_job_id_or_stale_prior_result_still_cancels_by_run_tag(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    # A prior successful run left result.json in the same label store; a new run
+    # exits 3 before printing a job id or writing its own result.json.
+    fake, port = coordinator
+    prior = tmp_path / "bs-store" / "step" / "prior-run"
+    prior.mkdir(parents=True)
+    (prior / "result.json").write_text(
+        json.dumps({"job_id": "job-old", "outcome": "PASS", "repo": "r"})
+    )
+    disconnect_bs = tmp_path / "fake-no-id-bs"
+    disconnect_bs.write_text("#!/bin/sh\nexit 3\n")
+    disconnect_bs.chmod(0o755)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(_STEP),
+            "--bs",
+            str(disconnect_bs),
+            "--out",
+            str(tmp_path / "out"),
+            "--slots-dir",
+            str(tmp_path / "slots"),
+            "--store-root",
+            str(tmp_path / "bs-store"),
+            "--timeout",
+            "10",
+            "--execution-id",
+            "exec-stale-1",
+            "--",
+            "remote",
+            "test",
+            "r",
+            "p",
+        ],
+        env={
+            **os.environ,
+            "BS_COORDINATOR": f"127.0.0.1:{port}",
+            "BS_HOST": "build-service.tool.syn",
+            "BS_AUTH": "proxy",
+            "HOME": str(tmp_path),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc.wait(timeout=20)
+    assert proc.returncode == 3
+    res = _result(tmp_path)
+    assert res["outcome"] is None
+    assert res["job_id"] is None
+    cleanup = res["cleanup"]
+    assert isinstance(cleanup, dict) and cleanup["remote_cancel"] == "cancelled"
+    assert len(fake.run_tags) == 1
+    assert fake.run_tags[0] == res["run_tag"]

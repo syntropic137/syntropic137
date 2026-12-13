@@ -360,14 +360,20 @@ def _read(path: Path) -> str:
 # --- the process group ------------------------------------------------------
 
 
-def _set_parent_death_signal() -> None:
-    """Linux: `bs` gets SIGTERM if this supervisor dies without cleaning up (even SIGKILL)."""
-    if not sys.platform.startswith("linux"):
-        return
-    import ctypes
+def _make_parent_death_signal(parent_pid: int) -> Callable[[], None]:
+    """Linux: `bs` gets SIGTERM if this supervisor dies (even SIGKILL), with startup race check."""
 
-    pr_set_pdeathsig = 1
-    ctypes.CDLL(None, use_errno=True).prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+    def _apply() -> None:
+        if not sys.platform.startswith("linux"):
+            return
+        import ctypes
+
+        pr_set_pdeathsig = 1
+        ctypes.CDLL(None, use_errno=True).prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+        if os.getppid() != parent_pid:
+            os._exit(128 + signal.SIGTERM)
+
+    return _apply
 
 
 def group_alive(pgid: int) -> bool:
@@ -495,8 +501,14 @@ def _num(value: object) -> float | None:
     return float(value)
 
 
-def _newest_result_dir(store: Path) -> Path | None:
-    dirs = [p for p in store.glob("*") if (p / "result.json").is_file()]
+def _existing_result_dirs(store: Path) -> frozenset[Path]:
+    if not store.is_dir():
+        return frozenset()
+    return frozenset(p for p in store.glob("*") if (p / "result.json").is_file())
+
+
+def _newest_result_dir(store: Path, ignore: frozenset[Path] = frozenset()) -> Path | None:
+    dirs = [p for p in store.glob("*") if p not in ignore and (p / "result.json").is_file()]
     return max(dirs, key=lambda p: p.stat().st_mtime) if dirs else None
 
 
@@ -519,10 +531,20 @@ class StepConfig:
     heartbeat_s: float = 60.0
 
 
-def _resolve_result_dir(seen: _Seen, store: Path | None) -> Path | None:
+def _resolve_result_dir(
+    seen: _Seen, store: Path | None, before_dirs: frozenset[Path] = frozenset()
+) -> Path | None:
     if seen.result_dir:
-        return Path(seen.result_dir)
-    return _newest_result_dir(store) if store is not None else None
+        candidate = Path(seen.result_dir)
+    else:
+        candidate = _newest_result_dir(store, ignore=before_dirs) if store is not None else None
+    if candidate is None:
+        return None
+    if seen.job_id is not None:
+        rec = read_bs_record(candidate)
+        if rec.job_id is not None and rec.job_id != seen.job_id:
+            return None
+    return candidate
 
 
 def _interrupted_status(stop: _Stop) -> StepStatus:
@@ -537,6 +559,7 @@ def _spawn_and_wait(
     stop: _Stop,
     seen: _Seen,
     store: Path,
+    before_dirs: frozenset[Path],
     log: TextIO,
 ) -> tuple[StepStatus, int | None, Cleanup]:
     try:
@@ -546,7 +569,7 @@ def _spawn_and_wait(
             stderr=subprocess.PIPE,
             env=child_env,
             start_new_session=True,
-            preexec_fn=_set_parent_death_signal,
+            preexec_fn=_make_parent_death_signal(os.getpid()),
         )
     except OSError as exc:
         log.write(f"bs_step: failed to spawn {cfg.bs!r}: {exc}\n")
@@ -562,7 +585,7 @@ def _spawn_and_wait(
     ]
     for pump in pumps:
         pump.start()
-    outcome = _wait(proc, cfg, deadline, stop, seen, store)
+    outcome = _wait(proc, cfg, deadline, stop, seen, store, before_dirs)
     for pump in pumps:
         pump.join(timeout=5)
     return outcome
@@ -575,6 +598,7 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
     # bs's own store (markers, empty files) stays out of artifacts/output: the
     # platform refuses an empty collected file. The step copies what matters.
     store = cfg.store_root / cfg.label
+    before_dirs = _existing_result_dirs(store)
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
     with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline, stop=stop) as slot:
         if slot is None or stop.signum is not None or time.monotonic() >= deadline:
@@ -583,9 +607,9 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
         seen = _Seen()
         with (cfg.out / LOG_FILE).open("w") as log:
             status, exit_code, cleanup = _spawn_and_wait(
-                cfg, argv, child_env, deadline, stop, seen, store, log
+                cfg, argv, child_env, deadline, stop, seen, store, before_dirs, log
             )
-        result_dir = _resolve_result_dir(seen, store)
+        result_dir = _resolve_result_dir(seen, store, before_dirs)
         with contextlib.suppress(OSError):
             _keep_evidence(result_dir, cfg.out)
         return _result(cfg, argv, status, exit_code, started, seen, slot, cleanup, result_dir)
@@ -628,16 +652,20 @@ class _Heartbeat:
         )
 
 
-def _should_cancel_after_exit(code: int, seen: _Seen, store: Path | None) -> bool:
+def _should_cancel_after_exit(
+    code: int, seen: _Seen, store: Path | None, before_dirs: frozenset[Path]
+) -> bool:
     if code == 0:
         return False
-    if read_bs_record(_resolve_result_dir(seen, store)).outcome is not None:
-        return False
-    return seen.job_id is not None or code < 0
+    return read_bs_record(_resolve_result_dir(seen, store, before_dirs)).outcome is None
 
 
 def _finish_exited(
-    proc: subprocess.Popen[bytes], cfg: StepConfig, seen: _Seen, store: Path | None
+    proc: subprocess.Popen[bytes],
+    cfg: StepConfig,
+    seen: _Seen,
+    store: Path | None,
+    before_dirs: frozenset[Path],
 ) -> tuple[StepStatus, int | None, Cleanup]:
     code = proc.returncode
     # bs exited by itself; anything it left in its group is still ours to end.
@@ -645,7 +673,7 @@ def _finish_exited(
     status = _EXIT_STATUS.get(code, StepStatus.FAILED)
     remote_cancel, detail = (
         _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
-        if _should_cancel_after_exit(code, seen, store)
+        if _should_cancel_after_exit(code, seen, store, before_dirs)
         else (RemoteCancel.NOT_NEEDED, "")
     )
     return (
@@ -667,6 +695,7 @@ def _wait(
     stop: _Stop,
     seen: _Seen,
     store: Path | None = None,
+    before_dirs: frozenset[Path] = frozenset(),
 ) -> tuple[StepStatus, int | None, Cleanup]:
     beat = _Heartbeat(cfg.label, cfg.heartbeat_s, seen)
     while proc.poll() is None:
@@ -675,7 +704,7 @@ def _wait(
         beat.tick()
         time.sleep(0.1)
     else:
-        return _finish_exited(proc, cfg, seen, store)
+        return _finish_exited(proc, cfg, seen, store, before_dirs)
     survivors = kill_group(proc, cfg.grace_s)
     remote, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
     cleanup = Cleanup(
