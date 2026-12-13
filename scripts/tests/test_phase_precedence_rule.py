@@ -28,9 +28,10 @@ _RULE_RESOLUTION = "where the two disagree, these instructions win"
 
 class _Phase(BaseModel):
     # The fixture carries every upload field; only these two are read here.
+    # Shell phases (kind: shell) carry steps instead of prompt_template.
     model_config = ConfigDict(frozen=True, extra="ignore")
     id: str
-    prompt_template: str
+    prompt_template: str | None = None
 
 
 class _Body(BaseModel):
@@ -68,6 +69,7 @@ _MAP_AND_PLAN_PHASES = [
 def _prompt(workflow: str, phase_id: str) -> str:
     phases = _BODIES[workflow].phases
     assert phases[0].id == phase_id, f"{workflow}: first phase is {phases[0].id}, not {phase_id}"
+    assert phases[0].prompt_template is not None, f"{workflow}: {phase_id} has no prompt_template"
     return phases[0].prompt_template
 
 

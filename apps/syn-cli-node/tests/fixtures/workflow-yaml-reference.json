@@ -87,6 +87,23 @@
       ],
       "document_sha256": "99f32a9ed4d9809a13e0ae1fa48bb1369154e8a0eba3e83ef69635a98ae51059"
     },
+    "workflows/dreamship/container-validate/workflow.yaml": {
+      "phases": [
+        {
+          "id": "implement",
+          "order": 1,
+          "model": null,
+          "prompt_file": "phases/implement.md"
+        },
+        {
+          "id": "validate",
+          "order": 2,
+          "model": null,
+          "prompt_file": null
+        }
+      ],
+      "document_sha256": "5c0c4743551b6463071837d8dc563eadccc0f607f1aab79901045e9b6d461b91"
+    },
     "workflows/dreamship/implement-v6/workflow.yaml": {
       "phases": [
         {
