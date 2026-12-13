@@ -664,27 +664,31 @@ AP_ROLLBACK_IMAGES: Final[Mapping[WorkspaceImageProvider, str]] = MappingProxyTy
 #                  Previous pins, for the record: claude-cli 14eeb7c5,
 #                  omni-agent 01e3c15f, toolchain 885be5de, all from
 #                  agentic-workspace be32a683 (release PR #80).
-# AGENTIC-WORKSPACE TEARDOWN PIDS USAGE, 2026-11-27 (#2227).
-# Taken from release-branch run 45909961058 ("Release Workspace Images", push
-# to release, success) of agentic-workspace 5d793372 (release PR #134, after
-# #133), the commit lib/agentic-workspace pins. Each digest below is what
-# `docker buildx imagetools inspect --format '{{.Manifest.Digest}}'` returns
-# for the full-commit tag 5d7933721d2d114c6b90c85a741f988863bb804e (the INDEX,
-# amd64 + arm64). Every image carries agentic.image.channel=release and
-# revision 5d793372 on both platforms, and `cosign verify` passes for each
+# AGENTIC-WORKSPACE DAEMON EXEC-INSPECT SETTLEMENT, 2026-12-12 (#2430).
+# Taken from release-branch run 49053632346 ("Release Workspace Images", push
+# to release, success) of agentic-workspace 01fdc718 (release PR #138, after
+# #136 Python + #137 Rust), the commit lib/agentic-workspace pins. Each digest
+# below is what `docker buildx imagetools inspect --format '{{.Manifest.Digest}}'`
+# returns for the full-commit tag 01fdc7181a1242415c8f7d3390b50033c127a447
+# (the INDEX, amd64 + arm64). Every image carries agentic.image.channel=release
+# and revision 01fdc718 on both platforms, and `cosign verify` passes for each
 # against AGENTIC_WORKSPACE_IDENTITY_REGEXP with the GitHub Actions OIDC
-# issuer. This release changes only the agentic_isolation library (AW #133:
-# teardown usage gains pids_peak, pids_limit, pids_limit_hits); no image
-# content or manifest moved (omni-agent 1.17.0, toolchain 1.9.0, claude-cli
-# 2.4.0). The digests move because the images are rebuilt at the new commit.
+# issuer. This release changes only the agentic_isolation + Rust docker
+# libraries (AW #136/#137: settle docker exec from daemon exec inspect); no
+# image content or manifest moved (omni-agent 1.17.0, toolchain 1.9.0,
+# claude-cli 2.4.0). The digests move because the images are rebuilt at the new
+# commit.
 #
-# omni-agent       e1fa55f4, omni-agent manifest 1.17.0.
-# toolchain        7cf2cbd1, built FROM omni e1fa55f4 in the same run (label
+# omni-agent       e8f63d45, omni-agent manifest 1.17.0.
+# toolchain        24a3f7f5, built FROM omni e8f63d45 in the same run (label
 #                  org.opencontainers.image.base.digest), manifest 1.9.0.
-# claude-cli       34a7dde8, claude-cli manifest 2.4.0.
-# scripted-agent   e7b5ad4a (record only; not a provider pin, #1918 PR 3).
+# claude-cli       5d0b7e66, claude-cli manifest 2.4.0.
+# scripted-agent   cc595996 (record only; not a provider pin, #1918 PR 3).
 #
-#                  Previous pins, for the record: claude-cli c0699765,
+#                  Previous pins, for the record: claude-cli 34a7dde8,
+#                  omni-agent e1fa55f4, toolchain 7cf2cbd1, scripted-agent
+#                  e7b5ad4a, all from agentic-workspace 5d793372 (release PR
+#                  #134, #2227). Before that claude-cli c0699765,
 #                  omni-agent 154fe1ab, toolchain 9721e427, scripted-agent
 #                  bf4b0326, all from agentic-workspace b5fb0529 (release PR
 #                  #132). Before that claude-cli bd53b216,
@@ -708,13 +712,13 @@ AP_ROLLBACK_IMAGES: Final[Mapping[WorkspaceImageProvider, str]] = MappingProxyTy
 PINNED_DIGESTS: Final[Mapping[WorkspaceImageProvider, str]] = MappingProxyType(
     {
         WorkspaceImageProvider.CLAUDE_CLI: (
-            "sha256:34a7dde80b1ed3469f338fb14c9d135d4b38d0435dde12d10a037f86168db7ea"
+            "sha256:5d0b7e66134563c816305368682dc6f9819f1cf7af7c41ec0cab7f7e160711e8"
         ),
         WorkspaceImageProvider.OMNI_AGENT: (
-            "sha256:e1fa55f4daf2b68eae32b0068c5d4d0d57f8233ad893af442dc223005fa5d1a7"
+            "sha256:e8f63d45f461deecbbe57a8d872f99c76caa1640961d187d154c727593ad3518"
         ),
         WorkspaceImageProvider.TOOLCHAIN: (
-            "sha256:7cf2cbd141b0c22ef74dd9da4c4a61e574d8aa85d53095ec456f298566ee6ec9"
+            "sha256:24a3f7f5e6438663704d9dc2308470908ea5caf05f051a5161bef884b71c8bd5"
         ),
     }
 )
@@ -861,4 +865,5 @@ PREVIOUS_DEFAULT_WORKSPACE_IMAGES: Final[tuple[str, ...]] = (
     "ghcr.io/agentparadise/agentic-workspace-toolchain@sha256:a0d3b42fafb36116a31c8d17f022ace99bee18bbc9d4002b4037fce513309335",  # 69b62e19 (#2218)
     "ghcr.io/agentparadise/agentic-workspace-toolchain@sha256:f78488938160215808a4ec55156952f31297fa959814d57fb3c7da9c725f57b7",  # bf0d8de1 (#2353)
     "ghcr.io/agentparadise/agentic-workspace-toolchain@sha256:9721e427c778fc50ac3bcde7260838f5495bfcc2facf9c3208f0ce98d2c2efa5",  # b5fb0529 (#2369)
+    "ghcr.io/agentparadise/agentic-workspace-toolchain@sha256:7cf2cbd141b0c22ef74dd9da4c4a61e574d8aa85d53095ec456f298566ee6ec9",  # 5d793372 (#2227)
 )
