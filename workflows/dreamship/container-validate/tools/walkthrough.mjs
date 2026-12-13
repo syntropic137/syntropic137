@@ -1,14 +1,8 @@
 #!/usr/bin/env node
-// In-container walkthrough: serve a built web app on 127.0.0.1, drive a fixed
-// tour with the workspace image's Playwright, and leave evidence an agent (and
-// the operator) can inspect: one PNG per `screenshot` step, a WebM of the whole
-// tour, and walkthrough.json with the verdict.
-//
-// A tour passes only if every screenshot is non-blank and the page logged zero
-// console errors, page errors and failed requests (minus the tour's declared
-// `allow_console` patterns). A tour that needs WebGPU on a software adapter is
-// SKIPPED, never passed: a CPU device renders nothing the gate can trust.
-//
+// In-container walkthrough: serve a built web app on 127.0.0.1, drive a fixed tour with
+// Playwright, and write PNGs, WebM, and walkthrough.json. Passes only with non-blank shots
+// and zero console/page/request errors (minus `allow_console`); WebGPU on a software adapter
+// is SKIPPED, never passed.
 // usage: node walkthrough.mjs --tour tour.json --out artifacts/output/walkthrough [--root DIR]
 // exit:  0 passed, 1 failed, 2 refused (bad tour/args), 3 skipped (no usable adapter)
 
