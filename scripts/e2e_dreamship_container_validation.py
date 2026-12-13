@@ -308,12 +308,13 @@ def evaluate_cancel_probe(probe: CancelProbe) -> bool:
 
 
 def cancel_remote_job(coordinator_url: str, job_id: str, token_file: Path) -> None:
-    req = urllib.request.Request(
-        f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}",
-        method="DELETE",
-        headers={"Authorization": f"Bearer {token_file.read_text().strip()}"},
-    )
     try:
+        token = token_file.read_text().strip()
+        req = urllib.request.Request(
+            f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {token}"},
+        )
         with urllib.request.urlopen(req, timeout=15):
             pass
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -321,15 +322,16 @@ def cancel_remote_job(coordinator_url: str, job_id: str, token_file: Path) -> No
 
 
 def cancel_remote_run(coordinator_url: str, run_tag: str, token_file: Path) -> None:
-    req = urllib.request.Request(
-        f"{coordinator_url}/v1/jobs",
-        method="DELETE",
-        headers={
-            "Authorization": f"Bearer {token_file.read_text().strip()}",
-            "X-Syn-Run": run_tag,
-        },
-    )
     try:
+        token = token_file.read_text().strip()
+        req = urllib.request.Request(
+            f"{coordinator_url}/v1/jobs",
+            method="DELETE",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Syn-Run": run_tag,
+            },
+        )
         with urllib.request.urlopen(req, timeout=15):
             pass
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -428,14 +430,15 @@ def cancel_probe(
 
 
 def remote_state(coordinator_url: str, job_id: str, token_file: Path) -> str:
-    req = urllib.request.Request(
-        f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}",
-        headers={"Authorization": f"Bearer {token_file.read_text().strip()}"},
-    )
     try:
+        token = token_file.read_text().strip()
+        req = urllib.request.Request(
+            f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
         with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return f"error:{exc}"[:200]
     return f"{body.get('state')}:{body.get('detail') or ''}"[:200]
 
@@ -523,8 +526,10 @@ def main() -> int:
             report.cancel = cancel_probe(name, workspace, ds_sha, coordinator_url, ns.token_file)
             print(f"cancel probe: {asdict(report.cancel)}", flush=True)
     finally:
-        cancel_remote_run(coordinator_url, f"syn:{name}", ns.token_file)
-        report.container_removed = remove_container(name)
+        try:
+            cancel_remote_run(coordinator_url, f"syn:{name}", ns.token_file)
+        finally:
+            report.container_removed = remove_container(name)
         if (workspace / "artifacts").exists():
             shutil.copytree(workspace / "artifacts", evidence / "artifacts", dirs_exist_ok=True)
     report.passed = (
