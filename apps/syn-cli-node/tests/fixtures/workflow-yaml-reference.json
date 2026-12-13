@@ -115,6 +115,53 @@
       ],
       "document_sha256": "ba5fa599e7aa240dbd70a28180b0baf7f26d908221b1b2f2efdc5a167ca20979"
     },
+    "workflows/dreamship/gauntlet-closed-loop/workflow.yaml": {
+      "phases": [
+        {
+          "id": "freeze",
+          "order": 1,
+          "model": null,
+          "prompt_file": "phases/freeze.md"
+        },
+        {
+          "id": "implement",
+          "order": 2,
+          "model": null,
+          "prompt_file": "phases/implement.md"
+        },
+        {
+          "id": "integrate",
+          "order": 3,
+          "model": null,
+          "prompt_file": "phases/integrate.md"
+        },
+        {
+          "id": "validate",
+          "order": 4,
+          "model": null,
+          "prompt_file": null
+        },
+        {
+          "id": "clarity",
+          "order": 5,
+          "model": null,
+          "prompt_file": "phases/clarity.md"
+        },
+        {
+          "id": "review",
+          "order": 6,
+          "model": null,
+          "prompt_file": "phases/review.md"
+        },
+        {
+          "id": "admit",
+          "order": 7,
+          "model": null,
+          "prompt_file": null
+        }
+      ],
+      "document_sha256": "9d6d1d5a4183f64eb392d8f97b472bba8ed04411f3e549c117ae8071c2beae34"
+    },
     "workflows/dreamship/implement-v6/workflow.yaml": {
       "phases": [
         {
