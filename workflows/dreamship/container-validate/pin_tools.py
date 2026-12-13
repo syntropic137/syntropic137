@@ -4,19 +4,22 @@
 
 usage: uv run python workflows/dreamship/container-validate/pin_tools.py <commit>
 
-The commit must be pushed and contain the tools byte-for-byte as they are in
-the working tree; `--check` verifies the YAML already matches the files.
+The commit must exist in git and contain every tool byte-for-byte as it is in
+the working tree; `--check` verifies both the hashes and the pinned commit.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Final
 
 HERE: Final = Path(__file__).resolve().parent
+REPO_ROOT: Final = HERE.parents[2]
+TOOLS_REL: Final = "workflows/dreamship/container-validate/tools"
 WORKFLOWS: Final = (HERE / "workflow.yaml",)
 TOOLS: Final = (
     "bs_contract.py",
@@ -32,6 +35,7 @@ TOOLS: Final = (
 )
 _SUMS: Final = re.compile(r"(cat > SHA256SUMS <<'SUMS'\n)(.*?)(\n\s*SUMS\n)", re.S)
 _COMMIT: Final = re.compile(r"(syntropic137/syntropic137/)([^/]+)(/workflows/dreamship/)")
+_SHA40: Final = re.compile(r"[0-9a-f]{40}")
 
 
 def sums(indent: str) -> str:
@@ -42,29 +46,60 @@ def sums(indent: str) -> str:
     return "\n".join(lines)
 
 
-def pinned(text: str, commit: str | None) -> str:
+def verify_commit_matches_tree(commit: str) -> None:
+    if not _SHA40.fullmatch(commit):
+        raise SystemExit(f"pinned commit must be a full 40-hex sha, got {commit!r}")
+    for name in TOOLS:
+        res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"{commit}:{TOOLS_REL}/{name}"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise SystemExit(f"commit {commit} missing {TOOLS_REL}/{name}")
+        tree_sha = hashlib.sha256((HERE / "tools" / name).read_bytes()).hexdigest()
+        git_sha = hashlib.sha256(res.stdout).hexdigest()
+        if tree_sha != git_sha:
+            raise SystemExit(
+                f"tool {name} differs at {commit}: git={git_sha[:12]} tree={tree_sha[:12]}"
+            )
+
+
+def _extract_commits(text: str, workflow: Path) -> set[str]:
+    found = {m.group(2) for m in _COMMIT.finditer(text)}
+    if not found:
+        raise SystemExit(f"{workflow} has no pinned tool commit URL")
+    return found
+
+
+def pinned(text: str, commit: str | None, workflow: Path) -> str:
     match = _SUMS.search(text)
     if match is None:
-        raise SystemExit("workflow.yaml has no SHA256SUMS heredoc")
+        raise SystemExit(f"{workflow} has no SHA256SUMS heredoc")
+    commits = _extract_commits(text, workflow)
     indent = re.match(r"\s*", match.group(3).lstrip("\n")).group(0)  # type: ignore[union-attr]
     text = _SUMS.sub(lambda m: m.group(1) + sums(indent) + m.group(3), text)
     if commit is not None:
-        if not re.fullmatch(r"[0-9a-f]{40}", commit):
-            raise SystemExit("commit must be a full 40-hex sha")
-        text = _COMMIT.sub(lambda m: m.group(1) + commit + m.group(3), text)
+        verify_commit_matches_tree(commit)
+        text, count = _COMMIT.subn(lambda m: m.group(1) + commit + m.group(3), text)
+        if count == 0:
+            raise SystemExit(f"{workflow} has no pinned tool commit URL")
+    else:
+        for existing in sorted(commits):
+            verify_commit_matches_tree(existing)
     return text
 
 
 def main(argv: list[str]) -> int:
     if argv == ["--check"]:
-        stale = [w for w in WORKFLOWS if pinned(w.read_text(), None) != w.read_text()]
+        stale = [w for w in WORKFLOWS if pinned(w.read_text(), None, w) != w.read_text()]
         print("tools pinned" if not stale else f"tools NOT pinned in {stale}: run pin_tools.py")
         return 0 if not stale else 1
     if len(argv) != 1:
         print(__doc__, file=sys.stderr)
         return 2
     for workflow in WORKFLOWS:
-        workflow.write_text(pinned(workflow.read_text(), argv[0]))
+        workflow.write_text(pinned(workflow.read_text(), argv[0], workflow))
     return 0
 
 
