@@ -62,7 +62,7 @@ def acquire_slot(
         raise RefusedArgs(f"--max-concurrent must be 1..{MAX_CONCURRENT_CEILING}")
     slots_dir.mkdir(parents=True, exist_ok=True)
     while True:
-        if stop is not None and stop.signum is not None:
+        if (stop is not None and stop.signum is not None) or clock() >= deadline:
             yield None
             return
         for slot in range(max_concurrent):
@@ -194,13 +194,16 @@ def spawn_with_pumps[T](
     )
     assert proc.stdout is not None and proc.stderr is not None
     pumps = [
-        threading.Thread(target=pump, args=(proc.stdout, (log, sys.stdout), seen)),
-        threading.Thread(target=pump, args=(proc.stderr, (log, sys.stderr), seen)),
+        threading.Thread(target=pump, args=(proc.stdout, (log, sys.stdout), seen), daemon=True),
+        threading.Thread(target=pump, args=(proc.stderr, (log, sys.stderr), seen), daemon=True),
     ]
     for thread in pumps:
         thread.start()
     try:
         return wait_fn(proc)
+    except BaseException:
+        kill_group(proc, grace_s=1.0)
+        raise
     finally:
         for thread in pumps:
             thread.join(timeout=5)

@@ -121,3 +121,28 @@ def test_spawn_with_pumps_captures_output_and_returns_wait_value(tmp_path: Path)
     assert rc == 0
     assert seen.result_dir == "/tmp/out1"
     assert "bs: PASS" in log_path.read_text()
+
+
+def test_acquire_slot_refuses_when_deadline_already_expired(tmp_path: Path) -> None:
+    with sup.acquire_slot(tmp_path, 1, time.monotonic() - 1.0) as slot:
+        assert slot is None
+
+
+def test_spawn_with_pumps_terminates_child_group_when_wait_raises(tmp_path: Path) -> None:
+    captured: list[subprocess.Popen[bytes]] = []
+
+    def _boom(proc: subprocess.Popen[bytes]) -> int:
+        captured.append(proc)
+        raise RuntimeError("wait boom")
+
+    with pytest.raises(RuntimeError, match="wait boom"), (tmp_path / "bs.log").open("w") as log:
+        sup.spawn_with_pumps(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            {},
+            log,
+            sup.Seen(),
+            _boom,
+        )
+    assert len(captured) == 1
+    assert captured[0].poll() is not None
+    assert not sup.group_alive(captured[0].pid)
