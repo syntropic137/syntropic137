@@ -270,11 +270,15 @@ def test_pin_tools_rejects_bad_sha_and_stale_hashes_even_in_shallow_clone(
     spec.loader.exec_module(pin)
 
     # Non-shallow unknown commit still fails closed.
+    monkeypatch.setattr(pin, "_commit_absent_in_shallow_clone", lambda _c: False)
     with pytest.raises(SystemExit):
         pin.verify_commit_matches_tree("0" * 40, allow_shallow_absent=True)
 
-    # Shallow clone missing historical commit still rejects invalid SHA format and stale hashes.
+    # Shallow clone missing historical commit still fails closed on explicit commit pin,
+    # and still rejects invalid SHA format and stale hashes in --check mode.
     monkeypatch.setattr(pin, "_commit_absent_in_shallow_clone", lambda _c: True)
+    with pytest.raises(SystemExit):
+        pin.verify_commit_matches_tree("0" * 40, allow_shallow_absent=False)
     with pytest.raises(SystemExit):
         pin.verify_commit_matches_tree("not-a-sha", allow_shallow_absent=True)
     text = PINNED["gauntlet-closed-loop"].read_text()
