@@ -44,17 +44,28 @@ def _bs(root: Path, label: str, status: str = "passed", survivors: int = 0) -> N
     (out / "bs-result.json").write_text(json.dumps(record))
 
 
-def _walk(root: Path, status: str = "passed", video: bool = True) -> None:
+def _walk(
+    root: Path,
+    status: str = "passed",
+    video: bool = True,
+    media: bool = True,
+    page_errors: list[str] | None = None,
+    failures: list[str] | None = None,
+) -> None:
     out = root / "walkthrough"
     out.mkdir(parents=True)
+    if media:
+        (out / "01-home.png").write_bytes(b"\x89PNG\r\n")
+        if video:
+            (out / "walkthrough.webm").write_bytes(b"\x1a\x45\xdf\xa3")
     record = {
         "status": status,
         "shots": [{"file": "01-home.png"}],
         "video": {"file": "walkthrough.webm"} if video else None,
         "console_errors": [],
-        "page_errors": [],
+        "page_errors": page_errors or [],
         "failed_requests": [],
-        "failures": [],
+        "failures": failures or [],
     }
     (out / "walkthrough.json").write_text(json.dumps(record))
 
@@ -75,6 +86,9 @@ def test_all_green_evidence_passes(tmp_path: Path) -> None:
         (lambda p: (_bs(p, "t", survivors=1), _walk(p)), "survived"),
         (lambda p: (_bs(p, "t"), _walk(p, status="skipped")), "walkthrough: skipped"),
         (lambda p: (_bs(p, "t"), _walk(p, video=False)), "without screenshots or video"),
+        (lambda p: (_bs(p, "t"), _walk(p, media=False)), "missing or empty media"),
+        (lambda p: (_bs(p, "t"), _walk(p, page_errors=["err"])), "browser/request error"),
+        (lambda p: (_bs(p, "t"), _walk(p, failures=["bad"])), "recorded failure"),
         (lambda p: _walk(p), "no bs job ran"),
         (lambda p: _bs(p, "t"), "no walkthrough ran"),
         # The exec stream was cut and docker exec said 0: the step dir has a log, no result.

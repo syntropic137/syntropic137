@@ -124,9 +124,10 @@ def read_walk(path: Path) -> Walk:
 def judge(artifacts: Path) -> Validation:
     jobs = [read_bs(p) for p in sorted((artifacts / "bs").glob("*/bs-result.json"))]
     unfinished = _unfinished(artifacts)
-    walk_file = artifacts / "walkthrough" / "walkthrough.json"
+    walk_dir = artifacts / "walkthrough"
+    walk_file = walk_dir / "walkthrough.json"
     walk = read_walk(walk_file) if walk_file.is_file() else None
-    reasons = [*_bs_reasons(jobs), *unfinished, *_walk_reasons(walk)]
+    reasons = [*_bs_reasons(jobs), *unfinished, *_walk_reasons(walk, walk_dir)]
     return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
 
 
@@ -154,14 +155,34 @@ def _bs_reasons(jobs: list[BsJob]) -> list[str]:
     return reasons
 
 
-def _walk_reasons(walk: Walk | None) -> list[str]:
+def _nonempty_media(walk_dir: Path, rel: str) -> bool:
+    if not rel or Path(rel).is_absolute():
+        return False
+    root = walk_dir.resolve()
+    target = (walk_dir / rel).resolve()
+    return target.is_relative_to(root) and target.is_file() and target.stat().st_size > 0
+
+
+def _missing_media(walk_dir: Path, walk: Walk) -> list[str]:
+    names = [*walk.shots, walk.video] if walk.video is not None else list(walk.shots)
+    return [f for f in names if not _nonempty_media(walk_dir, f)]
+
+
+def _walk_reasons(walk: Walk | None, walk_dir: Path) -> list[str]:
     if walk is None:
         return ["no walkthrough ran"]
+    reasons: list[str] = []
     if walk.status != "passed":
-        return [f"walkthrough: {walk.status}"]
+        reasons.append(f"walkthrough: {walk.status}")
+    if walk.errors:
+        reasons.append(f"walkthrough: {walk.errors} browser/request error(s)")
+    if walk.failures:
+        reasons.append(f"walkthrough: {len(walk.failures)} recorded failure(s)")
     if not walk.shots or walk.video is None:
-        return ["walkthrough passed without screenshots or video"]
-    return []
+        reasons.append("walkthrough passed without screenshots or video")
+    elif missing := _missing_media(walk_dir, walk):
+        reasons.append(f"walkthrough: missing or empty media ({', '.join(missing)})")
+    return reasons
 
 
 def summary(v: Validation) -> str:
