@@ -190,28 +190,25 @@ def _op_end(args: list[str]) -> int:
     raise RefusedArgs("only `bs remote <op>` and `bs test` run as a step")
 
 
+def _check_place_value(value: str) -> None:
+    if value != REQUIRED_PLACE:
+        raise RefusedArgs(f"--place {value} refused: steps run --place {REQUIRED_PLACE}")
+
+
 def _with_place(args: list[str], insert_at: int) -> list[str]:
+    prefix = args[: args.index("--")] if "--" in args else args
     seen_place = 0
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--":
-            break
+    it = iter(prefix)
+    for arg in it:
         if arg == "--place":
-            if i + 1 >= len(args):
+            value = next(it, None)
+            if value is None:
                 raise RefusedArgs("--place requires a value")
-            value = args[i + 1]
-            if value != REQUIRED_PLACE:
-                raise RefusedArgs(f"--place {value} refused: steps run --place {REQUIRED_PLACE}")
+            _check_place_value(value)
             seen_place += 1
-            i += 2
-            continue
-        if arg.startswith("--place="):
-            value = arg.split("=", 1)[1]
-            if value != REQUIRED_PLACE:
-                raise RefusedArgs(f"--place {value} refused: steps run --place {REQUIRED_PLACE}")
+        elif arg.startswith("--place="):
+            _check_place_value(arg.split("=", 1)[1])
             seen_place += 1
-        i += 1
     if seen_place > 1:
         raise RefusedArgs("duplicate --place flags refused")
     if seen_place == 1:
@@ -522,6 +519,55 @@ class StepConfig:
     heartbeat_s: float = 60.0
 
 
+def _resolve_result_dir(seen: _Seen, store: Path | None) -> Path | None:
+    if seen.result_dir:
+        return Path(seen.result_dir)
+    return _newest_result_dir(store) if store is not None else None
+
+
+def _interrupted_status(stop: _Stop) -> StepStatus:
+    return StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
+
+
+def _spawn_and_wait(
+    cfg: StepConfig,
+    argv: list[str],
+    child_env: dict[str, str],
+    deadline: float,
+    stop: _Stop,
+    seen: _Seen,
+    store: Path,
+    log: TextIO,
+) -> tuple[StepStatus, int | None, Cleanup]:
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            start_new_session=True,
+            preexec_fn=_set_parent_death_signal,
+        )
+    except OSError as exc:
+        log.write(f"bs_step: failed to spawn {cfg.bs!r}: {exc}\n")
+        return (
+            StepStatus.INFRA,
+            None,
+            Cleanup(remote_cancel=RemoteCancel.NO_JOB, remote_cancel_detail=str(exc)),
+        )
+    assert proc.stdout is not None and proc.stderr is not None
+    pumps = [
+        threading.Thread(target=_pump, args=(proc.stdout, (log, sys.stdout), seen)),
+        threading.Thread(target=_pump, args=(proc.stderr, (log, sys.stderr), seen)),
+    ]
+    for pump in pumps:
+        pump.start()
+    outcome = _wait(proc, cfg, deadline, stop, seen, store)
+    for pump in pumps:
+        pump.join(timeout=5)
+    return outcome
+
+
 def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult:
     started = time.monotonic()
     deadline = started + cfg.timeout_s
@@ -531,47 +577,15 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
     store = cfg.store_root / cfg.label
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
     with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline, stop=stop) as slot:
-        if slot is None:
-            wait_status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
-            return _result(cfg, argv, wait_status, None, started, _Seen(), None)
-        if stop.signum is not None or time.monotonic() >= deadline:
-            wait_status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
-            return _result(cfg, argv, wait_status, None, started, _Seen(), slot)
+        if slot is None or stop.signum is not None or time.monotonic() >= deadline:
+            return _result(cfg, argv, _interrupted_status(stop), None, started, _Seen(), slot)
         child_env = {**env, "BS_RUN_TAG": cfg.run_tag, "BS_WHERE": "remote"}
         seen = _Seen()
         with (cfg.out / LOG_FILE).open("w") as log:
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=child_env,
-                    start_new_session=True,
-                    preexec_fn=_set_parent_death_signal,
-                )
-            except OSError as exc:
-                log.write(f"bs_step: failed to spawn {cfg.bs!r}: {exc}\n")
-                return _result(
-                    cfg,
-                    argv,
-                    StepStatus.INFRA,
-                    None,
-                    started,
-                    seen,
-                    slot,
-                    Cleanup(remote_cancel=RemoteCancel.NO_JOB, remote_cancel_detail=str(exc)),
-                )
-            assert proc.stdout is not None and proc.stderr is not None
-            pumps = [
-                threading.Thread(target=_pump, args=(proc.stdout, (log, sys.stdout), seen)),
-                threading.Thread(target=_pump, args=(proc.stderr, (log, sys.stderr), seen)),
-            ]
-            for pump in pumps:
-                pump.start()
-            status, exit_code, cleanup = _wait(proc, cfg, deadline, stop, seen, store)
-            for pump in pumps:
-                pump.join(timeout=5)
-        result_dir = Path(seen.result_dir) if seen.result_dir else _newest_result_dir(store)
+            status, exit_code, cleanup = _spawn_and_wait(
+                cfg, argv, child_env, deadline, stop, seen, store, log
+            )
+        result_dir = _resolve_result_dir(seen, store)
         with contextlib.suppress(OSError):
             _keep_evidence(result_dir, cfg.out)
         return _result(cfg, argv, status, exit_code, started, seen, slot, cleanup, result_dir)
@@ -614,6 +628,38 @@ class _Heartbeat:
         )
 
 
+def _should_cancel_after_exit(code: int, seen: _Seen, store: Path | None) -> bool:
+    if code == 0:
+        return False
+    if read_bs_record(_resolve_result_dir(seen, store)).outcome is not None:
+        return False
+    return seen.job_id is not None or code < 0
+
+
+def _finish_exited(
+    proc: subprocess.Popen[bytes], cfg: StepConfig, seen: _Seen, store: Path | None
+) -> tuple[StepStatus, int | None, Cleanup]:
+    code = proc.returncode
+    # bs exited by itself; anything it left in its group is still ours to end.
+    survivors = kill_group(proc, cfg.grace_s) if group_alive(proc.pid) else 0
+    status = _EXIT_STATUS.get(code, StepStatus.FAILED)
+    remote_cancel, detail = (
+        _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
+        if _should_cancel_after_exit(code, seen, store)
+        else (RemoteCancel.NOT_NEEDED, "")
+    )
+    return (
+        status,
+        code,
+        Cleanup(
+            process_group_killed=survivors == 0,
+            survivors=survivors,
+            remote_cancel=remote_cancel,
+            remote_cancel_detail=detail,
+        ),
+    )
+
+
 def _wait(
     proc: subprocess.Popen[bytes],
     cfg: StepConfig,
@@ -629,31 +675,7 @@ def _wait(
         beat.tick()
         time.sleep(0.1)
     else:
-        code = proc.returncode
-        # bs exited by itself; anything it left in its group is still ours to end.
-        survivors = kill_group(proc, cfg.grace_s) if group_alive(proc.pid) else 0
-        status = _EXIT_STATUS.get(code, StepStatus.FAILED)
-        rdir = (
-            Path(seen.result_dir)
-            if seen.result_dir
-            else (_newest_result_dir(store) if store else None)
-        )
-        rec = read_bs_record(rdir)
-        remote_cancel = RemoteCancel.NOT_NEEDED
-        detail = ""
-        if code != 0 and rec.outcome is None and (seen.job_id is not None or code < 0):
-            remote_cancel, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
-        return (
-            status,
-            code,
-            Cleanup(
-                process_group_killed=survivors == 0,
-                survivors=survivors,
-                remote_cancel=remote_cancel,
-                remote_cancel_detail=detail,
-            ),
-        )
-    status = StepStatus.CANCELLED if stop.signum is not None else StepStatus.TIMED_OUT
+        return _finish_exited(proc, cfg, seen, store)
     survivors = kill_group(proc, cfg.grace_s)
     remote, detail = _cancel_remote(cfg.coordinator, seen, cfg.run_tag)
     cleanup = Cleanup(
@@ -662,7 +684,7 @@ def _wait(
         remote_cancel=remote,
         remote_cancel_detail=detail,
     )
-    return status, None, cleanup
+    return _interrupted_status(stop), None, cleanup
 
 
 def _cancel_remote(
