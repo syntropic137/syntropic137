@@ -36,7 +36,7 @@ class BsJob:
     snapshot_sha: str | None
     worker: str | None
     duration_s: float | None
-    survivors: int
+    survivors: int | None
     remote_cancel: str
 
 
@@ -92,7 +92,11 @@ def read_bs(path: Path) -> BsJob:
         snapshot_sha=_s(rec, "snapshot_sha"),
         worker=_s(rec, "worker"),
         duration_s=float(duration) if isinstance(duration, int | float) else None,
-        survivors=survivors if isinstance(survivors, int) else 0,
+        survivors=(
+            survivors
+            if isinstance(survivors, int) and not isinstance(survivors, bool) and survivors >= 0
+            else None
+        ),
         remote_cancel=_s(cleanup, "remote_cancel") or "not_needed",
     )
 
@@ -121,13 +125,36 @@ def read_walk(path: Path) -> Walk:
     )
 
 
+def _read_all_bs(artifacts: Path) -> tuple[list[BsJob], list[str]]:
+    jobs: list[BsJob] = []
+    errors: list[str] = []
+    for path in sorted((artifacts / "bs").glob("*/bs-result.json")):
+        try:
+            jobs.append(read_bs(path))
+        except (OSError, ValueError) as exc:
+            errors.append(f"bs {path.parent.name}: malformed bs-result.json ({exc})")
+    return jobs, errors
+
+
+def _read_walk_safe(walk_file: Path) -> tuple[Walk | None, list[str]]:
+    if not walk_file.is_file():
+        return None, []
+    try:
+        return read_walk(walk_file), []
+    except (OSError, ValueError) as exc:
+        return None, [f"walkthrough: malformed walkthrough.json ({exc})"]
+
+
 def judge(artifacts: Path) -> Validation:
-    jobs = [read_bs(p) for p in sorted((artifacts / "bs").glob("*/bs-result.json"))]
+    jobs, bs_parse_errors = _read_all_bs(artifacts)
     unfinished = _unfinished(artifacts)
     walk_dir = artifacts / "walkthrough"
-    walk_file = walk_dir / "walkthrough.json"
-    walk = read_walk(walk_file) if walk_file.is_file() else None
-    reasons = [*_bs_reasons(jobs), *unfinished, *_walk_reasons(walk, walk_dir)]
+    walk, walk_parse_errors = _read_walk_safe(walk_dir / "walkthrough.json")
+    bs_reasons = bs_parse_errors if (bs_parse_errors and not jobs) else _bs_reasons(jobs)
+    if bs_parse_errors and jobs:
+        bs_reasons = [*bs_reasons, *bs_parse_errors]
+    walk_reasons = walk_parse_errors or _walk_reasons(walk, walk_dir)
+    reasons = [*bs_reasons, *unfinished, *walk_reasons]
     return Validation(schema=1, passed=not reasons, reasons=reasons, bs=jobs, walkthrough=walk)
 
 
@@ -150,7 +177,9 @@ def _bs_reasons(jobs: list[BsJob]) -> list[str]:
     for job in jobs:
         if job.status != "passed" or job.outcome != "PASS":
             reasons.append(f"bs {job.label}: {job.status} ({job.outcome})")
-        if job.survivors:
+        if job.survivors is None:
+            reasons.append(f"bs {job.label}: missing or invalid cleanup.survivors")
+        elif job.survivors:
             reasons.append(f"bs {job.label}: {job.survivors} process group(s) survived")
     return reasons
 

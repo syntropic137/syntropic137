@@ -92,6 +92,24 @@ def test_all_green_evidence_passes(tmp_path: Path) -> None:
         (lambda p: (_bs(p, "t", outcome=None), _walk(p)), "bs t: passed (None)"),
         (lambda p: (_bs(p, "t", outcome="BUILD_FAIL"), _walk(p)), "bs t: passed (BUILD_FAIL)"),
         (lambda p: (_bs(p, "t", survivors=1), _walk(p)), "survived"),
+        (
+            lambda p: (
+                _bs(p, "t"),
+                (p / "bs" / "t" / "bs-result.json").write_text(
+                    json.dumps({"label": "t", "status": "passed", "outcome": "PASS"})
+                ),
+                _walk(p),
+            ),
+            "missing or invalid cleanup.survivors",
+        ),
+        (
+            lambda p: (
+                _bs(p, "t"),
+                _walk(p),
+                (p / "walkthrough" / "walkthrough.json").write_text("{"),
+            ),
+            "malformed walkthrough.json",
+        ),
         (lambda p: (_bs(p, "t"), _walk(p, status="skipped")), "walkthrough: skipped"),
         (lambda p: (_bs(p, "t"), _walk(p, video=False)), "without screenshots or video"),
         (lambda p: (_bs(p, "t"), _walk(p, media=False)), "missing or empty media"),
