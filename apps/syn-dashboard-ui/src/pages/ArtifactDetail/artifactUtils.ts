@@ -29,6 +29,8 @@ const BINARY_CONTENT_TYPES: ReadonlySet<string> = new Set([
   'image/gif',
   'image/webp',
   'application/pdf',
+  'video/webm',
+  'video/mp4',
   'application/octet-stream',
 ])
 
@@ -40,6 +42,11 @@ export function isBinary(artifact: ArtifactResponse): boolean {
 /** Check if artifact should be rendered as an image from its bytes */
 export function isImage(artifact: ArtifactResponse): boolean {
   return isBinary(artifact) && artifact.content_type.startsWith('image/')
+}
+
+/** Check if artifact is a video (e.g. an in-container walkthrough) the browser can play */
+export function isVideo(artifact: ArtifactResponse): boolean {
+  return isBinary(artifact) && artifact.content_type.startsWith('video/')
 }
 
 export function buildBreadcrumbs(artifact: ArtifactResponse): BreadcrumbItem[] {
