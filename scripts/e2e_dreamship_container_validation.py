@@ -58,6 +58,7 @@ WORKFLOW_DIR: Final = REPO_ROOT / "workflows" / "dreamship" / "container-validat
 DS_REMOTE: Final = "https://github.com/AweHelm/dream-ship-os.git"
 _SHA40: Final = re.compile(r"[0-9a-f]{40}")
 _PID_RE: Final = re.compile(r"^[1-9][0-9]{0,9}$")
+_JOB_ID_RE: Final = re.compile(r"\bjob ([0-9a-f]{32})\b")
 
 
 @dataclass
@@ -246,15 +247,19 @@ def signal_container_process(
 
 
 def remove_container(name: str) -> bool:
-    """Force-remove container and confirm absence via `docker inspect` (fail closed)."""
+    """Force-remove container and confirm absence via `docker ps` (fail closed on daemon errors)."""
     try:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
-        inspect = subprocess.run(
-            ["docker", "inspect", name], capture_output=True, timeout=15, check=False
+        listed = subprocess.run(
+            ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
     except (subprocess.SubprocessError, OSError):
         return False
-    return inspect.returncode != 0
+    return listed.returncode == 0 and name not in listed.stdout.splitlines()
 
 
 def run_step(
@@ -304,8 +309,8 @@ def evaluate_cancel_probe(probe: CancelProbe) -> bool:
 
 def cancel_remote_job(coordinator_url: str, job_id: str, token_file: Path) -> None:
     req = urllib.request.Request(
-        f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}/cancel",
-        method="POST",
+        f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}",
+        method="DELETE",
         headers={"Authorization": f"Bearer {token_file.read_text().strip()}"},
     )
     try:
@@ -313,6 +318,39 @@ def cancel_remote_job(coordinator_url: str, job_id: str, token_file: Path) -> No
             pass
     except (urllib.error.URLError, TimeoutError, OSError):
         pass
+
+
+def cancel_remote_run(coordinator_url: str, run_tag: str, token_file: Path) -> None:
+    req = urllib.request.Request(
+        f"{coordinator_url}/v1/jobs",
+        method="DELETE",
+        headers={
+            "Authorization": f"Bearer {token_file.read_text().strip()}",
+            "X-Syn-Run": run_tag,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+
+def _scraped_job_id(workspace: Path) -> str | None:
+    result_path = workspace / "artifacts" / "cancel-probe" / "bs-result.json"
+    if result_path.exists():
+        try:
+            jid = json.loads(result_path.read_text()).get("job_id")
+            if isinstance(jid, str) and jid:
+                return jid
+        except (OSError, json.JSONDecodeError):
+            pass
+    log_path = workspace / "artifacts" / "cancel-probe" / "bs.log"
+    if log_path.exists():
+        match = _JOB_ID_RE.search(log_path.read_text(errors="replace"))
+        if match is not None:
+            return match.group(1)
+    return None
 
 
 def cancel_probe(
@@ -338,6 +376,7 @@ def cancel_probe(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    completed_cleanly = False
     try:
         log = workspace / "artifacts" / "cancel-probe" / "bs.log"
         end = time.monotonic() + wait_queued_s
@@ -350,21 +389,24 @@ def cancel_probe(
                 break
             time.sleep(0.5)
         if not queued or not pid_file.exists():
-            signal_container_process(name, pid_file, client)
             return probe
         pid = pid_file.read_text().strip()
         if not _PID_RE.fullmatch(pid):
-            signal_container_process(name, pid_file, client)
             return probe
         sh(["docker", "exec", name, "kill", "-TERM", pid])
         client.wait(timeout=120)
         probe.step_exit = client.returncode
+        completed_cleanly = True
     except (subprocess.SubprocessError, OSError):
-        signal_container_process(name, pid_file, client)
         return probe
     finally:
         if client.poll() is None:
             signal_container_process(name, pid_file, client)
+        if not completed_cleanly:
+            jid = _scraped_job_id(workspace)
+            if jid:
+                cancel_remote_job(coordinator_url, jid, token_file)
+            cancel_remote_run(coordinator_url, f"syn:{name}", token_file)
 
     result_path = workspace / "artifacts" / "cancel-probe" / "bs-result.json"
     if not result_path.exists():
@@ -481,6 +523,7 @@ def main() -> int:
             report.cancel = cancel_probe(name, workspace, ds_sha, coordinator_url, ns.token_file)
             print(f"cancel probe: {asdict(report.cancel)}", flush=True)
     finally:
+        cancel_remote_run(coordinator_url, f"syn:{name}", ns.token_file)
         report.container_removed = remove_container(name)
         if (workspace / "artifacts").exists():
             shutil.copytree(workspace / "artifacts", evidence / "artifacts", dirs_exist_ok=True)

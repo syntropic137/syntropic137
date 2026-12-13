@@ -112,6 +112,28 @@ def test_cancel_probe_signals_container_pid_before_client_terminate_on_failure(
 
     monkeypatch.setattr(e2e.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(e2e.subprocess, "run", _fake_run)
+    cancel_calls: list[tuple[str, str, str | None]] = []
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    def _fake_urlopen(req: object, timeout: float = 15) -> _FakeResp:
+        del timeout
+        method = req.get_method()  # type: ignore[attr-defined]
+        url = req.full_url  # type: ignore[attr-defined]
+        run_hdr = req.headers.get("X-syn-run")  # type: ignore[attr-defined]
+        cancel_calls.append((method, url, run_hdr))
+        return _FakeResp()
+
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", _fake_urlopen)
+    log_dir = tmp_path / "artifacts" / "cancel-probe"
+    log_dir.mkdir(parents=True)
+    jid = "a" * 32
+    (log_dir / "bs.log").write_text(f"bs remote: job {jid} submitted\n")
     token = tmp_path / "token"
     token.write_text("tok")
     probe = e2e.cancel_probe(
@@ -125,20 +147,32 @@ def test_cancel_probe_signals_container_pid_before_client_terminate_on_failure(
     assert probe.passed is False
     assert ["docker", "exec", "c-test", "kill", "-TERM", "4242"] in sent_cmds
     assert fake.terminated is True
+    assert ("DELETE", f"http://bs-coord.example:7878/v1/jobs/{jid}", None) in cancel_calls
+    assert ("DELETE", "http://bs-coord.example:7878/v1/jobs", "syn:c-test") in cancel_calls
 
 
-def test_remove_container_fails_closed_when_container_persists(
+def test_remove_container_fails_closed_on_daemon_error_and_persisting_container(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Persisting container -> False.
     def _still_there(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        stdout = "c-stuck\n" if cmd[:2] == ["docker", "ps"] else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
 
     monkeypatch.setattr(e2e.subprocess, "run", _still_there)
     assert e2e.remove_container("c-stuck") is False
 
+    # Docker daemon error on ps -> False (fail closed, never treated as absent).
+    def _daemon_err(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        rc = 1 if cmd[:2] == ["docker", "ps"] else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "Cannot connect to Docker daemon")
+
+    monkeypatch.setattr(e2e.subprocess, "run", _daemon_err)
+    assert e2e.remove_container("c-err") is False
+
+    # Daemon responds 0 and container not listed -> True.
     def _removed(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        rc = 1 if cmd[:2] == ["docker", "inspect"] else 0
-        return subprocess.CompletedProcess(cmd, rc, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(e2e.subprocess, "run", _removed)
     assert e2e.remove_container("c-gone") is True
