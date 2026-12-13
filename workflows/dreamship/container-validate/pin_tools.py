@@ -20,7 +20,11 @@ from typing import Final
 HERE: Final = Path(__file__).resolve().parent
 REPO_ROOT: Final = HERE.parents[2]
 TOOLS_REL: Final = "workflows/dreamship/container-validate/tools"
-WORKFLOWS: Final = (HERE / "workflow.yaml",)
+WORKFLOWS: Final = (
+    HERE / "workflow.yaml",
+    HERE.parent / "container-validate-probe/workflow.yaml",
+    HERE.parent / "walkthrough-probe/workflow.yaml",
+)
 TOOLS: Final = (
     "bs_contract.py",
     "bs_coordinator.py",

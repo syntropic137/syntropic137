@@ -1,0 +1,111 @@
+id: dreamship-container-validate-probe
+name: dreamship-container-validate-probe
+description: >
+  Repo-free, 0-token probe of the dreamship-container-validate machinery on a
+  real Syntropic137 stack: one command phase runs the same tools against
+  DreamShip at a pinned commit (bs needs no checkout for an explicit SHA) and
+  walks a live site (syntropic137.com while www.awehelm.com is parked). For
+  deployments whose GitHub App cannot clone AweHelm/dream-ship-os yet (gap G3).
+  See ../container-validate/README.md.
+type: custom
+classification: simple
+requires_repos: false
+
+phases:
+  - id: validate
+    name: Compile and test DreamShip off the tower, run Playwright walkthrough
+    order: 1
+    kind: command
+    clone_repos: false
+    timeout_seconds: 1800
+    resources:
+      memory_mb: 4096
+      pids_limit: 1024
+    commands:
+      - name: install-tools
+        timeout_seconds: 120
+        run: |
+          set -eu
+          T=/workspace/.tools
+          mkdir -p "$T/tours"
+          cd "$T"
+          cat > SHA256SUMS <<'SUMS'
+          e4bd73d56f391ab174cb782866d3c13af857eeb337a2b7adf2349ec35bc7c6b6  bs_contract.py
+          313ce6f4130e8c0af4808a7c8b3d7a46fd6a55bd2e8047050561ef64c58ce7c1  bs_coordinator.py
+          9947ba1562afea18c62247b47fbc45dbe960b889f86dea953df3e815a7765eef  bs_result.py
+          7a1cb131d85b9ab9856e737b64c77a43a757a191e6cb749c4000235aa9a0c4a5  bs_step.py
+          e33dcd072768c007a03b800f3cb328c855c3d1c483233e149a364858947fb45b  bs_supervise.py
+          a9bb7e91bc73a5ed3c8028612bd0368ac528c0249d1c4cc51d3c389ec91ff7bc  walkthrough.mjs
+          a1900f3087c88f77e9a1a76cbc560201d6418bc1164a9b0ce4e76a77ccc4f7a7  verdict.py
+          a0a72a37fa597719bc79b42f4fe5a9b0d7afc1c6b4de44dd343bc3f797ef7e29  admission_gate.py
+          617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json
+          9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json
+          SUMS
+          if ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then
+            B=https://raw.githubusercontent.com/syntropic137/syntropic137/10bddee207b36a51625e669791d48851dca8cbb9/workflows/dreamship/container-validate/tools
+            for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL "$B/$f" -o "$f"; done
+            sha256sum -c SHA256SUMS
+          fi
+          command -v bs || test -x "$T/bs" || { echo "bs client absent from the image (design gap G5)"; exit 3; }
+          mkdir -p /workspace/artifacts/output/bs
+
+      - name: bs-test
+        timeout_seconds: 900
+        run: >-
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py
+          --label test-log-safe --timeout 840 --out /workspace/artifacts/output/bs/test-log-safe
+          -- remote test AweHelm/dream-ship-os@f309c6ee9ffed01fd8e3b30819177c7d520d441b dream-ship-log-safe
+
+      - name: bs-check-engine
+        timeout_seconds: 900
+        run: >-
+          BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py
+          --label check-engine --timeout 840 --out /workspace/artifacts/output/bs/check-engine
+          -- remote check AweHelm/dream-ship-os@f309c6ee9ffed01fd8e3b30819177c7d520d441b dream-ship-engine -- --lib
+
+      - name: walkthrough
+        timeout_seconds: 300
+        # Inline live tour: www.awehelm.com is parked and the DreamShip site
+        # needs a clone (gap G3), so this walks syntropic137.com like walkthrough-probe.
+        run: |
+          set -eu
+          cat > /workspace/.tools/tours/probe.json <<'TOUR'
+          {"schema": 1, "url": "https://syntropic137.com/", "viewport": {"width": 1280, "height": 720},
+           "steps": [{"goto": "/"}, {"wait_for": "body"}, {"wait_ms": 800}, {"screenshot": "home"},
+                     {"scroll": 900}, {"wait_ms": 400}, {"screenshot": "home-scrolled"},
+                     {"goto": "/docs"}, {"wait_for": "body"}, {"wait_ms": 800}, {"screenshot": "docs"}]}
+          TOUR
+          node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/probe.json \
+            --out /workspace/artifacts/output/walkthrough
+
+      - name: verdict
+        timeout_seconds: 60
+        run: |
+          set -eu
+          EXPECTED_SHA=f309c6ee9ffed01fd8e3b30819177c7d520d441b
+          python3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output
+          python3 - "$EXPECTED_SHA" /workspace/artifacts/output <<'PY'
+          import json, pathlib, sys
+          want, out = sys.argv[1], pathlib.Path(sys.argv[2])
+          expected_labels = ("check-engine", "test-log-safe")
+          results = {p.parent.name: json.loads(p.read_text()) for p in sorted((out / "bs").glob("*/bs-result.json"))}
+          mismatches = []
+          for label in expected_labels:
+              if label not in results:
+                  mismatches.append(f"{label}: missing bs-result.json")
+              elif results[label].get("snapshot_sha") != want:
+                  mismatches.append(f"{label}: snapshot_sha {results[label].get('snapshot_sha')!r} != {want!r}")
+          for label, rec in results.items():
+              if label not in expected_labels and rec.get("snapshot_sha") != want:
+                  mismatches.append(f"{label}: snapshot_sha {rec.get('snapshot_sha')!r} != {want!r}")
+          if mismatches:
+              vf = out / "validation.json"
+              rec = json.loads(vf.read_text()) if vf.exists() else {"schema": 1, "bs": []}
+              rec["passed"] = False
+              rec["reasons"] = [*rec.get("reasons", []), *mismatches]
+              vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+              (out / "validate.md").write_text(
+                  "# Validation: FAIL\n\n" + "\n".join(f"- {m}" for m in mismatches) + "\n"
+              )
+              raise SystemExit("; ".join(mismatches))
+          PY
