@@ -148,7 +148,7 @@ def _bs_reasons(jobs: list[BsJob]) -> list[str]:
         return ["no bs job ran"]
     reasons: list[str] = []
     for job in jobs:
-        if job.status != "passed":
+        if job.status != "passed" or job.outcome != "PASS":
             reasons.append(f"bs {job.label}: {job.status} ({job.outcome})")
         if job.survivors:
             reasons.append(f"bs {job.label}: {job.survivors} process group(s) survived")

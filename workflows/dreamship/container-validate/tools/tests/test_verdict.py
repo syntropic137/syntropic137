@@ -31,13 +31,19 @@ def _load() -> ModuleType:
 verdict = _load()
 
 
-def _bs(root: Path, label: str, status: str = "passed", survivors: int = 0) -> None:
+def _bs(
+    root: Path,
+    label: str,
+    status: str = "passed",
+    survivors: int = 0,
+    outcome: str | None = "PASS",
+) -> None:
     out = root / "bs" / label
     out.mkdir(parents=True)
     record = {
         "label": label,
         "status": status,
-        "outcome": "PASS" if status == "passed" else "BUILD_FAIL",
+        "outcome": outcome if status == "passed" else "BUILD_FAIL",
         "job_id": "0" * 32,
         "cleanup": {"survivors": survivors, "remote_cancel": "not_needed"},
     }
@@ -83,6 +89,8 @@ def test_all_green_evidence_passes(tmp_path: Path) -> None:
     ("setup", "reason"),
     [
         (lambda p: (_bs(p, "t", status="failed"), _walk(p)), "bs t: failed"),
+        (lambda p: (_bs(p, "t", outcome=None), _walk(p)), "bs t: passed (None)"),
+        (lambda p: (_bs(p, "t", outcome="BUILD_FAIL"), _walk(p)), "bs t: passed (BUILD_FAIL)"),
         (lambda p: (_bs(p, "t", survivors=1), _walk(p)), "survived"),
         (lambda p: (_bs(p, "t"), _walk(p, status="skipped")), "walkthrough: skipped"),
         (lambda p: (_bs(p, "t"), _walk(p, video=False)), "without screenshots or video"),
