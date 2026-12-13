@@ -37,7 +37,7 @@ coord = _load("bs_coordinator")
 @dataclass
 class _FakeServer:
     status: int = 200
-    body: bytes = b'{"cancelled":1}'
+    body: bytes = b'{"cancelled": 1}'
     requests: list[tuple[str, str, str | None, str | None, str | None]] = field(
         default_factory=list
     )
@@ -62,8 +62,7 @@ def server() -> Iterator[tuple[_FakeServer, int]]:
 
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         yield fake, port
     finally:
@@ -76,58 +75,64 @@ def test_with_connector_defaults_applies_when_unconfigured_and_preserves_explici
 ) -> None:
     env = coord.with_connector_defaults({"PATH": "/usr/bin"}, tmp_path)
     assert env["BS_COORDINATOR"] == "http://envoy-proxy:8081"
-    assert env["BS_HOST"] == "build-service.tool.syn"
     assert env["BS_AUTH"] == "proxy"
-
-    explicit = coord.with_connector_defaults({"BS_COORDINATOR": "http://127.0.0.1:9"}, tmp_path)
-    assert explicit == {"BS_COORDINATOR": "http://127.0.0.1:9"}
-
+    assert coord.with_connector_defaults({"BS_COORDINATOR": "http://127.0.0.1:9"}, tmp_path) == {
+        "BS_COORDINATOR": "http://127.0.0.1:9"
+    }
     cfg = tmp_path / ".config" / "bs"
     cfg.mkdir(parents=True)
     (cfg / "coordinator").write_text("http://custom:8080\n")
     assert "BS_COORDINATOR" not in coord.with_connector_defaults({}, tmp_path)
 
 
-def test_from_env_reads_settings_files_token_and_proxy_mode(tmp_path: Path) -> None:
+def test_from_env_scheme_ipv6_token_file_and_auth_validation(tmp_path: Path) -> None:
     cfg = tmp_path / ".config" / "bs"
     cfg.mkdir(parents=True)
-    (cfg / "coordinator").write_text("127.0.0.1:8081\n")
-    (cfg / "host").write_text("bs.internal\n")
-    (cfg / "token").write_text("secret-tok\n")
-
+    (cfg / "coordinator").write_text("https://[::1]\n")
+    (cfg / "token").write_text("cfg-tok\n")
     c = coord.Coordinator.from_env({}, tmp_path)
-    assert (c.host, c.port, c.host_header, c.bearer) == (
-        "127.0.0.1",
-        8081,
-        "bs.internal",
-        "secret-tok",
-    )
-    assert c.base_uri == "http://bs.internal"
+    assert (c.scheme, c.host, c.port, c.bearer) == ("https", "::1", 443, "cfg-tok")
+    assert c.base_uri == "https://[::1]:443"
 
-    proxy_c = coord.Coordinator.from_env({"BS_AUTH": "proxy"}, tmp_path)
-    assert proxy_c.bearer is None
+    alt_tok = tmp_path / "alt.tok"
+    alt_tok.write_text("env-tok\n")
+    c2 = coord.Coordinator.from_env({"BS_TOKEN_FILE": str(alt_tok)}, tmp_path)
+    assert c2.bearer == "env-tok"
 
-    with pytest.raises(contract.RefusedArgs):
-        coord.Coordinator.from_env({"BS_COORDINATOR": "http://127.0.0.1:notaport"}, tmp_path)
-    with pytest.raises(contract.RefusedArgs):
-        coord.Coordinator.from_env({}, tmp_path / "empty")
+    assert coord.Coordinator.from_env({"BS_AUTH": "proxy"}, tmp_path).bearer is None
+
+    for bad_env in (
+        {"BS_COORDINATOR": "ftp://127.0.0.1:8081", "BS_AUTH": "proxy"},
+        {"BS_COORDINATOR": "http://127.0.0.1:0", "BS_AUTH": "proxy"},
+        {"BS_COORDINATOR": "http://127.0.0.1:notaport", "BS_AUTH": "proxy"},
+        {"BS_AUTH": "bogus"},
+        {"BS_TOKEN_FILE": str(tmp_path / "missing-token")},
+    ):
+        with pytest.raises(contract.RefusedArgs):
+            coord.Coordinator.from_env(bad_env, tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("status", "expected"),
+    ("status", "body", "expected"),
     [
-        (200, coord.RemoteCancel.CANCELLED),
-        (204, coord.RemoteCancel.CANCELLED),
-        (409, coord.RemoteCancel.REMOTE_STILL_RUNNING),
-        (404, coord.RemoteCancel.NOT_FOUND),
-        (500, coord.RemoteCancel.FAILED),
+        (200, b"{}", coord.RemoteCancel.CANCELLED),
+        (204, b"", coord.RemoteCancel.CANCELLED),
+        (
+            409,
+            b"job is running: only a queued job can be cancelled",
+            coord.RemoteCancel.REMOTE_STILL_RUNNING,
+        ),
+        (409, b"job is done: only a queued job can be cancelled", coord.RemoteCancel.NOT_NEEDED),
+        (409, b'{"state":"failed"}', coord.RemoteCancel.NOT_NEEDED),
+        (404, b"not found", coord.RemoteCancel.NOT_FOUND),
+        (500, b"boom", coord.RemoteCancel.FAILED),
     ],
 )
-def test_cancel_maps_http_status_and_sends_headers(
-    server: tuple[_FakeServer, int], status: int, expected: object
+def test_cancel_maps_http_status_and_terminal_409(
+    server: tuple[_FakeServer, int], status: int, body: bytes, expected: object
 ) -> None:
     fake, port = server
-    fake.status = status
+    fake.status, fake.body = status, body
     c = coord.Coordinator("127.0.0.1", port, "bs.tool.syn", "tok1")
     outcome, _ = c.cancel("abc123")
     assert outcome is expected
@@ -137,26 +142,37 @@ def test_cancel_maps_http_status_and_sends_headers(
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
-        (200, b'{"cancelled":2}', coord.RemoteCancel.CANCELLED),
-        (200, b'{"cancelled":0}', coord.RemoteCancel.NO_JOB),
+        (200, b'{"cancelled": 2}', coord.RemoteCancel.CANCELLED),
+        (200, b'{"cancelled": 0}', coord.RemoteCancel.NO_JOB),
+        (200, b"", coord.RemoteCancel.FAILED),
+        (200, b"{not-json", coord.RemoteCancel.FAILED),
+        (400, b"bad tag", coord.RemoteCancel.FAILED),
         (405, b"method not allowed", coord.RemoteCancel.NO_JOB),
         (503, b"busy", coord.RemoteCancel.FAILED),
     ],
 )
-def test_cancel_run_maps_status_and_cancelled_count(
+def test_cancel_run_parses_json_count_and_fails_400(
     server: tuple[_FakeServer, int], status: int, body: bytes, expected: object
 ) -> None:
     fake, port = server
-    fake.status = status
-    fake.body = body
+    fake.status, fake.body = status, body
     c = coord.Coordinator("127.0.0.1", port, None, None)
     outcome, _ = c.cancel_run("syn:exec-1")
     assert outcome is expected
     assert fake.requests == [("DELETE", "/v1/jobs", f"127.0.0.1:{port}", None, "syn:exec-1")]
 
 
-def test_cancel_network_error_returns_failed() -> None:
-    c = coord.Coordinator("127.0.0.1", 1, None, None)
+def test_https_uses_https_connection_and_network_error_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called: list[tuple[str, int]] = []
+
+    def _boom(host: str, port: int, timeout: float = 15.0) -> object:
+        called.append((host, port))
+        raise OSError("refused")
+
+    monkeypatch.setattr(coord.http.client, "HTTPSConnection", _boom)
+    c = coord.Coordinator("127.0.0.1", 8443, None, "tok", scheme="https")
     outcome, detail = c.cancel("job1", timeout_s=0.5)
-    assert outcome is coord.RemoteCancel.FAILED
-    assert detail.startswith("HTTP 0:")
+    assert called == [("127.0.0.1", 8443)]
+    assert outcome is coord.RemoteCancel.FAILED and detail.startswith("HTTP 0:")
