@@ -104,5 +104,8 @@ phases:
               rec["passed"] = False
               rec["reasons"] = [*rec.get("reasons", []), *mismatches]
               vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+              (out / "validate.md").write_text(
+                  "# Validation: FAIL\n\n" + "\n".join(f"- {m}" for m in mismatches) + "\n"
+              )
               raise SystemExit("; ".join(mismatches))
           PY
