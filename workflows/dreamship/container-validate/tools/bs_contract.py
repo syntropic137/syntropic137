@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 REQUIRED_PLACE: Final = "not-tower"
-_RUN_TAG_OK: Final = re.compile(r"^[\x21-\x7e]{1,128}$")
+_RUN_TAG_OK: Final = re.compile(r"[\x21-\x7e]{1,128}")
 _REMOTE_OPS: Final = frozenset({"test", "build", "check", "clippy", "doc"})
 #: `bs test` flags that only make sense running HERE, which a workspace must never do.
 _LOCAL_ONLY_FLAGS: Final = frozenset({"--threads", "--build-under", "--shadow-of", "--source"})
@@ -92,7 +92,7 @@ def _with_place(args: list[str], insert_at: int) -> list[str]:
 
 def run_tag_for(execution_id: str, submission_id: str | None = None) -> str:
     tag = f"syn:{execution_id}" if submission_id is None else f"syn:{execution_id}:{submission_id}"
-    if not _RUN_TAG_OK.match(tag):
+    if not _RUN_TAG_OK.fullmatch(tag):
         raise RefusedArgs("execution id must be printable ASCII without spaces, <= 124 chars")
     return tag
 
