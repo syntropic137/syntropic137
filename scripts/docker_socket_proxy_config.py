@@ -10,7 +10,12 @@ method and path. Syntropic137 needs four additions to its stock policy:
   allows: the create guard's image allowlist is a name check (#1806);
 - container create and exec routed to ``docker-create-guard``, which refuses
   privileged / host-access HostConfig shapes (#1806);
-- the ``docker-create-guard`` backend those routes target.
+- the ``docker-create-guard`` backend those routes target;
+- exec START (the hijacked stdin/stdout stream of ``docker exec``) routed to
+  ``docker-exec-stream``, whose ``timeout tunnel`` outlasts any phase (#2430).
+  On the default backend the 10 minute client/server timeouts cut a stream
+  that was quiet for 10 minutes; ``docker exec`` then exits 0 while the
+  command is still running, and a command step read that as a pass.
 
 This used to be an inline sh+awk rewrite in each compose file's entrypoint,
 run at every container start. It could not be tested or checked without
@@ -95,7 +100,24 @@ GUARD_ROUTES = (
     "    use_backend docker-create-guard if { method POST } { path,url_dec -m reg -i /containers/.+/exec/*$ }",
 )
 
+# Inserted after the guard routes. Exec create already goes to the guard;
+# START carries no HostConfig, only the long-lived stream (#2430).
+EXEC_STREAM_ROUTE = (
+    "    use_backend docker-exec-stream if { method POST }"
+    " { path,url_dec -m reg -i ^(/v[0-9.]+)?/exec/[a-zA-Z0-9]+/start$ }"
+)
+
+#: Longer than any phase timeout: the operation's own deadline bounds the
+#: stream, not the proxy. Quiet is not dead.
+EXEC_STREAM_TUNNEL_TIMEOUT = "24h"
+
 # Appended at the end of the file.
+EXEC_STREAM_BACKEND = (
+    "backend docker-exec-stream",
+    "    server execsocket $SOCKET_PATH",
+    f"    timeout tunnel {EXEC_STREAM_TUNNEL_TIMEOUT}",
+)
+
 GUARD_BACKEND = (
     "resolvers docker",
     "    parse-resolv-conf",
@@ -134,7 +156,15 @@ def patch(upstream: str) -> str:
         raise TemplateAnchorError(
             "expected frontend, then the final deny, then default_backend in the upstream template"
         )
-    for line in (*IMAGE_NAMING_DENIES, CAPTURE_VOLUME_ALLOW, *GUARD_ROUTES, *GUARD_BACKEND):
+    for line in (
+        *IMAGE_NAMING_DENIES,
+        CAPTURE_VOLUME_ALLOW,
+        *GUARD_ROUTES,
+        EXEC_STREAM_ROUTE,
+        *GUARD_BACKEND,
+        EXEC_STREAM_BACKEND[0],
+        EXEC_STREAM_BACKEND[2],
+    ):
         if line.strip() in (existing.strip() for existing in lines):
             raise TemplateAnchorError(f"upstream template already contains {line.strip()!r}")
 
@@ -147,7 +177,9 @@ def patch(upstream: str) -> str:
             out.extend(IMAGE_NAMING_DENIES)
         if i == default_backend:
             out.extend(GUARD_ROUTES)
+            out.append(EXEC_STREAM_ROUTE)
     out.extend(GUARD_BACKEND)
+    out.extend(EXEC_STREAM_BACKEND)
     return HEADER + "\n".join(out) + "\n"
 
 
