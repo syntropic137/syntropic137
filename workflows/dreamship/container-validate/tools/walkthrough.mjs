@@ -7,10 +7,11 @@
 // exit:  0 passed, 1 failed, 2 refused (bad tour/args), 3 skipped (no usable adapter)
 
 import { execFileSync } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { extname, join, normalize, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const EXIT = { passed: 0, failed: 1, refused: 2, skipped: 3 };
 const BLANK_STDDEV = 2.0;
@@ -69,22 +70,21 @@ function loadPlaywright() {
 }
 
 export function serveStatic(dir) {
-  const root = resolve(dir);
+  const root = realpathSync(resolve(dir));
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    let path = normalize(join(root, decodeURIComponent(url.pathname)));
-    if (path !== root && !path.startsWith(root + sep)) {
-      res.writeHead(403).end();
-      return;
-    }
+    let reqPath;
+    try { reqPath = decodeURIComponent(new URL(req.url ?? '/', 'http://127.0.0.1').pathname); }
+    catch { res.writeHead(400).end(); return; }
+    let path = normalize(join(root, reqPath));
+    if (path !== root && !path.startsWith(root + sep)) { res.writeHead(403).end(); return; }
     if (existsSync(path) && statSync(path).isDirectory()) path = join(path, 'index.html');
     if (!existsSync(path) && existsSync(`${path}.html`)) path = `${path}.html`;
-    if (!existsSync(path)) {
-      res.writeHead(404).end();
-      return;
-    }
-    res.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream' });
-    createReadStream(path).pipe(res);
+    if (!existsSync(path)) { res.writeHead(404).end(); return; }
+    let real;
+    try { real = realpathSync(path); } catch { res.writeHead(404).end(); return; }
+    if ((real !== root && !real.startsWith(root + sep)) || !statSync(real).isFile()) { res.writeHead(403).end(); return; }
+    res.writeHead(200, { 'content-type': TYPES[extname(real)] ?? 'application/octet-stream' });
+    createReadStream(real).pipe(res);
   });
   return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok(server)));
 }
@@ -93,24 +93,14 @@ export function serveStatic(dir) {
 // console stay clean.
 async function measure(analyser, png) {
   return analyser.evaluate(async (b64) => {
-    const img = new Image();
-    img.src = `data:image/png;base64,${b64}`;
-    await img.decode();
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0);
+    const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
+    const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
+    const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0);
     const { data } = ctx.getImageData(0, 0, img.width, img.height);
-    let sum = 0;
-    let sumSq = 0;
-    let n = 0;
-    const colours = new Set();
+    let sum = 0; let sumSq = 0; let n = 0; const colours = new Set();
     for (let i = 0; i < data.length; i += 16) {
       const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-      sum += lum;
-      sumSq += lum * lum;
-      n += 1;
+      sum += lum; sumSq += lum * lum; n += 1;
       colours.add(((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4));
     }
     const mean = sum / n;
@@ -221,15 +211,26 @@ async function main() {
   }
   const out = resolve(args.out);
   mkdirSync(out, { recursive: true });
+  const reportPath = join(out, 'walkthrough.json');
+  rmSync(reportPath, { force: true });
   const started = Date.now();
-  const report = await walk(tour, out, resolve(args.root ?? process.cwd()));
+  let report;
+  try {
+    report = await walk(tour, out, resolve(args.root ?? process.cwd()));
+  } catch (e) {
+    report = {
+      schema: 1, status: 'failed', skipped_reason: null, shots: [], video: null,
+      failures: [`walkthrough error: ${e.message.split('\n')[0]}`],
+      console_errors: [], page_errors: [], failed_requests: [],
+    };
+  }
   report.duration_ms = Date.now() - started;
-  writeFileSync(join(out, 'walkthrough.json'), `${JSON.stringify(report, null, 2)}\n`);
+  writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
   console.error(`walkthrough: ${report.status} shots=${report.shots.length} video=${report.video?.bytes ?? 0}B errors=${report.console_errors.length + report.page_errors.length + report.failed_requests.length}`);
   for (const f of report.failures) console.error(`walkthrough: ${f}`);
   return EXIT[report.status];
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   process.exitCode = await main();
 }
