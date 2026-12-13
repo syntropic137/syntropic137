@@ -16,6 +16,7 @@ import os
 import secrets
 import signal
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -210,7 +211,9 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: Stop) -> StepResult:
     started = time.monotonic()
     deadline = started + cfg.timeout_s
     cfg.out.mkdir(parents=True, exist_ok=True)
-    store = cfg.store_root / cfg.label
+    label_store = cfg.store_root / cfg.label
+    label_store.mkdir(parents=True, exist_ok=True)
+    store = Path(tempfile.mkdtemp(prefix="run-", dir=label_store))
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
     with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline, stop=stop) as slot:
         if slot is None or stop.signum is not None or time.monotonic() >= deadline:

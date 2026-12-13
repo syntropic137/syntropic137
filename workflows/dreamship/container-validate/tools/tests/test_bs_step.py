@@ -80,6 +80,7 @@ def _spawn(
     bs: Path = _FAKE_BS,
     timeout: float = 30.0,
     bs_args: list[str] | None = None,
+    store_root: Path | None = None,
 ) -> tuple[subprocess.Popen[str], Path]:
     pids = tmp_path / "pids"
     env = {
@@ -102,7 +103,7 @@ def _spawn(
         "--slots-dir",
         str(tmp_path / "slots"),
         "--store-root",
-        str(tmp_path / "bs-store"),
+        str(store_root or (tmp_path / "bs-store")),
         "--timeout",
         str(timeout),
         "--grace",
@@ -204,3 +205,24 @@ def test_refused_args_and_missing_binary_write_result(
     proc2, _ = _spawn(miss_dir, port, "pass", bs=tmp_path / "no-such-bs")
     assert proc2.wait(timeout=20) == 1
     assert _result(miss_dir)["status"] == "infra"
+
+
+def test_concurrent_same_label_steps_isolate_result_stores(
+    tmp_path: Path, coordinator: tuple[FakeCoordinator, int]
+) -> None:
+    fake, port = coordinator
+    shared = tmp_path / "shared-store"
+    dir_ok, dir_fail = tmp_path / "ok", tmp_path / "fail"
+    dir_ok.mkdir()
+    dir_fail.mkdir()
+    bad_bs = tmp_path / "slow-exit3-bs"
+    bad_bs.write_text("#!/bin/sh\nsleep 0.4\nexit 3\n")
+    bad_bs.chmod(0o755)
+    p_fail, _ = _spawn(dir_fail, port, "pass", bs=bad_bs, store_root=shared)
+    p_ok, _ = _spawn(dir_ok, port, "pass", store_root=shared)
+    assert p_ok.wait(timeout=20) == 0
+    assert p_fail.wait(timeout=20) == 3
+    res_fail = _result(dir_fail)
+    assert res_fail["outcome"] is None
+    assert res_fail["job_id"] is None
+    assert fake.run_tags == [res_fail["run_tag"]]
