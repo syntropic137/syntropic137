@@ -126,6 +126,24 @@
           ]
         },
         {
+          "name": "download",
+          "args": [
+            "artifact-id"
+          ],
+          "options": [
+            {
+              "name": "force",
+              "short": "f",
+              "takes_value": false
+            },
+            {
+              "name": "output",
+              "short": "o",
+              "takes_value": true
+            }
+          ]
+        },
+        {
           "name": "list",
           "args": [],
           "options": [
