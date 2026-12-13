@@ -174,9 +174,12 @@ class TestCommandPhaseHandler:
 
         aggregate, save, report, cancelled = await _run(workspace, phase)
 
+        # Each step is told which Execution and Phase it serves (env prefix),
+        # so a step can tag external work, e.g. bs's `syn:<execution-id>`.
+        told = ["env", "SYN_EXECUTION_ID=exec-1", "SYN_PHASE_ID=build"]
         assert [c.command for c in workspace.calls] == [
-            ["sh", "-c", "make"],
-            ["sh", "-c", "make test"],
+            [*told, "sh", "-c", "make"],
+            [*told, "sh", "-c", "make test"],
         ]
         assert {c.working_directory for c in workspace.calls} == {"/workspace"}
         assert report.success and not report.timed_out and cancelled is None
