@@ -1,12 +1,10 @@
-"""The 0-token admission gate admits only on full evidence, and holds on anything it cannot read.
-
-The P0 lock is read from a real bare ``origin`` repo, with and without the ref.
-"""
+"""The 0-token admission gate admits only on full evidence, and holds on anything it cannot read."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -68,17 +66,22 @@ def repo(tmp_path: Path) -> Path:
     return clone
 
 
-def _evidence(root: Path, *, passed: bool = True, veto: bool = False, reviews: int = 1) -> Path:
+def _evidence(
+    root: Path, *, passed: bool = True, bs: object = None, veto: bool = False, reviews: object = 1
+) -> Path:
     ev = root / "evidence"
     ev.mkdir()
-    (ev / "validation.json").write_text(json.dumps({"passed": passed}))
+    jobs = [{"label": "t", "survivors": 0}] if bs is None else bs
+    (ev / "validation.json").write_text(json.dumps({"passed": passed, "bs": jobs}))
     (ev / "clarity.json").write_text(json.dumps({"veto": veto}))
     (ev / "review.json").write_text(json.dumps({"reviews": reviews, "verdict": "approve"}))
     return ev
 
 
-def _run(ev: Path, repo: Path, minute: int) -> tuple[int, dict[str, object]]:
-    code = gate.main(["--evidence", str(ev), "--repo", str(repo), "--now-minute", str(minute)])
+def _run(ev: Path, repo: Path, minute: int, *extra: str) -> tuple[int, dict[str, object]]:
+    code = gate.main(
+        ["--evidence", str(ev), "--repo", str(repo), "--now-minute", str(minute), *extra]
+    )
     return code, json.loads((ev / "admission.json").read_text())
 
 
@@ -120,17 +123,24 @@ def test_the_batch_window_is_ten_minutes_after_00_and_30(
     ("kwargs", "reason"),
     [
         ({"passed": False}, "validate phase did not pass"),
+        ({"bs": []}, "zero surviving"),
+        ({"bs": [{"label": "t", "survivors": 1}]}, "zero surviving"),
+        ({"bs": [{"label": "t", "survivors": False}]}, "zero surviving"),
+        ({"bs": [{"label": "t"}]}, "zero surviving"),
         ({"veto": True}, "clarity veto"),
         ({"reviews": 2}, "exactly one"),
         ({"reviews": 0}, "exactly one"),
+        ({"reviews": True}, "exactly one"),
+        ({"reviews": 1.0}, "exactly one"),
+        ({"reviews": "1"}, "exactly one"),
+        ({"reviews": None}, "exactly one"),
     ],
 )
-def test_red_or_missing_evidence_holds(
+def test_red_or_malformed_evidence_holds(
     tmp_path: Path, repo: Path, kwargs: dict[str, object], reason: str
 ) -> None:
     code, result = _run(_evidence(tmp_path, **kwargs), repo, minute=0)  # type: ignore[arg-type]
-    assert code == 1
-    assert any(reason in r for r in result["reasons"])  # type: ignore[union-attr]
+    assert code == 1 and any(reason in r for r in result["reasons"])  # type: ignore[union-attr]
 
 
 def test_no_evidence_at_all_holds_on_every_count(tmp_path: Path, repo: Path) -> None:
@@ -138,3 +148,69 @@ def test_no_evidence_at_all_holds_on_every_count(tmp_path: Path, repo: Path) -> 
     ev.mkdir()
     code, result = _run(ev, repo, minute=0)
     assert code == 1 and len(result["reasons"]) == 3  # type: ignore[arg-type]
+
+
+def test_symlink_and_nonregular_evidence_are_rejected(tmp_path: Path, repo: Path) -> None:
+    ev = _evidence(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"veto": False}))
+    (ev / "clarity.json").unlink()
+    (ev / "clarity.json").symlink_to(outside)
+    (ev / "review.json").unlink()
+    (ev / "review.json").symlink_to(tmp_path / "dangling.json")
+    (ev / "validation.json").unlink()
+    (ev / "validation.json").mkdir()
+    code, result = _run(ev, repo, minute=0)
+    assert code == 1 and len(result["reasons"]) == 3  # type: ignore[arg-type]
+
+
+def test_deep_json_and_oversized_input_replace_stale_admit(tmp_path: Path, repo: Path) -> None:
+    ev = _evidence(tmp_path)
+    assert _run(ev, repo, minute=0)[0] == 0
+    (ev / "review.json").write_text("[" * 5000 + "]" * 5000)
+    (ev / "clarity.json").write_text(" " * (gate.MAX_EVIDENCE_BYTES + 16))
+    code, result = _run(ev, repo, minute=0)
+    assert code == 1 and result["admit"] is False
+
+
+def test_output_symlink_is_replaced_without_modifying_target(tmp_path: Path, repo: Path) -> None:
+    ev = _evidence(tmp_path)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched")
+    (ev / "admission.json").symlink_to(victim)
+    code, result = _run(ev, repo, minute=0)
+    assert code == 0 and result["admit"] is True
+    assert not (ev / "admission.json").is_symlink() and victim.read_text() == "untouched"
+
+
+def test_interrupted_write_leaves_no_stale_admit_or_temp(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev = _evidence(tmp_path)
+    assert _run(ev, repo, minute=0)[0] == 0
+
+    def fail_write(_fd: int, _data: memoryview) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "write", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        gate.main(["--evidence", str(ev), "--repo", str(repo), "--now-minute", "0"])
+    assert not (ev / "admission.json").exists() and not list(ev.glob(".admission.json.*.tmp"))
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--now-minute", "60"],
+        ["--now-minute", "-1"],
+        ["--window-minutes", "0"],
+        ["--window-minutes", "31"],
+    ],
+)
+def test_out_of_bounds_schedule_args_exit_nonzero(
+    tmp_path: Path, repo: Path, bad_args: list[str]
+) -> None:
+    ev = _evidence(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        gate.main(["--evidence", str(ev), "--repo", str(repo), *bad_args])
+    assert exc.value.code == 2
