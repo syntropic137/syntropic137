@@ -6,27 +6,24 @@ What is real here:
 - the production hardening (SecurityConfig.production().to_docker_run_args()),
   with the phase's declared resources (memory, pids) applied on top,
 - the phase's commands, parsed from workflows/dreamship/container-validate/workflow.yaml
-  through WorkflowDefinition and run in order with the ADR-078 stop-on-failure rule,
+  through WorkflowDefinition and run in order under a single monotonic phase deadline
+  with the ADR-078 stop-on-failure rule,
 - the AweHelm build service (bs-coord on the tailnet, address from --coordinator
   or BS_COORD_ADDR / BS_COORDINATOR; --place not-tower),
 - DreamShip (AweHelm/dream-ship-os) at a pinned 40-hex SHA on origin.
 
-What stands in for the platform, and why:
-- the checkout comes from a local DreamShip clone, not the GitHub App (gap G3);
-- the bs caller token is written into the container's /home/agent tmpfs, not
-  injected by the ADR-080 proxy (the syn-stack run covers that path);
-- steps run through `docker exec`, not CommandPhaseHandler.
-
 Then a cancel probe: a second bs job at `--ds-sha` is started and SIGTERMed once
-it is queued, and the probe asserts 0 bs processes left in the container and
-reads the remote job's state back from the coordinator.
+it is queued; full PASS requires an identified job, 0 bs processes left,
+`remote_cancel == "cancelled"`, verified `"cancelled"` remote state, and
+confirmed container removal.
 
 usage:
   BS_COORD_ADDR=<host:port> uv run python scripts/e2e_dreamship_container_validation.py \\
       --bs-binary <linux bs for the docker arch> --ds-repo <dream-ship-os clone> \\
       --ds-sha <40-hex on origin> --evidence <dir> --workdir <dir> \\
       [--coordinator <host:port or url>] [--token-file ~/.config/bs/token]
-exit 0 only if the phase passed AND the cancel probe left nothing behind.
+exit 0 only if the phase passed, cancel probe verified remote cancellation, and
+container removal is confirmed.
 """
 
 from __future__ import annotations
@@ -36,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -59,6 +57,7 @@ REPO_ROOT: Final = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR: Final = REPO_ROOT / "workflows" / "dreamship" / "container-validate"
 DS_REMOTE: Final = "https://github.com/AweHelm/dream-ship-os.git"
 _SHA40: Final = re.compile(r"[0-9a-f]{40}")
+_PID_RE: Final = re.compile(r"^[1-9][0-9]{0,9}$")
 
 
 @dataclass
@@ -90,6 +89,7 @@ class Report:
     phase_passed: bool = False
     site_built: bool = False
     validation_passed: bool = False
+    container_removed: bool = False
     cancel: CancelProbe = field(default_factory=CancelProbe)
     passed: bool = False
 
@@ -123,6 +123,14 @@ def validate_sha40(sha: str) -> str:
     if not _SHA40.fullmatch(cleaned):
         raise ValueError(f"--ds-sha must be a 40-char lowercase hex commit SHA, got {sha!r}")
     return cleaned
+
+
+def effective_step_timeout(step_timeout: int | None, phase_deadline: float, now: float) -> float:
+    """Return remaining seconds allowed for this step, or <= 0 if phase deadline elapsed."""
+    remaining = phase_deadline - now
+    if remaining <= 0:
+        return 0.0
+    return min(float(step_timeout or 3600), remaining)
 
 
 def prepare_checkout(ds_repo: Path, sha: str, dest: Path) -> str:
@@ -204,23 +212,107 @@ def install_token(name: str, token_file: Path) -> None:
         )
 
 
-def run_step(name: str, step: CommandStep, logs: Path) -> StepRun:
-    started = time.monotonic()
-    timeout = step.timeout_seconds or 3600
-    with (logs / f"{step.name}.log").open("w") as log:
+def signal_container_process(
+    name: str,
+    pid_file: Path,
+    client: subprocess.Popen[bytes] | subprocess.Popen[str],
+    grace_s: float = 15.0,
+) -> None:
+    """Signal the in-container process before terminating the docker exec client."""
+    pid = pid_file.read_text().strip() if pid_file.exists() else ""
+    if _PID_RE.fullmatch(pid):
+        subprocess.run(
+            ["docker", "exec", name, "kill", "-TERM", pid],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
         try:
-            proc = subprocess.run(
-                ["docker", "exec", "-w", "/workspace", name, "sh", "-c", step.run],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
+            client.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                ["docker", "exec", name, "kill", "-KILL", pid],
+                capture_output=True,
+                timeout=15,
                 check=False,
             )
-            code: int | None = proc.returncode
+    if client.poll() is None:
+        client.terminate()
+        try:
+            client.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait(timeout=10)
+
+
+def remove_container(name: str) -> bool:
+    """Force-remove container and confirm absence via `docker inspect` (fail closed)."""
+    try:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
+        inspect = subprocess.run(
+            ["docker", "inspect", name], capture_output=True, timeout=15, check=False
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return inspect.returncode != 0
+
+
+def run_step(
+    name: str,
+    workspace: Path,
+    step: CommandStep,
+    logs: Path,
+    phase_deadline: float,
+) -> StepRun:
+    started = time.monotonic()
+    timeout = effective_step_timeout(step.timeout_seconds, phase_deadline, started)
+    if timeout <= 0:
+        return StepRun(step.name, None, 0.0, "phase_deadline_exceeded")
+    pid_file = workspace / ".active-step.pid"
+    pid_file.unlink(missing_ok=True)
+    wrapped = f"echo $$ > /workspace/.active-step.pid && {step.run}"
+    with (logs / f"{step.name}.log").open("w") as log:
+        proc = subprocess.Popen(
+            ["docker", "exec", "-w", "/workspace", name, "sh", "-c", wrapped],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            code: int | None = proc.wait(timeout=timeout)
             outcome = "passed" if code == 0 else "failed"
         except subprocess.TimeoutExpired:
+            signal_container_process(name, pid_file, proc)
             code, outcome = None, "timed_out"
+        except BaseException:
+            signal_container_process(name, pid_file, proc)
+            raise
     return StepRun(step.name, code, round(time.monotonic() - started, 1), outcome)
+
+
+def evaluate_cancel_probe(probe: CancelProbe) -> bool:
+    """Fail-closed pass rule: requires job_id, zero survivors, and verified cancelled remote state."""
+    return bool(
+        probe.job_id
+        and probe.step_status == "cancelled"
+        and probe.survivors == 0
+        and probe.bs_processes_left == 0
+        and probe.remote_cancel == "cancelled"
+        and probe.remote_state is not None
+        and probe.remote_state.startswith("cancelled:")
+    )
+
+
+def cancel_remote_job(coordinator_url: str, job_id: str, token_file: Path) -> None:
+    req = urllib.request.Request(
+        f"{coordinator_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}/cancel",
+        method="POST",
+        headers={"Authorization": f"Bearer {token_file.read_text().strip()}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
 
 
 def cancel_probe(
@@ -233,6 +325,8 @@ def cancel_probe(
 ) -> CancelProbe:
     probe = CancelProbe()
     out = "/workspace/artifacts/cancel-probe"
+    pid_file = workspace / ".cancel-probe.pid"
+    pid_file.unlink(missing_ok=True)
     cmd = (
         f"cd /workspace/repos/dream-ship-os && echo $$ > /workspace/.cancel-probe.pid && "
         f"BS_BIN=/workspace/.tools/bs exec python3 /workspace/.tools/bs_step.py --label cancel-probe "
@@ -255,23 +349,22 @@ def cancel_probe(
             if client.poll() is not None:
                 break
             time.sleep(0.5)
-        pid_file = workspace / ".cancel-probe.pid"
         if not queued or not pid_file.exists():
+            signal_container_process(name, pid_file, client)
             return probe
         pid = pid_file.read_text().strip()
+        if not _PID_RE.fullmatch(pid):
+            signal_container_process(name, pid_file, client)
+            return probe
         sh(["docker", "exec", name, "kill", "-TERM", pid])
         client.wait(timeout=120)
         probe.step_exit = client.returncode
     except (subprocess.SubprocessError, OSError):
+        signal_container_process(name, pid_file, client)
         return probe
     finally:
         if client.poll() is None:
-            client.terminate()
-            try:
-                client.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                client.kill()
-                client.wait(timeout=10)
+            signal_container_process(name, pid_file, client)
 
     result_path = workspace / "artifacts" / "cancel-probe" / "bs-result.json"
     if not result_path.exists():
@@ -285,13 +378,10 @@ def cancel_probe(
     ps = sh(["docker", "exec", name, "ps", "-eo", "comm="]).stdout.split()
     probe.bs_processes_left = sum(1 for c in ps if c == "bs")
     if probe.job_id:
+        if probe.remote_cancel != "cancelled":
+            cancel_remote_job(coordinator_url, probe.job_id, token_file)
         probe.remote_state = remote_state(coordinator_url, probe.job_id, token_file)
-    probe.passed = (
-        probe.step_status == "cancelled"
-        and probe.survivors == 0
-        and probe.bs_processes_left == 0
-        and probe.remote_cancel in ("cancelled", "remote_still_running", "not_found")
-    )
+    probe.passed = evaluate_cancel_probe(probe)
     return probe
 
 
@@ -308,7 +398,16 @@ def remote_state(coordinator_url: str, job_id: str, token_file: Path) -> str:
     return f"{body.get('state')}:{body.get('detail') or ''}"[:200]
 
 
+def _install_signal_handlers() -> None:
+    def _raise_interrupt(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    signal.signal(signal.SIGINT, _raise_interrupt)
+
+
 def main() -> int:
+    _install_signal_handlers()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--bs-binary", type=Path, required=True)
     p.add_argument("--ds-repo", type=Path, required=True)
@@ -351,6 +450,7 @@ def main() -> int:
     prepare_checkout(ns.ds_repo, ds_sha, workspace / "repos" / "dream-ship-os")
     stage_tools(workspace, ns.bs_binary)
     (workspace / "artifacts" / "output").mkdir(parents=True)
+    phase_deadline = time.monotonic() + (validate.timeout_seconds or 3600)
     try:
         start_container(
             name,
@@ -362,7 +462,7 @@ def main() -> int:
         )
         install_token(name, ns.token_file)
         for step in validate.commands:
-            run = run_step(name, step, logs)
+            run = run_step(name, workspace, step, logs, phase_deadline)
             report.steps.append(run)
             print(f"step {run.name}: {run.outcome} ({run.duration_s}s)", flush=True)
             if run.outcome != "passed" and not step.allow_failure:
@@ -381,13 +481,14 @@ def main() -> int:
             report.cancel = cancel_probe(name, workspace, ds_sha, coordinator_url, ns.token_file)
             print(f"cancel probe: {asdict(report.cancel)}", flush=True)
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+        report.container_removed = remove_container(name)
         if (workspace / "artifacts").exists():
             shutil.copytree(workspace / "artifacts", evidence / "artifacts", dirs_exist_ok=True)
     report.passed = (
         report.phase_passed
         and report.site_built
         and report.validation_passed
+        and report.container_removed
         and (ns.skip_cancel or report.cancel.passed)
     )
     (evidence / "e2e-report.json").write_text(json.dumps(asdict(report), indent=2) + "\n")

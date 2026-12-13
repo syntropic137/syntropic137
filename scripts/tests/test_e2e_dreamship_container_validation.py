@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,33 @@ def test_e2e_script_contains_no_hardcoded_private_ips_or_tailnet_hosts() -> None
     assert not re.search(r"\.ts\.net\b", text)
 
 
-def test_cancel_probe_fails_closed_when_job_never_queues(
+def test_evaluate_cancel_probe_requires_job_id_and_verified_remote_cancel() -> None:
+    good = e2e.CancelProbe(
+        job_id="0" * 32,
+        step_status="cancelled",
+        survivors=0,
+        remote_cancel="cancelled",
+        bs_processes_left=0,
+        remote_state="cancelled:by caller",
+    )
+    assert e2e.evaluate_cancel_probe(good) is True
+
+    # Missing job_id, remote_still_running (G1), coordinator error, or active state must fail.
+    for overrides in (
+        {"job_id": None},
+        {"remote_cancel": "remote_still_running"},
+        {"remote_cancel": "not_found"},
+        {"remote_state": "running:still active"},
+        {"remote_state": "error:timed out"},
+        {"remote_state": None},
+        {"survivors": 1},
+        {"bs_processes_left": 1},
+    ):
+        probe = e2e.CancelProbe(**{**good.__dict__, **overrides})
+        assert e2e.evaluate_cancel_probe(probe) is False, overrides
+
+
+def test_cancel_probe_signals_container_pid_before_client_terminate_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class _FakeProc:
@@ -66,13 +93,25 @@ def test_cancel_probe_fails_closed_when_job_never_queues(
             self.returncode = -15
 
         def wait(self, timeout: float | None = None) -> int:
+            del timeout
             return self.returncode or 0
 
         def kill(self) -> None:
             self.returncode = -9
 
     fake = _FakeProc()
-    monkeypatch.setattr(e2e.subprocess, "Popen", lambda *_a, **_kw: fake)
+    sent_cmds: list[list[str]] = []
+
+    def _fake_popen(*_a: object, **_kw: object) -> _FakeProc:
+        (tmp_path / ".cancel-probe.pid").write_text("4242\n")
+        return fake
+
+    def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        sent_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(e2e.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(e2e.subprocess, "run", _fake_run)
     token = tmp_path / "token"
     token.write_text("tok")
     probe = e2e.cancel_probe(
@@ -84,4 +123,28 @@ def test_cancel_probe_fails_closed_when_job_never_queues(
         wait_queued_s=0.05,
     )
     assert probe.passed is False
+    assert ["docker", "exec", "c-test", "kill", "-TERM", "4242"] in sent_cmds
     assert fake.terminated is True
+
+
+def test_remove_container_fails_closed_when_container_persists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _still_there(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(e2e.subprocess, "run", _still_there)
+    assert e2e.remove_container("c-stuck") is False
+
+    def _removed(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        rc = 1 if cmd[:2] == ["docker", "inspect"] else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    monkeypatch.setattr(e2e.subprocess, "run", _removed)
+    assert e2e.remove_container("c-gone") is True
+
+
+def test_effective_step_timeout_caps_by_remaining_phase_deadline() -> None:
+    assert e2e.effective_step_timeout(1500, phase_deadline=1000.0, now=600.0) == 400.0
+    assert e2e.effective_step_timeout(300, phase_deadline=1000.0, now=600.0) == 300.0
+    assert e2e.effective_step_timeout(300, phase_deadline=1000.0, now=1005.0) == 0.0
