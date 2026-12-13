@@ -380,6 +380,55 @@
       }
     ]
   },
+  "workflows/dreamship/container-validate-probe/workflow.yaml": {
+    "id": "dreamship-container-validate-probe",
+    "name": "dreamship-container-validate-probe",
+    "description": "Repo-free, 0-token probe of the dreamship-container-validate machinery on a real Syntropic137 stack: one command phase runs the same tools against DreamShip at a pinned commit (bs needs no checkout for an explicit SHA) and walks the deployed awehelm.com build. For deployments whose GitHub App cannot clone AweHelm/dream-ship-os yet (gap G3). See ../container-validate/README.md.\n",
+    "type": "custom",
+    "classification": "simple",
+    "requires_repos": false,
+    "phases": [
+      {
+        "id": "validate",
+        "name": "Compile and test DreamShip off the tower, walk awehelm.com",
+        "order": 1,
+        "kind": "command",
+        "clone_repos": false,
+        "timeout_seconds": 1800,
+        "resources": {
+          "memory_mb": 4096,
+          "pids_limit": 1024
+        },
+        "commands": [
+          {
+            "name": "install-tools",
+            "timeout_seconds": 120,
+            "run": "set -eu\nT=/workspace/.tools\nmkdir -p \"$T/tours\"\ncd \"$T\"\ncat > SHA256SUMS <<'SUMS'\ne4bd73d56f391ab174cb782866d3c13af857eeb337a2b7adf2349ec35bc7c6b6  bs_contract.py\n313ce6f4130e8c0af4808a7c8b3d7a46fd6a55bd2e8047050561ef64c58ce7c1  bs_coordinator.py\n9947ba1562afea18c62247b47fbc45dbe960b889f86dea953df3e815a7765eef  bs_result.py\n7a1cb131d85b9ab9856e737b64c77a43a757a191e6cb749c4000235aa9a0c4a5  bs_step.py\ne33dcd072768c007a03b800f3cb328c855c3d1c483233e149a364858947fb45b  bs_supervise.py\na9bb7e91bc73a5ed3c8028612bd0368ac528c0249d1c4cc51d3c389ec91ff7bc  walkthrough.mjs\na1900f3087c88f77e9a1a76cbc560201d6418bc1164a9b0ce4e76a77ccc4f7a7  verdict.py\na0a72a37fa597719bc79b42f4fe5a9b0d7afc1c6b4de44dd343bc3f797ef7e29  admission_gate.py\n617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json\n9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json\nSUMS\nif ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then\n  B=https://raw.githubusercontent.com/syntropic137/syntropic137/10bddee207b36a51625e669791d48851dca8cbb9/workflows/dreamship/container-validate/tools\n  for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL \"$B/$f\" -o \"$f\"; done\n  sha256sum -c SHA256SUMS\nfi\ncommand -v bs || test -x \"$T/bs\" || { echo \"bs client absent from the image (design gap G5)\"; exit 3; }\nmkdir -p /workspace/artifacts/output/bs\n"
+          },
+          {
+            "name": "bs-test",
+            "timeout_seconds": 900,
+            "run": "BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label test-log-safe --timeout 840 --out /workspace/artifacts/output/bs/test-log-safe -- remote test AweHelm/dream-ship-os@f309c6ee9ffed01fd8e3b30819177c7d520d441b dream-ship-log-safe"
+          },
+          {
+            "name": "bs-check-engine",
+            "timeout_seconds": 900,
+            "run": "BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label check-engine --timeout 840 --out /workspace/artifacts/output/bs/check-engine -- remote check AweHelm/dream-ship-os@f309c6ee9ffed01fd8e3b30819177c7d520d441b dream-ship-engine -- --lib"
+          },
+          {
+            "name": "walkthrough",
+            "timeout_seconds": 300,
+            "run": "node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-com.json --out /workspace/artifacts/output/walkthrough"
+          },
+          {
+            "name": "verdict",
+            "timeout_seconds": 60,
+            "run": "python3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output"
+          }
+        ]
+      }
+    ]
+  },
   "workflows/dreamship/implement-v6/workflow.yaml": {
     "id": "dreamship-implement-v6",
     "name": "dreamship-implement-v6",
@@ -546,6 +595,40 @@
         },
         "model": "opus",
         "prompt_template": "# Address the review\n\n$ARGUMENTS\n\n## Skills for this phase (load them first)\n\nThis phase installs these skills in your workspace. Load every one of them before you change anything, and apply them to every fix. Run `software-leverage-review` on your fix before you push; if it cannot run here, say so in your output.\nIn Claude Code, invoke each one with the Skill tool; in any other harness, read its `SKILL.md`.\nYour first output line must be `SKILLS LOADED:` followed by the names you loaded, and any skill you could not load must be named with the reason.\n\n- `software-leverage-review`\n- `testing`\n- `security`\n- `architecture`\n- `managing-beads`\n- `delivery-process`\n- `merging-a-pr`\n- `red-gates-and-fitness`\n\n\nThe review is at `artifacts/input/review/deliverable.md`. The implement phase's\nreport, with the PR number and branch name, is at\n`artifacts/input/implement/deliverable.md`.\n\n**If the review says `VERDICT: MERGE` with no blockers, change nothing.** Say so\nin your output and stop. Do not make cosmetic edits to look busy; an unnecessary\ncommit on a reviewed branch costs another review round.\n\nOtherwise: this is a fresh container on a fresh clone, so start by getting the\nbranch from origin.\n\n    git fetch origin <branch> && git checkout <branch>\n\n**Never touch `.github/workflows/`.** The App pushing on your behalf has no\n`workflows` permission, so any change under that path makes every push from this\nphase fail, including the quarantine push that would otherwise rescue your work.\nA run was already lost this way. Write `artifacts/output/deliverable.md` early\nand keep updating it, for the same reason: the artifact is the contract, and a\nphase that never writes one is failed and torn down.\n\nFix every BLOCKER. For each one, add or extend a test that FAILS before your fix\nand passes after, so the fix is pinned rather than asserted.\n\nNon-blocking findings: fix them only if the fix is small and safe. Otherwise file\na bead with `br create` and leave an inline comment pointing to it. Say which you\nchose for each, and why.\n\nIf you believe a blocker is wrong, do not silently ignore it. Say which one, and\ngive the evidence that refutes it: a command and its output, not an argument.\n\nRe-run the gates, then commit and push to the SAME branch so the PR updates. Do\nnot open a second PR. Then, BEST EFFORT ONLY, `gh pr comment` a short summary of\nwhat changed since the review - and if that fails, note it in your deliverable and\nREPORT SUCCESS ANYWAY. The push is the delivery; the comment is a convenience.\n\n## Output\n\nWrite to `artifacts/output/deliverable.md`: each blocker and what you did about\nit, the commands you ran with their results, the new commit SHA, and whether you\nconsider the PR ready to land. If it is not ready, say exactly what remains."
+      }
+    ]
+  },
+  "workflows/dreamship/walkthrough-probe/workflow.yaml": {
+    "id": "dreamship-walkthrough-probe",
+    "name": "dreamship-walkthrough-probe",
+    "description": "Repo-free, 0-token proof of the walkthrough artifact path on a real Syntropic137 stack: an in-container Playwright tour of the deployed syntropic137.com records PNG screenshots and a WebM video, the platform collects them as image/png and video/webm artifacts (gap G8), and `syn artifacts download` returns the exact bytes. No build service, so no queue wait. See ../container-validate/README.md.\n",
+    "type": "custom",
+    "classification": "simple",
+    "requires_repos": false,
+    "phases": [
+      {
+        "id": "walkthrough",
+        "name": "Walk awehelm.com in the workspace, keep PNG + WebM",
+        "order": 1,
+        "kind": "command",
+        "clone_repos": false,
+        "timeout_seconds": 600,
+        "resources": {
+          "memory_mb": 4096,
+          "pids_limit": 1024
+        },
+        "commands": [
+          {
+            "name": "install-tools",
+            "timeout_seconds": 120,
+            "run": "set -eu\nT=/workspace/.tools\nmkdir -p \"$T/tours\"\ncd \"$T\"\ncat > SHA256SUMS <<'SUMS'\ne4bd73d56f391ab174cb782866d3c13af857eeb337a2b7adf2349ec35bc7c6b6  bs_contract.py\n313ce6f4130e8c0af4808a7c8b3d7a46fd6a55bd2e8047050561ef64c58ce7c1  bs_coordinator.py\n9947ba1562afea18c62247b47fbc45dbe960b889f86dea953df3e815a7765eef  bs_result.py\n7a1cb131d85b9ab9856e737b64c77a43a757a191e6cb749c4000235aa9a0c4a5  bs_step.py\ne33dcd072768c007a03b800f3cb328c855c3d1c483233e149a364858947fb45b  bs_supervise.py\na9bb7e91bc73a5ed3c8028612bd0368ac528c0249d1c4cc51d3c389ec91ff7bc  walkthrough.mjs\na1900f3087c88f77e9a1a76cbc560201d6418bc1164a9b0ce4e76a77ccc4f7a7  verdict.py\na0a72a37fa597719bc79b42f4fe5a9b0d7afc1c6b4de44dd343bc3f797ef7e29  admission_gate.py\n617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json\n9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json\nSUMS\nif ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then\n  B=https://raw.githubusercontent.com/syntropic137/syntropic137/10bddee207b36a51625e669791d48851dca8cbb9/workflows/dreamship/container-validate/tools\n  for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL \"$B/$f\" -o \"$f\"; done\n  sha256sum -c SHA256SUMS\nfi\n"
+          },
+          {
+            "name": "walkthrough",
+            "timeout_seconds": 300,
+            "run": "set -eu\ncat > /workspace/.tools/tours/probe.json <<'TOUR'\n{\"schema\": 1, \"url\": \"https://syntropic137.com/\", \"viewport\": {\"width\": 1280, \"height\": 720},\n \"steps\": [{\"goto\": \"/\"}, {\"wait_for\": \"body\"}, {\"wait_ms\": 800}, {\"screenshot\": \"home\"},\n           {\"scroll\": 900}, {\"wait_ms\": 400}, {\"screenshot\": \"home-scrolled\"},\n           {\"goto\": \"/docs\"}, {\"wait_for\": \"body\"}, {\"wait_ms\": 800}, {\"screenshot\": \"docs\"}]}\nTOUR\nnode /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/probe.json \\\n  --out /workspace/artifacts/output/walkthrough\n"
+          }
+        ]
       }
     ]
   },

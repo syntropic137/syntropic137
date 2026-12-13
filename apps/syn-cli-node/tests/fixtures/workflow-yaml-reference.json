@@ -104,6 +104,17 @@
       ],
       "document_sha256": "5c0c4743551b6463071837d8dc563eadccc0f607f1aab79901045e9b6d461b91"
     },
+    "workflows/dreamship/container-validate-probe/workflow.yaml": {
+      "phases": [
+        {
+          "id": "validate",
+          "order": 1,
+          "model": null,
+          "prompt_file": null
+        }
+      ],
+      "document_sha256": "ae64e8c5dbeb73149b870d7ffd75be4579f59878da70b6cdb71d82b7bebd4d3f"
+    },
     "workflows/dreamship/implement-v6/workflow.yaml": {
       "phases": [
         {
@@ -149,6 +160,17 @@
         }
       ],
       "document_sha256": "422060e85e1968ccd6bfed5d124781affdc99403f3a32645750bf95f4008f93f"
+    },
+    "workflows/dreamship/walkthrough-probe/workflow.yaml": {
+      "phases": [
+        {
+          "id": "walkthrough",
+          "order": 1,
+          "model": null,
+          "prompt_file": null
+        }
+      ],
+      "document_sha256": "9c4c5a6373d45830d9e291c2332ec74169d0704832bc4aa4bb9bf2c573b56fb1"
     },
     "workflows/evals/implement-pinned/workflow.yaml": {
       "phases": [
