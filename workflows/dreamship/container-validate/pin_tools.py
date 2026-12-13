@@ -17,14 +17,13 @@ from pathlib import Path
 from typing import Final
 
 HERE: Final = Path(__file__).resolve().parent
-WORKFLOWS: Final = (
-    HERE / "workflow.yaml",
-    HERE.parent / "container-validate-probe" / "workflow.yaml",
-    HERE.parent / "gauntlet-closed-loop" / "workflow.yaml",
-    HERE.parent / "walkthrough-probe" / "workflow.yaml",
-)
+WORKFLOWS: Final = (HERE / "workflow.yaml",)
 TOOLS: Final = (
+    "bs_contract.py",
+    "bs_coordinator.py",
+    "bs_result.py",
     "bs_step.py",
+    "bs_supervise.py",
     "walkthrough.mjs",
     "verdict.py",
     "admission_gate.py",
