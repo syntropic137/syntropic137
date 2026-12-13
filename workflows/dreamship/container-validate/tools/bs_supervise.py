@@ -48,6 +48,18 @@ class Stop:
         self.signum = signum
 
 
+def _try_lock_slot(slots_dir: Path, max_concurrent: int) -> tuple[int, TextIO] | None:
+    for slot in range(max_concurrent):
+        handle = (slots_dir / f"slot-{slot}.lock").open("a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            continue
+        return slot, handle
+    return None
+
+
 @contextlib.contextmanager
 def acquire_slot(
     slots_dir: Path,
@@ -65,21 +77,14 @@ def acquire_slot(
         if (stop is not None and stop.signum is not None) or clock() >= deadline:
             yield None
             return
-        for slot in range(max_concurrent):
-            handle = (slots_dir / f"slot-{slot}.lock").open("a")
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                handle.close()
-                continue
+        locked = _try_lock_slot(slots_dir, max_concurrent)
+        if locked is not None:
+            slot, handle = locked
             try:
                 yield slot
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
                 handle.close()
-            return
-        if (stop is not None and stop.signum is not None) or clock() >= deadline:
-            yield None
             return
         time.sleep(min(poll_s, max(0.01, deadline - clock())))
 
@@ -147,12 +152,18 @@ class Seen:
 
 
 def pump(stream: IO[bytes], sinks: Sequence[TextIO], seen: Seen) -> None:
+    broken: set[int] = set()
     for raw in iter(stream.readline, b""):
         text = raw.decode("utf-8", "replace")
         seen.line(text.rstrip("\n"))
-        for sink in sinks:
-            sink.write(text)
-            sink.flush()
+        for idx, sink in enumerate(sinks):
+            if idx in broken:
+                continue
+            try:
+                sink.write(text)
+                sink.flush()
+            except OSError:
+                broken.add(idx)
 
 
 class Heartbeat:
@@ -201,9 +212,8 @@ def spawn_with_pumps[T](
         thread.start()
     try:
         return wait_fn(proc)
-    except BaseException:
-        kill_group(proc, grace_s=1.0)
-        raise
     finally:
+        if proc.poll() is None or group_alive(proc.pid):
+            kill_group(proc, grace_s=1.0)
         for thread in pumps:
             thread.join(timeout=5)

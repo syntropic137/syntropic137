@@ -146,3 +146,29 @@ def test_spawn_with_pumps_terminates_child_group_when_wait_raises(tmp_path: Path
     assert len(captured) == 1
     assert captured[0].poll() is not None
     assert not sup.group_alive(captured[0].pid)
+
+
+def test_spawn_with_pumps_reaps_surviving_descendant_on_normal_return(tmp_path: Path) -> None:
+    captured: list[subprocess.Popen[bytes]] = []
+    child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])"
+
+    def _wait(proc: subprocess.Popen[bytes]) -> int:
+        captured.append(proc)
+        return proc.wait(timeout=10)
+
+    with (tmp_path / "bs.log").open("w") as log:
+        rc = sup.spawn_with_pumps([sys.executable, "-c", child], {}, log, sup.Seen(), _wait)
+    assert rc == 0
+    assert not sup.group_alive(captured[0].pid)
+
+
+def test_pump_drains_and_parses_after_sink_oserror() -> None:
+    class _BrokenSink(io.StringIO):
+        def write(self, s: str) -> int:
+            raise OSError("disk full")
+
+    seen = sup.Seen()
+    healthy = io.StringIO()
+    sup.pump(io.BytesIO(b"bs: PASS -> /tmp/after-err\n"), (_BrokenSink(), healthy), seen)
+    assert seen.result_dir == "/tmp/after-err"
+    assert "after-err" in healthy.getvalue()
