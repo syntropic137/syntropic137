@@ -383,14 +383,14 @@
   "workflows/dreamship/container-validate-probe/workflow.yaml": {
     "id": "dreamship-container-validate-probe",
     "name": "dreamship-container-validate-probe",
-    "description": "Repo-free, 0-token probe of the dreamship-container-validate machinery on a real Syntropic137 stack: one command phase runs the same tools against DreamShip at a pinned commit (bs needs no checkout for an explicit SHA) and walks the deployed awehelm.com build. For deployments whose GitHub App cannot clone AweHelm/dream-ship-os yet (gap G3). See ../container-validate/README.md.\n",
+    "description": "Repo-free, 0-token probe of the dreamship-container-validate machinery on a real Syntropic137 stack: one command phase runs the same tools against DreamShip at a pinned commit (bs needs no checkout for an explicit SHA) and walks a live site (syntropic137.com while www.awehelm.com is parked). For deployments whose GitHub App cannot clone AweHelm/dream-ship-os yet (gap G3). See ../container-validate/README.md.\n",
     "type": "custom",
     "classification": "simple",
     "requires_repos": false,
     "phases": [
       {
         "id": "validate",
-        "name": "Compile and test DreamShip off the tower, walk awehelm.com",
+        "name": "Compile and test DreamShip off the tower, run Playwright walkthrough",
         "order": 1,
         "kind": "command",
         "clone_repos": false,
@@ -418,12 +418,12 @@
           {
             "name": "walkthrough",
             "timeout_seconds": 300,
-            "run": "node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-com.json --out /workspace/artifacts/output/walkthrough"
+            "run": "set -eu\ncat > /workspace/.tools/tours/probe.json <<'TOUR'\n{\"schema\": 1, \"url\": \"https://syntropic137.com/\", \"viewport\": {\"width\": 1280, \"height\": 720},\n \"steps\": [{\"goto\": \"/\"}, {\"wait_for\": \"body\"}, {\"wait_ms\": 800}, {\"screenshot\": \"home\"},\n           {\"scroll\": 900}, {\"wait_ms\": 400}, {\"screenshot\": \"home-scrolled\"},\n           {\"goto\": \"/docs\"}, {\"wait_for\": \"body\"}, {\"wait_ms\": 800}, {\"screenshot\": \"docs\"}]}\nTOUR\nnode /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/probe.json \\\n  --out /workspace/artifacts/output/walkthrough\n"
           },
           {
             "name": "verdict",
             "timeout_seconds": 60,
-            "run": "python3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output"
+            "run": "set -eu\nEXPECTED_SHA=f309c6ee9ffed01fd8e3b30819177c7d520d441b\npython3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output\npython3 - \"$EXPECTED_SHA\" /workspace/artifacts/output <<'PY'\nimport json, pathlib, sys\nwant, out = sys.argv[1], pathlib.Path(sys.argv[2])\nexpected_labels = (\"check-engine\", \"test-log-safe\")\nresults = {p.parent.name: json.loads(p.read_text()) for p in sorted((out / \"bs\").glob(\"*/bs-result.json\"))}\nmismatches = []\nfor label in expected_labels:\n    if label not in results:\n        mismatches.append(f\"{label}: missing bs-result.json\")\n    elif results[label].get(\"snapshot_sha\") != want:\n        mismatches.append(f\"{label}: snapshot_sha {results[label].get('snapshot_sha')!r} != {want!r}\")\nfor label, rec in results.items():\n    if label not in expected_labels and rec.get(\"snapshot_sha\") != want:\n        mismatches.append(f\"{label}: snapshot_sha {rec.get('snapshot_sha')!r} != {want!r}\")\nif mismatches:\n    vf = out / \"validation.json\"\n    rec = json.loads(vf.read_text()) if vf.exists() else {\"schema\": 1, \"bs\": []}\n    rec[\"passed\"] = False\n    rec[\"reasons\"] = [*rec.get(\"reasons\", []), *mismatches]\n    vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + \"\\n\")\n    raise SystemExit(\"; \".join(mismatches))\nPY\n"
           }
         ]
       }
