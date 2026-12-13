@@ -131,7 +131,7 @@ def _read_all_bs(artifacts: Path) -> tuple[list[BsJob], list[str]]:
     for path in sorted((artifacts / "bs").glob("*/bs-result.json")):
         try:
             jobs.append(read_bs(path))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError, OverflowError) as exc:
             errors.append(f"bs {path.parent.name}: malformed bs-result.json ({exc})")
     return jobs, errors
 
@@ -141,7 +141,7 @@ def _read_walk_safe(walk_file: Path) -> tuple[Walk | None, list[str]]:
         return None, []
     try:
         return read_walk(walk_file), []
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError, OverflowError) as exc:
         return None, [f"walkthrough: malformed walkthrough.json ({exc})"]
 
 

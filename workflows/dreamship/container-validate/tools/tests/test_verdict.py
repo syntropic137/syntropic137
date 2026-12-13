@@ -136,3 +136,15 @@ def test_missing_or_red_evidence_fails(tmp_path: Path, setup: object, reason: st
     record = json.loads((tmp_path / "validation.json").read_text())
     assert record["passed"] is False
     assert any(reason in r for r in record["reasons"])
+
+
+def test_malformed_evidence_overwrites_prior_pass_deliverables(tmp_path: Path) -> None:
+    _bs(tmp_path, "t")
+    _walk(tmp_path)
+    assert verdict.main(["--artifacts", str(tmp_path)]) == 0
+    assert json.loads((tmp_path / "validation.json").read_text())["passed"] is True
+
+    (tmp_path / "walkthrough" / "walkthrough.json").write_text("[" * 2000)
+    assert verdict.main(["--artifacts", str(tmp_path)]) == 1
+    assert json.loads((tmp_path / "validation.json").read_text())["passed"] is False
+    assert "FAIL" in (tmp_path / "validate.md").read_text()
