@@ -14,7 +14,8 @@ and whether the frozen outcome is visible.
 Write `artifacts/output/clarity.json`, exactly:
 
 ```json
-{"veto": <true|false>, "outcome_visible": <true|false>,
+{"head_sha": "<40-char git rev-parse HEAD of /workspace/repos/dream-ship-os>",
+ "veto": <true|false>, "outcome_visible": <true|false>,
  "pairs": [{"shot": "<name>", "clarity": "better|same|worse", "evidence": "<what you saw>"}],
  "rationale": "<one paragraph>"}
 ```

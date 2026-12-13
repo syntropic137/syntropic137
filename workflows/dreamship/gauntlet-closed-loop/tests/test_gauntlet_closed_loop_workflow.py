@@ -8,8 +8,10 @@ below is one of the handoff's hard-won constraints, stated as a test.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,7 +37,7 @@ WORKFLOWS = {
 }
 #: Every workflow that fetches the shared tools by pinned commit + sha256.
 PINNED = {**WORKFLOWS, "walkthrough-probe": DREAMSHIP / "walkthrough-probe" / "workflow.yaml"}
-ORDER = ["freeze", "implement", "validate", "clarity", "integrate", "review", "admit"]
+ORDER = ["freeze", "implement", "integrate", "validate", "clarity", "review", "admit"]
 
 
 def _phases(name: str = "gauntlet-closed-loop") -> list[PhaseDefinition]:
@@ -79,7 +81,97 @@ def test_every_claude_phase_has_a_spend_ceiling() -> None:
 def test_the_review_and_the_veto_cannot_change_the_code_they_judge() -> None:
     phases = _by_id()
     assert phases["review"].delivers_repo_changes is False
+    assert phases["clarity"].delivers_repo_changes is False
     assert "Do not change the repository" in (phases["clarity"].prompt_template or "")
+
+
+def test_code_producing_phases_push_to_feature_branch() -> None:
+    """Platform completion quarantines unpushed commits; code phases push to feature branch."""
+    for name in ("freeze", "implement", "integrate"):
+        prompt = (HERE / "phases" / f"{name}.md").read_text()
+        assert "Do not push" not in prompt, name
+        assert "git push" in prompt, name
+        assert "origin main" in prompt and "never `origin main`" in prompt, name
+
+
+def test_validate_runs_after_integrate_with_deterministic_integration_gates() -> None:
+    """Validation, clarity, and review judge the final integrated tree with command gates."""
+    assert ORDER.index("integrate") < ORDER.index("validate")
+    assert ORDER.index("validate") < ORDER.index("clarity") < ORDER.index("review")
+    validate = _by_id()["validate"]
+    steps = {s.name: s.run for s in validate.commands}
+    assert "pnpm install --frozen-lockfile" in steps["frozen-lockfile"]
+    assert "bun scripts/wasm-size-gate.ts --force" in steps["wasm-size-gate"]
+    assert '"head_sha"' in steps["verdict"]
+    assert '"integration_verified"' in steps["verdict"]
+
+
+def test_gauntlet_command_phase_timeouts_cover_all_steps() -> None:
+    """Phase deadline must be >= sum of sequential step timeouts so late bs jobs keep margin."""
+    phases = _by_id()
+    for pid in ("validate", "admit"):
+        phase = phases[pid]
+        assert phase.timeout_seconds is not None
+        step_sum = sum(s.timeout_seconds or 0 for s in phase.commands)
+        assert step_sum <= phase.timeout_seconds, (
+            f"{pid}: step timeouts sum to {step_sum}s > phase timeout {phase.timeout_seconds}s"
+        )
+
+
+def _extract_admit_binding_script() -> str:
+    admit = _by_id()["admit"]
+    run = next(s.run for s in admit.commands if s.name == "admission")
+    match = re.search(r"python3 - \"\$HEAD_SHA\" \"\$E\" <<'PY'\n(.*?)\nPY", run, re.S)
+    assert match is not None, "admit step missing SHA-binding check"
+    return match.group(1)
+
+
+def test_admit_rejects_head_drift_and_unverified_integration(tmp_path: Path) -> None:
+    """Admission fails closed if HEAD moved after validate/clarity/review or integration lacks proof."""
+    script = _extract_admit_binding_script()
+    head_a = "a" * 40
+    head_b = "b" * 40
+
+    def _run_binding(head: str, evidence_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", script, head, str(evidence_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Matching HEAD + integration_verified=True passes binding check.
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    (ok_dir / "validation.json").write_text(
+        json.dumps({"head_sha": head_a, "integration_verified": True, "passed": True})
+    )
+    (ok_dir / "clarity.json").write_text(json.dumps({"head_sha": head_a, "veto": False}))
+    (ok_dir / "review.json").write_text(json.dumps({"head_sha": head_a, "verdict": "approve"}))
+    assert _run_binding(head_a, ok_dir).returncode == 0
+
+    # HEAD changed after validation -> HOLD with admission.json written.
+    drift_res = _run_binding(head_b, ok_dir)
+    assert drift_res.returncode == 1
+    drift_rec = json.loads((ok_dir / "admission.json").read_text())
+    assert drift_rec["admit"] is False
+    assert any("head_sha" in r for r in drift_rec["reasons"])
+
+    # Missing integration_verified=true -> HOLD.
+    unverified_dir = tmp_path / "unverified"
+    unverified_dir.mkdir()
+    (unverified_dir / "validation.json").write_text(
+        json.dumps({"head_sha": head_a, "passed": True})
+    )
+    (unverified_dir / "clarity.json").write_text(json.dumps({"head_sha": head_a, "veto": False}))
+    (unverified_dir / "review.json").write_text(
+        json.dumps({"head_sha": head_a, "verdict": "approve"})
+    )
+    unv_res = _run_binding(head_a, unverified_dir)
+    assert unv_res.returncode == 1
+    unv_rec = json.loads((unverified_dir / "admission.json").read_text())
+    assert unv_rec["admit"] is False
+    assert any("integration_verified" in r for r in unv_rec["reasons"])
 
 
 def test_admission_never_merges() -> None:

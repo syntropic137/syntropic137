@@ -9,6 +9,6 @@ Repository: `/workspace/repos/dream-ship-os`. Evidence: `artifacts/input/`
    (the runtime caller really reaches it), WGSL/engine hazards, security.
 2. Do not edit code.
 3. Write `artifacts/output/review.json`, exactly:
-   `{"reviews": 1, "verdict": "approve"|"block", "findings": [{"file": "...", "line": 0, "severity": "blocker|major|minor", "issue": "..."}]}`
+   `{"head_sha": "<40-char git rev-parse HEAD of /workspace/repos/dream-ship-os>", "reviews": 1, "verdict": "approve"|"block", "findings": [{"file": "...", "line": 0, "severity": "blocker|major|minor", "issue": "..."}]}`
    `verdict` is `block` if any finding is a blocker.
 4. Write `artifacts/output/review.md` with the same findings for a human.

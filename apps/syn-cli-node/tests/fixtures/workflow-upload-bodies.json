@@ -432,7 +432,7 @@
   "workflows/dreamship/gauntlet-closed-loop/workflow.yaml": {
     "id": "dreamship-gauntlet-closed-loop",
     "name": "dreamship-gauntlet-closed-loop",
-    "description": "One DreamShip rendering-gauntlet gap carried from a frozen hypothesis to an ADMIT/HOLD merge-admission verdict, as one closed workflow (KMS handoff 20261209, sections 4B and 7). Phases map to the handoff's five: 1 freeze; 2 implement + validate (bs off the tower, <=2 jobs, caller syn:<execution>); 3 before/after walkthrough capture + clarity veto; 4 integrate (merge main, frozen lockfile, WASM size) + exactly ONE cross-model review; 5 a 0-token admission gate (P0 lock, :00/:30 window, evidence). It never merges: the verdict feeds the merge train. See README.md.\n",
+    "description": "One DreamShip rendering-gauntlet gap carried from a frozen hypothesis to an ADMIT/HOLD merge-admission verdict, as one closed workflow (KMS handoff 20261209, sections 4B and 7). Phases: 1 freeze (Commit 1); 2 implement; 3 integrate (merge origin/main, lockfile, WASM check, push feature branch); 4 validate (0-token deterministic lockfile + WASM gate, bs off the tower on the final integrated SHA, before/after walkthrough capture); 5 clarity veto; 6 exactly ONE cross-model review on the final integrated diff; 7 a 0-token admission gate (SHA-bound evidence, P0 lock, :00/:30 window). It never merges: the verdict feeds the merge train. See README.md.\n",
     "type": "implementation",
     "classification": "complex",
     "requires_repos": true,
@@ -451,7 +451,7 @@
           "provider": "claude",
           "model": "opus"
         },
-        "prompt_template": "You are opening one DreamShip rendering-gauntlet gap in AweHelm/dream-ship-os,\nchecked out under `/workspace/repos/dream-ship-os`. This phase is Commit 1:\nit freezes what \"better\" means BEFORE any code changes, so no later phase can\nmove the goalposts.\n\n## The gap\n\n$ARGUMENTS\n\n## Refuse first (0 work, write the refusal and stop)\n\nWrite `artifacts/output/freeze.md` starting with `REFUSED:` and stop if the\ntask does not name ALL of:\n- a bead id (`dreamship-v0-...`),\n- the named runtime caller: the shipped code path that will call the new code\n  (wire-first: an unwired standalone kernel is refused),\n- one visible outcome a screenshot can show.\n\n## Freeze\n\n1. Read `AGENTS.md`, then `harness/render-metrics/scene-clarity-winner.md`.\n2. Write, under `docs/gauntlet/<bead-id>/`:\n   - `HYPOTHESIS.md`: the one claim, the runtime caller, what the before/after\n     walkthrough screenshots must show, and what makes it a failure.\n   - `RUBRIC.md`: the frozen judging axes and the tie band.\n3. Commit exactly those files as one commit, message\n   `gauntlet(<bead-id>): commit 1 - frozen hypothesis and rubric`\n   (`git add <paths>`, never `git add -A`). Do not push; the platform carries it.\n4. Write `artifacts/output/freeze.md`: bead, caller, the commit SHA, and the\n   rubric verbatim."
+        "prompt_template": "You are opening one DreamShip rendering-gauntlet gap in AweHelm/dream-ship-os,\nchecked out under `/workspace/repos/dream-ship-os`. This phase is Commit 1:\nit freezes what \"better\" means BEFORE any code changes, so no later phase can\nmove the goalposts.\n\n## The gap\n\n$ARGUMENTS\n\n## Refuse first (0 work, write the refusal and stop)\n\nWrite `artifacts/output/freeze.md` starting with `REFUSED:` and stop if the\ntask does not name ALL of:\n- a bead id (`dreamship-v0-...`),\n- the named runtime caller: the shipped code path that will call the new code\n  (wire-first: an unwired standalone kernel is refused),\n- one visible outcome a screenshot can show.\n\n## Freeze\n\n1. Read `AGENTS.md`, then `harness/render-metrics/scene-clarity-winner.md`.\n2. Write, under `docs/gauntlet/<bead-id>/`:\n   - `HYPOTHESIS.md`: the one claim, the runtime caller, what the before/after\n     walkthrough screenshots must show, and what makes it a failure.\n   - `RUBRIC.md`: the frozen judging axes and the tie band.\n3. Commit exactly those files as one commit, message\n   `gauntlet(<bead-id>): commit 1 - frozen hypothesis and rubric`\n   (`git add <paths>`, never `git add -A`), then push the feature branch\n   (`git push -u origin HEAD`; never `origin main`, never `--force`) so\n   downstream phases and `bs` receive Commit 1 cleanly without quarantine.\n4. Write `artifacts/output/freeze.md`: bead, caller, the commit SHA, and the\n   rubric verbatim."
       },
       {
         "id": "implement",
@@ -470,12 +470,31 @@
           "provider": "claude",
           "model": "opus"
         },
-        "prompt_template": "You implement the DreamShip gauntlet gap frozen in Commit 1\n(`artifacts/input/freeze/freeze.md`, and `docs/gauntlet/<bead-id>/` in\n`/workspace/repos/dream-ship-os`).\n\n## The gap\n\n$ARGUMENTS\n\n## Rules\n\n1. Read `AGENTS.md`. Do not edit `HYPOTHESIS.md` or `RUBRIC.md`: they are frozen.\n2. Wire first: the change must be reached from the runtime caller Commit 1 names.\n3. One vertical slice, smallest diff that proves the hypothesis. Tests beside it.\n4. Do NOT compile Rust here and do not wait on builds: the next phase runs\n   clippy (native + wasm32) and the engine tests through the build service, off\n   the tower, at 0 tokens, and captures a before/after walkthrough.\n5. Commit (`git add <paths>`, never `-A`). Write `artifacts/output/implement.md`:\n   commit SHAs, files, and which screenshot of the tour should show the change."
+        "prompt_template": "You implement the DreamShip gauntlet gap frozen in Commit 1\n(`artifacts/input/freeze/freeze.md`, and `docs/gauntlet/<bead-id>/` in\n`/workspace/repos/dream-ship-os`).\n\n## The gap\n\n$ARGUMENTS\n\n## Rules\n\n1. Read `AGENTS.md`. Do not edit `HYPOTHESIS.md` or `RUBRIC.md`: they are frozen.\n2. Wire first: the change must be reached from the runtime caller Commit 1 names.\n3. One vertical slice, smallest diff that proves the hypothesis. Tests beside it.\n4. Do NOT compile Rust here and do not wait on builds: after `integrate`, the\n   `validate` phase runs frozen-lockfile, WASM size gate, clippy (native +\n   wasm32), and engine tests through the build service off the tower at 0\n   tokens, and captures a before/after walkthrough.\n5. Commit (`git add <paths>`, never `-A`) and push to the feature branch\n   (`git push origin HEAD`; never `origin main`, never `--force`). Write\n   `artifacts/output/implement.md`: commit SHAs, files, and which screenshot of\n   the tour should show the change."
+      },
+      {
+        "id": "integrate",
+        "name": "Merge origin/main, sync lockfile, verify WASM size, push feature branch",
+        "order": 3,
+        "execution_type": "sequential",
+        "input_artifacts": [
+          "markdown"
+        ],
+        "output_artifacts": [
+          "markdown"
+        ],
+        "timeout_seconds": 5400,
+        "max_cost_usd": 10,
+        "agent": {
+          "provider": "claude",
+          "model": "opus"
+        },
+        "prompt_template": "You integrate one DreamShip gauntlet gap in `/workspace/repos/dream-ship-os`\nBEFORE final validation, clarity judgement, and cross-model review, so every\ndownstream check judges the exact integrated HEAD.\n\n1. `git fetch origin main` and MERGE it (merge commit; never rebase, never force).\n2. `pnpm install --frozen-lockfile` after the merge. If the lockfile drifted,\n   fix it in its own commit.\n3. Shipping WASM size: `bun scripts/wasm-size-gate.ts --force`. Never raise the\n   ratchet; on growth, reduce code size or stop and report the exact byte delta\n   (the `validate` phase re-runs both lockfile and WASM size checks as\n   fail-closed command gates).\n4. Commit what you changed and push to the feature branch (`git push origin\n   HEAD`; never `origin main`, never `--force`). Write\n   `artifacts/output/integrate.md`: merge SHA, integrated HEAD SHA, lockfile\n   result, WASM bytes vs the ratchet."
       },
       {
         "id": "validate",
-        "name": "bs off the tower, then before/after walkthrough capture",
-        "order": 3,
+        "name": "Deterministic integration gates, bs off the tower, and before/after walkthrough capture",
+        "order": 4,
         "kind": "command",
         "clone_repos": true,
         "timeout_seconds": 5400,
@@ -496,41 +515,51 @@
             "run": "set -eu\nT=/workspace/.tools\nmkdir -p \"$T/tours\"\ncd \"$T\"\ncat > SHA256SUMS <<'SUMS'\ne4bd73d56f391ab174cb782866d3c13af857eeb337a2b7adf2349ec35bc7c6b6  bs_contract.py\n313ce6f4130e8c0af4808a7c8b3d7a46fd6a55bd2e8047050561ef64c58ce7c1  bs_coordinator.py\n9947ba1562afea18c62247b47fbc45dbe960b889f86dea953df3e815a7765eef  bs_result.py\n7a1cb131d85b9ab9856e737b64c77a43a757a191e6cb749c4000235aa9a0c4a5  bs_step.py\ne33dcd072768c007a03b800f3cb328c855c3d1c483233e149a364858947fb45b  bs_supervise.py\na9bb7e91bc73a5ed3c8028612bd0368ac528c0249d1c4cc51d3c389ec91ff7bc  walkthrough.mjs\na1900f3087c88f77e9a1a76cbc560201d6418bc1164a9b0ce4e76a77ccc4f7a7  verdict.py\na0a72a37fa597719bc79b42f4fe5a9b0d7afc1c6b4de44dd343bc3f797ef7e29  admission_gate.py\n617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json\n9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json\nSUMS\nif ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then\n  B=https://raw.githubusercontent.com/syntropic137/syntropic137/10bddee207b36a51625e669791d48851dca8cbb9/workflows/dreamship/container-validate/tools\n  for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL \"$B/$f\" -o \"$f\"; done\n  sha256sum -c SHA256SUMS\nfi\ncommand -v bs || test -x \"$T/bs\" || { echo \"bs client absent from the image (design gap G5)\"; exit 3; }\nmkdir -p /workspace/artifacts/output/bs\n"
           },
           {
+            "name": "frozen-lockfile",
+            "timeout_seconds": 180,
+            "run": "cd /workspace/repos/dream-ship-os && pnpm install --frozen-lockfile"
+          },
+          {
+            "name": "wasm-size-gate",
+            "timeout_seconds": 300,
+            "run": "cd /workspace/repos/dream-ship-os && bun scripts/wasm-size-gate.ts --force"
+          },
+          {
             "name": "bs-clippy-native",
-            "timeout_seconds": 2400,
-            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label clippy-native --timeout 2340 --out /workspace/artifacts/output/bs/clippy-native -- remote clippy \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine"
+            "timeout_seconds": 1260,
+            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label clippy-native --timeout 1200 --out /workspace/artifacts/output/bs/clippy-native -- remote clippy \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine"
           },
           {
             "name": "bs-clippy-wasm32",
-            "timeout_seconds": 2400,
-            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label clippy-wasm32 --timeout 2340 --out /workspace/artifacts/output/bs/clippy-wasm32 -- remote clippy \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine -- --target wasm32-unknown-unknown"
+            "timeout_seconds": 1260,
+            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label clippy-wasm32 --timeout 1200 --out /workspace/artifacts/output/bs/clippy-wasm32 -- remote clippy \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine -- --target wasm32-unknown-unknown"
           },
           {
             "name": "bs-test-engine",
-            "timeout_seconds": 2400,
-            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label test-engine --timeout 2340 --out /workspace/artifacts/output/bs/test-engine -- remote test \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine -- --lib"
+            "timeout_seconds": 1260,
+            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label test-engine --timeout 1200 --out /workspace/artifacts/output/bs/test-engine -- remote test \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine -- --lib"
           },
           {
             "name": "walkthrough-before",
-            "timeout_seconds": 600,
+            "timeout_seconds": 420,
             "run": "set -eu\nR=/workspace/repos/dream-ship-os\nBASE=\"$(git -C \"$R\" merge-base HEAD origin/main)\"\ngit -C \"$R\" worktree add --detach /workspace/base \"$BASE\"\n(cd /workspace/base/ws_apps/awehelm-site && node bin/build.ts)\nnode /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-site.json \\\n  --root /workspace/base --out /workspace/artifacts/output/walkthrough-before\n"
           },
           {
             "name": "walkthrough",
-            "timeout_seconds": 600,
+            "timeout_seconds": 420,
             "run": "set -eu\n(cd /workspace/repos/dream-ship-os/ws_apps/awehelm-site && node bin/build.ts)\nnode /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-site.json \\\n  --root /workspace/repos/dream-ship-os --out /workspace/artifacts/output/walkthrough\n"
           },
           {
             "name": "verdict",
             "timeout_seconds": 60,
-            "run": "set -eu\nEXPECTED_SHA=\"$(git -C /workspace/repos/dream-ship-os rev-parse HEAD)\"\npython3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output\npython3 - \"$EXPECTED_SHA\" /workspace/artifacts/output <<'PY'\nimport json, pathlib, sys\nwant, out = sys.argv[1], pathlib.Path(sys.argv[2])\nresults = sorted((out / \"bs\").glob(\"*/bs-result.json\"))\nmismatches = [\n    f\"{p.parent.name}: snapshot_sha {json.loads(p.read_text()).get('snapshot_sha')!r} != {want!r}\"\n    for p in results\n    if json.loads(p.read_text()).get(\"snapshot_sha\") != want\n]\nif not results:\n    mismatches.append(\"no bs-result.json found\")\nif mismatches:\n    vf = out / \"validation.json\"\n    rec = json.loads(vf.read_text()) if vf.exists() else {\"schema\": 1, \"bs\": []}\n    rec[\"passed\"] = False\n    rec[\"reasons\"] = [*rec.get(\"reasons\", []), *mismatches]\n    vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + \"\\n\")\n    md = out / \"validate.md\"\n    md.write_text(\n        \"# Validation verdict: FAIL\\n\\n\"\n        + \"\\n\".join(f\"- {r}\" for r in rec[\"reasons\"])\n        + \"\\n\"\n    )\n    raise SystemExit(\"; \".join(mismatches))\nPY\n"
+            "run": "set -eu\nEXPECTED_SHA=\"$(git -C /workspace/repos/dream-ship-os rev-parse HEAD)\"\npython3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output\npython3 - \"$EXPECTED_SHA\" /workspace/artifacts/output <<'PY'\nimport json, pathlib, sys\nwant, out = sys.argv[1], pathlib.Path(sys.argv[2])\nresults = sorted((out / \"bs\").glob(\"*/bs-result.json\"))\nmismatches = [\n    f\"{p.parent.name}: snapshot_sha {json.loads(p.read_text()).get('snapshot_sha')!r} != {want!r}\"\n    for p in results\n    if json.loads(p.read_text()).get(\"snapshot_sha\") != want\n]\nif not results:\n    mismatches.append(\"no bs-result.json found\")\nvf = out / \"validation.json\"\nrec = json.loads(vf.read_text()) if vf.exists() else {\"schema\": 1, \"bs\": []}\nrec[\"head_sha\"] = want\nrec[\"integration_verified\"] = True\nif mismatches:\n    rec[\"passed\"] = False\n    rec[\"reasons\"] = [*rec.get(\"reasons\", []), *mismatches]\n    vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + \"\\n\")\n    md = out / \"validate.md\"\n    md.write_text(\n        \"# Validation verdict: FAIL\\n\\n\"\n        + \"\\n\".join(f\"- {r}\" for r in rec[\"reasons\"])\n        + \"\\n\"\n    )\n    raise SystemExit(\"; \".join(mismatches))\nvf.write_text(json.dumps(rec, indent=2, sort_keys=True) + \"\\n\")\nPY\n"
           }
         ]
       },
       {
         "id": "clarity",
         "name": "Clarity veto on the before/after captures",
-        "order": 4,
+        "order": 5,
         "execution_type": "sequential",
         "input_artifacts": [
           "markdown"
@@ -540,30 +569,12 @@
         ],
         "timeout_seconds": 1800,
         "max_cost_usd": 4,
+        "delivers_repo_changes": false,
         "agent": {
           "provider": "claude",
           "model": "opus"
         },
-        "prompt_template": "You are the clarity veto for one DreamShip gauntlet gap. You judge pixels, not code.\n\nInputs (under `artifacts/input/`):\n- `freeze/freeze.md`: the frozen hypothesis and rubric. Judge ONLY by it.\n- `validate/walkthrough-before/*.png`: the tour on the merge base.\n- `validate/walkthrough/*.png`: the same tour on the change; same names.\n- `validate/validation.json`: bs and walkthrough results.\n\nFor each screenshot pair, open both images and decide whether the change\npreserves the clarity, contrast and atmospheric integrity of the WHOLE scene\n(edge detail, light/shadow separation, nothing previously legible obscured),\nand whether the frozen outcome is visible.\n\nWrite `artifacts/output/clarity.json`, exactly:\n\n```json\n{\"veto\": <true|false>, \"outcome_visible\": <true|false>,\n \"pairs\": [{\"shot\": \"<name>\", \"clarity\": \"better|same|worse\", \"evidence\": \"<what you saw>\"}],\n \"rationale\": \"<one paragraph>\"}\n```\n\n`veto` is true if ANY pair is `worse`, or the frozen outcome is not visible, or\n`validation.json` did not pass. Also write `artifacts/output/clarity.md`\nsummarising it. Do not change the repository."
-      },
-      {
-        "id": "integrate",
-        "name": "Merge origin/main, frozen lockfile, WASM size gate",
-        "order": 5,
-        "execution_type": "sequential",
-        "input_artifacts": [
-          "markdown"
-        ],
-        "output_artifacts": [
-          "markdown"
-        ],
-        "timeout_seconds": 5400,
-        "max_cost_usd": 10,
-        "agent": {
-          "provider": "claude",
-          "model": "opus"
-        },
-        "prompt_template": "You integrate one validated DreamShip gauntlet gap, in\n`/workspace/repos/dream-ship-os`. Read `artifacts/input/` first: if\n`clarity/clarity.json` has `\"veto\": true`, write `artifacts/output/integrate.md`\nstarting with `VETOED:` and stop.\n\n1. `git fetch origin main` and MERGE it (merge commit; never rebase, never force).\n2. `pnpm install --frozen-lockfile` after the merge. If the lockfile drifted,\n   fix it in its own commit.\n3. Shipping WASM size: `bun scripts/wasm-size-gate.ts --force`. Never raise the\n   ratchet; on growth, report the exact byte delta and stop.\n4. Commit what you changed. Write `artifacts/output/integrate.md`: merge SHA,\n   lockfile result, WASM bytes vs the ratchet."
+        "prompt_template": "You are the clarity veto for one DreamShip gauntlet gap. You judge pixels, not code.\n\nInputs (under `artifacts/input/`):\n- `freeze/freeze.md`: the frozen hypothesis and rubric. Judge ONLY by it.\n- `validate/walkthrough-before/*.png`: the tour on the merge base.\n- `validate/walkthrough/*.png`: the same tour on the change; same names.\n- `validate/validation.json`: bs and walkthrough results.\n\nFor each screenshot pair, open both images and decide whether the change\npreserves the clarity, contrast and atmospheric integrity of the WHOLE scene\n(edge detail, light/shadow separation, nothing previously legible obscured),\nand whether the frozen outcome is visible.\n\nWrite `artifacts/output/clarity.json`, exactly:\n\n```json\n{\"head_sha\": \"<40-char git rev-parse HEAD of /workspace/repos/dream-ship-os>\",\n \"veto\": <true|false>, \"outcome_visible\": <true|false>,\n \"pairs\": [{\"shot\": \"<name>\", \"clarity\": \"better|same|worse\", \"evidence\": \"<what you saw>\"}],\n \"rationale\": \"<one paragraph>\"}\n```\n\n`veto` is true if ANY pair is `worse`, or the frozen outcome is not visible, or\n`validation.json` did not pass. Also write `artifacts/output/clarity.md`\nsummarising it. Do not change the repository."
       },
       {
         "id": "review",
@@ -582,11 +593,11 @@
           "provider": "codex",
           "model": "gpt-sol"
         },
-        "prompt_template": "You are the ONE cross-model review of a DreamShip gauntlet gap before merge\nadmission. There is no second review: be complete.\n\nRepository: `/workspace/repos/dream-ship-os`. Evidence: `artifacts/input/`\n(freeze, implement, validate, clarity, integrate).\n\n1. Review the FULL, untruncated production diff from the merge base,\n   excluding `*_tests*` paths: correctness, the frozen hypothesis, wire-first\n   (the runtime caller really reaches it), WGSL/engine hazards, security.\n2. Do not edit code.\n3. Write `artifacts/output/review.json`, exactly:\n   `{\"reviews\": 1, \"verdict\": \"approve\"|\"block\", \"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"blocker|major|minor\", \"issue\": \"...\"}]}`\n   `verdict` is `block` if any finding is a blocker.\n4. Write `artifacts/output/review.md` with the same findings for a human."
+        "prompt_template": "You are the ONE cross-model review of a DreamShip gauntlet gap before merge\nadmission. There is no second review: be complete.\n\nRepository: `/workspace/repos/dream-ship-os`. Evidence: `artifacts/input/`\n(freeze, implement, validate, clarity, integrate).\n\n1. Review the FULL, untruncated production diff from the merge base,\n   excluding `*_tests*` paths: correctness, the frozen hypothesis, wire-first\n   (the runtime caller really reaches it), WGSL/engine hazards, security.\n2. Do not edit code.\n3. Write `artifacts/output/review.json`, exactly:\n   `{\"head_sha\": \"<40-char git rev-parse HEAD of /workspace/repos/dream-ship-os>\", \"reviews\": 1, \"verdict\": \"approve\"|\"block\", \"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"blocker|major|minor\", \"issue\": \"...\"}]}`\n   `verdict` is `block` if any finding is a blocker.\n4. Write `artifacts/output/review.md` with the same findings for a human."
       },
       {
         "id": "admit",
-        "name": "Admission gate (P0 lock, batch window, evidence)",
+        "name": "Admission gate (SHA-bound evidence, P0 lock, batch window)",
         "order": 7,
         "kind": "command",
         "clone_repos": true,
@@ -606,7 +617,7 @@
           {
             "name": "admission",
             "timeout_seconds": 120,
-            "run": "set -eu\nE=/workspace/artifacts/output/admission\nmkdir -p \"$E\"\nfor f in validate/validation.json clarity/clarity.json review/review.json; do\n  cp \"/workspace/artifacts/input/$f\" \"$E/\" 2>/dev/null || echo \"missing evidence: $f\"\ndone\npython3 /workspace/.tools/admission_gate.py --evidence \"$E\" --repo /workspace/repos/dream-ship-os\n"
+            "run": "set -eu\nE=/workspace/artifacts/output/admission\nmkdir -p \"$E\"\nfor f in validate/validation.json clarity/clarity.json review/review.json; do\n  cp \"/workspace/artifacts/input/$f\" \"$E/\" 2>/dev/null || echo \"missing evidence: $f\"\ndone\nHEAD_SHA=\"$(git -C /workspace/repos/dream-ship-os rev-parse HEAD)\"\npython3 - \"$HEAD_SHA\" \"$E\" <<'PY'\nimport json, pathlib, sys\nhead, edir = sys.argv[1], pathlib.Path(sys.argv[2])\nreasons = []\nfor name in (\"validation.json\", \"clarity.json\", \"review.json\"):\n    p = edir / name\n    if not p.exists():\n        reasons.append(f\"missing {name}\")\n        continue\n    try:\n        data = json.loads(p.read_text())\n    except Exception as exc:\n        reasons.append(f\"unreadable {name}: {exc}\")\n        continue\n    if not isinstance(data, dict):\n        reasons.append(f\"invalid {name}: expected JSON object\")\n        continue\n    got = data.get(\"head_sha\")\n    if got != head:\n        reasons.append(f\"{name} head_sha {got!r} != HEAD {head!r}\")\n    if name == \"validation.json\" and data.get(\"integration_verified\") is not True:\n        reasons.append(\"validation.json missing integration_verified=true\")\nif reasons:\n    (edir / \"admission.json\").write_text(\n        json.dumps({\"admit\": False, \"head_sha\": head, \"reasons\": reasons}, indent=2) + \"\\n\"\n    )\n    print(\"admission: HOLD \" + \"; \".join(reasons), file=sys.stderr)\n    raise SystemExit(1)\nPY\npython3 /workspace/.tools/admission_gate.py --evidence \"$E\" --repo /workspace/repos/dream-ship-os\n"
           }
         ]
       }

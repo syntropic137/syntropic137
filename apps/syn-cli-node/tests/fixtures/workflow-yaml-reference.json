@@ -130,22 +130,22 @@
           "prompt_file": "phases/implement.md"
         },
         {
-          "id": "validate",
+          "id": "integrate",
           "order": 3,
+          "model": null,
+          "prompt_file": "phases/integrate.md"
+        },
+        {
+          "id": "validate",
+          "order": 4,
           "model": null,
           "prompt_file": null
         },
         {
           "id": "clarity",
-          "order": 4,
-          "model": null,
-          "prompt_file": "phases/clarity.md"
-        },
-        {
-          "id": "integrate",
           "order": 5,
           "model": null,
-          "prompt_file": "phases/integrate.md"
+          "prompt_file": "phases/clarity.md"
         },
         {
           "id": "review",
@@ -160,7 +160,7 @@
           "prompt_file": null
         }
       ],
-      "document_sha256": "dc0bf96885d683b0f2aa03c7584a71a7f00bfc20f9eda0bc679dfda19c870673"
+      "document_sha256": "9d6d1d5a4183f64eb392d8f97b472bba8ed04411f3e549c117ae8071c2beae34"
     },
     "workflows/dreamship/implement-v6/workflow.yaml": {
       "phases": [

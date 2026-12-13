@@ -25,6 +25,8 @@ task does not name ALL of:
    - `RUBRIC.md`: the frozen judging axes and the tie band.
 3. Commit exactly those files as one commit, message
    `gauntlet(<bead-id>): commit 1 - frozen hypothesis and rubric`
-   (`git add <paths>`, never `git add -A`). Do not push; the platform carries it.
+   (`git add <paths>`, never `git add -A`), then push the feature branch
+   (`git push -u origin HEAD`; never `origin main`, never `--force`) so
+   downstream phases and `bs` receive Commit 1 cleanly without quarantine.
 4. Write `artifacts/output/freeze.md`: bead, caller, the commit SHA, and the
    rubric verbatim.

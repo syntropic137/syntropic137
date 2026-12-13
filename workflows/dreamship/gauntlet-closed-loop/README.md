@@ -8,13 +8,13 @@ ADMIT/HOLD merge-admission verdict in one closed workflow. Source: KMS
 
 | Gauntlet phase (handoff) | syn phase | Kind | Model | Writes |
 |---|---|---|---|---|
-| 1 Commit-1 freeze | `freeze` | agent | Opus, <= $4 | `docs/gauntlet/<bead>/{HYPOTHESIS,RUBRIC}.md` as Commit 1; refuses without bead, runtime caller, visible outcome |
-| 2 implement | `implement` | agent | Opus, <= $15 | the slice, wired from the named caller |
-| 2 bs + 3 capture | `validate` | command, 0 tokens | none | bs clippy native + wasm32 and engine tests (not-tower, <=2 jobs, `syn:<execution>`); before (merge base) and after walkthrough PNG + WebM; `validation.json` |
-| 3 clarity veto | `clarity` | agent | Opus, <= $4 | `clarity.json` (`veto`), judged by the frozen rubric only |
-| 4 integrate | `integrate` | agent | Opus, <= $10 | merge origin/main (merge commit, never rebase), `pnpm install --frozen-lockfile`, WASM size gate (ratchet never raised) |
-| 4 one review | `review` | agent | Codex (cross-model) | `review.json` (`reviews: 1`, approve/block); cannot change code |
-| 5 admission | `admit` | command, 0 tokens | none | `admission.json`: ADMIT only with no `refs/hatc/p0-merge-in-flight`, inside the :00/:30 window, and passing validate/clarity/review evidence. Fail-closed. Never merges |
+| 1 Commit-1 freeze | `freeze` | agent | Opus, <= $4 | `docs/gauntlet/<bead>/{HYPOTHESIS,RUBRIC}.md` as Commit 1 (pushed to feature branch); refuses without bead, runtime caller, visible outcome |
+| 2 implement | `implement` | agent | Opus, <= $15 | the slice, wired from the named caller (pushed to feature branch) |
+| 3 integrate | `integrate` | agent | Opus, <= $10 | merge origin/main (merge commit, never rebase), sync lockfile, verify WASM size, push integrated HEAD to feature branch |
+| 4 validate | `validate` | command, 0 tokens | none | deterministic `pnpm install --frozen-lockfile` + WASM size gate, bs clippy native + wasm32 and engine tests on the final integrated SHA (not-tower, <=2 jobs, `syn:<execution>`), before/after walkthrough PNG + WebM; `validation.json` stamped with `head_sha` + `integration_verified` |
+| 5 clarity veto | `clarity` | agent (read-only) | Opus, <= $4 | `clarity.json` (`head_sha`, `veto`), judged by the frozen rubric only |
+| 6 one review | `review` | agent (read-only) | Codex (cross-model) | `review.json` (`head_sha`, `reviews: 1`, approve/block); cannot change code |
+| 7 admission | `admit` | command, 0 tokens | none | `admission.json`: ADMIT only when `validation.json`/`clarity.json`/`review.json` all bind to current `HEAD` with `integration_verified: true`, no `refs/hatc/p0-merge-in-flight`, inside the :00/:30 window, and passing evidence. Fail-closed. Never merges |
 
 `tests/` checks every rule above through the platform's own
 `WorkflowDefinition` (the registration path), plus the tool pins.
