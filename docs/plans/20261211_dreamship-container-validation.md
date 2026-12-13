@@ -18,7 +18,7 @@ LLM waiting on a build.
 
 | Capability | Evidence |
 |---|---|
-| Container reaches `bs-coord` (tailnet `100.68.235.109:7878`) | TCP connect from a container on Docker Desktop: ok |
+| Container reaches `bs-coord` (bs-coord on the tailnet, port from `BS_COORD_ADDR`) | TCP connect from a container on Docker Desktop: ok |
 | `bs remote test` needs no checkout for a pinned SHA | `bs remote test --place not-tower AweHelm/dream-ship-os@f309c6ee dream-ship-log-safe` from an empty dir: PASS 20 tests, 37.6 s, burst worker |
 | `bs` speaks ADR-080 natively | `BS_COORDINATOR=http://envoy-proxy:8081`, `BS_HOST=build-service.tool.syn`, `BS_AUTH=proxy`; run tag `X-Syn-Run` from `$BS_RUN_TAG` (build-service `skills/build-service/SKILL.md`) |
 | `bs` builds for linux/arm64 | `cargo build --release -p client` in `rust:1.100.0-bookworm`, 9 s warm |
