@@ -311,6 +311,75 @@
       }
     ]
   },
+  "workflows/dreamship/container-validate/workflow.yaml": {
+    "id": "dreamship-container-validate",
+    "name": "dreamship-container-validate",
+    "description": "An agent changes DreamShip, then a 0-token command phase proves the change inside the same kind of container: compile and test through the AweHelm build service (bs, off the tower, at most 2 jobs, caller syn:<execution>), build a DreamShip web surface, walk it with the workspace image's Playwright (screenshots + a WebM video, non-blank and zero-console-error checks), and bundle a pass/fail record. See README.md and docs/plans/20261211_dreamship-container-validation.md.\n",
+    "type": "implementation",
+    "classification": "standard",
+    "requires_repos": true,
+    "phases": [
+      {
+        "id": "implement",
+        "name": "Make the change and commit it",
+        "order": 1,
+        "execution_type": "sequential",
+        "output_artifacts": [
+          "markdown"
+        ],
+        "timeout_seconds": 3600,
+        "agent": {
+          "provider": "claude",
+          "model": "opus"
+        },
+        "prompt_template": "You are changing AweHelm/dream-ship-os, checked out under `/workspace/repos/dream-ship-os`.\n\n## The task\n\n$ARGUMENTS\n\n## How to work\n\n1. Read `AGENTS.md` at the repository root before you edit anything.\n2. Make the smallest change that does the task. Keep it to one concern.\n3. Commit it on the branch you are on (`git add <paths>`, never `git add -A`).\n   The platform carries your commit to the next phase.\n4. Do NOT build Rust here and do NOT wait on a build. The next phase is a\n   0-token command phase that compiles and tests through the build service\n   (`bs`, off the tower) and walks the built site with screenshots and a\n   video. It fails the run if your change breaks either.\n5. Write `artifacts/output/implement.md`: what you changed, the commit SHA,\n   and which page or crate the next phase should show changed."
+      },
+      {
+        "id": "validate",
+        "name": "Compile, test and walk the change inside the container",
+        "order": 2,
+        "kind": "command",
+        "clone_repos": true,
+        "timeout_seconds": 3600,
+        "resources": {
+          "memory_mb": 4096,
+          "pids_limit": 1024
+        },
+        "commands": [
+          {
+            "name": "install-tools",
+            "timeout_seconds": 120,
+            "run": "set -eu\nT=/workspace/.tools\nmkdir -p \"$T/tours\"\ncd \"$T\"\ncat > SHA256SUMS <<'SUMS'\ne4bd73d56f391ab174cb782866d3c13af857eeb337a2b7adf2349ec35bc7c6b6  bs_contract.py\n313ce6f4130e8c0af4808a7c8b3d7a46fd6a55bd2e8047050561ef64c58ce7c1  bs_coordinator.py\n9947ba1562afea18c62247b47fbc45dbe960b889f86dea953df3e815a7765eef  bs_result.py\n7a1cb131d85b9ab9856e737b64c77a43a757a191e6cb749c4000235aa9a0c4a5  bs_step.py\ne33dcd072768c007a03b800f3cb328c855c3d1c483233e149a364858947fb45b  bs_supervise.py\na9bb7e91bc73a5ed3c8028612bd0368ac528c0249d1c4cc51d3c389ec91ff7bc  walkthrough.mjs\na1900f3087c88f77e9a1a76cbc560201d6418bc1164a9b0ce4e76a77ccc4f7a7  verdict.py\na0a72a37fa597719bc79b42f4fe5a9b0d7afc1c6b4de44dd343bc3f797ef7e29  admission_gate.py\n617b701cfe70f61c91b98a502fead889b26da05341054de649c49fb0902b05c7  tours/awehelm-site.json\n9c7319c3a7901a449a0e8640e424ff3991a4110d6f3262fd1ae676f9ffd8caf7  tours/awehelm-com.json\nSUMS\nif ! sha256sum --quiet -c SHA256SUMS 2>/dev/null; then\n  B=https://raw.githubusercontent.com/syntropic137/syntropic137/10bddee207b36a51625e669791d48851dca8cbb9/workflows/dreamship/container-validate/tools\n  for f in $(awk '{print $2}' SHA256SUMS); do curl -fsSL \"$B/$f\" -o \"$f\"; done\n  sha256sum -c SHA256SUMS\nfi\ncommand -v bs || test -x \"$T/bs\" || { echo \"bs client absent from the image (design gap G5)\"; exit 3; }\nmkdir -p /workspace/artifacts/output/bs\n"
+          },
+          {
+            "name": "bs-test",
+            "timeout_seconds": 1500,
+            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label test-log-safe --timeout 1440 --out /workspace/artifacts/output/bs/test-log-safe -- remote test \"AweHelm/dream-ship-os@${SHA}\" dream-ship-log-safe"
+          },
+          {
+            "name": "bs-check-engine",
+            "timeout_seconds": 1500,
+            "run": "set -eu; cd /workspace/repos/dream-ship-os && SHA=\"$(git rev-parse HEAD)\" && (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains \"$SHA\" | grep -q . || { echo \"commit $SHA is not on origin\"; exit 2; }) && BS_BIN=\"$(command -v bs || echo /workspace/.tools/bs)\" exec python3 /workspace/.tools/bs_step.py --label check-engine --timeout 1440 --out /workspace/artifacts/output/bs/check-engine -- remote check \"AweHelm/dream-ship-os@${SHA}\" dream-ship-engine -- --lib"
+          },
+          {
+            "name": "build-site",
+            "timeout_seconds": 300,
+            "run": "cd /workspace/repos/dream-ship-os/ws_apps/awehelm-site && node bin/build.ts"
+          },
+          {
+            "name": "walkthrough",
+            "timeout_seconds": 300,
+            "run": "node /workspace/.tools/walkthrough.mjs --tour /workspace/.tools/tours/awehelm-site.json --root /workspace/repos/dream-ship-os --out /workspace/artifacts/output/walkthrough"
+          },
+          {
+            "name": "verdict",
+            "timeout_seconds": 60,
+            "run": "set -eu\nEXPECTED_SHA=\"$(git -C /workspace/repos/dream-ship-os rev-parse HEAD)\"\npython3 /workspace/.tools/verdict.py --artifacts /workspace/artifacts/output\npython3 - \"$EXPECTED_SHA\" /workspace/artifacts/output <<'PY'\nimport json, pathlib, sys\nwant, out = sys.argv[1], pathlib.Path(sys.argv[2])\nresults = sorted((out / \"bs\").glob(\"*/bs-result.json\"))\nmismatches = [\n    f\"{p.parent.name}: snapshot_sha {json.loads(p.read_text()).get('snapshot_sha')!r} != {want!r}\"\n    for p in results\n    if json.loads(p.read_text()).get(\"snapshot_sha\") != want\n]\nif not results:\n    mismatches.append(\"no bs-result.json found\")\nif mismatches:\n    vf = out / \"validation.json\"\n    rec = json.loads(vf.read_text()) if vf.exists() else {\"schema\": 1, \"bs\": []}\n    rec[\"passed\"] = False\n    rec[\"reasons\"] = [*rec.get(\"reasons\", []), *mismatches]\n    vf.write_text(json.dumps(rec, indent=2, sort_keys=True) + \"\\n\")\n    raise SystemExit(\"; \".join(mismatches))\nPY\n"
+          }
+        ]
+      }
+    ]
+  },
   "workflows/dreamship/implement-v6/workflow.yaml": {
     "id": "dreamship-implement-v6",
     "name": "dreamship-implement-v6",
