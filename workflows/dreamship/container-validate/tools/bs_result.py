@@ -155,26 +155,37 @@ def existing_result_dirs(store: Path) -> frozenset[Path]:
     return frozenset(p for p in store.glob("*") if (p / "result.json").is_file())
 
 
-def newest_result_dir(store: Path, ignore: frozenset[Path] = frozenset()) -> Path | None:
-    dirs = [p for p in store.glob("*") if p not in ignore and (p / "result.json").is_file()]
+def _matches_job(result_dir: Path, job_id: str | None) -> bool:
+    if job_id is None:
+        return True
+    rec_id = read_bs_record(result_dir).job_id
+    return rec_id is None or rec_id == job_id
+
+
+def newest_result_dir(
+    store: Path, ignore: frozenset[Path] = frozenset(), job_id: str | None = None
+) -> Path | None:
+    dirs = [
+        p
+        for p in store.glob("*")
+        if p not in ignore and (p / "result.json").is_file() and _matches_job(p, job_id)
+    ]
+    if job_id is not None:
+        exact = [p for p in dirs if read_bs_record(p).job_id == job_id]
+        if exact:
+            dirs = exact
     return max(dirs, key=lambda p: p.stat().st_mtime) if dirs else None
 
 
 def resolve_result_dir(
     seen: Seen, store: Path | None, before_dirs: frozenset[Path] = frozenset()
 ) -> Path | None:
-    candidate = (
-        Path(seen.result_dir)
-        if seen.result_dir
-        else (newest_result_dir(store, ignore=before_dirs) if store is not None else None)
-    )
-    if candidate is None:
+    if seen.result_dir:
+        candidate = Path(seen.result_dir)
+        return candidate if _matches_job(candidate, seen.job_id) else None
+    if store is None:
         return None
-    if seen.job_id is not None:
-        rec = read_bs_record(candidate)
-        if rec.job_id is not None and rec.job_id != seen.job_id:
-            return None
-    return candidate
+    return newest_result_dir(store, ignore=before_dirs, job_id=seen.job_id)
 
 
 def keep_evidence(result_dir: Path | None, out: Path) -> None:

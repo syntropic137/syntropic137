@@ -77,6 +77,12 @@ def test_resolve_result_dir_ignores_stale_dirs_and_mismatched_job_id(tmp_path: P
     assert res.resolve_result_dir(sup.Seen(job_id="job-new"), tmp_path, before) == fresh
     assert res.resolve_result_dir(sup.Seen(job_id="job-other"), tmp_path, before) is None
 
+    newer = tmp_path / "job-b"
+    newer.mkdir()
+    (newer / "result.json").write_text(json.dumps({"job_id": "job-b", "outcome": "PASS"}))
+    assert res.resolve_result_dir(sup.Seen(job_id="job-new"), tmp_path, before) == fresh
+    assert res.resolve_result_dir(sup.Seen(job_id="job-b"), tmp_path, before) == newer
+
 
 def test_keep_evidence_copies_only_non_empty_files(tmp_path: Path) -> None:
     rdir, out = tmp_path / "r", tmp_path / "out"
