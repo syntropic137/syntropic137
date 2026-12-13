@@ -65,28 +65,29 @@ def verify_commit_matches_tree(commit: str) -> None:
             )
 
 
-def _extract_commits(text: str, workflow: Path) -> set[str]:
-    found = {m.group(2) for m in _COMMIT.finditer(text)}
-    if not found:
-        raise SystemExit(f"{workflow} has no pinned tool commit URL")
-    return found
+def _extract_commit(text: str, workflow: Path) -> str:
+    matches = list(_COMMIT.finditer(text))
+    if len(matches) != 1:
+        raise SystemExit(
+            f"{workflow} must have exactly 1 pinned tool commit URL, found {len(matches)}"
+        )
+    return matches[0].group(2)
 
 
 def pinned(text: str, commit: str | None, workflow: Path) -> str:
     match = _SUMS.search(text)
     if match is None:
         raise SystemExit(f"{workflow} has no SHA256SUMS heredoc")
-    commits = _extract_commits(text, workflow)
+    existing = _extract_commit(text, workflow)
     indent = re.match(r"\s*", match.group(3).lstrip("\n")).group(0)  # type: ignore[union-attr]
     text = _SUMS.sub(lambda m: m.group(1) + sums(indent) + m.group(3), text)
     if commit is not None:
         verify_commit_matches_tree(commit)
         text, count = _COMMIT.subn(lambda m: m.group(1) + commit + m.group(3), text)
-        if count == 0:
-            raise SystemExit(f"{workflow} has no pinned tool commit URL")
+        if count != 1:
+            raise SystemExit(f"{workflow} must have exactly 1 pinned tool commit URL, got {count}")
     else:
-        for existing in sorted(commits):
-            verify_commit_matches_tree(existing)
+        verify_commit_matches_tree(existing)
     return text
 
 

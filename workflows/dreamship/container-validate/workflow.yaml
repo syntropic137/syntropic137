@@ -73,7 +73,7 @@ phases:
           set -eu;
           cd /workspace/repos/dream-ship-os &&
           SHA="$(git rev-parse HEAD)" &&
-          (git fetch -q origin && git branch -r --contains "$SHA" | grep -q . || { echo "commit $SHA is not on a remote ref"; exit 2; }) &&
+          (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains "$SHA" | grep -q . || { echo "commit $SHA is not on origin"; exit 2; }) &&
           BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py --label test-log-safe --timeout 1440
           --out /workspace/artifacts/output/bs/test-log-safe
           -- remote test "AweHelm/dream-ship-os@${SHA}" dream-ship-log-safe
@@ -84,7 +84,7 @@ phases:
           set -eu;
           cd /workspace/repos/dream-ship-os &&
           SHA="$(git rev-parse HEAD)" &&
-          (git fetch -q origin && git branch -r --contains "$SHA" | grep -q . || { echo "commit $SHA is not on a remote ref"; exit 2; }) &&
+          (git fetch -q --prune origin && git branch -r --list 'origin/*' --contains "$SHA" | grep -q . || { echo "commit $SHA is not on origin"; exit 2; }) &&
           BS_BIN="$(command -v bs || echo /workspace/.tools/bs)" exec python3 /workspace/.tools/bs_step.py --label check-engine --timeout 1440
           --out /workspace/artifacts/output/bs/check-engine
           -- remote check "AweHelm/dream-ship-os@${SHA}" dream-ship-engine -- --lib
