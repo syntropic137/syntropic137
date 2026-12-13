@@ -598,11 +598,11 @@ def run_step(cfg: StepConfig, env: Mapping[str, str], stop: _Stop) -> StepResult
     # bs's own store (markers, empty files) stays out of artifacts/output: the
     # platform refuses an empty collected file. The step copies what matters.
     store = cfg.store_root / cfg.label
-    before_dirs = _existing_result_dirs(store)
     argv = [cfg.bs, *cfg.bs_args[:1], *_store_args(cfg.bs_args, store)]
     with acquire_slot(cfg.slots_dir, cfg.max_concurrent, deadline, stop=stop) as slot:
         if slot is None or stop.signum is not None or time.monotonic() >= deadline:
             return _result(cfg, argv, _interrupted_status(stop), None, started, _Seen(), slot)
+        before_dirs = _existing_result_dirs(store)
         child_env = {**env, "BS_RUN_TAG": cfg.run_tag, "BS_WHERE": "remote"}
         seen = _Seen()
         with (cfg.out / LOG_FILE).open("w") as log:

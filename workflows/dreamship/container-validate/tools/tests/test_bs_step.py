@@ -540,7 +540,7 @@ def test_nonzero_exit_without_job_id_or_stale_prior_result_still_cancels_by_run_
     # A prior successful run left result.json in the same label store; a new run
     # exits 3 before printing a job id or writing its own result.json.
     fake, port = coordinator
-    prior = tmp_path / "bs-store" / "step" / "prior-run"
+    prior = tmp_path / "bs-store" / "bs" / "prior-run"
     prior.mkdir(parents=True)
     (prior / "result.json").write_text(
         json.dumps({"job_id": "job-old", "outcome": "PASS", "repo": "r"})
