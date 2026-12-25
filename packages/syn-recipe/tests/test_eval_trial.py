@@ -1570,6 +1570,28 @@ def test_what_the_agent_leaves_in_its_repository_does_not_cost_the_session(
     assert runner.is_done(task, arm, 1)
 
 
+def test_what_the_clone_has_checked_out_does_not_change_an_export(
+    runner: Runner, tmp_path: Path
+) -> None:
+    clone, base = runner.clone, runner.pack.tasks[0].base
+    (clone / "lines").write_text("one\ntwo\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-q", "-m", "lines", cwd=clone)
+    lines = git("rev-parse", "HEAD", cwd=clone)
+    export_base(clone, lines, tmp_path / "before")
+    (clone / ".gitattributes").write_text("lines text eol=crlf\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-q", "-m", "attributes", cwd=clone)
+    export_base(clone, lines, tmp_path / "after")
+    export_submission(clone, base, lines, tmp_path / "graded")
+    # A commit's own rules do count.
+    export_base(clone, git("rev-parse", "HEAD", cwd=clone), tmp_path / "own")
+    found = [(tmp_path / n / "lines").read_bytes() for n in ("before", "after", "graded", "own")]
+    assert found == [b"one\ntwo\n"] * 3 + [b"one\r\ntwo\r\n"]
+    trees = [git("rev-parse", "HEAD^{tree}", cwd=tmp_path / name) for name in ("before", "after")]
+    assert trees[0] == trees[1]
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)

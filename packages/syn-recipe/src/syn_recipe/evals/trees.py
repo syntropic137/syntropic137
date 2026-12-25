@@ -195,9 +195,14 @@ def _write_files(clone: Path, commit: str, workspace: Path) -> Path:
     workspace = workspace.resolve()
     workspace.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as tmp:
-        index = {"GIT_INDEX_FILE": str(Path(tmp, "index"))}
-        git("read-tree", commit, cwd=clone, env=index)
-        git("checkout-index", "-a", f"--prefix={workspace}/", cwd=clone, env=index)
+        env = {
+            "GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=clone),
+            "GIT_INDEX_FILE": str(Path(tmp, "index")),
+            # Not the clone's own files: git would follow the .gitattributes it finds there.
+            "GIT_WORK_TREE": str(workspace),
+        }
+        git("read-tree", commit, cwd=workspace, env=env)
+        git("checkout-index", "-a", cwd=workspace, env=env)
     return workspace
 
 
