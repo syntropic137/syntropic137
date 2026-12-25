@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from pydantic import ValidationError, model_validator
 
 from syn_recipe.evals.broker import counts_in, tests_counted
-from syn_recipe.evals.trees import commit_tree, git, printable, write_whole
+from syn_recipe.evals.trees import commit_tree, export_base, git, printable, write_whole
 from syn_recipe.manifest import ExitClass, Strict
 from syn_recipe.runtime.hook_dispatch import as_texts
 from syn_recipe.tools import InvalidCallError
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from syn_recipe.evals.broker import Builder
     from syn_recipe.evals.pack import Pack, Task
     from syn_recipe.tools import ToolResult
@@ -235,12 +235,31 @@ def _full_name(task: Task, wanted: str, gold: Report) -> str:
     raise UnusableTaskError(msg)
 
 
+def _check_untouched_files_stay(task: Task, clone: Path) -> None:
+    """An agent that does nothing has to submit base itself.
+
+    Git may rewrite a file on its way in, for example its line endings, if the project has
+    attributes that it did not apply to its own files. That could even solve the task.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        untouched = Path(tmp, "base")
+        export_base(clone, task.base, untouched)
+        same = commit_tree(clone, task.base, untouched)
+    if changed := git("diff", "--name-only", "--no-renames", task.base, same, cwd=clone):
+        msg = (
+            f"{task.id}: git itself changes {changed.splitlines()[0]} when nobody has touched it. "
+            "Its .gitattributes do not fit the files at base"
+        )
+        raise UnusableTaskError(msg)
+
+
 def make_reference(pack: Pack, task: Task, builder: Builder, kept: Path) -> Reference:
     """Build gold, and base with gold's tests. Refuse a task that proves nothing."""
     parents = git("rev-list", "--parents", "-n", "1", task.gold, cwd=builder.checkout).split()[1:]
     if parents[:1] != [task.base]:
         msg = f"{task.id}: base is {task.base}, but the parent of {task.gold} is {parents[:1]}"
         raise UnusableTaskError(msg)
+    _check_untouched_files_stay(task, builder.checkout)
     for path in task.trusted_files:
         # Behind a link would be a file that the agent can change, and nobody would put it back.
         # The fix can put a file where a directory was, but to delete one, its files are listed.

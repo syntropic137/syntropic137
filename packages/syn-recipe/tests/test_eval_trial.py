@@ -1643,6 +1643,27 @@ def test_a_link_named_like_a_secret_gives_nothing_away(
     assert row.detail.startswith("[removed] is a new or changed symlink")
 
 
+def test_a_task_that_git_solves_by_itself_is_refused(runner: Runner) -> None:
+    clone = runner.clone
+    git("checkout", "-q", "--detach", runner.pack.tasks[0].base, cwd=clone)
+    (clone / "lines").write_bytes(b"x\r\n")
+    git("add", "-A", cwd=clone)
+    git("commit", "-q", "-m", "lines", cwd=clone)
+    (clone / ".gitattributes").write_text("lines text eol=lf\n")
+    git("add", ".gitattributes", cwd=clone)
+    git("commit", "-q", "-m", "a rule that is not applied", cwd=clone)
+    base = git("rev-parse", "HEAD", cwd=clone)
+    (clone / "value.txt").write_text("new keep")
+    (clone / "tests/fixed.txt").write_text("new")
+    git("add", "--renormalize", ".", cwd=clone)
+    git("add", "-A", cwd=clone)
+    git("commit", "-q", "-m", "gold", cwd=clone)
+    gold = git("rev-parse", "HEAD", cwd=clone)
+    runner, task = changed(runner, {"base": base, "gold": gold})
+    with pytest.raises(UnusableTaskError, match="git itself changes lines when nobody"):
+        runner.reference(task)
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)
