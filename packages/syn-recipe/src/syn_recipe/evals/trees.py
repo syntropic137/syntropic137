@@ -186,7 +186,8 @@ def _refuse_long_paths(clone: Path, base: str, env: dict[str, str]) -> None:
     how = ("--cached", "-z", "--name-only", "--no-renames", "--diff-filter=A")
     for path in git("diff-index", *how, base, cwd=clone, env=env).split("\0"):
         if len(os.fsencode(path)) > _LONGEST_PATH:
-            msg = f"{printable(path[:60])}... is a path of more than {_LONGEST_PATH} bytes"
+            # Not a part of the name: a secret that is cut in two is not recognised any more.
+            msg = f"a new file has a path of more than {_LONGEST_PATH} bytes"
             raise BadFilesError(msg)
 
 

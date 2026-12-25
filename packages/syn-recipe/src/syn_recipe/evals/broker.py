@@ -275,7 +275,7 @@ def clean(text: str, secret_names: tuple[str, ...]) -> str:
     """Without the runner's own secrets and what looks like one. A second line of defence."""
     text = printable(text)
     values = {
-        value
+        printable(value)
         for name, value in os.environ.items()
         if len(value) >= 4 and (name in secret_names or _SECRET_NAME.search(name))
     }
@@ -377,7 +377,7 @@ def _answer(
                 return 400, {"error": "the trial is over"}
             result = builder.build(operation, submission.package, commit)
     except BadFilesError as err:
-        return 400, {"error": str(err)}
+        return 400, {"error": builder.clean(str(err))}
     except InvalidCallError:
         # The runner chose every input, so this is not the agent's loss.
         builder.refused += 1

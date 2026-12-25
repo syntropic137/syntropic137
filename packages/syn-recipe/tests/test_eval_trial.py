@@ -1592,6 +1592,28 @@ def test_what_the_clone_has_checked_out_does_not_change_an_export(
     assert trees[0] == trees[1]
 
 
+@pytest.mark.parametrize("is_long", [True, False])
+def test_the_name_of_a_refused_file_gives_no_secret_away(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, is_long: bool
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    monkeypatch.setenv("BUILD_PAT", "demo-value")
+    host = replace(runner.host or Host(Unprotected()), redact=("BUILD_PAT",))
+    # Not in one piece in here, because a report of the fake agent may quote its own code.
+    bad = "os.symlink('value.txt', 'demo' + '-value')"
+    if is_long:
+        bad = (
+            "here = os.getcwd()\nfor part in ['a' * 51 + 'demo' + '-value', *['b' * 200] * 10]:\n"
+            "    os.mkdir(part); os.chdir(part)\nopen('new', 'w').close(); os.chdir(here)"
+        )
+    check = (
+        "said = build()\nassert said.returncode\nassert 'demo-v' not in said.stdout + said.stderr"
+    )
+    monkeypatch.setenv("AGENT", f"{BUILD}\n{SOLVE}\n{bad}\n{check}")
+    row = replace(runner, host=host).run_trial(task, arm, 1)
+    assert (row.outcome, "demo-v" in row.detail) == (Outcome.UNRESOLVED, False), row.detail
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)
