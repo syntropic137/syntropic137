@@ -97,6 +97,7 @@ def main() -> int:
         "syn_shared",
         "syn_collector",
         "syn_tokens",
+        "syn_recipe",
     )
 
     errors: list[str] = []

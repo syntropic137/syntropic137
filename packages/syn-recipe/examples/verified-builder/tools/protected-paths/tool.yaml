@@ -1,0 +1,4 @@
+name: protected-paths
+description: Refuses edits to generated files, and a finish that leaves one changed.
+command: ./protected_paths.py
+protocol: subprocess

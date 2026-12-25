@@ -1,0 +1,4 @@
+name: python-syntax
+description: Reports a syntax error in the Python files a tool call just wrote.
+command: ./python_syntax.py
+protocol: subprocess

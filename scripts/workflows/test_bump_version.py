@@ -227,6 +227,7 @@ _MEMBER_DIRS = (
     "packages/syn-collector",
     "packages/syn-domain",
     "packages/syn-perf",
+    "packages/syn-recipe",
     "packages/syn-shared",
     "packages/syn-tokens",
 )

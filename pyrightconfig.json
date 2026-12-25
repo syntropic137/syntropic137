@@ -7,6 +7,7 @@
     "packages/syn-shared/src",
     "packages/syn-collector/src",
     "packages/syn-tokens/src",
+    "packages/syn-recipe/src",
     "packages/syn-perf/src"
   ],
   "exclude": [
@@ -25,6 +26,7 @@
     "packages/syn-shared/src",
     "packages/syn-collector/src",
     "packages/syn-tokens/src",
+    "packages/syn-recipe/src",
     "packages/syn-perf/src",
     "lib/event-sourcing-platform/event-sourcing/python/src",
     "lib/agentic-workspace/lib/python/agentic_events",

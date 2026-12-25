@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Give the `bs` command line the contract's shape: one JSON object on stdout.
+
+`bs remote` prints progress as text and writes its result to a store directory. This
+keeps its exit code and prints what the result proves. If the result cannot be read, or is
+about anything but what was asked, the answer is "no verdict", never a pass or a fail.
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NO_VERDICT = 3
+# What `bs remote --help` says each exit code with a verdict stands for.
+VERDICTS = {0: ("PASS",), 1: ("TEST_FAIL", "BUILD_FAIL", "CRASH", "VOID")}
+
+
+class NoVerdict(Exception):
+    """There is no usable evidence. The message says why."""
+
+
+def unique(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate key")
+    return found
+
+
+def read_object(text):
+    value = json.loads(text, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    return value
+
+
+def git(*args):
+    """What git printed, or None when it could not answer."""
+    try:
+        run = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    return run.stdout.strip() if run.returncode == 0 else None
+
+
+def named_tests(store):
+    """Every finished test and how it ended, from the runner's event stream."""
+    found = {}
+    events = next(Path(store).glob("*/result.json")).with_name("tests.jsonl")
+    # Not splitlines(): the name of a test can hold one of the line breaks of Unicode.
+    lines = events.read_text().split("\n") if events.exists() else []
+    for line in filter(str.strip, lines):
+        event = read_object(line)
+        is_end = event.get("type") == "test" and event.get("event") != "started"
+        # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
+        if is_end and (event["event"] == "failed" or found.get(event["name"], "ok") == "ok"):
+            found[event["name"]] = event["event"]
+    return found
+
+
+def check_subject(result, repo, sha, package, tree):
+    """Refuse a result about another repository, package or version of the code."""
+    source = result.get("source")
+    source = source if isinstance(source, dict) else {}
+    same_code = source.get("tree") == tree if tree else source.get("commit") == sha
+    if not same_code:
+        raise NoVerdict(f"the result is about commit {source.get('commit')}")
+    if result.get("repo") != repo or result.get("packages") != [package]:
+        raise NoVerdict(f"the result is about {result.get('repo')} {result.get('packages')}")
+
+
+def check_verdict(result, code, operation):
+    """Refuse a result that contradicts the exit code or comes from another operation."""
+    outcome = result.get("outcome")
+    if outcome not in VERDICTS[code]:
+        raise NoVerdict(f"bs exited {code} with outcome {outcome}")
+    if result.get("operation", operation) != operation:
+        raise NoVerdict(f"the result is about {result['operation']}, not {operation}")
+    # Today's `bs` does not record the operation, so the tests themselves have to show it.
+    if operation != "test":
+        if outcome == "TEST_FAIL":
+            raise NoVerdict(f"the result is about tests, not {operation}")
+        return
+    counts = result.get("counts")
+    counts = counts if isinstance(counts, dict) else {}
+    passed, failed = (n if type(n := counts.get(k)) is int else -1 for k in ("passed", "failed"))
+    proven = {"PASS": passed > 0 and failed == 0, "TEST_FAIL": failed > 0}.get(outcome, True)
+    if not proven:
+        raise NoVerdict(f"the result says {outcome}, but its counts are {result.get('counts')}")
+
+
+def clean_tree(sha):
+    """The tree of ``sha`` if it is checked out here without changes, else None."""
+    if git("rev-parse", "HEAD") != sha or git("status", "--porcelain") != "":
+        return None
+    # Of the commit, not of HEAD, which another process may move.
+    return git("rev-parse", sha + "^{tree}")
+
+
+def run_bs(operation, target, package, store):
+    """How `bs` ended, and its result."""
+    done = subprocess.run(
+        ["bs", "remote", operation, "--store", store, target, package],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    print(done.stdout, file=sys.stderr)
+    found = list(Path(store).glob("*/result.json"))
+    if len(found) > 1 or (done.returncode in VERDICTS and not found):
+        raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
+    return done, read_object(found[0].read_text()) if found else {}
+
+
+def run(operation, target, package, *, list_tests):
+    repo, _, sha = target.rpartition("@")
+    # `bs` stages a commit nobody has pushed only when it is asked for HEAD, and may wrap it
+    # in a commit of its own. So for the commit checked out here, the tree has to match.
+    tree = clean_tree(sha)
+    with tempfile.TemporaryDirectory() as store:
+        done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
+        tests = named_tests(store) if list_tests and result else None
+    code = done.returncode
+    if code in VERDICTS:
+        check_subject(result, repo, sha, package, tree)
+        check_verdict(result, code, operation)
+    answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
+    answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
+    if code == 1:
+        answer["log_tail"] = done.stdout[-8000:]
+    if tests is not None:
+        answer["tests"] = tests
+    return code, answer
+
+
+def main():
+    try:
+        code, answer = run(*sys.argv[1:4], list_tests="--list-tests" in sys.argv[4:])
+    # Everything: an uncaught error would exit 1, which means "the commit failed".
+    except Exception as err:
+        code, answer = NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"}
+    print(json.dumps(answer))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

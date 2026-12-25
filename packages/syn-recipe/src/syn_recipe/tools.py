@@ -1,0 +1,132 @@
+"""Call one operation of a contracted tool, the same way from every harness."""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from syn_recipe.loader import RecipeError
+from syn_recipe.manifest import ExitClass, ExitCode, Retry
+from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from syn_recipe.loader import Tool
+
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_UNDECLARED = "the contract does not declare this exit code"
+
+
+class InvalidCallError(ValueError):
+    """The call does not fit the contract, so nothing was run."""
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """``outcome`` is what the exit code MEANS. A failed test run is a result, not an error."""
+
+    contract: str
+    operation: str
+    outcome: ExitClass
+    retry: Retry
+    exit_code: int | None
+    detail: str
+    data: JsonObject
+
+    def as_json(self) -> JsonObject:
+        return {
+            "schema": "apss.tool-result/v1",
+            "contract": self.contract,
+            "operation": self.operation,
+            "outcome": self.outcome.value,
+            "retry": self.retry.value,
+            "exit_code": self.exit_code,
+            "detail": self.detail,
+            "data": self.data,
+        }
+
+
+def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[str, ...]:
+    contract = tool.manifest.contract
+    if contract is None:
+        msg = f"tool {tool.ref} has no contract"
+        raise RecipeError(msg)
+    op = next((o for o in contract.operations if o.name == operation), None)
+    if op is None:
+        known = ", ".join(o.name for o in contract.operations)
+        msg = f"{contract.id} has no operation {operation!r}; it has {known}"
+        raise InvalidCallError(msg)
+    if set(inputs) != set(op.input.properties):
+        msg = f"{operation} takes exactly: {', '.join(sorted(op.input.properties))}"
+        raise InvalidCallError(msg)
+    for name, value in inputs.items():
+        if not op.input.properties[name].accepts(value):
+            msg = f"{operation}: {name} does not accept {value!r}"
+            raise InvalidCallError(msg)
+    command = tool.manifest.command
+    if command.startswith("."):
+        command = str((tool.directory / command).resolve())
+    # One pass over the template, so a value that contains "{sha}" stays a value.
+    filled = (re.sub(r"\{([a-z][a-z0-9_]*)\}", lambda m: inputs[m[1]], part) for part in op.argv)
+    return (command, *tool.manifest.args, *filled)
+
+
+def call(tool: Tool, operation: str, inputs: Mapping[str, str]) -> ToolResult:
+    argv = build_argv(tool, operation, inputs)
+    contract = tool.manifest.contract
+    assert contract is not None  # build_argv refused otherwise
+
+    def result(
+        outcome: ExitClass,
+        retry: Retry,
+        detail: str,
+        code: int | None = None,
+        data: JsonObject | None = None,
+    ) -> ToolResult:
+        name = f"{contract.id}@{contract.version}"
+        return ToolResult(name, operation, outcome, retry, code, detail, data or {})
+
+    # A file, not a pipe: see run_tool in hook_dispatch.
+    with tempfile.TemporaryFile() as stdout:
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=stdout, start_new_session=True
+            )
+        except OSError as err:
+            return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
+        try:
+            process.wait(timeout=contract.timeout_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            # The remote side may still be working, so "try again" would be bad advice.
+            return result(
+                ExitClass.UNKNOWN, Retry.INSPECT_FIRST, f"no answer within {contract.timeout_s} s"
+            )
+        stdout.seek(0)
+        out = stdout.read(MAX_OUTPUT_BYTES + 1)
+    code = process.returncode
+    meaning = next(
+        (c for c in contract.exit_codes if c.code == code),
+        ExitCode.model_validate(
+            {"code": 0, "class": "unknown", "retry": "inspect-first", "meaning": _UNDECLARED}
+        ),
+    )
+    try:
+        data = parse_object(out, "stdout") if len(out) <= MAX_OUTPUT_BYTES else None
+    except HookFailure:
+        data = None
+    if data is None:
+        # The verdict is the exit code AND the JSON. A bare exit 0 proves nothing, and a
+        # bare exit 1 is also what a crashed script gives.
+        is_verdict = meaning.class_ in (ExitClass.PASS, ExitClass.FAIL)
+        kept = ExitClass.UNKNOWN if is_verdict else meaning.class_
+        retry = Retry.INSPECT_FIRST if is_verdict else meaning.retry
+        return result(kept, retry, f"{meaning.meaning}; stdout was not one valid JSON object", code)
+    return result(meaning.class_, meaning.retry, meaning.meaning, code, data)

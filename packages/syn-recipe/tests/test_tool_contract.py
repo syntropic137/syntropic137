@@ -1,0 +1,361 @@
+"""Calling a contracted tool, with the example build service and a fake `bs`."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from syn_recipe.loader import RecipeError, Tool, load_recipe
+from syn_recipe.manifest import ExitClass, Retry
+from syn_recipe.tools import InvalidCallError, build_argv, call
+
+pytestmark = pytest.mark.unit
+
+EXAMPLE = Path(__file__).parents[1] / "examples/verified-builder"
+SHA = "a" * 40
+GOOD = {"repo": "octo/repo", "sha": SHA, "package": "core"}
+
+# Stands in for the real client: same arguments, same files, chosen exit code. The field
+# names and the test event lines are from real results of version 0.4.3.
+FAKE_BS = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+_, remote, operation, _, store, target, package = sys.argv
+print("test two ... FAILED")
+code = int(os.environ["FAKE_EXIT"])
+repo, _, commit = target.rpartition("@")
+if code in (0, 1, 3):
+    job = Path(store, "1798007927-remote-1")
+    job.mkdir()
+    events = [("started", "core::one"), ("ok", "core::one"), ("failed" if code else "ok", "core::two")]
+    (job / "tests.jsonl").write_text("".join(
+        json.dumps({"type": "test", "event": event, "name": name}) + chr(10) for event, name in events
+    ))
+    result = {
+        "outcome": {0: "PASS", 1: "TEST_FAIL", 3: "INFRA_PRE"}[code],
+        "repo": repo,
+        "packages": [package],
+        "source": {"commit": commit},
+        "counts": {"passed": 1, "failed": code, "ignored": 0},
+        "job_id": "job-1",
+    }
+    (job / "result.json").write_text(
+        json.dumps(result | json.loads(os.environ.get("FAKE_RESULT", "{}")))[: int(os.environ.get("FAKE_CUT", "9999"))]
+    )
+sys.exit(code)
+"""
+
+
+@pytest.fixture
+def build_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tool:
+    fake = tmp_path / "bin/bs"
+    fake.parent.mkdir()
+    fake.write_text(FAKE_BS)
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    return load_recipe(EXAMPLE).tool("build-service")
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "outcome", "retry"),
+    [
+        (0, ExitClass.PASS, Retry.NEVER),
+        (1, ExitClass.FAIL, Retry.AFTER_CHANGE),
+        (2, ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST),
+        (3, ExitClass.NO_VERDICT, Retry.INSPECT_FIRST),
+        (4, ExitClass.UNKNOWN, Retry.INSPECT_FIRST),
+        (77, ExitClass.UNKNOWN, Retry.INSPECT_FIRST),
+    ],
+)
+def test_the_exit_code_says_what_happened(
+    build_service: Tool,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    outcome: ExitClass,
+    retry: Retry,
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", str(exit_code))
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.retry, result.exit_code) == (outcome, retry, exit_code)
+    assert result.contract == "example.build-service@1.0.0"
+
+
+def test_a_failure_carries_what_the_agent_needs_to_fix_it(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    data = call(build_service, "test", GOOD).data
+    assert data["commit"] == SHA
+    assert data["counts"] == {"passed": 1, "failed": 1, "ignored": 0}
+    assert data["log_tail"] == "test two ... FAILED\n"
+    assert "tests" not in data
+
+
+def test_a_report_names_every_test(build_service: Tool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    data = call(build_service, "test-report", GOOD).data
+    assert data["tests"] == {"core::one": "ok", "core::two": "failed"}
+
+
+@pytest.mark.parametrize("exit_code", ["0", "1"])
+@pytest.mark.parametrize(
+    "result",
+    [
+        '{"source": {"commit": "' + "b" * 40 + '"}}',
+        '{"packages": ["other"]}',
+        '{"repo": "someone/else"}',
+        '{"outcome": "INFRA"}',
+        '{"source": null}',
+        '{"outcome": []}',
+    ],
+)
+def test_a_result_about_something_else_is_no_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, exit_code: str, result: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", exit_code)
+    monkeypatch.setenv("FAKE_RESULT", result)
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_build_result_does_not_answer_for_the_tests(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    for counts in ("null", "{}", '{"passed": 0, "failed": 0}', '{"passed": 1, "failed": 1}'):
+        monkeypatch.setenv("FAKE_RESULT", f'{{"counts": {counts}}}')
+        assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+        assert call(build_service, "build", GOOD).outcome is ExitClass.PASS
+    for code in "01":
+        monkeypatch.setenv("FAKE_EXIT", code)
+        monkeypatch.setenv("FAKE_RESULT", '{"operation": "build"}')
+        assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_only_the_report_needs_the_list_of_tests(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "bin/bs"
+    fake.write_text(FAKE_BS.replace("sys.exit(code)", '(job / "tests.jsonl").write_text("{")'))
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_line_break_in_the_name_of_a_test_is_part_of_the_name(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = FAKE_BS.replace('"core::two")]', '"core::two\\u2028")]').replace(
+        '"name": name}', '"name": name}, ensure_ascii=False'
+    )
+    (tmp_path / "bin/bs").write_text(raw)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    result = call(build_service, "test-report", GOOD)
+    assert result.data["tests"] == {"core::one": "ok", "core::two\u2028": "ok"}
+
+
+@pytest.mark.parametrize("order", [("failed", "ok"), ("ignored", "failed"), ("ok", "failed")])
+def test_nothing_hides_a_failure_of_the_same_name(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: tuple[str, str],
+) -> None:
+    fake = tmp_path / "bin/bs"
+    both = "".join(f'("{ended}", "core::one"), ' for ended in order)
+    fake.write_text(FAKE_BS.replace('("ok", "core::one"), ', both))
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    tests = call(build_service, "test-report", GOOD).data["tests"]
+    assert tests == {"core::one": "failed", "core::two": "failed"}
+
+
+def test_failed_tests_do_not_answer_for_the_build(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    assert call(build_service, "build", GOOD).outcome is ExitClass.NO_VERDICT
+    monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
+    assert call(build_service, "build", GOOD).outcome is ExitClass.FAIL
+    assert call(build_service, "test", GOOD).outcome is ExitClass.FAIL
+
+
+def test_a_checkout_git_cannot_vouch_for_is_not_sent(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "bin/git"
+    fake.write_text(f'#!/bin/sh\n[ "$1" = status ] && exit 128\necho {SHA}\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    # Matches only if the client was asked for the commit itself, not for HEAD.
+    result = call(build_service, "test", GOOD)
+    assert result.outcome is ExitClass.PASS, result
+
+
+def test_a_commit_that_only_exists_here_is_matched_by_its_tree(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*args: str) -> str:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        command = ["git", *identity, *args]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "local")
+    inputs = GOOD | {"sha": git("rev-parse", "HEAD")}
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", '{"source": {"commit": "wrapped", "tree": "other"}}')
+    assert call(build_service, "test", inputs).outcome is ExitClass.NO_VERDICT
+    tree = git("rev-parse", "HEAD^{tree}")
+    source = '{"source": {"commit": "wrapped", "tree": "' + tree + '"}}'
+    monkeypatch.setenv("FAKE_RESULT", source)
+    assert call(build_service, "test", inputs).outcome is ExitClass.PASS
+
+
+def test_a_truncated_result_is_no_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_CUT", "20")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_missing_client_is_not_a_failed_test(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "only-python").mkdir()
+    (tmp_path / "only-python/python3").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path / "only-python"))
+    result = call(build_service, "test", GOOD)
+    assert result.outcome is ExitClass.NO_VERDICT
+    assert "FileNotFoundError" in str(result.data["reason"])
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        GOOD | {"sha": "main"},
+        GOOD | {"sha": SHA + "\n"},
+        GOOD | {"repo": "--config=evil/x"},
+        GOOD | {"package": "core; rm -rf ."},
+        GOOD | {"extra": "x"},
+        {"repo": "octo/repo", "sha": SHA},
+    ],
+)
+def test_a_call_outside_the_contract_runs_nothing(
+    build_service: Tool, inputs: dict[str, str]
+) -> None:
+    # FAKE_EXIT is unset, so running the fake would give an unknown result, not this error.
+    with pytest.raises(InvalidCallError):
+        call(build_service, "test", inputs)
+
+
+def test_an_unknown_operation_names_the_known_ones(build_service: Tool) -> None:
+    with pytest.raises(InvalidCallError, match="test, test-report, build, check, clippy, doc"):
+        call(build_service, "deploy", GOOD)
+
+
+def _tool(tmp_path: Path, body: str, contract: str) -> Tool:
+    directory = tmp_path / "recipe/tools/t"
+    directory.mkdir(parents=True)
+    (tmp_path / "recipe/recipe.yaml").write_text("name: t\n")
+    (directory / "run.py").write_text(f"#!{sys.executable}\n{body}\n")
+    (directory / "run.py").chmod(0o755)
+    (directory / "tool.yaml").write_text(
+        "name: t\ncommand: ./run.py\nprotocol: subprocess\ncontract:\n" + contract
+    )
+    return load_recipe(tmp_path / "recipe").tool("t")
+
+
+CONTRACT = """
+  id: example.t
+  version: 1.0.0
+  implementation: { version: 1.0.0 }
+  timeout_s: 1
+  operations:
+    - name: go
+      argv: ["{a}", "{b}"]
+      effects: read-only
+      input:
+        type: object
+        additionalProperties: false
+        required: [a, b]
+        properties:
+          a: { type: string, pattern: ".*" }
+          b: { type: string, enum: [x, y] }
+  exit_codes:
+    - { code: 0, class: pass, retry: never }
+    - { code: 1, class: fail, retry: after-change }
+"""
+
+
+def test_a_value_that_looks_like_a_field_stays_a_value(tmp_path: Path) -> None:
+    tool = _tool(tmp_path, "", CONTRACT)
+    assert build_argv(tool, "go", {"a": "{b}", "b": "x"})[1:] == ("{b}", "x")
+
+
+@pytest.mark.parametrize("value", ["", "-rf", "a\nb", "a\0b"])
+def test_no_pattern_can_let_a_flag_or_control_character_in(tmp_path: Path, value: str) -> None:
+    with pytest.raises(InvalidCallError):
+        build_argv(_tool(tmp_path, "", CONTRACT), "go", {"a": value, "b": "x"})
+
+
+@pytest.mark.parametrize(
+    ("body", "why"),
+    [
+        pytest.param("print('all good')", "not one valid JSON", id="pass without proof"),
+        pytest.param("print('{\"a\": NaN}')", "not one valid JSON", id="NaN"),
+        pytest.param('print(\'{"a": 1, "a": 2}\')', "not one valid JSON", id="two answers"),
+        pytest.param("raise ValueError", "not one valid JSON", id="crash with exit 1"),
+        pytest.param("import time; time.sleep(60)", "no answer within 1 s", id="hang"),
+    ],
+)
+def test_silence_is_unknown_never_a_pass(tmp_path: Path, body: str, why: str) -> None:
+    result = call(_tool(tmp_path, body, CONTRACT), "go", {"a": "1", "b": "x"})
+    assert (result.outcome, result.retry) == (ExitClass.UNKNOWN, Retry.INSPECT_FIRST)
+    assert why in result.detail
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "why"),
+    [
+        ("required: [a, b]", "required: [a]", "same set"),
+        ('argv: ["{a}", "{b}"]', 'argv: ["{a}"]', "same set"),
+        ('argv: ["{a}", "{b}"]', 'argv: ["--{a}", "{b}"]', "choose the option"),
+        ('argv: ["{a}", "{b}"]', 'argv: ["--x{a}={b}"]', "choose the option"),
+        ('argv: ["{a}", "{b}"]', 'argv: ["-{a}", "{b}"]', "choose the option"),
+        ('pattern: ".*"', "description: anything", "pattern or enum"),
+        ("enum: [x, y]", "enum: [x, --force]", "may not start"),
+        (
+            "retry: never }",
+            "retry: never }\n    - { code: 0, class: fail, retry: never }",
+            "exit code",
+        ),
+        ("version: 1.0.0\n  impl", "version: latest\n  impl", "pattern"),
+    ],
+)
+def test_a_loose_contract_is_refused(tmp_path: Path, old: str, new: str, why: str) -> None:
+    assert old in CONTRACT
+    with pytest.raises(RecipeError, match=why):
+        _tool(tmp_path, "", CONTRACT.replace(old, new))
+
+
+def test_the_command_line(build_service: Tool, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = shutil.which("syn-recipe")
+    if program is None:
+        pytest.skip("the workspace is not installed")
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    inputs = [f"{k}={v}" for k, v in GOOD.items()]
+    done = subprocess.run(
+        [program, "call", str(EXAMPLE), "build-service", "test", *inputs],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 1
+    assert '"outcome": "fail"' in done.stdout
