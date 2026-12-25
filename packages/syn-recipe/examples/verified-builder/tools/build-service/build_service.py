@@ -61,8 +61,7 @@ def named_tests(store):
     # A blank line is not skipped: the list may be damaged, and it has to be complete.
     for line in text.removesuffix("\n").split("\n") if text else ():
         event = read_object(line)
-        # A "timeout" only says that a test is slow. How it ended comes later.
-        if event.get("type") != "test" or event["event"] == "timeout":
+        if event.get("type") != "test":
             continue
         name, how = event["name"], event["event"]
         if not isinstance(name, str):
@@ -70,7 +69,13 @@ def named_tests(store):
         if how == "started":
             running[name] += 1
             continue
-        running[name] -= 1
+        if how == "timeout":
+            # It only says that a running test is slow. How it ended comes later.
+            if not running[name]:
+                raise NoVerdict(f"{name} is slow, but never started")
+            continue
+        # Not below zero: an ending too many must not make up for one that is missing.
+        running[name] = max(0, running[name] - 1)
         ended[how] += 1
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
         if how == "failed" or found.get(name, "ok") == "ok":

@@ -206,10 +206,27 @@ def test_every_test_that_started_has_to_end(
     assert call(build_service, "test-report", GOOD).outcome is expected
 
 
+@pytest.mark.parametrize(
+    "events",
+    [
+        # An ending too many, and then a start without one.
+        '("ok", "core::one"), ("ok", "core::one"), ("started", "core::one"), ',
+        '("ok", "core::one"), ("timeout", "core::slow"), ',
+    ],
+)
+def test_a_list_that_does_not_add_up_is_no_verdict(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: str
+) -> None:
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', events))
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
 def test_a_test_without_a_proper_name_is_no_verdict(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    odd = FAKE_BS.replace('("ok", "core::one")', '("ok", 1)').replace('"core::two")]', "True)]")
+    odd = FAKE_BS.replace('"core::two")]', "2)]")
     (tmp_path / "bin/bs").write_text(odd)
     monkeypatch.setenv("FAKE_EXIT", "0")
     assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
