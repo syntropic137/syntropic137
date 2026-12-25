@@ -521,7 +521,7 @@ class Runner:
             return checked()
         except BadFilesError:
             raise
-        except GitError:
+        except (GitError, OSError):
             with tempfile.TemporaryDirectory() as tmp:
                 untouched = Path(tmp, "base")
                 export_base(self.clone, task.base, untouched)
@@ -529,7 +529,7 @@ class Runner:
                 submit(task, builder, untouched, (), f"{name}-check")
         try:
             return checked()
-        except GitError as err:
+        except (GitError, OSError) as err:
             msg = f"git cannot commit or copy these files: {err}"
             raise BadFilesError(msg) from err
 

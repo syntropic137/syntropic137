@@ -251,6 +251,17 @@ def test_an_agent_that_edits_its_agy_hooks_is_noticed(tmp_path: Path) -> None:
         verify_bundle(compiled.bundle, compiled.workspace, digest)
 
 
+def test_agy_hooks_that_cannot_be_read_count_as_changed(tmp_path: Path) -> None:
+    compiled = compile_for(tmp_path, Harness.ANTIGRAVITY, [GUARD])
+    digest = bundle_digest(compiled.bundle)
+    (compiled.workspace / ".agents").chmod(0)
+    try:
+        with pytest.raises(BundleChangedError, match=r"hooks\.json"):
+            verify_bundle(compiled.bundle, compiled.workspace, digest)
+    finally:
+        (compiled.workspace / ".agents").chmod(0o755)
+
+
 def test_rewriting_the_digests_does_not_help(tmp_path: Path) -> None:
     compiled = compile_for(tmp_path, Harness.CLAUDE, [GUARD])
     digest = bundle_digest(compiled.bundle)

@@ -235,7 +235,12 @@ def verify_bundle(bundle_dir: Path, workspace_dir: Path, expected_digest: str) -
     for root, base in (("bundle", bundle_dir), ("workspace", workspace_dir)):
         for name, digest in hook_dispatch.as_object(recorded[root]).items():
             path = base / name
-            if path.is_symlink() or not path.is_file() or _digest(path) != digest:
+            try:
+                is_same = not path.is_symlink() and path.is_file() and _digest(path) == digest
+            except OSError:
+                # An agent can close the directory above it.
+                is_same = False
+            if not is_same:
                 msg = f"{path} changed since it was compiled"
                 raise BundleChangedError(msg)
 

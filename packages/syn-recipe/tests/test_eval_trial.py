@@ -2592,6 +2592,11 @@ def test_a_failure_cannot_get_lost_before_the_row_names_it(
         ),
         (f"{SOLVE}\nimport subprocess; subprocess.run(['git', 'init', '-q', 'sub'])", None),
         (f"{SOLVE}\nos.chmod('.git/objects', 0); os.chmod('.git', 0o500)", Outcome.RESOLVED),
+        (f"{SOLVE}\nos.rename('.git', '.g'); os.symlink('d' * 256, '.git')", None),
+        (f"{SOLVE}\nos.rename('.git', '../g'); os.symlink('d' * 256, '.git')", Outcome.RESOLVED),
+        (f"{SOLVE}\nos.rename('.git', '../g'); os.mkfifo('.git')", Outcome.RESOLVED),
+        (f"{SOLVE}\nos.mkdir('shut'); os.mkfifo('pipe'); os.chmod('shut', 0)", None),
+        (f"{SOLVE}\nos.chmod('.', 0)", Outcome.RESOLVED),
     ],
 )
 def test_no_files_of_the_agent_stop_the_experiment(

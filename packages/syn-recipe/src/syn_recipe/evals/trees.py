@@ -238,7 +238,8 @@ def restore_git(clone: Path, base: str, workspace: Path) -> None:
     theirs = workspace / ".git"
     # The agent may have taken away the rights that moving it needs.
     workspace.chmod(0o755)
-    if theirs.is_dir() and not theirs.is_symlink():
+    # A link first: following one can fail.
+    if not theirs.is_symlink() and theirs.is_dir():
         theirs.chmod(0o755)
     if os.path.lexists(theirs):
         # In one step, whatever is in there. Its paths can be too long to remove, and that may
