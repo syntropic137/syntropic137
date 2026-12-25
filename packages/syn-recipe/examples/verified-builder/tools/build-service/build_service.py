@@ -80,7 +80,7 @@ def named_tests(store):
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
         if how == "failed" or found.get(name, "ok") == "ok":
             found[name] = how
-    return found, ended, sorted(+running)
+    return found, ended, sorted(running.elements())
 
 
 def check_complete(result, ended, unfinished):

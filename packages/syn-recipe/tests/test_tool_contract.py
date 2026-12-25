@@ -188,6 +188,7 @@ def test_a_crash_lists_every_counted_test_too(
         (1, "VOID", "core::lost", ExitClass.NO_VERDICT),
         # The test that was running when it crashed.
         (1, "CRASH", "core::lost", ExitClass.FAIL),
+        (1, "CRASH", 'core::lost"), ("started", "core::lost', ExitClass.FAIL),
         # Started twice and ended twice: two tests with one name.
         (0, "PASS", "core::one", ExitClass.PASS),
     ],
@@ -208,7 +209,7 @@ def test_every_test_that_started_has_to_end(
     result = call(build_service, "test-report", GOOD)
     assert result.outcome is expected
     if expected is not ExitClass.NO_VERDICT:
-        lost = ["core::lost"] if outcome == "CRASH" else []
+        lost = ["core::lost"] * missing.count("lost")
         assert result.data["unfinished_tests"] == lost
         assert result.data["tests"]["core::one"] == "ok"
 

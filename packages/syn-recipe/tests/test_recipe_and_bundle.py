@@ -99,7 +99,8 @@ def test_a_binary_key_cannot_quietly_win_either(tmp_path: Path) -> None:
     lines = file.read_text().splitlines(keepends=True)
     at = next(n for n, line in enumerate(lines) if line.strip().startswith("repo:"))
     indent = lines[at][: len(lines[at]) - len(lines[at].lstrip())]
-    lines.insert(at, f'{indent}!!binary cmVwbw==: {{type: string, pattern: ".*"}}\n')
+    # After it, because the last of two equal keys wins.
+    lines.insert(at + 1, f'{indent}!!binary cmVwbw==: {{type: string, pattern: ".*"}}\n')
     file.write_text("".join(lines))
     with pytest.raises(RecipeError, match="a key has to be one plain value"):
         load_recipe(tmp_path / "recipe")
