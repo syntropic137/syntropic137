@@ -179,6 +179,33 @@ def test_a_crash_lists_every_counted_test_too(
     assert call(build_service, "test-report", GOOD).outcome is outcome
 
 
+@pytest.mark.parametrize(
+    ("code", "outcome", "missing", "expected"),
+    [
+        (0, "PASS", "core::lost", ExitClass.NO_VERDICT),
+        (1, "TEST_FAIL", "core::lost", ExitClass.NO_VERDICT),
+        # The test that was running when it crashed.
+        (1, "CRASH", "core::lost", ExitClass.FAIL),
+        # Started twice and ended twice: two tests with one name.
+        (0, "PASS", "core::one", ExitClass.PASS),
+    ],
+)
+def test_every_test_that_started_has_to_end(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    outcome: str,
+    missing: str,
+    expected: ExitClass,
+) -> None:
+    events = f'("started", "{missing}"), ("ok", "core::one"), ("ok", "core::one"), '
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', events))
+    monkeypatch.setenv("FAKE_EXIT", str(code))
+    monkeypatch.setenv("FAKE_RESULT", f'{{"outcome": "{outcome}"}}')
+    assert call(build_service, "test-report", GOOD).outcome is expected
+
+
 def test_a_test_without_a_proper_name_is_no_verdict(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
