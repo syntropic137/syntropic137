@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from syn_recipe.evals.pack import Outcome, Pack, Row
-from syn_recipe.evals.scorecard import BadRowsError, compare, render, score_arms
+from syn_recipe.evals.scorecard import BadRowsError, _percent, compare, render, score_arms
 
 if TYPE_CHECKING:
     from syn_recipe.runtime.hook_dispatch import JsonObject
@@ -373,3 +373,18 @@ def test_a_pack_that_treats_arms_differently_is_refused(change: JsonObject, why:
     text = json.loads(PACK.model_dump_json(by_alias=True))
     with pytest.raises(ValueError, match=why):
         Pack.model_validate_json(json.dumps(text | change))
+
+
+@pytest.mark.parametrize(
+    ("share", "shown"),
+    [
+        (0, "+0%"),
+        (1, "+100%"),
+        (0.255, "+26%"),
+        (101 / 201 - 100 / 201, "+0.5%"),
+        (-0.0004, "-0.04%"),
+        (249 / 250, "+99.6%"),
+    ],
+)
+def test_a_small_gap_is_not_shown_as_none(share: float, shown: str) -> None:
+    assert _percent(share, "+") == shown

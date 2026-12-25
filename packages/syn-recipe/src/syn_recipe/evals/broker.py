@@ -32,6 +32,11 @@ if TYPE_CHECKING:
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 
+_GIT_ESCAPES = {
+    ord(char): f"\\{name}" for char, name in zip('\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True)
+}
+
+
 @dataclass
 class Builder:
     """Runs the build tool on commits, one at a time, in a checkout only the runner uses."""
@@ -271,13 +276,24 @@ def _is_miscounted(numbers: dict[str, int], ended: list[JsonValue], failures: in
     )
 
 
+def _spellings(value: str) -> set[str]:
+    """How a value looks as it is, inside JSON, and in a name that git puts between quotes."""
+    in_git = "".join(
+        _GIT_ESCAPES.get(byte) or (chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}")
+        for byte in value.encode("utf-8", "surrogateescape")
+    )
+    in_json = (json.dumps(value, ensure_ascii=is_ascii)[1:-1] for is_ascii in (True, False))
+    return {printable(spelled) for spelled in (value, in_git, *in_json)}
+
+
 def clean(text: str, secret_names: tuple[str, ...]) -> str:
     """Without the runner's own secrets and what looks like one. A second line of defence."""
     text = printable(text)
     values = {
-        printable(value)
+        spelled
         for name, value in os.environ.items()
         if len(value) >= 4 and (name in secret_names or _SECRET_NAME.search(name))
+        for spelled in _spellings(value)
     }
     # All are looked for in the original: removing one must not hide a part of another.
     hit = [False] * len(text)

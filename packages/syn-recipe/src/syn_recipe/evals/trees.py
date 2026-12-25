@@ -173,9 +173,10 @@ def repository_dirs(clone: Path) -> tuple[Path, ...]:
 
 
 def _refuse_new_links(clone: Path, base: str, env: dict[str, str]) -> None:
-    changes = git("diff-index", "--cached", "--raw", "--no-renames", base, cwd=clone, env=env)
-    for change in changes.splitlines():
-        about, path = change.split("\t", 1)
+    # -z: without it, git spells some names differently.
+    how = ("--cached", "--raw", "-z", "--no-renames")
+    said = git("diff-index", *how, base, cwd=clone, env=env).split("\0")
+    for about, path in zip(said[::2], said[1::2], strict=False):
         if about.split()[1] == "120000":
             msg = f"{path} is a new or changed symlink, which a submission may not have"
             raise NewLinkError(msg)

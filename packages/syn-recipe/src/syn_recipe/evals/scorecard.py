@@ -260,10 +260,19 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     )
 
 
+def _percent(share: float, sign: str = "") -> str:
+    """Whole, unless that would turn something into nothing, or nearly all into all."""
+    is_exact = share in (-1, 0, 1)
+    digits = 0
+    while not is_exact and digits < 6 and abs(round(share, digits + 2)) in (0, 1):
+        digits += 1
+    return f"{share:{sign}.{digits}%}"
+
+
 def _range(interval: Interval | None, sign: str = "") -> str:
     if interval is None:
         return "too few to say"
-    return f"{interval.low:{sign}.0%} to {interval.high:{sign}.0%}"
+    return f"{_percent(interval.low, sign)} to {_percent(interval.high, sign)}"
 
 
 def _minutes(seconds: float | None) -> str:
@@ -289,7 +298,7 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
     ]
     for s in scores:
         lines.append(
-            f"| {s.arm} | {s.resolved}/{s.runs}{'' if s.rate is None else f' ({s.rate:.0%})'} "
+            f"| {s.arm} | {s.resolved}/{s.runs}{'' if s.rate is None else f' ({_percent(s.rate)})'} "
             f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
             f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
         )
@@ -316,7 +325,7 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
             if d.interval:
                 spread = _range(d.interval, "+")
             lines.append(
-                f"- {d.first} minus {d.second}: {d.rate:+.0%} ({spread}) on "
+                f"- {d.first} minus {d.second}: {_percent(d.rate, '+')} ({spread}) on "
                 f"{d.tasks} shared tasks: {d.verdict}."
             )
     lines += [

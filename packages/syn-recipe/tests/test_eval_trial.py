@@ -1614,6 +1614,35 @@ def test_the_name_of_a_refused_file_gives_no_secret_away(
     assert (row.outcome, "demo-v" in row.detail) == (Outcome.UNRESOLVED, False), row.detail
 
 
+@pytest.mark.parametrize(
+    "secret", ['demo"value', "demo\\value", "demo\nvalue", "demo-välue", "demo\x01v"]
+)
+def test_a_secret_is_also_found_the_way_git_and_json_spell_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    monkeypatch.setenv("BUILD_PAT", secret)
+    git("init", "-q", cwd=tmp_path)
+    (tmp_path / secret).touch()
+    git("add", "-A", cwd=tmp_path)
+    by_git = git("ls-files", cwd=tmp_path)
+    by_git_too = git("-c", "core.quotePath=false", "ls-files", cwd=tmp_path)
+    for text in (secret, by_git, by_git_too, json.dumps(secret)):
+        assert clean(text, ("BUILD_PAT",)).strip('"') == "[removed]", text
+
+
+def test_a_link_named_like_a_secret_gives_nothing_away(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BUILD_PAT", 'demo"value')
+    host = replace(runner.host or Host(Unprotected()), redact=("BUILD_PAT",))
+    link = "os.symlink('value.txt', 'demo' + chr(34) + 'value')"
+    check = "said = build()\nassert said.returncode\nassert 'demo' not in said.stdout + said.stderr"
+    monkeypatch.setenv("AGENT", f"{BUILD}\n{SOLVE}\n{link}\n{check}")
+    row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
+    assert row.outcome is Outcome.UNRESOLVED, row.detail
+    assert row.detail.startswith("[removed] is a new or changed symlink")
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)
