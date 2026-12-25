@@ -64,6 +64,8 @@ def named_tests(store):
         if event.get("type") != "test" or event["event"] in ("started", "timeout"):
             continue
         name, how = event["name"], event["event"]
+        if not isinstance(name, str):
+            raise NoVerdict(f"a test has the name {name!r}")
         ended[how] += 1
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
         if how == "failed" or found.get(name, "ok") == "ok":
@@ -147,8 +149,9 @@ def run(operation, target, package, *, list_tests):
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
         done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
-        tests, ended = named_tests(store) if list_tests and result else (None, {})
-    code = done.returncode
+        code = done.returncode
+        # Only for a verdict: a damaged list must not hide how anything else ended.
+        tests, ended = named_tests(store) if list_tests and code in VERDICTS else (None, {})
     if code in VERDICTS:
         check_subject(result, repo, sha, package, tree)
         check_verdict(result, code, operation)

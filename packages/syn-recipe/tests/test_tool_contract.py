@@ -179,11 +179,37 @@ def test_a_crash_lists_every_counted_test_too(
     assert call(build_service, "test-report", GOOD).outcome is outcome
 
 
+def test_a_test_without_a_proper_name_is_no_verdict(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    odd = FAKE_BS.replace('("ok", "core::one")', '("ok", 1)').replace('"core::two")]', "True)]")
+    (tmp_path / "bin/bs").write_text(odd)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+@pytest.mark.parametrize(("code", "outcome"), [(3, ExitClass.NO_VERDICT), (4, ExitClass.UNKNOWN)])
+def test_an_odd_list_does_not_change_how_a_lost_build_ended(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    outcome: ExitClass,
+) -> None:
+    odd = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(odd.replace('("ok", "core::one")', '("interrupted", "x")'))
+    monkeypatch.setenv("FAKE_EXIT", str(code))
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, result.exit_code) == (outcome, code)
+    assert result.data["job_id"] == "job-1"
+
+
 def test_a_build_that_fails_before_the_tests_needs_no_list(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     written = '(job / "tests.jsonl")'
-    (tmp_path / "bin/bs").write_text(FAKE_BS.replace(written, f"events = []\n    {written}"))
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace(written, 'Path("/dev/null")'))
     monkeypatch.setenv("FAKE_EXIT", "1")
     monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
     result = call(build_service, "test-report", GOOD)
