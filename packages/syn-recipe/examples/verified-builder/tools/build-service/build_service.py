@@ -72,12 +72,15 @@ def named_tests(store):
 
 
 def check_complete(result, ended):
-    """Refuse a list that does not have every test the result counted."""
-    counts = result.get("counts") or {}
+    """Refuse a list that does not have every test the result counted, also after a crash."""
+    counts = result.get("counts")
+    if counts is None and not any(ended.values()):
+        # It never came to the tests.
+        return
     listed = {COUNTED_AS[how]: n for how, n in ended.items()}
-    if result.get("outcome") in ("PASS", "TEST_FAIL") and listed != {
-        key: counts.get(key, 0) for key in listed
-    }:
+    counted = {key: counts.get(key, 0) for key in listed} if isinstance(counts, dict) else {}
+    # The type too: to Python, false is 0.
+    if counted != listed or any(type(n) is not int for n in counted.values()):
         raise NoVerdict(f"the result counts {counts}, but its list of tests has {listed}")
 
 

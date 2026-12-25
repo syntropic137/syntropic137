@@ -162,6 +162,34 @@ def test_a_line_break_in_the_name_of_a_test_is_part_of_the_name(
     assert result.data["tests"] == {"core::one": "ok", "core::two\u2028": "ok"}
 
 
+@pytest.mark.parametrize(
+    ("counts", "outcome"),
+    [
+        ('{"passed": 1, "failed": 1, "ignored": 0}', ExitClass.FAIL),
+        ('{"passed": 1, "failed": 0, "ignored": 0}', ExitClass.NO_VERDICT),
+        ("null", ExitClass.NO_VERDICT),
+        ("[]", ExitClass.NO_VERDICT),
+    ],
+)
+def test_a_crash_lists_every_counted_test_too(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, counts: str, outcome: ExitClass
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", f'{{"outcome": "CRASH", "counts": {counts}}}')
+    assert call(build_service, "test-report", GOOD).outcome is outcome
+
+
+def test_a_build_that_fails_before_the_tests_needs_no_list(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written = '(job / "tests.jsonl")'
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace(written, f"events = []\n    {written}"))
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, result.data["tests"]) == (ExitClass.FAIL, {})
+
+
 @pytest.mark.parametrize("ending", ["ok", "failed"])
 def test_a_slow_test_is_listed_the_way_it_ended(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
@@ -180,6 +208,7 @@ def test_a_slow_test_is_listed_the_way_it_ended(
         '{"passed": 3, "failed": 0, "ignored": 0}',
         '{"passed": 1, "failed": 0, "ignored": 0}',
         '{"passed": 2, "failed": 0, "ignored": 1}',
+        '{"passed": 2, "failed": 0, "ignored": false}',
     ],
 )
 def test_a_list_without_every_counted_test_is_no_verdict(
