@@ -699,6 +699,24 @@ def test_a_renewed_credential_is_the_same_environment(monkeypatch: pytest.Monkey
     assert "first-key" not in before
 
 
+@pytest.mark.parametrize("before", ["first-key", "", None])
+@pytest.mark.parametrize("after", ["second-key", "", None])
+def test_a_credential_can_be_renewed_but_not_come_or_go(
+    monkeypatch: pytest.MonkeyPatch, before: str | None, after: str | None
+) -> None:
+    host = Host(Unprotected(), pass_secrets=("A_KEY",), build_secrets=("A_KEY",))
+
+    def described(value: str | None) -> tuple[str, str]:
+        monkeypatch.delenv("A_KEY", raising=False)
+        if value is not None:
+            monkeypatch.setenv("A_KEY", value)
+        return host.describe(), host.describe_tool_env()
+
+    is_same = before == after or bool(before and after)
+    pairs = zip(described(before), described(after), strict=True)
+    assert [one == other for one, other in pairs] == [is_same, is_same]
+
+
 def test_every_other_value_has_to_stay(monkeypatch: pytest.MonkeyPatch) -> None:
     host = Host(Unprotected(), pass_env=("TOKENIZERS_PARALLELISM",))
     monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")

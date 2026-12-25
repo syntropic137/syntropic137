@@ -126,6 +126,12 @@ def _setting(name: str) -> str:
     return f"{name} {value and hashlib.sha256(value.encode()).hexdigest()}"
 
 
+def _credentials(names: tuple[str, ...]) -> list[str]:
+    """Which ones there are. An empty one is not the same as none, and neither can stand for one."""
+    there = sorted({name for name in names if name in os.environ})
+    return [name if os.environ[name] else f"{name} (empty)" for name in there]
+
+
 @dataclass(frozen=True)
 class Bubblewrap:
     """Linux namespaces. The network is shared, because the agent has to reach its model."""
@@ -192,7 +198,7 @@ class Host:
         """Everything here that can help or hinder an agent, and no secret."""
         home = tree_digest(self.home) if self.home else None
         env = sorted(map(_setting, {*_VARIABLES, *self.pass_env} - {*self.pass_secrets}))
-        secrets = sorted(name for name in self.pass_secrets if name in os.environ)
+        secrets = _credentials(self.pass_secrets)
         parts = {"env": env, "secrets": secrets, "home": home, "shows": self.sandbox.describe()}
         return json.dumps(parts, sort_keys=True)
 
@@ -203,8 +209,7 @@ class Host:
     def describe_tool_env(self) -> str:
         """What can change how something is built, and no secret."""
         env = sorted(map(_setting, {*_TOOL_VARIABLES, *self.build_env} - {*self.build_secrets}))
-        secrets = sorted({name for name in self.build_secrets if name in os.environ})
-        return json.dumps({"env": env, "secrets": secrets})
+        return json.dumps({"env": env, "secrets": _credentials(self.build_secrets)})
 
     def make_home(self, target: Path, hidden: tuple[Path, ...]) -> None:
         if self.home is None:

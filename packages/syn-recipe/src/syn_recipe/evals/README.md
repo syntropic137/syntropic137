@@ -98,7 +98,7 @@ list price is `invalid`, also if the harness stopped it at the limit.
 
 The tool runs on the runner's side, in a checkout of the agent's files. It gets `PATH`, `HOME`, `USER`, language and time zone, and
 what `--build-env` and `--build-secret` name. A changed value stops the experiment, except for a credential, which may be
-renewed, but not come or go. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
+renewed, but not come, go or become empty. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
 be a file in the recipe (`./build`), and it must never load or run anything from that checkout. A clone with
 other settings than a plain `git clone` makes is refused, because one could run a program or change what is submitted. So is one with rules in
 `.git/info/exclude` or `.git/info/attributes`, which the agent does not see, and one that borrows objects from another repository
