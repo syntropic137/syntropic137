@@ -1557,6 +1557,19 @@ def test_files_that_the_grader_cannot_copy_are_the_agents_loss(
     assert (row.outcome, "no copy" in row.detail) == (Outcome.UNRESOLVED, True)
 
 
+@pytest.mark.parametrize("depth", [18, 1500])
+def test_what_the_agent_leaves_in_its_repository_does_not_cost_the_session(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    name = "d" * (250 if depth < 100 else 1)
+    deep = f"for _ in range({depth}): os.mkdir('{name}'); os.chdir('{name}')"
+    monkeypatch.setenv("AGENT", f"{SOLVE}\nos.chdir('.git')\n{deep}")
+    row = runner.run_trial(task, arm, 1)
+    assert (row.outcome, row.submission is not None) == (Outcome.RESOLVED, True), row.detail
+    assert runner.is_done(task, arm, 1)
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)

@@ -7,6 +7,7 @@ own clone, so a build service can build exactly that.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import secrets
@@ -217,6 +218,17 @@ def export_submission(clone: Path, base: str, commit: str, workspace: Path) -> N
     restore_git(clone, base, workspace)
 
 
+def _try_to_remove(root: Path) -> None:
+    """What cannot be removed stays: it is in nobody's way."""
+    with contextlib.suppress(OSError, RecursionError):
+        for place, names, _ in os.walk(root):
+            for path in (Path(place, name) for name in names):
+                if not path.is_symlink():
+                    path.chmod(0o755)
+    with contextlib.suppress(OSError, RecursionError):
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def restore_git(clone: Path, base: str, workspace: Path) -> None:
     """Replace the agent's repository data with a fresh one, and leave its files alone.
 
@@ -224,17 +236,16 @@ def restore_git(clone: Path, base: str, workspace: Path) -> None:
     workspace later.
     """
     theirs = workspace / ".git"
-    # The agent may have taken away the rights that removing it needs.
+    # The agent may have taken away the rights that moving it needs.
     workspace.chmod(0o755)
     if theirs.is_dir() and not theirs.is_symlink():
         theirs.chmod(0o755)
-        for place, names, _ in os.walk(theirs):
-            for path in (Path(place, name) for name in names):
-                if not path.is_symlink():
-                    path.chmod(0o755)
-        shutil.rmtree(theirs)
-    else:
-        theirs.unlink(missing_ok=True)
+    if os.path.lexists(theirs):
+        # In one step, whatever is in there. Its paths can be too long to remove, and that may
+        # not cost a session that is over and paid for.
+        aside = Path(tempfile.mkdtemp(prefix="left-", dir=workspace.parent))
+        theirs.rename(aside / "git")
+        _try_to_remove(aside)
     with tempfile.TemporaryDirectory() as tmp:
         fresh = Path(tmp, "fresh")
         export_base(clone, base, fresh)
