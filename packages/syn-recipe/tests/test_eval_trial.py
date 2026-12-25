@@ -65,6 +65,9 @@ control = Path(os.environ["CONTROL"])
 if (control / "down").exists():
     print(json.dumps({"reason": "worker lost"}))
     sys.exit(3)
+if (control / "refuses").exists():
+    print(json.dumps({"reason": "no credential"}))
+    sys.exit(2)
 value = Path("value.txt").read_text()
 # "flaky" in value.txt: the word "new" is seen only in every second build.
 turn = control / "turn"
@@ -127,6 +130,7 @@ CONTRACT = {
         "exit_codes": [
             {"code": 0, "class": "pass", "retry": "never"},
             {"code": 1, "class": "fail", "retry": "after-change"},
+            {"code": 2, "class": "refused", "retry": "after-fix-of-request"},
             {"code": 3, "class": "no-verdict", "retry": "inspect-first"},
         ],
     },
@@ -1451,7 +1455,9 @@ def test_the_build_tool_gets_only_what_is_named_and_the_same_each_time(
     for name in ("PROFILE", "BUILD_PAT", "FORGOTTEN"):
         monkeypatch.setenv(name, "first")
     host = replace(
-        runner.host or Host(Unprotected()), build_env=("CONTROL", "PROFILE"), redact=("BUILD_PAT",)
+        runner.host or Host(Unprotected()),
+        build_env=("CONTROL", "PROFILE"),
+        build_secrets=("BUILD_PAT",),
     )
     mine = replace(runner, host=host)
     given = host.tool_env()
@@ -1464,6 +1470,35 @@ def test_the_build_tool_gets_only_what_is_named_and_the_same_each_time(
     monkeypatch.setenv("PROFILE", "second")
     with pytest.raises(ExperimentChangedError, match="another build environment"):
         mine.claim()
+    monkeypatch.setenv("PROFILE", "first")
+    mine.claim()
+    # Without it, the service may build somewhere else.
+    monkeypatch.delenv("BUILD_PAT")
+    with pytest.raises(ExperimentChangedError, match="another build environment"):
+        mine.claim()
+
+
+@pytest.mark.parametrize("ending", ["", "import time; time.sleep(120)"])
+def test_a_refused_request_is_nobodys_loss_however_the_session_ends(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    refuses = "open(os.environ['CONTROL'] + '/refuses', 'w').close()"
+    monkeypatch.setenv("AGENT", f"{BUILD}\n{refuses}\nassert build().returncode\n{ending}")
+    protocol = runner.pack.protocol.model_copy(update={"wall_limit_s": 8})
+    pack = runner.pack.model_copy(update={"protocol": protocol})
+    row = replace(runner, pack=pack).run_trial(pack.tasks[0], pack.arms[0], 1)
+    assert (row.outcome, "did not accept" in row.detail) == (Outcome.INVALID, True), row.detail
+
+
+def test_a_credential_in_the_name_of_a_changed_test_is_not_stored(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, task = changed(runner, {"regression_test_files": ()})
+    monkeypatch.setenv("BUILD_PAT", "keep")
+    host = replace(runner.host or Host(Unprotected()), redact=("BUILD_PAT",))
+    monkeypatch.setenv("AGENT", f"{SOLVE}; open('tests/keep.txt', 'w').write('new')")
+    row = replace(runner, host=host).run_trial(task, runner.pack.arms[0], 1)
+    assert row.changed_tests == ("tests/[removed].txt",)
 
 
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:

@@ -52,7 +52,7 @@ class Builder:
     jobs: list[str] = field(default_factory=list)
     # Builds that gave no verdict. The time they took is not the agent's fault.
     lost: int = 0
-    # Requests of the runner that the tool's own contract does not allow.
+    # Requests of the runner that the tool, or its own contract, did not accept.
     refused: int = 0
     # When each build started and ended.
     times: list[tuple[float, float]] = field(default_factory=list)
@@ -75,7 +75,10 @@ class Builder:
             self.times.append((started, time.monotonic()))
             self.unchanged()
             checked = self._checked(result, commit, package, keep)
-            self.lost += checked.outcome not in (ExitClass.PASS, ExitClass.FAIL)
+            # The runner chose every input, whichever side refuses them.
+            is_refused = checked.outcome is ExitClass.REFUSED
+            self.refused += is_refused
+            self.lost += not is_refused and checked.outcome not in (ExitClass.PASS, ExitClass.FAIL)
             return checked
 
     def waited_until(self, moment: float) -> float:

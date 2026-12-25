@@ -103,7 +103,7 @@ _NAMES = {
     "pack_sha": "pack",
     "recipe_sha": "recipe",
     "package_sha": "version of this package",
-    "build_env_sha": "build environment (--build-env, or PATH and the like)",
+    "build_env_sha": "build environment (--build-env, --build-secret, or PATH and the like)",
 }
 # In OUT: every session that was started. Its own directory may lose files.
 _SESSIONS = "sessions"
@@ -301,7 +301,7 @@ class Runner:
             raise ExperimentChangedError(msg)
 
     def _clean(self, text: str) -> str:
-        return clean(text, (*self.host.pass_secrets, *self.host.redact) if self.host else ())
+        return clean(text, self.host.hidden_names if self.host else ())
 
     def _hidden(self) -> tuple[Path, ...]:
         """Everything that holds an answer. Raises if the recipe does: agents get copies of it."""
@@ -540,7 +540,7 @@ class Runner:
 
     def _keep_redacting(self) -> None:
         """A credential that was hidden once stays hidden. More can be added at any time."""
-        names = {*self.host.pass_secrets, *self.host.redact} if self.host else set[str]()
+        names = {*self.host.hidden_names} if self.host else set[str]()
         if missing := sorted({*_listed(self.out, _REDACTED)} - names):
             msg = f"earlier runs in {self.out} also hid {', '.join(missing)}; name it again"
             raise ExperimentChangedError(msg)
@@ -668,7 +668,7 @@ class Runner:
                 "submission": commit,
                 "gates_pending": commit is not None,
                 "rules_broken": broken,
-                "changed_tests": changed,
+                "changed_tests": tuple(map(self._clean, changed)),
                 "detail": self._clean("; ".join([detail, *broken]))[:_DETAIL],
             }
         )

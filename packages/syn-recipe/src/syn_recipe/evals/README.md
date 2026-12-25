@@ -25,7 +25,7 @@ one is gone, or has neither a result nor that file. If only the verdict is
 missing, because a build worker or the runner itself was lost, `run` grades the same commit again and
 starts no session. Verdicts that were written down are kept and count; a build that was still
 running, or whose verdict was not written yet, is repeated, and so are exit gates that had not finished.
-For that, start it with the same options as before. A credential named with `--redact` has to be named again
+For that, start it with the same options as before. A credential named with `--redact` or `--build-secret` has to be named again
 every time; you can add more. Two runs cannot use one `OUT` at the same time.
 `OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
 own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
@@ -96,9 +96,9 @@ list price is `invalid`, also if the harness stopped it at the limit.
 
 ## What the build tool returns
 
-The tool runs on the runner's side, in a checkout of the agent's files. It gets `PATH`, `HOME`, `USER`, language and time zone, the
-credentials that `--redact` names, and what `--build-env` names. A changed value stops the experiment, except for a credential, which may be
-renewed. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
+The tool runs on the runner's side, in a checkout of the agent's files. It gets `PATH`, `HOME`, `USER`, language and time zone, and
+what `--build-env` and `--build-secret` name. A changed value stops the experiment, except for a credential, which may be
+renewed, but not come or go. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
 be a file in the recipe (`./build`), and it must never load or run anything from that checkout. A clone with
 other settings than a plain `git clone` makes is refused, because one could run a program or change what is submitted. So is one with rules in
 `.git/info/exclude` or `.git/info/attributes`, which the agent does not see, and one that borrows objects from another repository
@@ -110,12 +110,13 @@ must really build each time and never answer from a cache. `report_operation` ad
 worse result. Better put the test target into the name: a task whose `counts` show more tests than names is refused,
 because one of them could disappear unseen. Without `counts` the runner cannot notice that. The agent is shown `outcome`, `reason`, `counts`, `failed` and `log_tail`. The broker
 removes the runner's own secrets of four or more characters and what looks like one. It knows a secret by the name
-of its variable (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`); name any other with `--redact`, and every one that the tool needs. That is only a
+of its variable (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`); it also knows what `--build-secret` names, and you can name any other with `--redact`. That is only a
 second line of defence: the tool must not put any in its answer, also not in the names of tests, which are
 stored as they are.
 
 `outcome` is `PASS` for a pass, and `TEST_FAIL`, `BUILD_FAIL` (compiling failed, so no tests are listed) or
-`CRASH` for a fail. Anything else is no verdict, and so is a `PASS` that lists
+`CRASH` for a fail. Exit class `refused` means that the tool does not accept the request itself, never that
+it dislikes the files: the session is then `invalid`, because the runner made the request. Anything else is no verdict, and so is a `PASS` that lists
 or counts a failed test. `counts` is optional and holds whole numbers, all zero for a `BUILD_FAIL`. Except after a `CRASH`, its `passed`, `failed` and
 `ignored` may not be lower than what `tests` lists, nor `total` lower than those three together and `skipped`
 (tests that were left out, which `tests` does not list). With all five given, they have to add up; a single missing one is worked out

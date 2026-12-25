@@ -58,10 +58,13 @@ def _parser() -> argparse.ArgumentParser:
         "--agent-secret", action="append", default=[], help="same, for a credential"
     )
     parser.add_argument(
-        "--redact", action="append", default=[], help="credential for the build tool, to hide"
+        "--redact", action="append", default=[], help="other credential to hide from the agent"
     )
     parser.add_argument(
-        "--build-env", action="append", default=[], help="other variable for the build tool"
+        "--build-env", action="append", default=[], help="variable for the build tool (repeatable)"
+    )
+    parser.add_argument(
+        "--build-secret", action="append", default=[], help="same, for a credential"
     )
     parser.add_argument("--agent-home", type=Path, help="copied into every agent's home")
     parser.add_argument(
@@ -96,6 +99,7 @@ def _run(args: argparse.Namespace) -> int:
         args.agent_home,
         tuple(args.redact),
         tuple(args.build_env),
+        tuple(args.build_secret),
     )
     runner = Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
     tasks = [t for t in pack.tasks if not args.task or t.id in args.task]

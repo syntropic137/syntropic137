@@ -177,11 +177,16 @@ class Host:
     pass_secrets: tuple[str, ...] = ()
     # Copied into every agent's otherwise empty home, for a harness that logs in with files.
     home: Path | None = None
-    # Names of the runner's own credentials. The build tool gets them, and the agent never does:
-    # their values are removed from what the tool says. They may be renewed too.
+    # Names of other variables whose values are removed from what the build tool says.
     redact: tuple[str, ...] = ()
     # Names of other variables for the build tool. Every build has to get the same values.
     build_env: tuple[str, ...] = ()
+    # The same for credentials, which are hidden too. They may be renewed, but not come or go.
+    build_secrets: tuple[str, ...] = ()
+
+    @property
+    def hidden_names(self) -> tuple[str, ...]:
+        return (*self.pass_secrets, *self.redact, *self.build_secrets)
 
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
@@ -192,13 +197,14 @@ class Host:
         return json.dumps(parts, sort_keys=True)
 
     def tool_env(self) -> dict[str, str]:
-        names = (*_TOOL_VARIABLES, *self.build_env, *self.redact)
+        names = (*_TOOL_VARIABLES, *self.build_env, *self.build_secrets)
         return {n: os.environ[n] for n in names if n in os.environ}
 
     def describe_tool_env(self) -> str:
         """What can change how something is built, and no secret."""
-        names = {*_TOOL_VARIABLES, *self.build_env} - {*self.redact}
-        return json.dumps(sorted(map(_setting, names)))
+        env = sorted(map(_setting, {*_TOOL_VARIABLES, *self.build_env} - {*self.build_secrets}))
+        secrets = sorted({name for name in self.build_secrets if name in os.environ})
+        return json.dumps({"env": env, "secrets": secrets})
 
     def make_home(self, target: Path, hidden: tuple[Path, ...]) -> None:
         if self.home is None:
