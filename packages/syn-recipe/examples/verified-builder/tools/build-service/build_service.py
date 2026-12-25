@@ -10,11 +10,16 @@ import json
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 NO_VERDICT = 3
 # What `bs remote --help` says each exit code with a verdict stands for.
 VERDICTS = {0: ("PASS",), 1: ("TEST_FAIL", "BUILD_FAIL", "CRASH", "VOID")}
+
+
+# How a test ended, and the count in the result it belongs to.
+COUNTED_AS = {"ok": "passed", "failed": "failed", "ignored": "ignored"}
 
 
 class NoVerdict(Exception):
@@ -45,19 +50,52 @@ def git(*args):
 
 
 def named_tests(store):
-    """Every finished test and how it ended, from the runner's event stream."""
-    found = {}
+    """Every finished test and how it ended, how many ended each way, and which did not end.
+
+    From the runner's event stream. Tests can share a name, so there may be fewer names.
+    """
+    found, ended, running = {}, dict.fromkeys(COUNTED_AS, 0), Counter()
     events = next(Path(store).glob("*/result.json")).with_name("tests.jsonl")
     # Not splitlines(): the name of a test can hold one of the line breaks of Unicode.
     text = events.read_text() if events.exists() else ""
     # A blank line is not skipped: the list may be damaged, and it has to be complete.
     for line in text.removesuffix("\n").split("\n") if text else ():
         event = read_object(line)
-        is_end = event.get("type") == "test" and event.get("event") != "started"
+        if event.get("type") != "test":
+            continue
+        name, how = event["name"], event["event"]
+        if not isinstance(name, str):
+            raise NoVerdict(f"a test has the name {name!r}")
+        if how == "started":
+            running[name] += 1
+            continue
+        if how == "timeout":
+            # It only says that a running test is slow. How it ended comes later.
+            if not running[name]:
+                raise NoVerdict(f"{name} is slow, but never started")
+            continue
+        # Not below zero: an ending too many must not make up for one that is missing.
+        running[name] = max(0, running[name] - 1)
+        ended[how] += 1
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
-        if is_end and (event["event"] == "failed" or found.get(event["name"], "ok") == "ok"):
-            found[event["name"]] = event["event"]
-    return found
+        if how == "failed" or found.get(name, "ok") == "ok":
+            found[name] = how
+    return found, ended, sorted(running.elements())
+
+
+def check_complete(result, ended, unfinished):
+    """Refuse a list that does not have every test the result counted, also after a crash."""
+    if unfinished and result.get("outcome") != "CRASH":
+        raise NoVerdict(f"the list of tests does not say how {unfinished[0]} ended")
+    counts = result.get("counts")
+    if counts is None and not any(ended.values()):
+        # It never came to the tests.
+        return
+    listed = {COUNTED_AS[how]: n for how, n in ended.items()}
+    counted = {key: counts.get(key, 0) for key in listed} if isinstance(counts, dict) else {}
+    # The type too: to Python, false is 0.
+    if counted != listed or any(type(n) is not int for n in counted.values()):
+        raise NoVerdict(f"the result counts {counts}, but its list of tests has {listed}")
 
 
 def check_subject(result, repo, sha, package, tree):
@@ -123,17 +161,21 @@ def run(operation, target, package, *, list_tests):
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
         done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
-        tests = named_tests(store) if list_tests and result else None
-    code = done.returncode
+        code = done.returncode
+        # Only for a verdict: a damaged list must not hide how anything else ended.
+        listed = named_tests(store) if list_tests and code in VERDICTS else None
     if code in VERDICTS:
         check_subject(result, repo, sha, package, tree)
         check_verdict(result, code, operation)
+        if listed:
+            check_complete(result, *listed[1:])
     answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
     answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
     if code == 1:
         answer["log_tail"] = done.stdout[-8000:]
-    if tests is not None:
-        answer["tests"] = tests
+    if listed:
+        # After a crash, some tests started and never ended. One of them may be the reason.
+        answer |= {"tests": listed[0], "unfinished_tests": listed[2]}
     return code, answer
 
 

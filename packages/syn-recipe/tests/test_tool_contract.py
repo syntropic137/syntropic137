@@ -41,7 +41,10 @@ if code in (0, 1, 3):
         "repo": repo,
         "packages": [package],
         "source": {"commit": commit},
-        "counts": {"passed": 1, "failed": code, "ignored": 0},
+        "counts": {
+            key: sum(event == how for event, _ in events)
+            for how, key in (("ok", "passed"), ("failed", "failed"), ("ignored", "ignored"))
+        },
         "job_id": "job-1",
     }
     (job / "result.json").write_text(
@@ -155,7 +158,144 @@ def test_a_line_break_in_the_name_of_a_test_is_part_of_the_name(
     (tmp_path / "bin/bs").write_text(raw)
     monkeypatch.setenv("FAKE_EXIT", "0")
     result = call(build_service, "test-report", GOOD)
+    assert result.outcome is ExitClass.PASS
     assert result.data["tests"] == {"core::one": "ok", "core::two\u2028": "ok"}
+
+
+@pytest.mark.parametrize(
+    ("counts", "outcome"),
+    [
+        ('{"passed": 1, "failed": 1, "ignored": 0}', ExitClass.FAIL),
+        ('{"passed": 1, "failed": 0, "ignored": 0}', ExitClass.NO_VERDICT),
+        ("null", ExitClass.NO_VERDICT),
+        ("[]", ExitClass.NO_VERDICT),
+    ],
+)
+def test_a_crash_lists_every_counted_test_too(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, counts: str, outcome: ExitClass
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", f'{{"outcome": "CRASH", "counts": {counts}}}')
+    assert call(build_service, "test-report", GOOD).outcome is outcome
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome", "missing", "expected"),
+    [
+        (0, "PASS", "core::lost", ExitClass.NO_VERDICT),
+        (1, "TEST_FAIL", "core::lost", ExitClass.NO_VERDICT),
+        (1, "BUILD_FAIL", "core::lost", ExitClass.NO_VERDICT),
+        (1, "VOID", "core::lost", ExitClass.NO_VERDICT),
+        # The test that was running when it crashed.
+        (1, "CRASH", "core::lost", ExitClass.FAIL),
+        (1, "CRASH", 'core::lost"), ("started", "core::lost', ExitClass.FAIL),
+        # Started twice and ended twice: two tests with one name.
+        (0, "PASS", "core::one", ExitClass.PASS),
+    ],
+)
+def test_every_test_that_started_has_to_end(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    outcome: str,
+    missing: str,
+    expected: ExitClass,
+) -> None:
+    events = f'("started", "{missing}"), ("ok", "core::one"), ("ok", "core::one"), '
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', events))
+    monkeypatch.setenv("FAKE_EXIT", str(code))
+    monkeypatch.setenv("FAKE_RESULT", f'{{"outcome": "{outcome}"}}')
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is expected
+    if expected is not ExitClass.NO_VERDICT:
+        lost = ["core::lost"] * missing.count("lost")
+        assert result.data["unfinished_tests"] == lost
+        assert result.data["tests"]["core::one"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        # An ending too many, and then a start without one.
+        '("ok", "core::one"), ("ok", "core::one"), ("started", "core::one"), ',
+        '("ok", "core::one"), ("timeout", "core::slow"), ',
+    ],
+)
+def test_a_list_that_does_not_add_up_is_no_verdict(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: str
+) -> None:
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', events))
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_test_without_a_proper_name_is_no_verdict(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    odd = FAKE_BS.replace('"core::two")]', "2)]")
+    (tmp_path / "bin/bs").write_text(odd)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+@pytest.mark.parametrize(("code", "outcome"), [(3, ExitClass.NO_VERDICT), (4, ExitClass.UNKNOWN)])
+def test_an_odd_list_does_not_change_how_a_lost_build_ended(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    outcome: ExitClass,
+) -> None:
+    odd = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(odd.replace('("ok", "core::one")', '("interrupted", "x")'))
+    monkeypatch.setenv("FAKE_EXIT", str(code))
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, result.exit_code) == (outcome, code)
+    assert result.data["job_id"] == "job-1"
+
+
+def test_a_build_that_fails_before_the_tests_needs_no_list(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written = '(job / "tests.jsonl")'
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace(written, 'Path("/dev/null")'))
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, result.data["tests"]) == (ExitClass.FAIL, {})
+
+
+@pytest.mark.parametrize("ending", ["ok", "failed"])
+def test_a_slow_test_is_listed_the_way_it_ended(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    slow = f'("timeout", "core::one"), ("{ending}", "core::one"), '
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', slow))
+    monkeypatch.setenv("FAKE_EXIT", "0" if ending == "ok" else "1")
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is (ExitClass.PASS if ending == "ok" else ExitClass.FAIL)
+    assert result.data["tests"]["core::one"] == ending
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        '{"passed": 3, "failed": 0, "ignored": 0}',
+        '{"passed": 1, "failed": 0, "ignored": 0}',
+        '{"passed": 2, "failed": 0, "ignored": 1}',
+        '{"passed": 2, "failed": 0, "ignored": false}',
+    ],
+)
+def test_a_list_without_every_counted_test_is_no_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, counts: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", f'{{"counts": {counts}}}')
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
 
 
 @pytest.mark.parametrize("damage", ["'   ' + chr(10)", "chr(10)", "'{' + chr(10)"])
@@ -172,6 +312,10 @@ def test_a_damaged_list_of_tests_is_no_verdict(
     assert raw != FAKE_BS
     (tmp_path / "bin/bs").write_text(raw)
     monkeypatch.setenv("FAKE_EXIT", "0")
+    if is_alone:
+        # An empty list would do here, so only the damage can be the reason.
+        monkeypatch.setenv("FAKE_EXIT", "1")
+        monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
     assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
 
 
