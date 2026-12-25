@@ -17,6 +17,10 @@ NO_VERDICT = 3
 VERDICTS = {0: ("PASS",), 1: ("TEST_FAIL", "BUILD_FAIL", "CRASH", "VOID")}
 
 
+# How a test ended, and the count in the result it belongs to.
+COUNTED_AS = {"ok": "passed", "failed": "failed", "ignored": "ignored"}
+
+
 class NoVerdict(Exception):
     """There is no usable evidence. The message says why."""
 
@@ -45,19 +49,36 @@ def git(*args):
 
 
 def named_tests(store):
-    """Every finished test and how it ended, from the runner's event stream."""
-    found = {}
+    """Every finished test and how it ended, and how many ended each way.
+
+    From the runner's event stream. Tests can share a name, so there may be fewer names.
+    """
+    found, ended = {}, dict.fromkeys(COUNTED_AS, 0)
     events = next(Path(store).glob("*/result.json")).with_name("tests.jsonl")
     # Not splitlines(): the name of a test can hold one of the line breaks of Unicode.
     text = events.read_text() if events.exists() else ""
     # A blank line is not skipped: the list may be damaged, and it has to be complete.
     for line in text.removesuffix("\n").split("\n") if text else ():
         event = read_object(line)
-        is_end = event.get("type") == "test" and event.get("event") != "started"
+        # A "timeout" only says that a test is slow. How it ended comes later.
+        if event.get("type") != "test" or event["event"] in ("started", "timeout"):
+            continue
+        name, how = event["name"], event["event"]
+        ended[how] += 1
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
-        if is_end and (event["event"] == "failed" or found.get(event["name"], "ok") == "ok"):
-            found[event["name"]] = event["event"]
-    return found
+        if how == "failed" or found.get(name, "ok") == "ok":
+            found[name] = how
+    return found, ended
+
+
+def check_complete(result, ended):
+    """Refuse a list that does not have every test the result counted."""
+    counts = result.get("counts") or {}
+    listed = {COUNTED_AS[how]: n for how, n in ended.items()}
+    if result.get("outcome") in ("PASS", "TEST_FAIL") and listed != {
+        key: counts.get(key, 0) for key in listed
+    }:
+        raise NoVerdict(f"the result counts {counts}, but its list of tests has {listed}")
 
 
 def check_subject(result, repo, sha, package, tree):
@@ -123,11 +144,13 @@ def run(operation, target, package, *, list_tests):
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
         done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
-        tests = named_tests(store) if list_tests and result else None
+        tests, ended = named_tests(store) if list_tests and result else (None, {})
     code = done.returncode
     if code in VERDICTS:
         check_subject(result, repo, sha, package, tree)
         check_verdict(result, code, operation)
+        if tests is not None:
+            check_complete(result, ended)
     answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
     answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
     if code == 1:

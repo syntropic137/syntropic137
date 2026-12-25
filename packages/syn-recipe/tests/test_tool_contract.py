@@ -41,7 +41,10 @@ if code in (0, 1, 3):
         "repo": repo,
         "packages": [package],
         "source": {"commit": commit},
-        "counts": {"passed": 1, "failed": code, "ignored": 0},
+        "counts": {
+            key: sum(event == how for event, _ in events)
+            for how, key in (("ok", "passed"), ("failed", "failed"), ("ignored", "ignored"))
+        },
         "job_id": "job-1",
     }
     (job / "result.json").write_text(
@@ -155,7 +158,37 @@ def test_a_line_break_in_the_name_of_a_test_is_part_of_the_name(
     (tmp_path / "bin/bs").write_text(raw)
     monkeypatch.setenv("FAKE_EXIT", "0")
     result = call(build_service, "test-report", GOOD)
+    assert result.outcome is ExitClass.PASS
     assert result.data["tests"] == {"core::one": "ok", "core::two\u2028": "ok"}
+
+
+@pytest.mark.parametrize("ending", ["ok", "failed"])
+def test_a_slow_test_is_listed_the_way_it_ended(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    slow = f'("timeout", "core::one"), ("{ending}", "core::one"), '
+    (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', slow))
+    monkeypatch.setenv("FAKE_EXIT", "0" if ending == "ok" else "1")
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is (ExitClass.PASS if ending == "ok" else ExitClass.FAIL)
+    assert result.data["tests"]["core::one"] == ending
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        '{"passed": 3, "failed": 0, "ignored": 0}',
+        '{"passed": 1, "failed": 0, "ignored": 0}',
+        '{"passed": 2, "failed": 0, "ignored": 1}',
+    ],
+)
+def test_a_list_without_every_counted_test_is_no_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, counts: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", f'{{"counts": {counts}}}')
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
 
 
 @pytest.mark.parametrize("damage", ["'   ' + chr(10)", "chr(10)", "'{' + chr(10)"])
