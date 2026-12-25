@@ -49,8 +49,9 @@ def named_tests(store):
     found = {}
     events = next(Path(store).glob("*/result.json")).with_name("tests.jsonl")
     # Not splitlines(): the name of a test can hold one of the line breaks of Unicode.
-    lines = events.read_text().split("\n") if events.exists() else []
-    for line in filter(str.strip, lines):
+    text = events.read_text() if events.exists() else ""
+    # A blank line is not skipped: the list may be damaged, and it has to be complete.
+    for line in text.removesuffix("\n").split("\n") if text else ():
         event = read_object(line)
         is_end = event.get("type") == "test" and event.get("event") != "started"
         # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
