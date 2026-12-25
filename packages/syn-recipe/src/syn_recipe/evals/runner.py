@@ -66,6 +66,7 @@ from syn_recipe.evals.trees import (
     BadFilesError,
     GitError,
     check_clone,
+    check_path,
     export_base,
     export_submission,
     git,
@@ -229,6 +230,7 @@ class Runner:
     def claim(self) -> None:
         """Bind the output directory to this exact pack and recipe, or refuse."""
         _set_umask()
+        check_path()
         if self.out.resolve().is_relative_to(self.recipe.root.resolve()):
             msg = f"{self.out} is inside the recipe, which must not change during a run"
             raise ExperimentChangedError(msg)
@@ -400,7 +402,7 @@ class Runner:
         if self.host is None:
             msg = "running a trial needs a host with a sandbox"
             raise SandboxError(msg)
-        if re.search(r"\s", python()) or len(python()) > _LONGEST_INTERPRETER:
+        if re.search(r"\s", python()) or len(os.fsencode(python())) > _LONGEST_INTERPRETER:
             msg = f"{python()} cannot start a script: its path has a space or is too long"
             raise SandboxError(msg)
         self._bind(_ENVIRONMENT, self.host.describe())

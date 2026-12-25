@@ -33,7 +33,7 @@ and Antigravity.
 
 ## What the agent can see
 
-`run` needs Linux with `bwrap` (Bubblewrap) and refuses to start without it. The clone, the hidden
+`run` needs Linux with `bwrap` (Bubblewrap) and refuses to start without it, or with a relative directory in `PATH`. The clone, the hidden
 tests and earlier results belong to the same user, so only a separate view of the disk hides them.
 
 | The agent gets | How |
@@ -126,7 +126,8 @@ list of names, and may not hold a test that `tests` calls anything else. `CRASH`
 `job_id` is stored as it is. It must not be a secret.
 
 A submission with a new or changed symlink is `unresolved` and is never built: a build could follow it
-to the hidden tests or out of the tree. The same goes for files that git cannot commit, such as an empty repository inside the workspace.
+to the hidden tests or out of the tree. The same goes for files that git cannot commit, such as an empty repository inside the workspace, and
+for a new file whose path in the project has more than 2000 bytes.
 
 ## How a run is graded
 

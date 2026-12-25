@@ -56,6 +56,8 @@ _OUR_SETTINGS = (
 )
 
 
+# Inside the project. Linux allows 4096 for all of it.
+_LONGEST_PATH = 2000
 # What a plain `git clone` sets, and settings about talking to a server. Any other could run a
 # program or change what a submission holds.
 _HARMLESS = (
@@ -82,7 +84,18 @@ def printable(text: str) -> str:
     return re.sub("[\ud800-\udfff]", spell, text)
 
 
+def check_path() -> None:
+    """Refuse a relative directory in PATH, also an empty one, which means the current one.
+
+    The runner starts programs inside the agent's files, and would find the agent's there.
+    """
+    if not all(Path(place).is_absolute() for place in os.environ.get("PATH", "").split(os.pathsep)):
+        msg = "PATH has a relative or empty entry, so a file of the agent could be started as git"
+        raise GitError(msg)
+
+
 def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
+    check_path()
     # Without the caller's GIT_*: one can name another repository, index or template.
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
@@ -167,6 +180,15 @@ def _refuse_new_links(clone: Path, base: str, env: dict[str, str]) -> None:
             raise NewLinkError(msg)
 
 
+def _refuse_long_paths(clone: Path, base: str, env: dict[str, str]) -> None:
+    """The grader's own directories have longer names than the agent's, so it may not fit there."""
+    how = ("--cached", "-z", "--name-only", "--no-renames", "--diff-filter=A")
+    for path in git("diff-index", *how, base, cwd=clone, env=env).split("\0"):
+        if len(os.fsencode(path)) > _LONGEST_PATH:
+            msg = f"{printable(path[:60])}... is a path of more than {_LONGEST_PATH} bytes"
+            raise BadFilesError(msg)
+
+
 def export_base(clone: Path, base: str, workspace: Path) -> None:
     """Write ``base`` to ``workspace`` as a fresh one-commit repository."""
     # Git runs in the clone, so a relative path would mean a place in there.
@@ -246,6 +268,7 @@ def commit_tree(
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
         _refuse_new_links(clone, base, env)
+        _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             entry = git("ls-tree", str(take_from), "--", path, cwd=clone)
             if not entry and git("ls-tree", base, "--", path, cwd=clone):

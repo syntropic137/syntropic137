@@ -2553,6 +2553,34 @@ def test_a_fix_can_put_a_listed_test_where_a_directory_was(
     assert row.outcome is (Outcome.UNRESOLVED if extra else Outcome.RESOLVED), row.detail
 
 
+def test_a_path_too_long_for_the_grader_is_the_agents_loss(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    # Step by step, because one call may not name so long a path.
+    deep = "for _ in range(9): os.mkdir('d' * 250); os.chdir('d' * 250)"
+    monkeypatch.setenv("AGENT", f"{SOLVE}\n{deep}\nopen('new', 'w').close()")
+    row = runner.run_trial(task, arm, 1)
+    assert (row.outcome, "more than 2000 bytes" in row.detail) == (Outcome.UNRESOLVED, True)
+    assert runner.is_done(task, arm, 1)
+
+
+@pytest.mark.parametrize("entry", ["tools", ""])
+def test_a_program_of_the_agent_is_never_started_as_git(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    work = tmp_path / "work"
+    (work / entry).mkdir(parents=True)
+    (work / entry / "git").write_text(f"#!/bin/sh\ntouch {tmp_path / 'started'}\n")
+    (work / entry / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{entry}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(GitError, match="PATH has a relative"):
+        git("status", cwd=work)
+    with pytest.raises(GitError, match="PATH has a relative"):
+        runner.claim()
+    assert not (tmp_path / "started").exists()
+
+
 def test_trouble_with_git_is_not_the_agents_loss(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

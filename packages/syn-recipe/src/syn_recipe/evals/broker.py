@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.trees import GitError, NewLinkError, commit_tree, git, printable
+from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
 from syn_recipe.manifest import ExitClass
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import InvalidCallError, ToolResult, call
@@ -373,7 +373,7 @@ def _answer(
             if submission.is_over.is_set():
                 return 400, {"error": "the trial is over"}
             result = builder.build(operation, submission.package, commit)
-    except NewLinkError as err:
+    except BadFilesError as err:
         return 400, {"error": str(err)}
     except InvalidCallError:
         # The runner chose every input, so this is not the agent's loss.
