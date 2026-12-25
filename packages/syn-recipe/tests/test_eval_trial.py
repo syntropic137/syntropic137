@@ -1501,6 +1501,44 @@ def test_a_credential_in_the_name_of_a_changed_test_is_not_stored(
     assert row.changed_tests == ("tests/[removed].txt",)
 
 
+def test_the_same_recipe_in_another_place_is_another_experiment(
+    runner: Runner, tmp_path: Path
+) -> None:
+    runner.claim()
+    shutil.copytree(runner.recipe.root, tmp_path / "release/recipe")
+    moved = replace(runner, recipe=replace(runner.recipe, root=tmp_path / "release/recipe"))
+    with pytest.raises(ExperimentChangedError, match="another directory of the recipe"):
+        moved.claim()
+    (tmp_path / "way").symlink_to(runner.recipe.root)
+    replace(runner, recipe=replace(runner.recipe, root=tmp_path / "way")).claim()
+
+
+def test_attributes_for_a_test_the_agent_never_saw_do_not_block_grading(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    rule = "tests/fixed.txt working-tree-encoding=NOT-A-REAL-ENCODING"
+    monkeypatch.setenv("AGENT", f"{SOLVE}; open('.gitattributes', 'w').write('{rule}')")
+    row = runner.run_trial(task, arm, 1)
+    assert not row.gates_pending
+    assert runner.is_done(task, arm, 1), row.detail
+
+
+def test_files_that_the_grader_cannot_copy_are_the_agents_loss(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    monkeypatch.setenv("AGENT", SOLVE)
+    runner.prepare(task)
+
+    def fails(*_: object) -> None:
+        raise GitError("no copy")
+
+    monkeypatch.setattr("syn_recipe.evals.runner.export_submission", fails)
+    row = runner.run_trial(task, arm, 1)
+    assert (row.outcome, "no copy" in row.detail) == (Outcome.UNRESOLVED, True)
+
+
 def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
     clone, base = runner.clone, runner.pack.tasks[0].base
     empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)

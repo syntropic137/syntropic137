@@ -102,6 +102,7 @@ _OURS = Path(__file__).resolve().parents[1]
 _NAMES = {
     "pack_sha": "pack",
     "recipe_sha": "recipe",
+    "recipe_place_sha": "directory of the recipe",
     "package_sha": "version of this package",
     "build_env_sha": "build environment (--build-env, --build-secret, or PATH and the like)",
 }
@@ -257,7 +258,9 @@ class Runner:
             raise ExperimentChangedError(msg)
         ours = {
             "pack_sha": self.pack.sha,
-            "recipe_sha": tree_digest(self.recipe.root),
+            "recipe_sha": tree_digest(self.recipe.root.resolve()),
+            # Its programs can look at where they are.
+            "recipe_place_sha": _digest(str(self.recipe.root.resolve())),
             "package_sha": tree_digest(_OURS, but_not="__pycache__"),
             "build_env_sha": _digest(self._host_for_builds().describe_tool_env()),
         }
@@ -505,9 +508,17 @@ class Runner:
     def _submit(
         self, task: Task, builder: Builder, workspace: Path, ours: tuple[str, ...], name: str
     ) -> str:
-        """Tell files that git cannot commit, which is a result, from trouble with git itself."""
+        """Tell files that git cannot handle, which is a result, from trouble with git itself."""
+
+        def checked() -> str:
+            commit = submit(task, builder, workspace, ours, name)
+            # Now, because the grader needs a copy later, when no result could be given any more.
+            with tempfile.TemporaryDirectory() as tmp:
+                export_submission(self.clone, task.base, commit, Path(tmp, "copy"))
+            return commit
+
         try:
-            return submit(task, builder, workspace, ours, name)
+            return checked()
         except BadFilesError:
             raise
         except GitError:
@@ -517,9 +528,9 @@ class Runner:
                 # Raises if it is git. Otherwise once more, in case that was over quickly.
                 submit(task, builder, untouched, (), f"{name}-check")
         try:
-            return submit(task, builder, workspace, ours, name)
+            return checked()
         except GitError as err:
-            msg = f"git cannot commit these files: {err}"
+            msg = f"git cannot commit or copy these files: {err}"
             raise BadFilesError(msg) from err
 
     def _our_files(self, adapter: HarnessAdapter, layout: Layout) -> tuple[str, ...]:

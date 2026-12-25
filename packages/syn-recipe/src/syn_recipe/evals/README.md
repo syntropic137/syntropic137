@@ -28,7 +28,7 @@ running, or whose verdict was not written yet, is repeated, and so are exit gate
 For that, start it with the same options as before. A credential named with `--redact` or `--build-secret` has to be named again
 every time; you can add more. Two runs cannot use one `OUT` at the same time.
 `OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
-own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
+own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
 and Antigravity.
 
 ## What the agent can see

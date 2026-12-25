@@ -189,17 +189,22 @@ def _refuse_long_paths(clone: Path, base: str, env: dict[str, str]) -> None:
             raise BadFilesError(msg)
 
 
-def export_base(clone: Path, base: str, workspace: Path) -> None:
-    """Write ``base`` to ``workspace`` as a fresh one-commit repository."""
+def _write_files(clone: Path, commit: str, workspace: Path) -> Path:
     # Git runs in the clone, so a relative path would mean a place in there.
     workspace = workspace.resolve()
     workspace.mkdir(parents=True)
-    # No template: git would copy its files into what the agent gets.
-    git("init", "-q", "--template=", cwd=workspace)
     with tempfile.TemporaryDirectory() as tmp:
         index = {"GIT_INDEX_FILE": str(Path(tmp, "index"))}
-        git("read-tree", base, cwd=clone, env=index)
+        git("read-tree", commit, cwd=clone, env=index)
         git("checkout-index", "-a", f"--prefix={workspace}/", cwd=clone, env=index)
+    return workspace
+
+
+def export_base(clone: Path, base: str, workspace: Path) -> None:
+    """Write ``base`` to ``workspace`` as a fresh one-commit repository."""
+    workspace = _write_files(clone, base, workspace)
+    # No template: git would copy its files into what the agent gets.
+    git("init", "-q", "--template=", cwd=workspace)
     # -f: a file the project both tracks and ignores is part of base.
     git("add", "-A", "-f", ".", cwd=workspace)
     git("commit", "-q", "--no-verify", "--allow-empty", "-m", "base", cwd=workspace)
@@ -207,7 +212,8 @@ def export_base(clone: Path, base: str, workspace: Path) -> None:
 
 def export_submission(clone: Path, base: str, commit: str, workspace: Path) -> None:
     """Write ``commit``'s files as uncommitted work on ``base``: what the agent could have left."""
-    export_base(clone, commit, workspace)
+    # Never staged: the agent's .gitattributes can make git fail on a test that grading added.
+    _write_files(clone, commit, workspace)
     restore_git(clone, base, workspace)
 
 
