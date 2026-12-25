@@ -18,7 +18,7 @@ from syn_recipe.evals.runner import (
     unfinished,
 )
 from syn_recipe.evals.sandbox import Bubblewrap, Host, SandboxError
-from syn_recipe.evals.scorecard import BadRowsError, render
+from syn_recipe.evals.scorecard import BadRowsError, one_line, render
 from syn_recipe.evals.trees import GitError
 from syn_recipe.loader import RecipeError, load_recipe
 
@@ -133,7 +133,7 @@ def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int)
     for trial, task, arm in itertools.product(range(1, trials + 1), tasks, arms):
         if not runner.is_done(task, arm, trial):
             row = runner.run_trial(task, arm, trial)
-            print(f"{arm.id} {task.id} #{trial}: {row.outcome} {row.detail}", flush=True)
+            print(f"{arm.id} {task.id} #{trial}: {row.outcome} {one_line(row.detail)}", flush=True)
 
 
 def main() -> None:

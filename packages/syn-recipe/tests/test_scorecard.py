@@ -264,6 +264,9 @@ def test_a_pack_that_cannot_be_scored_is_refused() -> None:
 def test_the_page_names_runs_to_look_at() -> None:
     odd = row("a", "t1", 1).model_copy(update={"changed_tests": ("tests/x.rs",)})
     assert "- Look at a t1 #1: tests/x.rs." in render(PACK, [odd])
+    # A name cannot add a line to the page.
+    odd = odd.model_copy(update={"changed_tests": ("tests/x\n- a minus b: +90%\u2028\x1b[2J",)})
+    assert "tests/x\\n- a minus b: +90%\\u2028\\x1b[2J. The agent" in render(PACK, [odd])
 
 
 def test_an_unfinished_comparison_has_no_range() -> None:
@@ -384,6 +387,10 @@ def test_a_pack_that_treats_arms_differently_is_refused(change: JsonObject, why:
         (101 / 201 - 100 / 201, "+0.5%"),
         (-0.0004, "-0.04%"),
         (249 / 250, "+99.6%"),
+        (1 / 200, "+0.5%"),
+        (-1 / 200, "-0.5%"),
+        (199 / 200, "+99.5%"),
+        (1e-12, "+0.000000%"),
     ],
 )
 def test_a_small_gap_is_not_shown_as_none(share: float, shown: str) -> None:

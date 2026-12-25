@@ -223,7 +223,7 @@ def score_arms(pack: Pack, rows: Sequence[Row]) -> list[ArmScore]:
                 reruns_without_price=lost.count(None),
                 waiting=sum(r.outcome is Outcome.INFRA for r in mine),
                 to_look_at=tuple(
-                    f"{r.task} #{r.trial}: {', '.join(r.changed_tests)}"
+                    f"{r.task} #{r.trial}: {one_line(', '.join(r.changed_tests))}"
                     for r in scored
                     if r.changed_tests and r.outcome is Outcome.RESOLVED
                 ),
@@ -260,13 +260,18 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     )
 
 
+def one_line(text: str) -> str:
+    """For what holds a name the agent chose: a line break in it could pass for a result."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
+
+
 def _percent(share: float, sign: str = "") -> str:
     """Whole, unless that would turn something into nothing, or nearly all into all."""
     is_exact = share in (-1, 0, 1)
-    digits = 0
-    while not is_exact and digits < 6 and abs(round(share, digits + 2)) in (0, 1):
-        digits += 1
-    return f"{share:{sign}.{digits}%}"
+    shown = (f"{share:{sign}.{digits}%}" for digits in range(7))
+    # The text itself, because it is not rounded the way round() does it.
+    clear = (s for s in shown if is_exact or abs(float(s[:-1])) not in (0, 100))
+    return next(clear, f"{share:{sign}.6%}")
 
 
 def _range(interval: Interval | None, sign: str = "") -> str:
