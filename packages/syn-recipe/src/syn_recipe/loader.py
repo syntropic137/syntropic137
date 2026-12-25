@@ -57,7 +57,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         seen: set[object] = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=True)  # pyright: ignore[reportUnknownMemberType]
-            if not isinstance(key, Hashable):
+            # Not bytes: they would later be read as text, and replace the key they then equal.
+            if not isinstance(key, Hashable) or isinstance(key, bytes):
                 msg = f"a key has to be one plain value, on line {key_node.start_mark.line + 1}"
                 raise yaml.YAMLError(msg)
             if key in seen:

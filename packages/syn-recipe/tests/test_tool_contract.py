@@ -260,6 +260,10 @@ def test_a_damaged_list_of_tests_is_no_verdict(
     assert raw != FAKE_BS
     (tmp_path / "bin/bs").write_text(raw)
     monkeypatch.setenv("FAKE_EXIT", "0")
+    if is_alone:
+        # An empty list would do here, so only the damage can be the reason.
+        monkeypatch.setenv("FAKE_EXIT", "1")
+        monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL", "counts": null}')
     assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
 
 

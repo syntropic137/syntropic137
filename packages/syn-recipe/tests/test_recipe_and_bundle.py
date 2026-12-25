@@ -69,8 +69,9 @@ def test_a_needed_capability_must_be_declared(tmp_path: Path) -> None:
         load_recipe(root)
 
 
-def test_a_key_that_is_a_list_is_refused(tmp_path: Path) -> None:
-    (tmp_path / "tool.yaml").write_text("[a, b]: x\n")
+@pytest.mark.parametrize("key", ["[a, b]", "!!binary cmVwbw=="])
+def test_a_key_that_is_not_plain_is_refused(tmp_path: Path, key: str) -> None:
+    (tmp_path / "tool.yaml").write_text(f"{key}: x\n")
     with pytest.raises(RecipeError, match="a key has to be one plain value, on line 1"):
         read_yaml(tmp_path / "tool.yaml", ToolManifest)
 
@@ -90,6 +91,18 @@ def test_a_second_key_cannot_quietly_win(tmp_path: Path) -> None:
     )
     with pytest.raises(RecipeError, match="duplicate key 'on_failure'"):
         load_recipe(root)
+
+
+def test_a_binary_key_cannot_quietly_win_either(tmp_path: Path) -> None:
+    shutil.copytree(EXAMPLE, tmp_path / "recipe")
+    file = next((tmp_path / "recipe/tools").glob("build-service/*.yaml"))
+    lines = file.read_text().splitlines(keepends=True)
+    at = next(n for n, line in enumerate(lines) if line.strip().startswith("repo:"))
+    indent = lines[at][: len(lines[at]) - len(lines[at].lstrip())]
+    lines.insert(at, f'{indent}!!binary cmVwbw==: {{type: string, pattern: ".*"}}\n')
+    file.write_text("".join(lines))
+    with pytest.raises(RecipeError, match="a key has to be one plain value"):
+        load_recipe(tmp_path / "recipe")
 
 
 def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path) -> None:
