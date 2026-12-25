@@ -85,7 +85,7 @@ def named_tests(store):
 
 def check_complete(result, ended, unfinished):
     """Refuse a list that does not have every test the result counted, also after a crash."""
-    if unfinished and result.get("outcome") in ("PASS", "TEST_FAIL"):
+    if unfinished and result.get("outcome") != "CRASH":
         raise NoVerdict(f"the list of tests does not say how {unfinished[0]} ended")
     counts = result.get("counts")
     if counts is None and not any(ended.values()):

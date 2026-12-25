@@ -184,6 +184,8 @@ def test_a_crash_lists_every_counted_test_too(
     [
         (0, "PASS", "core::lost", ExitClass.NO_VERDICT),
         (1, "TEST_FAIL", "core::lost", ExitClass.NO_VERDICT),
+        (1, "BUILD_FAIL", "core::lost", ExitClass.NO_VERDICT),
+        (1, "VOID", "core::lost", ExitClass.NO_VERDICT),
         # The test that was running when it crashed.
         (1, "CRASH", "core::lost", ExitClass.FAIL),
         # Started twice and ended twice: two tests with one name.
