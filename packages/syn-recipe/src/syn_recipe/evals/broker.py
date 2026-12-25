@@ -1,0 +1,384 @@
+"""Let an agent build its uncommitted work without a push, a remote or a credential.
+
+The agent's client sends only the name of an operation. The broker commits the workspace
+on the real base in the runner's own checkout, and calls the build tool there.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+from typing import TYPE_CHECKING
+
+from syn_recipe.evals.trees import GitError, NewLinkError, commit_tree, git, printable
+from syn_recipe.manifest import ExitClass
+from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
+from syn_recipe.tools import InvalidCallError, ToolResult, call
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+    from syn_recipe.loader import Tool
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+
+
+@dataclass
+class Builder:
+    """Runs the build tool on commits, one at a time, in a checkout only the runner uses."""
+
+    tool: Tool
+    repo: str
+    checkout: Path
+    # What it builds for: one trial or reference of one experiment. Every kept verdict names it.
+    owner: str
+    # Every job id this experiment has used, so that no build counts twice.
+    used_jobs: Path
+    # Raises if the recipe, and so perhaps the tool, is no longer the one of this experiment.
+    unchanged: Callable[[], None]
+    # Removes secrets from what the tool says.
+    clean: Callable[[str], str]
+    jobs: list[str] = field(default_factory=list)
+    # Builds that gave no verdict. The time they took is not the agent's fault.
+    lost: int = 0
+    # Requests of the runner that the tool's own contract does not allow.
+    refused: int = 0
+    # When each build started and ended.
+    times: list[tuple[float, float]] = field(default_factory=list)
+    # Held for one build at a time: they share the checkout.
+    turn: threading.RLock = field(default_factory=threading.RLock)
+
+    def build(
+        self,
+        operation: str,
+        package: str,
+        commit: str,
+        keep: Callable[[ToolResult], None] | None = None,
+    ) -> ToolResult:
+        """``keep`` stores a verdict before its job counts as used, so none can get lost."""
+        with self.turn:
+            started = time.monotonic()
+            git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
+            inputs = {"repo": self.repo, "sha": commit, "package": package}
+            result = call(self.tool, operation, inputs, cwd=self.checkout)
+            self.times.append((started, time.monotonic()))
+            self.unchanged()
+            checked = self._checked(result, commit, package, keep)
+            self.lost += checked.outcome not in (ExitClass.PASS, ExitClass.FAIL)
+            return checked
+
+    def waited_until(self, moment: float) -> float:
+        """Seconds of building before ``moment``. A last build can outlive the agent."""
+        return sum(max(0.0, min(end, moment) - start) for start, end in self.times)
+
+    def _used(self) -> dict[str, str]:
+        """Every used job, and for which trial or reference its verdict was kept, if it was."""
+        lines = self.used_jobs.read_text().splitlines() if self.used_jobs.exists() else []
+        return {job: owner for job, _, owner in (line.partition(" ") for line in lines)}
+
+    def jobs_kept_for(self, owner: str) -> set[str]:
+        return {job for job, whose in self._used().items() if whose == owner}
+
+    def mark_used(self, job: str, owner: str = "") -> None:
+        """Also for a verdict that was kept just before the runner was interrupted."""
+        if job not in self._used():
+            with self.used_jobs.open("a") as used:
+                used.write(f"{job} {owner}\n")
+
+    def _checked(
+        self,
+        result: ToolResult,
+        commit: str,
+        package: str,
+        keep: Callable[[ToolResult], None] | None,
+    ) -> ToolResult:
+        """A verdict counts only if it is about this commit and comes from a job of its own."""
+        job = as_text(result.data.get("job_id"))
+        is_plain = bool(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job))
+        if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
+            # It proves nothing, not even which commit its details are about.
+            checked = replace(result, data={})
+        elif problem := self._problem(result, commit, package, job if is_plain else ""):
+            checked = replace(result, outcome=ExitClass.NO_VERDICT, detail=problem, data={})
+        else:
+            try:
+                if keep:
+                    keep(result)
+            except RuntimeError:
+                # It cannot grade anything as it is. A better answer needs a new build too.
+                self.mark_used(job)
+                raise
+            self.mark_used(job, self.owner if keep else "")
+            self.jobs.append(job)
+            return result
+        if is_plain:
+            # If this job answers later after all, that is not a new build.
+            self.mark_used(job)
+        return checked
+
+    def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
+        data = result.data
+        subject = (data.get("repo"), data.get("commit"), data.get("packages"))
+        if subject != (self.repo, commit, [package]):
+            return "the report does not name the commit it was asked for"
+        if not job:
+            return "the report has no plain job id"
+        if data.get("outcome") not in _REPORTED[result.outcome]:
+            return f"the build tool says {result.outcome}, but its report does not fit that"
+        if _contradicts_itself(data):
+            return "the report contradicts itself about which tests passed"
+        if job in self._used():
+            return "the report is from an earlier job, so nothing was built"
+        return ""
+
+
+@dataclass(frozen=True)
+class Submission:
+    """How to turn the agent's workspace into a commit, and what may be done with it."""
+
+    workspace: Path
+    base: str
+    leave_out: tuple[str, ...]
+    package: str
+    operations: tuple[str, ...]
+    is_over: threading.Event = field(default_factory=threading.Event)
+
+
+_LOG_TAIL = 8000
+# What a report may say for each exit class. Anything else contradicts itself.
+_REPORTED = {
+    ExitClass.PASS: ("PASS",),
+    ExitClass.FAIL: ("TEST_FAIL", "BUILD_FAIL", "CRASH"),
+}
+_COUNTS = ("passed", "failed", "ignored", "skipped", "total")
+_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH", re.IGNORECASE)
+_SECRET_TEXT = re.compile(
+    r"""(?ix) (?<=://) [^/\s@]+ (?=@)
+    | (?<=bearer\ ) \S+ | (?<=basic\ ) \S+
+    | authorization:\ ? \S+ (?:\ \S+)? | \b password \ ?[:=]\ ? \S+
+    | -(?:key|token):\ ? \S+
+    | \b [a-z0-9_]* (?:_token|_secret|_password|_key) =\S+
+    | (?<=[?&]) [^=&\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
+)
+
+
+def counts_in(data: JsonObject) -> dict[str, int]:
+    """The counts that mean something here. A tool can add others, such as ``filtered_out``."""
+    said = as_object(data.get("counts"))
+    known = {kind: said[kind] for kind in _COUNTS if kind in said}
+    return {k: n for k, n in known.items() if isinstance(n, int) and not isinstance(n, bool)}
+
+
+def _contradicts_itself(data: JsonObject) -> bool:
+    """The one place for this, so the agent is told no verdict that would not count."""
+    how, counts = data.get("outcome"), data.get("counts")
+    tests, named = data.get("tests", {}), data.get("failed")
+    if not (
+        isinstance(counts, dict | None)
+        and isinstance(named, list | None)
+        and isinstance(tests, dict)
+        and all(ended in ("ok", "failed", "ignored") for ended in tests.values())
+    ):
+        return True
+    numbers = counts_in(data)
+    if len(numbers) < len({*_COUNTS} & {*(counts or ())}) or any(n < 0 for n in numbers.values()):
+        return True
+    names = set(as_texts(named))
+    # A failed test is one, also when nobody lists it.
+    failures = max(len(names), how == "TEST_FAIL")
+    ended = list(tests.values())
+    # The list may be cut short, or use other names. But a test on it did not pass.
+    fits = {
+        "PASS": not (named or numbers.get("failed") or "failed" in ended),
+        "BUILD_FAIL": not (named or tests or any(numbers.values())),
+        # Without a list of tests nobody has to say which one failed.
+        "TEST_FAIL": ("tests" not in data or "failed" in ended) and numbers.get("failed") != 0,
+    }
+    if not fits.get(as_text(how), True) or any(
+        tests.get(name, "failed") != "failed" for name in names
+    ):
+        return True
+    # After a crash nobody may have counted to the end.
+    is_incomplete = "tests" in data and _leaves_out_a_test(numbers, ended, failures)
+    return how != "CRASH" and (is_incomplete or _is_miscounted(numbers, ended, failures))
+
+
+def _completed(numbers: dict[str, int], ended: list[JsonValue], failures: int) -> dict[str, int]:
+    """With every missing count that the rest of the report leaves only one value for.
+
+    That value is negative if the counts cannot be true.
+    """
+    known = dict(numbers)
+    if not failures and "failed" not in ended:
+        known.setdefault("failed", 0)
+    if ended and all(how == "ok" for how in ended):
+        # An ignored test with the same name would be listed instead.
+        known.setdefault("ignored", 0)
+    missing = [kind for kind in _COUNTS if kind not in known]
+    if len(missing) == 1 and "total" in known:
+        known[missing[0]] = 2 * known["total"] - sum(known.values())
+    return known
+
+
+def _at_least(numbers: dict[str, int], ended: list[JsonValue], failures: int) -> dict[str, int]:
+    """How many tests ended in each way, from the counts, the names and the list of failures."""
+    listed = {
+        "passed": ended.count("ok"),
+        "failed": max(ended.count("failed"), failures),
+        "ignored": ended.count("ignored"),
+    }
+    return {kind: max(n, numbers.get(kind, 0)) for kind, n in listed.items()}
+
+
+def tests_counted(numbers: dict[str, int], ended: list[JsonValue], failures: int) -> int:
+    """At least so many ran. If nothing says how many were skipped, none were."""
+    known = _completed(numbers, ended, failures)
+    by_result = sum(_at_least(known, ended, failures).values())
+    return max(by_result, known.get("total", 0) - known.get("skipped", 0))
+
+
+def _leaves_out_a_test(numbers: dict[str, int], ended: list[JsonValue], failures: int) -> bool:
+    """Of two tests with one name the worse result is listed: failed, then ignored, then ok."""
+    ran = tests_counted(numbers, ended, failures)
+    is_ignored_listed = "ignored" in ended or "failed" in ended
+    return (ran > 0 and not ended) or (numbers.get("ignored", 0) > 0 and not is_ignored_listed)
+
+
+def _is_miscounted(numbers: dict[str, int], ended: list[JsonValue], failures: int) -> bool:
+    """Two tests with one name are listed once, so more can be counted than listed, not fewer."""
+    known, least = _completed(numbers, ended, failures), _at_least(numbers, ended, failures)
+    total = sum(least.values()) + known.get("skipped", 0)
+    if len(known) == len(_COUNTS) and known["total"] != sum(known.values()) - known["total"]:
+        return True
+    return (
+        min(known.values(), default=0) < 0
+        or known.get("total", total) < total
+        or any(known.get(kind, n) < n for kind, n in least.items())
+    )
+
+
+def clean(text: str, secret_names: tuple[str, ...]) -> str:
+    """Without the runner's own secrets and what looks like one. A second line of defence."""
+    text = printable(text)
+    values = {
+        value
+        for name, value in os.environ.items()
+        if len(value) >= 4 and (name in secret_names or _SECRET_NAME.search(name))
+    }
+    # All are looked for in the original: removing one must not hide a part of another.
+    hit = [False] * len(text)
+    for value in values:
+        start = text.find(value)
+        while start >= 0:
+            hit[start : start + len(value)] = [True] * len(value)
+            start = text.find(value, start + 1)
+    pieces = [
+        "[removed]" if is_secret else "".join(char for _, char in run)
+        for is_secret, run in itertools.groupby(zip(hit, text, strict=True), key=lambda p: p[0])
+    ]
+    return _SECRET_TEXT.sub("[removed]", "".join(pieces))
+
+
+def _for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
+    """What a build says about the agent's code. Anything else in the reply is the runner's."""
+    counts, failed = data.get("counts"), data.get("failed")
+    return {
+        "outcome": clean(as_text(data.get("outcome"))),
+        "reason": clean(as_text(data.get("reason"))),
+        "counts": {k: n for k in _COUNTS if isinstance(n := counts.get(k), int)}
+        if isinstance(counts, dict)
+        else {},
+        "failed": [clean(name) for name in failed if isinstance(name, str)]
+        if isinstance(failed, list)
+        else [],
+        # Cleaned first: a cut through a secret would hide it from the patterns.
+        "log_tail": clean(as_text(data.get("log_tail")))[-_LOG_TAIL:],
+    }
+
+
+@contextlib.contextmanager
+def serve(
+    builder: Builder, submission: Submission, client_dir: Path, python: str
+) -> Iterator[Path]:
+    """Accept builds until the block ends. Yields the client the agent runs."""
+    # Another process of this user could find the port. The path makes that useless.
+    secret = f"/{secrets.token_urlsafe(24)}"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if not secrets.compare_digest(self.path, secret):
+                self.send_error(404)
+                return
+            request = as_object(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            status, answer = _answer(builder, submission, request)
+            body = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            # The agent may have been stopped while its build ran.
+            with contextlib.suppress(OSError):
+                self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """The runner keeps its own record."""
+
+        # A client that connects and says nothing must not hold up the end of the trial.
+        timeout = 30
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # server_close() then waits for a build that is still running: it uses the checkout.
+    server.daemon_threads = False
+    client = client_dir / "build"
+    client_dir.mkdir(parents=True, exist_ok=True)
+    source = resources.files("syn_recipe.runtime").joinpath("build_client.py").read_text()
+    client.write_text(f"#!{python}\n{source}")
+    client.chmod(0o755)
+    address = client_dir / "build.address"
+    address.touch(mode=0o600)
+    address.write_text(f"http://127.0.0.1:{server.server_port}{secret}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield client
+    finally:
+        submission.is_over.set()
+        server.shutdown()
+        server.server_close()
+
+
+def _answer(
+    builder: Builder, submission: Submission, request: JsonObject
+) -> tuple[int, JsonObject]:
+    operation = as_text(request.get("operation"))
+    if operation not in submission.operations:
+        return 400, {"error": f"use one of: {', '.join(submission.operations)}"}
+    try:
+        commit = commit_tree(
+            builder.checkout,
+            submission.base,
+            submission.workspace,
+            leave_out=submission.leave_out,
+        )
+        with builder.turn:
+            if submission.is_over.is_set():
+                return 400, {"error": "the trial is over"}
+            result = builder.build(operation, submission.package, commit)
+    except NewLinkError as err:
+        return 400, {"error": str(err)}
+    except InvalidCallError:
+        # The runner chose every input, so this is not the agent's loss.
+        builder.refused += 1
+        return 400, {"error": "the build tool did not accept the runner's request"}
+    except GitError:
+        # Git's words can name the runner's paths.
+        return 400, {"error": "these files cannot be submitted"}
+    answer: JsonObject = {"verdict": result.outcome, "detail": builder.clean(result.detail)}
+    return 200, answer | _for_the_agent(result.data, builder.clean)

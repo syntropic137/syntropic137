@@ -1,0 +1,375 @@
+"""What the scorecard says, and what it refuses to say."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import TYPE_CHECKING
+
+import pytest
+
+from syn_recipe.evals.pack import Outcome, Pack, Row
+from syn_recipe.evals.scorecard import BadRowsError, compare, render, score_arms
+
+if TYPE_CHECKING:
+    from syn_recipe.runtime.hook_dispatch import JsonObject
+
+pytestmark = pytest.mark.unit
+
+TASKS = ("t1", "t2", "t3", "t4", "t5", "t6")
+SHA = "a" * 40
+PACK = Pack.model_validate(
+    {
+        "schema": "apss.eval-pack/v1",
+        "id": "demo",
+        "version": "1",
+        "repo": "octo/repo",
+        "build_tool": "build",
+        "report_operation": "test-report",
+        "agent_operations": ["test"],
+        "protocol": {"trials_per_arm": 3, "wall_limit_s": 60},
+        "arms": [
+            {"id": "a", "harness": "claude", "model": "m", "effort": "high"},
+            {"id": "b", "harness": "antigravity", "model": "n"},
+        ],
+        "tasks": [
+            {
+                "id": task,
+                "package": "p",
+                "kind": "bugfix",
+                "weight": weight,
+                "base": SHA,
+                "gold": task[1] * 40,
+                "prompt": "x" * 40,
+                "hidden_test_files": ["tests/t"],
+                "regression_test_files": [],
+                "fail_to_pass": ["t"],
+            }
+            for weight, task in zip((1, 1, 1, 1, 1, 5), TASKS, strict=True)
+        ],
+    }
+)
+
+
+def row(
+    arm: str,
+    task: str,
+    trial: int,
+    outcome: Outcome = Outcome.RESOLVED,
+    cost: float | None = 1.0,
+    model: str | None = None,
+    observed: str | None = None,
+    recipe: str = "r",
+    version: str = "1",
+    environment: str = "e",
+    experiment: str = "x",
+    attempt: str = "",
+) -> Row:
+    good = outcome is Outcome.RESOLVED
+    declared = next(a for a in PACK.arms if a.id == arm)
+    kept = None if outcome in (Outcome.LIMIT, Outcome.INFRA, Outcome.INVALID) else True
+    return Row.model_validate(
+        {
+            "schema": "apss.scorecard-run/v1",
+            "experiment": experiment,
+            "attempt": attempt or uuid.uuid4().hex,
+            "pack": "demo@1",
+            "pack_sha": PACK.sha,
+            "task": task,
+            "arm": arm,
+            "trial": trial,
+            "effective": {
+                "harness": declared.harness,
+                "harness_version": version,
+                "model": model or declared.model,
+                "observed_models": [observed or declared.model] if arm == "a" else [],
+                "effort": declared.effort,
+                "recipe_sha": recipe,
+                "environment_sha": environment,
+                "harness_sha": "the same",
+                "hooks_enforced": (),
+            },
+            "started_at": "2026-12-25T00:00:00+00:00",
+            "wall_s": 60,
+            "build_wait_s": 0,
+            "usage": {"cost_usd": cost, "price_source": "list price" if cost else None},
+            "outcome": outcome,
+            "quality": {
+                "fail_to_pass": good,
+                "pass_to_pass": kept,
+                "build_passed": good,
+                "invariant_violations": 0,
+            },
+        }
+    )
+
+
+def test_runs_of_two_experiments_are_not_compared() -> None:
+    mixed = [row("a", "t1", 1), row("b", "t1", 1, experiment="y")]
+    with pytest.raises(BadRowsError, match="more than one experiment"):
+        render(PACK, mixed)
+    # What an invalid or a waiting run cost is shown too.
+    for outcome in (Outcome.INVALID, Outcome.INFRA):
+        mixed[1] = row("b", "t1", 1, outcome, experiment="y")
+        with pytest.raises(BadRowsError, match="more than one experiment"):
+            render(PACK, mixed)
+
+
+def test_nothing_counts_twice() -> None:
+    lost = [row("a", "t1", 1, Outcome.INVALID, 5.0, attempt="n") for _ in range(2)]
+    with pytest.raises(BadRowsError, match="one session is listed twice"):
+        render(PACK, lost)
+    good = [row("a", "t1", 1), row("b", "t1", 1)]
+    for one, other in (("build_jobs", "build_jobs"), ("build_jobs", "grading_jobs")):
+        reused = [
+            r.model_copy(update={"quality": r.quality.model_copy(update={kind: ("j1",)})})
+            for r, kind in zip(good, (one, other), strict=True)
+        ]
+        with pytest.raises(BadRowsError, match="one build counts for two runs"):
+            render(PACK, reused)
+
+
+def test_agents_with_another_environment_are_not_compared() -> None:
+    mixed = [row("a", "t1", 1), row("b", "t1", 1, environment="with more tools")]
+    with pytest.raises(BadRowsError, match="same environment"):
+        render(PACK, mixed)
+
+
+_SOLVED = row("a", "t1", 1)
+UNNAMED = _SOLVED.model_copy(
+    update={"effective": _SOLVED.effective.model_copy(update={"observed_models": ()})}
+)
+
+
+def rows(arm: str, solved: tuple[str, ...], cost: float | None = 1.0) -> list[Row]:
+    return [
+        row(arm, t, n, Outcome.RESOLVED if t in solved else Outcome.UNRESOLVED, cost)
+        for t in TASKS
+        for n in (1, 2, 3)
+    ]
+
+
+def test_value_counts_weight_won_and_every_dollar_spent() -> None:
+    score, _ = score_arms(PACK, rows("a", ("t1", "t6")))
+    assert (score.resolved, score.runs, score.cost_usd) == (6, 18, 18.0)
+    assert score.value_per_usd == pytest.approx(3 * (1 + 5) / 18)
+    assert score.is_complete
+
+
+def test_a_run_that_hit_a_limit_is_a_loss() -> None:
+    stopped = row("a", "t2", 1, Outcome.LIMIT)
+    score, _ = score_arms(PACK, [row("a", "t1", 1), stopped])
+    assert (score.rate, score.cost_usd, score.is_complete) == (0.5, 2.0, False)
+
+
+def test_one_run_without_a_price_means_no_value() -> None:
+    score, _ = score_arms(PACK, [row("a", "t1", 1), row("a", "t2", 1, cost=None)])
+    assert (score.cost_usd, score.value_per_usd) == (None, None)
+
+
+def test_infrastructure_trouble_is_counted_but_not_scored() -> None:
+    wrong_model = row("a", "t1", 1, Outcome.INVALID, observed="other")
+    failed = [row("a", "t1", 2, Outcome.INFRA), wrong_model, row("b", "t1", 1, Outcome.INFRA)]
+    a, b = score_arms(PACK, [*failed, row("a", "t1", 1)])
+    assert (a.runs, a.reruns, a.waiting, a.rate) == (1, 1, 1, 1.0)
+    # An arm that never got a result is still shown.
+    assert (b.runs, b.reruns, b.waiting, b.rate) == (0, 0, 1, None)
+    assert "| b | 0/0 |" in render(PACK, failed)
+
+
+@pytest.mark.parametrize("first", [Outcome.RESOLVED, Outcome.INFRA])
+def test_a_second_submission_for_one_trial_is_refused(first: Outcome) -> None:
+    with pytest.raises(BadRowsError, match="still waiting"):
+        score_arms(PACK, [row("a", "t1", 1, first), row("a", "t1", 1, Outcome.INFRA)])
+
+
+def test_there_is_no_conclusion_before_every_run_is_done() -> None:
+    lost = rows("b", ())
+    first_only = [r for r in rows("a", TASKS) if r.trial == 1]
+    assert "no conclusion before every run is done" in render(PACK, first_only + lost)
+    missing_task = [r for r in rows("a", TASKS) if r.task != "t6"]
+    assert "no conclusion before every run is done" in render(PACK, missing_task + lost)
+    assert "a real gap" in render(PACK, rows("a", TASKS[:5]) + lost)
+
+
+def test_the_page_shows_what_a_solve_cost_and_what_was_paid_twice() -> None:
+    lost = [row("a", "t1", 1, Outcome.INVALID, cost=c) for c in (2.5, None)]
+    page = render(PACK, [*rows("a", ("t1", "t6")), *lost])
+    assert "| $3.00 | $18.00 |" in page
+    assert "a also cost at least $2.50 in 2 invalid sessions, 1 without a price" in page
+    assert "| no solves | $18.00 |" in render(PACK, rows("a", ()))
+
+
+def test_a_range_that_ends_at_zero_is_no_gap() -> None:
+    nine = tuple(f"n{i}" for i in range(9))
+    pack = PACK.model_copy(
+        update={"tasks": tuple(PACK.tasks[0].model_copy(update={"id": t}) for t in nine)}
+    )
+    won = {"a": dict.fromkeys(nine, 3) | {"n8": 0}, "b": dict.fromkeys(nine, 2)}
+    found = [
+        row(arm, t, n, Outcome.RESOLVED if n <= tasks[t] else Outcome.UNRESOLVED).model_copy(
+            update={"pack_sha": pack.sha}
+        )
+        for arm, tasks in won.items()
+        for t in nine
+        for n in (1, 2, 3)
+    ]
+    result = compare(pack, found, "a", "b")
+    assert result is not None
+    assert result.interval is not None
+    # With floats the low end is 3.7e-17, which would read as a win.
+    assert (result.interval.low, result.verdict) == (0.0, "no clear difference")
+
+
+def test_the_name_of_a_task_does_not_decide_who_wins() -> None:
+    eight = tuple(f"n{i}" for i in range(8))
+    pack = PACK.model_copy(
+        update={"tasks": tuple(PACK.tasks[0].model_copy(update={"id": t}) for t in eight)}
+    )
+    seen = set()
+    for odd in (("n0", "n1"), ("n0", "n7")):
+        won = {"a": {t: 0 if t in odd else 3 for t in eight}}
+        won["b"] = {t: 2 if t in odd else 0 for t in eight}
+        found = [
+            row(arm, t, n, Outcome.RESOLVED if n <= tasks[t] else Outcome.UNRESOLVED).model_copy(
+                update={"pack_sha": pack.sha}
+            )
+            for arm, tasks in won.items()
+            for t in eight
+            for n in (1, 2, 3)
+        ]
+        result = compare(pack, found, "a", "b")
+        assert result is not None
+        seen.add((result.interval, result.verdict))
+    # Five or more odd tasks in a draw is 2.7% likely, so the low end is below zero.
+    ((interval, verdict),) = seen
+    assert interval is not None
+    assert interval.low < 0
+    assert verdict == "no clear difference"
+
+
+def test_a_pack_that_cannot_be_scored_is_refused() -> None:
+    whole = PACK.model_dump(by_alias=True)
+    copies = [whole["tasks"][0] | {"id": f"copy{n}"} for n in range(5)]
+    with pytest.raises(ValueError, match="the same merged change"):
+        Pack.model_validate(whole | {"tasks": copies})
+    codex = {"id": "c", "harness": "codex", "model": "n"}
+    with pytest.raises(ValueError, match="cannot start codex"):
+        Pack.model_validate(whole | {"arms": [codex]})
+    own_helper = whole["arms"][0] | {"helper_models": ["m"]}
+    with pytest.raises(ValueError, match="its own helper"):
+        Pack.model_validate(whole | {"arms": [own_helper]})
+
+
+def test_the_page_names_runs_to_look_at() -> None:
+    odd = row("a", "t1", 1).model_copy(update={"changed_tests": ("tests/x.rs",)})
+    assert "- Look at a t1 #1: tests/x.rs." in render(PACK, [odd])
+
+
+def test_an_unfinished_comparison_has_no_range() -> None:
+    # With another number of runs for every task, the exact count would never end.
+    page = render(PACK, rows("a", TASKS[:5])[:-1] + rows("b", ()))
+    assert "(no range yet) on 6 shared tasks: no conclusion before every run is done" in page
+
+
+def test_winning_one_more_task_does_not_take_the_win_away() -> None:
+    lost = rows("b", ())
+    for won in (TASKS[:5], TASKS):
+        assert "a real gap on these tasks" in render(PACK, rows("a", won) + lost)
+    assert "+100% (the same on every task)" in render(PACK, rows("a", TASKS) + lost)
+    assert "no clear difference" in render(PACK, rows("a", TASKS) + rows("b", TASKS))
+
+
+def test_two_tasks_do_not_make_a_conclusion() -> None:
+    lost = Outcome.UNRESOLVED
+    page = render(
+        PACK,
+        [row(a, t, 1, o) for a, o in (("a", Outcome.RESOLVED), ("b", lost)) for t in ("t1", "t2")],
+    )
+    assert "+100%" in page
+    assert "too few tasks to say" in page
+
+
+def test_every_shared_task_counts_the_same() -> None:
+    lost = Outcome.UNRESOLVED
+    mine = [row("a", "t1", n) for n in (1, 2, 3)] + [row("a", "t2", 1, lost)]
+    theirs = [row("b", "t1", 1)] + [row("b", "t2", n, lost) for n in (1, 2, 3)]
+    found = compare(PACK, mine + theirs, "a", "b")
+    assert found is not None
+    assert found.rate == 0
+
+
+def test_the_range_is_as_wide_as_six_tasks_deserve() -> None:
+    score, _ = score_arms(PACK, rows("a", ("t1", "t2", "t3")))
+    assert score.interval is not None
+    # 18 independent runs would give about 27% to 73%. Six tasks cannot.
+    assert score.interval.low <= 0.17
+    assert score.interval.high >= 0.83
+
+
+def test_a_perfect_score_claims_no_range() -> None:
+    score, _ = score_arms(PACK, rows("a", TASKS))
+    assert score.interval is None
+
+
+def test_arms_are_compared_on_shared_tasks_only() -> None:
+    mine = [row("a", "t1", 1), row("a", "t2", 1)]
+    theirs = [row("b", "t2", 1, Outcome.UNRESOLVED), row("b", "t3", 1)]
+    found = compare(PACK, mine + theirs, "a", "b")
+    assert found is not None
+    assert (found.tasks, found.rate) == (1, 1.0)
+    assert compare(PACK, [mine[0], theirs[1]], "a", "b") is None
+
+
+def test_the_page_says_what_it_cannot_show() -> None:
+    page = render(PACK, rows("a", ("t1", "t2", "t3"))[:-1] + rows("b", ("t1", "t2"), cost=None))
+    assert "**a is incomplete**: 17 of 18 runs" in page
+    assert "no price" in page
+    whole = rows("a", ("t1", "t2", "t3")) + rows("b", ("t1", "t2"))
+    assert "no clear difference" in render(PACK, whole)
+
+
+@pytest.mark.parametrize(
+    ("bad", "why"),
+    [
+        ([row("a", "t1", 1), row("a", "t1", 1)], "scored more than once"),
+        ([row("a", "t1", 1), row("a", "t2", 1, version="2")], "claude changed between runs"),
+        ([row("a", "t1", 1, model="other")], "did not use what the pack declares"),
+        ([row("a", "t1", 1, observed="other")], "did not use what the pack declares"),
+        ([UNNAMED], "did not use what the pack declares"),
+        ([row("a", "t1", 1), row("b", "t1", 1, recipe="other")], "recipe changed"),
+        ([row("a", "t9", 1)], "is not from this demo@1"),
+        ([row("a", "t1", 4)], "is not from this demo@1"),
+        ([row("a", "t1", 1).model_copy(update={"pack_sha": "x"})], "is not from this demo@1"),
+    ],
+)
+def test_rows_that_cannot_be_compared_are_refused(bad: list[Row], why: str) -> None:
+    with pytest.raises(BadRowsError, match=why):
+        score_arms(PACK, bad)
+
+
+def test_a_row_cannot_claim_more_than_its_tests() -> None:
+    text = row("a", "t1", 1, Outcome.UNRESOLVED).model_dump_json(by_alias=True)
+    with pytest.raises(ValueError, match="does not fit"):
+        Row.model_validate_json(text.replace('"unresolved"', '"resolved"'))
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"agent_operations": ["test", "test-report"]}, "is for grading"),
+        (
+            {"protocol": {"trials_per_arm": 1, "wall_limit_s": 1, "cost_limit_usd": 1}},
+            "cost_limit_usd cannot stop b",
+        ),
+        ({"arms": [{"id": "a", "harness": "claude", "model": "m"}]}, "needs an effort"),
+        (
+            {"arms": [{"id": "b", "harness": "antigravity", "model": "n", "effort": "low"}]},
+            "takes no effort",
+        ),
+    ],
+)
+def test_a_pack_that_treats_arms_differently_is_refused(change: JsonObject, why: str) -> None:
+    text = json.loads(PACK.model_dump_json(by_alias=True))
+    with pytest.raises(ValueError, match=why):
+        Pack.model_validate_json(json.dumps(text | change))

@@ -1,0 +1,265 @@
+"""Move source trees between the runner's real clone and the agent's workspace.
+
+The agent gets one commit with no history, because the fix it is asked for is in the
+history. The runner turns the agent's files back into a commit on the real base, in its
+own clone, so a build service can build exactly that.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class BadFilesError(GitError):
+    """The agent left files that cannot be submitted. That is its result, not a fault here."""
+
+
+class NewLinkError(BadFilesError):
+    """A symlink the agent made. A build could follow it to the answer or out of the tree."""
+
+
+# The runner's own git settings must not change what the agent is graded on.
+_ENV = {
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_AUTHOR_NAME": "eval",
+    "GIT_AUTHOR_EMAIL": "eval@example.invalid",
+    "GIT_COMMITTER_NAME": "eval",
+    "GIT_COMMITTER_EMAIL": "eval@example.invalid",
+    # Fixed, so the same tree on the same base is always the same commit.
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
+
+
+# A checkout holds the agent's files, and a hook could be one of them.
+_OUR_SETTINGS = (
+    *("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"),
+    # A commit would start a cleanup that goes on while the runner moves or deletes the files.
+    *("-c", "gc.auto=0", "-c", "maintenance.auto=false"),
+    # The clone's own settings must not decide which of the agent's files count, or change them.
+    *("-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null"),
+    *("-c", "core.autocrlf=false", "-c", "core.sparseCheckout=false"),
+)
+
+
+# What a plain `git clone` sets, and settings about talking to a server. Any other could run a
+# program or change what a submission holds.
+_HARMLESS = (
+    *("remote.", "branch.", "user.", "credential.", "http.", "gc.", "extensions."),
+    *("core.repositoryformatversion", "core.bare", "core.logallrefupdates"),
+)
+_AS_CLONED = {"core.filemode": "true", "core.symlinks": "true"}
+# macOS needs these for its file system.
+_ON_A_MAC = {"core.ignorecase": "true", "core.precomposeunicode": "true"}
+
+
+def _is_harmless(name: str, value: str) -> bool:
+    expected = _AS_CLONED | (_ON_A_MAC if sys.platform == "darwin" else {})
+    return name.startswith(_HARMLESS) or expected.get(name) == value
+
+
+def printable(text: str) -> str:
+    """Spell out what is not UTF-8 or only half a character: no stored file can hold it."""
+
+    def spell(half: re.Match[str]) -> str:
+        code = ord(half[0])
+        return f"\\x{code - 0xDC00:02x}" if 0xDC80 <= code <= 0xDCFF else f"\\u{code:04x}"
+
+    return re.sub("[\ud800-\udfff]", spell, text)
+
+
+def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(
+        ["git", *_OUR_SETTINGS, *args],
+        cwd=cwd,
+        env={**inherited, **_ENV, **(env or {})},
+        capture_output=True,
+        check=False,
+    )
+    # The name of a file need not be UTF-8, and can hold any line break. So no text mode, which
+    # would change one, and no strip().
+    said, problem = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))
+    if done.returncode != 0:
+        msg = printable(f"git {' '.join(args)}: {problem.strip()}")
+        raise GitError(msg)
+    return said.removesuffix("\n")
+
+
+def check_clone(clone: Path) -> None:
+    """Refuse a clone whose settings run programs, or that borrows from a repository elsewhere.
+
+    The build tool may use git too, without our settings. And nobody hides the other
+    repository's files from the agent.
+    """
+    if "alternate: " in git("count-objects", "-v", cwd=clone):
+        msg = f"{clone} shares its objects with another repository; use a full clone"
+        raise GitError(msg)
+    # Not `--git-path objects`: git would follow the link and not tell.
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=clone)
+    objects = Path(common, "objects")
+    if links := [p for p in (objects, *objects.rglob("*")) if p.is_symlink()]:
+        msg = f"{links[0]} is a link, so part of the history is elsewhere; use a full clone"
+        raise GitError(msg)
+    grafts = Path(git("rev-parse", "--git-path", "info/grafts", cwd=clone))
+    if git("for-each-ref", "refs/replace", cwd=clone) or (clone / grafts).exists():
+        msg = f"{clone} replaces commits by others, so a sha does not say what is in it"
+        raise GitError(msg)
+    for private in (Path(common, "info", name) for name in ("exclude", "attributes")):
+        lines = private.read_text().splitlines() if private.exists() else []
+        if any(line.strip() and not line.startswith("#") for line in lines):
+            msg = f"{private} has rules that the agent does not see; use a fresh clone"
+            raise GitError(msg)
+    said = git("config", "--list", "--show-scope", "--includes", "-z", cwd=clone).split("\0")
+    for scope, setting in zip(said[::2], said[1::2], strict=False):
+        name, _, value = setting.partition("\n")
+        if scope != "command" and not _is_harmless(name.lower(), value):
+            msg = (
+                f"{clone} sets {name}. That could run the agent's files or change what it "
+                "submits; use a fresh clone"
+            )
+            raise GitError(msg)
+
+
+def write_whole(path: Path, text: str) -> None:
+    # A name of its own, so that no other file is ever written over.
+    draft = path.with_name(f".{path.name}.{secrets.token_hex(8)}.draft")
+    with draft.open("x") as file:
+        file.write(text)
+    draft.replace(path)
+
+
+def repository_dirs(clone: Path) -> tuple[Path, ...]:
+    """Every directory with the clone's history, or with files from it: any may hold the fix."""
+    own = (
+        git("rev-parse", "--path-format=absolute", which, cwd=clone)
+        for which in ("--git-dir", "--git-common-dir")
+    )
+    trees = (
+        line.removeprefix("worktree ")
+        for line in git("worktree", "list", "--porcelain", "-z", cwd=clone).split("\0")
+        if line.startswith("worktree ")
+    )
+    return tuple(sorted({Path(line).resolve() for line in (*own, *trees)}))
+
+
+def _refuse_new_links(clone: Path, base: str, env: dict[str, str]) -> None:
+    changes = git("diff-index", "--cached", "--raw", "--no-renames", base, cwd=clone, env=env)
+    for change in changes.splitlines():
+        about, path = change.split("\t", 1)
+        if about.split()[1] == "120000":
+            msg = f"{path} is a new or changed symlink, which a submission may not have"
+            raise NewLinkError(msg)
+
+
+def export_base(clone: Path, base: str, workspace: Path) -> None:
+    """Write ``base`` to ``workspace`` as a fresh one-commit repository."""
+    # Git runs in the clone, so a relative path would mean a place in there.
+    workspace = workspace.resolve()
+    workspace.mkdir(parents=True)
+    # No template: git would copy its files into what the agent gets.
+    git("init", "-q", "--template=", cwd=workspace)
+    with tempfile.TemporaryDirectory() as tmp:
+        index = {"GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        git("read-tree", base, cwd=clone, env=index)
+        git("checkout-index", "-a", f"--prefix={workspace}/", cwd=clone, env=index)
+    # -f: a file the project both tracks and ignores is part of base.
+    git("add", "-A", "-f", ".", cwd=workspace)
+    git("commit", "-q", "--no-verify", "-m", "base", cwd=workspace)
+
+
+def export_submission(clone: Path, base: str, commit: str, workspace: Path) -> None:
+    """Write ``commit``'s files as uncommitted work on ``base``: what the agent could have left."""
+    export_base(clone, commit, workspace)
+    restore_git(clone, base, workspace)
+
+
+def restore_git(clone: Path, base: str, workspace: Path) -> None:
+    """Replace the agent's repository data with a fresh one, and leave its files alone.
+
+    Git runs commands named in a repository's own config, and somebody may look at the
+    workspace later.
+    """
+    theirs = workspace / ".git"
+    # The agent may have taken away the rights that removing it needs.
+    workspace.chmod(0o755)
+    if theirs.is_dir() and not theirs.is_symlink():
+        theirs.chmod(0o755)
+        for place, names, _ in os.walk(theirs):
+            for path in (Path(place, name) for name in names):
+                if not path.is_symlink():
+                    path.chmod(0o755)
+        shutil.rmtree(theirs)
+    else:
+        theirs.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        fresh = Path(tmp, "fresh")
+        export_base(clone, base, fresh)
+        shutil.move(fresh / ".git", theirs)
+
+
+def _refuse_new_files_under(path: str, clone: Path, base: str, env: dict[str, str]) -> None:
+    """Putting a file at ``path`` would silently remove them, and a failing test with them."""
+    there = git("ls-files", "-z", "--", path, cwd=clone, env=env).split("\0")
+    before = git("ls-tree", "-r", "-z", "--name-only", base, "--", path, cwd=clone).split("\0")
+    if new := sorted(p for p in {*there} - {*before} if p.startswith(f"{path}/")):
+        msg = f"{path} has to be a file, but the submission has {new[0]}"
+        raise BadFilesError(msg)
+
+
+def commit_tree(
+    clone: Path,
+    base: str,
+    source: Path | None = None,
+    *,
+    leave_out: tuple[str, ...] = (),
+    take_from: str | None = None,
+    take: tuple[str, ...] = (),
+) -> str:
+    """Commit a tree on top of ``base`` in ``clone`` and return its sha.
+
+    The tree is ``source``'s files (or ``base`` itself), without ``leave_out``, and with
+    every path in ``take`` replaced by its version at ``take_from``.
+    """
+    git_dir = git("rev-parse", "--absolute-git-dir", cwd=clone)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        git("read-tree", base, cwd=clone, env=env)
+        if source is not None:
+            env["GIT_WORK_TREE"] = str(source)
+            git("add", "-A", ".", cwd=source, env=env)
+        for path in leave_out:
+            git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
+        _refuse_new_links(clone, base, env)
+        for path in take if take_from else ():
+            entry = git("ls-tree", str(take_from), "--", path, cwd=clone)
+            if not entry and git("ls-tree", base, "--", path, cwd=clone):
+                # The fix deletes this test, so it is deleted here too. Only that file: the agent
+                # may have made a directory of it, with tests of its own.
+                git("update-index", "--force-remove", "--", path, cwd=clone, env=env)
+                continue
+            if not entry:
+                msg = f"{path} exists neither at {base} nor at {take_from}"
+                raise GitError(msg)
+            _refuse_new_files_under(path, clone, base, env)
+            mode, _, blob = entry.split()[:3]
+            # --replace: a file of the agent can be where this path needs a directory.
+            how = ("--add", "--replace", "--cacheinfo", f"{mode},{blob},{path}")
+            git("update-index", *how, cwd=clone, env=env)
+        tree = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
