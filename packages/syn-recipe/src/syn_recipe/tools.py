@@ -89,7 +89,11 @@ def _answer(stdout: IO[bytes]) -> JsonObject | None:
 
 
 def call(
-    tool: Tool, operation: str, inputs: Mapping[str, str], cwd: Path | None = None
+    tool: Tool,
+    operation: str,
+    inputs: Mapping[str, str],
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ToolResult:
     argv = build_argv(tool, operation, inputs)
     contract = tool.manifest.contract
@@ -109,7 +113,12 @@ def call(
     with tempfile.TemporaryFile() as stdout:
         try:
             process = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=stdout, cwd=cwd, start_new_session=True
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
             )
         except OSError as err:
             return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")

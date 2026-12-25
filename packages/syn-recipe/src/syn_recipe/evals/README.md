@@ -28,7 +28,7 @@ running, or whose verdict was not written yet, is repeated, and so are exit gate
 For that, start it with the same options as before. A credential named with `--redact` has to be named again
 every time; you can add more. Two runs cannot use one `OUT` at the same time.
 `OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
-own log is kept as it is. It belongs to one pack and one recipe: after a change to either, or to what the agent is given, use a new directory. Runner support today: Claude Code
+own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
 and Antigravity.
 
 ## What the agent can see
@@ -50,7 +50,7 @@ bind mount. **It does not know other copies of the repository or of single
 files from it, hard links included**, so keep none in a system directory such as `/opt` or under an exposed path.
 `claude` and `agy` have to lead to the program itself. A launcher such as a `mise` shim is refused, because the
 sandbox could not start the right program through it. If a harness needs more than its own file, name that
-with `--expose`. A change to the harness's own file, to Python or to an exposed path stops the experiment. A change to the system directories
+with `--expose`. A change to the harness's own file, to Python, to this package or to an exposed path stops the experiment. A change to the system directories
 is not noticed, so install nothing there between runs.
 
 It builds its uncommitted files through a local broker, which commits them on the real base in the
@@ -92,11 +92,13 @@ model, did not write most of its output with the arm's own model, or used a help
 `cost_limit_usd` is allowed only when every arm is Claude Code. No other harness here has such a
 switch, and an arm must not lose at a limit that another never meets. Otherwise the clock stops
 everyone. A session that ends by itself but cost more than the limit is a `limit` too, and one without a
-list price is `invalid`.
+list price is `invalid`, also if the harness stopped it at the limit.
 
 ## What the build tool returns
 
-The tool runs on the runner's side with its credentials, in a checkout of the agent's files. Its command has to
+The tool runs on the runner's side, in a checkout of the agent's files. It gets `PATH`, `HOME`, `USER`, language and time zone, the
+credentials that `--redact` names, and what `--build-env` names. A changed value stops the experiment, except for a credential, which may be
+renewed. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
 be a file in the recipe (`./build`), and it must never load or run anything from that checkout. A clone with
 other settings than a plain `git clone` makes is refused, because one could run a program or change what is submitted. So is one with rules in
 `.git/info/exclude` or `.git/info/attributes`, which the agent does not see, and one that borrows objects from another repository
@@ -108,7 +110,7 @@ must really build each time and never answer from a cache. `report_operation` ad
 worse result. Better put the test target into the name: a task whose `counts` show more tests than names is refused,
 because one of them could disappear unseen. Without `counts` the runner cannot notice that. The agent is shown `outcome`, `reason`, `counts`, `failed` and `log_tail`. The broker
 removes the runner's own secrets of four or more characters and what looks like one. It knows a secret by the name
-of its variable (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`); name any other with `--redact`. That is only a
+of its variable (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`); name any other with `--redact`, and every one that the tool needs. That is only a
 second line of defence: the tool must not put any in its answer, also not in the names of tests, which are
 stored as they are.
 
@@ -152,6 +154,7 @@ one flaky failure is enough to miss it. Something counts as broken only if it fa
 4. The result is fixed as a commit. Then the exit gates run, each on a fresh copy of it, as uncommitted work on base,
    in a sandbox like the agent's with the recipe's tools and an empty home, because a gate may run the agent's code. They get no credentials. A gate that gives no verdict is asked again,
    three times in all; then it counts as a refusal, because the submission may be what makes it hang.
+   Before the first session, `run` tries every exit gate on the merged fix. A task whose own fix does not get through is refused.
 5. The commit is built and tested.
 
 | Outcome | Meaning |

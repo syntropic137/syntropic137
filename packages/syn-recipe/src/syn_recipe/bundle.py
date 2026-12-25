@@ -145,14 +145,17 @@ def _check_free(workspace: Path, name: str) -> None:
             raise FileExistsError(msg)
 
 
-def tree_digest(root: Path) -> str:
+def tree_digest(root: Path, *, but_not: str = "") -> str:
     """One id for ``root`` and all that is under it: names, contents and permissions.
 
-    Also for an empty directory, because a tool can look whether it is there.
+    Also for an empty directory, because a tool can look whether it is there. ``but_not`` is a
+    name that is left out wherever it is, with everything below.
     """
     total = hashlib.sha256()
     for path in (root, *sorted(root.rglob("*"))):
         name = path.relative_to(root)
+        if but_not in name.parts:
+            continue
         if path.is_symlink():
             total.update(f"{name}\0link\0{path.readlink()}\n".encode())
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0

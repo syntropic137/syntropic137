@@ -180,7 +180,7 @@ def export_base(clone: Path, base: str, workspace: Path) -> None:
         git("checkout-index", "-a", f"--prefix={workspace}/", cwd=clone, env=index)
     # -f: a file the project both tracks and ignores is part of base.
     git("add", "-A", "-f", ".", cwd=workspace)
-    git("commit", "-q", "--no-verify", "-m", "base", cwd=workspace)
+    git("commit", "-q", "--no-verify", "--allow-empty", "-m", "base", cwd=workspace)
 
 
 def export_submission(clone: Path, base: str, commit: str, workspace: Path) -> None:

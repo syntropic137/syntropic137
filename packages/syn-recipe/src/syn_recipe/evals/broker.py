@@ -47,6 +47,8 @@ class Builder:
     unchanged: Callable[[], None]
     # Removes secrets from what the tool says.
     clean: Callable[[str], str]
+    # All the variables that the tool gets.
+    env: dict[str, str] = field(repr=False)
     jobs: list[str] = field(default_factory=list)
     # Builds that gave no verdict. The time they took is not the agent's fault.
     lost: int = 0
@@ -69,7 +71,7 @@ class Builder:
             started = time.monotonic()
             git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
             inputs = {"repo": self.repo, "sha": commit, "package": package}
-            result = call(self.tool, operation, inputs, cwd=self.checkout)
+            result = call(self.tool, operation, inputs, cwd=self.checkout, env=self.env)
             self.times.append((started, time.monotonic()))
             self.unchanged()
             checked = self._checked(result, commit, package, keep)

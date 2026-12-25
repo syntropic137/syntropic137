@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import secrets
 import shlex
 import stat
@@ -52,7 +53,15 @@ from syn_recipe.evals.pack import (
     Row,
     is_named_like_a_test,
 )
-from syn_recipe.evals.sandbox import Host, SandboxError, View, fingerprint, overlap, python
+from syn_recipe.evals.sandbox import (
+    Bubblewrap,
+    Host,
+    SandboxError,
+    View,
+    fingerprint,
+    overlap,
+    python,
+)
 from syn_recipe.evals.trees import (
     BadFilesError,
     GitError,
@@ -83,7 +92,18 @@ _DETAIL = 500
 
 # A gate runs without network credentials, so three silent tries are not a passing outage.
 _GATE_TRIES = 3
+# Linux reads no more of the first line of a script.
+_LONGEST_INTERPRETER = 250
 _ENVIRONMENT = "agent environment"
+# This package. The agent gets its build client, hook runner and prompt from it, and it grades.
+_OURS = Path(__file__).resolve().parents[1]
+# What an experiment is bound to from its beginning.
+_NAMES = {
+    "pack_sha": "pack",
+    "recipe_sha": "recipe",
+    "package_sha": "version of this package",
+    "build_env_sha": "build environment (--build-env, or PATH and the like)",
+}
 # In OUT: every session that was started. Its own directory may lose files.
 _SESSIONS = "sessions"
 _NOT_RUN = "not-run"
@@ -178,7 +198,8 @@ def _attempts(out: Path) -> list[tuple[Path, Row]]:
         if row.attempt != path.parent.name:
             msg = f"{path} is a copy of the attempt {row.attempt}"
             raise ExperimentChangedError(msg)
-        if ours | {"id": row.experiment} != started_with:
+        ours["id"] = row.experiment
+        if any(started_with.get(key) != value for key, value in ours.items()):
             msg = f"{path} is from another experiment than {claim}"
             raise ExperimentChangedError(msg)
         if row.effective.environment_sha != environment:
@@ -232,14 +253,23 @@ class Runner:
         if links:
             msg = f"{links[0]} is a link; a recipe for an experiment has to hold its own files"
             raise ExperimentChangedError(msg)
-        path = self.out / "experiment.json"
-        ours = {"pack_sha": self.pack.sha, "recipe_sha": tree_digest(self.recipe.root)}
-        if not path.exists():
+        ours = {
+            "pack_sha": self.pack.sha,
+            "recipe_sha": tree_digest(self.recipe.root),
+            "package_sha": tree_digest(_OURS, but_not="__pycache__"),
+            "build_env_sha": _digest(self._host_for_builds().describe_tool_env()),
+        }
+        if not (self.out / "experiment.json").exists():
             self._begin(ours)
-        elif _started_with(self.out) != ours | {"id": self._experiment()}:
-            msg = f"{self.out} was started with another pack or recipe; use a new directory"
+        started = _started_with(self.out)
+        if other := [_NAMES[key] for key, sha in ours.items() if started.get(key) != sha]:
+            msg = f"{self.out} was started with another {', '.join(other)}; use a new directory"
             raise ExperimentChangedError(msg)
         _listed(self.out, _JOBS)
+
+    def _host_for_builds(self) -> Host:
+        # Without a host no trial can run, but references can be made.
+        return self.host or Host(Bubblewrap())
 
     def _begin(self, ours: dict[str, str]) -> None:
         """Only in an empty directory. Somebody's files may have our names, so none is replaced."""
@@ -317,6 +347,7 @@ class Runner:
             self.out.resolve() / _JOBS,
             self.claim,
             self._clean,
+            self._host_for_builds().tool_env(),
         )
         jobs: set[str] = set()
         # A runner that was stopped may have kept a verdict without marking its job.
@@ -362,6 +393,45 @@ class Runner:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_whole(path, found.model_dump_json(indent=2))
         return found
+
+    def prepare(self, task: Task) -> None:
+        """All that has to be right before a session is paid for."""
+        self.reference(task)
+        if self.host is None:
+            msg = "running a trial needs a host with a sandbox"
+            raise SandboxError(msg)
+        if re.search(r"\s", python()) or len(python()) > _LONGEST_INTERPRETER:
+            msg = f"{python()} cannot start a script: its path has a space or is too long"
+            raise SandboxError(msg)
+        self._bind(_ENVIRONMENT, self.host.describe())
+        tried, owner = self.out / "references" / f"{task.id}.gates", self._owner(f"gates {task.id}")
+        if tried.exists() and tried.read_text() == owner:
+            return
+        hidden = self._hidden()
+        for hook in exit_gates(self.recipe):
+            # It sees the tests that the grader adds too, and may refuse any work with them.
+            gate = self._gate_on_the_fix(hook, hidden, task)
+            if not gate.passed:
+                why = self._clean(gate.detail)[:_DETAIL]
+                msg = f"{task.id}: exit gate {hook.id} does not let the merged fix through: {why}"
+                raise UnusableTaskError(msg)
+        self.claim()
+        write_whole(tried, owner)
+
+    def _gate_on_the_fix(
+        self, hook: Hook, hidden: tuple[Path, ...], task: Task, tries: int = _GATE_TRIES
+    ) -> GateResult:
+        trials = self.out.resolve() / "trials"
+        trials.mkdir(exist_ok=True)
+        # As long a path as a submission gets, because a socket's path may have only 107 bytes.
+        # A trial has a name of 16 characters, and tempfile adds 8 to the prefix.
+        with tempfile.TemporaryDirectory(
+            prefix=secrets.token_hex(4), dir=trials, ignore_cleanup_errors=True
+        ) as home:
+            place = Path(tempfile.mkdtemp(prefix=f"gate-{hook.id}-", dir=home))
+            gate = self._gate(hook, place, hidden, task, task.gold)
+        again = not gate.has_verdict and tries > 1
+        return self._gate_on_the_fix(hook, hidden, task, tries - 1) if again else gate
 
     def _discard(self, builder: Builder) -> None:
         # Whatever the build tool left there, it is in nobody's way.
@@ -476,10 +546,10 @@ class Runner:
         write_whole(self.out / _REDACTED, "".join(f"{line}\n" for line in lines))
 
     def _new_trial(self, task: Task, arm: Arm, trial: int) -> Row:
+        self.prepare(task)
         if self.host is None:
             msg = "running a trial needs a host with a sandbox"
             raise SandboxError(msg)
-        self.reference(task)
         slot = f"{task.id}.{arm.id}.{trial}"
         hidden = self._hidden()
         version = harness.installed_version(arm.harness)
@@ -708,10 +778,11 @@ def _stopped(
         return (Outcome.INVALID, why) if session.over_budget else None
     # The harness looks at the cost only between requests, so the last one can go over it.
     cost = session.usage.cost_usd
-    if session.over_budget or (cost is not None and cost > budget_usd):
-        return Outcome.LIMIT, "cost limit"
-    why = "no list price, so nobody knows if it kept to the cost limit"
-    return (Outcome.INVALID, why) if cost is None else None
+    if cost is None:
+        # Also if the harness says that it reached the limit: it may count at another price.
+        return Outcome.INVALID, "no list price, so nobody knows if it kept to the cost limit"
+    over = session.over_budget or cost > budget_usd
+    return (Outcome.LIMIT, "cost limit") if over else None
 
 
 @contextlib.contextmanager

@@ -36,6 +36,7 @@ from syn_recipe.evals.trees import (
     check_clone,
     commit_tree,
     export_base,
+    export_submission,
     git,
     repository_dirs,
     write_whole,
@@ -232,7 +233,9 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
             ],
         }
     )
-    host = Host(Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"))
+    host = Host(
+        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"), build_env=("CONTROL",)
+    )
     return Runner(pack, load_recipe(root), clone, tmp_path / "out", host)
 
 
@@ -438,7 +441,7 @@ assert build().returncode == 0
     probe.write_text(f"{first}\n{blind}\n{alone}\n{rest}")
     # The first trial leaves results behind that the second must not see.
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    host = Host(Bubblewrap(), pass_env=("AGENT",))
+    host = Host(Bubblewrap(), pass_env=("AGENT",), build_env=("CONTROL",))
     for trial in (1, 2):
         row = replace(runner, host=host).run_trial(task, arm, trial)
         assert row.outcome is Outcome.RESOLVED, row.detail
@@ -538,13 +541,13 @@ def test_a_new_empty_directory_changes_the_recipe_too(runner: Runner) -> None:
     strict = runner.recipe.root / "tools/build/strict"
     strict.mkdir()
     # A tool can look whether it is there.
-    with pytest.raises(ExperimentChangedError, match="another pack or recipe"):
+    with pytest.raises(ExperimentChangedError, match=r"another (pack|recipe)"):
         runner.claim()
     strict.rmdir()
     runner.claim()
     script = runner.recipe.root / "tools/build/build.py"
     script.chmod(script.stat().st_mode ^ 0o020)
-    with pytest.raises(ExperimentChangedError, match="another pack or recipe"):
+    with pytest.raises(ExperimentChangedError, match=r"another (pack|recipe)"):
         runner.claim()
 
 
@@ -572,7 +575,7 @@ def test_a_recipe_that_changes_during_a_run_leaves_no_result(
 ) -> None:
     script = runner.recipe.root / "tools/build/build.py"
     monkeypatch.setenv("AGENT", f"{SOLVE}\nopen({str(script)!r}, 'a').write('#')")
-    with pytest.raises(ExperimentChangedError, match="another pack or recipe"):
+    with pytest.raises(ExperimentChangedError, match=r"another (pack|recipe)"):
         runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert not list(runner.out.glob("trials/*/row.json"))
     with pytest.raises(ExperimentChangedError, match="a session without a row"):
@@ -673,7 +676,9 @@ def test_every_run_gives_the_agent_the_same_environment(
 ) -> None:
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
     runner.run_trial(task, arm, 1)
-    host = Host(Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"))
+    host = Host(
+        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"), build_env=("CONTROL",)
+    )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
         replace(runner, host=host).run_trial(task, arm, 2)
     monkeypatch.setenv("AGENT", "print('another setting')")
@@ -1054,16 +1059,21 @@ def test_a_gate_runs_in_the_sandbox_and_cannot_change_the_submission(
     probe.write_text(f"{first}\n{code}{rest}")
     monkeypatch.setenv("AGENT", SOLVE)
     wrapped: list[list[str]] = []
+    places: list[Path] = []
 
     class Notes(Unprotected):
         def wrap(self, argv: list[str], view: View) -> list[str]:
             wrapped.append(argv)
+            places.append(view.workspace)
             return argv
 
     host = replace(runner.host or Host(Notes()), sandbox=Notes())
     row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
-    assert [argv[0] for argv in wrapped] == ["claude", "env"]
+    assert [argv[0] for argv in wrapped] == ["env", "claude", "env"]
+    # The merged fix and the submission are looked at in paths of the same length.
+    on_the_fix, _, on_the_work = places
+    assert [len(p) for p in on_the_fix.parts] == [len(p) for p in on_the_work.parts]
 
 
 def test_time_lost_to_a_build_without_a_verdict_is_no_loss(
@@ -1262,6 +1272,8 @@ def test_an_interrupted_exit_gate_costs_no_second_session(
     count = "open(os.environ['CONTROL'] + '/sessions', 'a').write('x')"
     monkeypatch.setenv("AGENT", f"{SOLVE}; {count}")
 
+    runner.prepare(task)
+
     def interrupted(*_: object) -> None:
         raise KeyboardInterrupt
 
@@ -1373,6 +1385,9 @@ def test_what_a_gate_leaves_behind_does_not_stop_the_next_try(
 ) -> None:
     body = """
 import pathlib
+if "extra" not in pathlib.Path("value.txt").read_text():
+    print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": "allow"}))
+    sys.exit(0)
 cache = pathlib.Path.home() / "cache"
 cache.mkdir()
 (cache / "entry").write_text("cached")
@@ -1381,7 +1396,8 @@ sys.exit(3)
 """
     root = write_recipe(tmp_path / "strict", [STOP], f"import sys\n{body}")
     shutil.copytree(runner.recipe.root / "tools/build", root / "tools/build")
-    monkeypatch.setenv("AGENT", SOLVE)
+    # The gate has nothing against the merged fix, which does not say "extra".
+    monkeypatch.setenv("AGENT", SOLVE.replace("new keep", "new keep extra"))
     mine = replace(runner, recipe=load_recipe(root))
     row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
     left = list(mine.out.glob("trials/*/gate-*/home/cache"))
@@ -1391,13 +1407,109 @@ sys.exit(3)
     assert row.rules_broken == ("exit gate finish gave no verdict in 3 tries",)
 
 
+def test_a_gate_that_refuses_the_fix_itself_makes_the_task_unusable(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As one that guards generated files would, if the hidden tests are generated.
+    body = """
+import subprocess
+said = subprocess.run(["git", "status", "--porcelain", "-uall"], capture_output=True, text=True)
+refuses = "tests/fixed.txt" in said.stdout
+print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": "deny" if refuses else "allow"}))
+"""
+    root = write_recipe(tmp_path / "strict", [STOP], body)
+    shutil.copytree(runner.recipe.root / "tools/build", root / "tools/build")
+    count = "open(os.environ['CONTROL'] + '/sessions', 'a').write('x')"
+    monkeypatch.setenv("AGENT", f"{SOLVE}; {count}")
+    mine = replace(runner, recipe=load_recipe(root))
+    with pytest.raises(UnusableTaskError, match="exit gate finish does not let the merged fix"):
+        mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
+    assert not (tmp_path / "control/sessions").exists()
+    assert not list(mine.out.glob("trials/*"))
+
+
+def test_another_version_of_this_package_is_another_experiment(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours = tmp_path / "syn_recipe"
+    shutil.copytree(Path(grading.__file__).parents[1], ours)
+    monkeypatch.setattr("syn_recipe.evals.runner._OURS", ours)
+    # Also between `check` and `run`.
+    runner.reference(runner.pack.tasks[0])
+    (ours / "__pycache__").mkdir(exist_ok=True)
+    (ours / "__pycache__/more.pyc").write_text("made by a run")
+    runner.claim()
+    (ours / "runtime/build_client.py").write_text("raise SystemExit(3)")
+    with pytest.raises(ExperimentChangedError, match="another version of this package"):
+        runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
+
+
+def test_the_build_tool_gets_only_what_is_named_and_the_same_each_time(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    for name in ("PROFILE", "BUILD_PAT", "FORGOTTEN"):
+        monkeypatch.setenv(name, "first")
+    host = replace(
+        runner.host or Host(Unprotected()), build_env=("CONTROL", "PROFILE"), redact=("BUILD_PAT",)
+    )
+    mine = replace(runner, host=host)
+    given = host.tool_env()
+    assert (given["PROFILE"], given["BUILD_PAT"], "FORGOTTEN" in given) == ("first", "first", False)
+    mine.run_trial(task, arm, 1)
+    # A credential can be renewed, and nobody uses the other one.
+    monkeypatch.setenv("BUILD_PAT", "second")
+    monkeypatch.setenv("FORGOTTEN", "second")
+    mine.run_trial(task, arm, 2)
+    monkeypatch.setenv("PROFILE", "second")
+    with pytest.raises(ExperimentChangedError, match="another build environment"):
+        mine.claim()
+
+
+def test_a_submission_without_any_file_can_be_looked_at(runner: Runner, tmp_path: Path) -> None:
+    clone, base = runner.clone, runner.pack.tasks[0].base
+    empty = git("hash-object", "-t", "tree", "-w", "/dev/null", cwd=clone)
+    nothing = git("commit-tree", empty, "-p", base, "-m", "nothing", cwd=clone)
+    export_submission(clone, base, nothing, tmp_path / "w")
+    left = git("status", "--porcelain", cwd=tmp_path / "w").splitlines()
+    assert left
+    assert all(line.startswith(" D ") for line in left)
+
+
+def test_a_python_that_cannot_start_a_script_is_refused(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("syn_recipe.evals.runner.python", lambda: "/srv/Python Tools/bin/python3")
+    with pytest.raises(SandboxError, match="has a space"):
+        runner.prepare(runner.pack.tasks[0])
+
+
+def test_a_python_whose_links_change_is_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / "python"
+    for name in ("bin", "v1", "v2", "lib/__pycache__"):
+        (prefix / name).mkdir(parents=True)
+    (prefix / "bin/python").write_text("python")
+    (prefix / "current").symlink_to("v1")
+    monkeypatch.setattr("syn_recipe.evals.sandbox.python", lambda: str(prefix / "bin/python"))
+    before = Bubblewrap().describe()
+    (prefix / "lib/__pycache__/cached.pyc").write_text("made by a run")
+    assert Bubblewrap().describe() == before
+    (prefix / "current").unlink()
+    (prefix / "current").symlink_to("v2")
+    assert Bubblewrap().describe() != before
+
+
 def test_gates_that_ran_after_an_interruption_still_count(
     runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    verdict = "{'schema': 'apss.hook-verdict/v1', 'decision': 'deny'}"
-    root = write_recipe(tmp_path / "strict", [STOP], f"print(json.dumps({verdict}))")
+    verdict = "{'schema': 'apss.hook-verdict/v1', 'decision': how}"
+    how = "how = 'deny' if 'extra' in open('value.txt').read() else 'allow'"
+    root = write_recipe(tmp_path / "strict", [STOP], f"{how}\nprint(json.dumps({verdict}))")
     shutil.copytree(runner.recipe.root / "tools/build", root / "tools/build")
-    monkeypatch.setenv("AGENT", SOLVE)
+    # The gate has nothing against the merged fix, which does not say "extra".
+    monkeypatch.setenv("AGENT", SOLVE.replace("new keep", "new keep extra"))
     mine = replace(runner, recipe=load_recipe(root))
     row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
     assert (row.outcome, row.rules_broken) == (Outcome.UNRESOLVED, ("exit gate finish refused",))
@@ -1477,6 +1589,7 @@ def test_a_gate_that_refused_is_not_asked_again(
     mine = replace(runner, recipe=load_recipe(root))
     (task,), (arm,) = mine.pack.tasks, mine.pack.arms
     monkeypatch.setenv("AGENT", SOLVE)
+    mine.prepare(task)
     asked: list[str] = []
 
     def answers(_recipe: object, hook: Hook, *_: object) -> GateResult:
@@ -1571,6 +1684,8 @@ def test_an_interruption_gives_a_gate_no_extra_try(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    monkeypatch.setenv("AGENT", SOLVE)
+    runner.prepare(task)
     asked: list[str] = []
 
     def answers(_recipe: object, hook: Hook, *_: object) -> GateResult:
@@ -1580,7 +1695,6 @@ def test_an_interruption_gives_a_gate_no_extra_try(
         return GateResult(hook.id, passed=len(asked) > 4, detail="", has_verdict=len(asked) > 4)
 
     monkeypatch.setattr("syn_recipe.evals.runner.run_exit_gate", answers)
-    monkeypatch.setenv("AGENT", SOLVE)
     with pytest.raises(KeyboardInterrupt):
         runner.run_trial(task, arm, 1)
     row = runner.run_trial(task, arm, 1)
@@ -1629,6 +1743,8 @@ def test_a_capped_session_without_a_list_price_is_no_result(
 def test_a_gate_without_a_verdict_is_asked_again(
     runner: Runner, monkeypatch: pytest.MonkeyPatch, silent: int
 ) -> None:
+    monkeypatch.setenv("AGENT", SOLVE)
+    runner.prepare(runner.pack.tasks[0])
     asked: list[str] = []
 
     def answers(_recipe: object, hook: Hook, *_: object) -> GateResult:
@@ -1637,7 +1753,6 @@ def test_a_gate_without_a_verdict_is_asked_again(
         return GateResult(hook.id, passed=spoke, detail="", has_verdict=spoke)
 
     monkeypatch.setattr("syn_recipe.evals.runner.run_exit_gate", answers)
-    monkeypatch.setenv("AGENT", SOLVE)
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert len(asked) == 3
     lost = ("exit gate finish gave no verdict in 3 tries",)
@@ -1725,6 +1840,8 @@ def test_gates_are_resumed_only_with_the_same_tools(
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
     monkeypatch.setenv("AGENT", SOLVE)
 
+    runner.prepare(task)
+
     def interrupted(*_: object) -> None:
         raise KeyboardInterrupt
 
@@ -1732,7 +1849,11 @@ def test_gates_are_resumed_only_with_the_same_tools(
         patch.setattr("syn_recipe.evals.runner.run_exit_gate", interrupted)
         with pytest.raises(KeyboardInterrupt):
             runner.run_trial(task, arm, 1)
-    host = Host(Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT", "EXTRA"))
+    host = Host(
+        Unprotected(),
+        pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT", "EXTRA"),
+        build_env=("CONTROL",),
+    )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
         replace(runner, host=host).run_trial(task, arm, 1)
     (waiting,) = read_rows(runner.out)
@@ -2012,7 +2133,7 @@ def test_a_build_with_a_changed_recipe_is_not_kept(
         "import json,", "open(__file__, 'a').write('#')\nimport json,", 1
     )
     script.write_text(text)
-    with pytest.raises(ExperimentChangedError, match="another pack or recipe"):
+    with pytest.raises(ExperimentChangedError, match=r"another (pack|recipe)"):
         runner.reference(runner.pack.tasks[0])
     assert not list(runner.out.glob("reports/*/*.jsonl"))
 
@@ -2055,6 +2176,7 @@ def test_a_pending_gate_is_resumed_with_relative_paths(
     monkeypatch.chdir(runner.out.parent)
     monkeypatch.setenv("AGENT", SOLVE)
     here = replace(runner, clone=Path("clone"), out=Path("out"))
+    here.prepare(task)
 
     def interrupted(*_: object) -> None:
         raise KeyboardInterrupt
@@ -2063,8 +2185,11 @@ def test_a_pending_gate_is_resumed_with_relative_paths(
         patch.setattr("syn_recipe.evals.runner.run_exit_gate", interrupted)
         with pytest.raises(KeyboardInterrupt):
             here.run_trial(task, arm, 1)
+    (waiting,) = read_rows(here.out)
+    assert waiting.gates_pending
     row = here.run_trial(task, arm, 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
+    assert (row.attempt, row.submission) == (waiting.attempt, waiting.submission)
     assert not (runner.clone / "out").exists()
 
 
@@ -2220,6 +2345,8 @@ def test_a_session_that_could_not_start_is_not_an_interrupted_one(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+
+    runner.prepare(task)
 
     def missing(*_: object) -> None:
         msg = "bwrap is not installed"
@@ -2506,6 +2633,15 @@ assert not git("remote").stdout and not os.path.exists("tests/fixed.txt")
     ("report", "outcome", "detail"),
     [
         ({"subtype": "error_max_budget_usd", "is_error": True}, Outcome.LIMIT, "cost limit"),
+        (
+            {
+                "subtype": "error_max_budget_usd",
+                "is_error": True,
+                "modelUsage": {"claude-opus-5-6": {"costBasis": "subscription"}},
+            },
+            Outcome.INVALID,
+            "no list price",
+        ),
         ({"modelUsage": {"other": {}}}, Outcome.INVALID, "asked for claude-opus-5-6, ran other"),
         (
             {"modelUsage": {"claude-opus-5-6": {}, "other": {}}},

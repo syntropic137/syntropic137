@@ -28,6 +28,8 @@ _SYSTEM = (
 _MOUNTS = Path("/proc/self/mountinfo")
 # The runner's other variables stay out: they may hold its credentials.
 _VARIABLES = ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER")
+# For the build tool. It runs on the runner's side, so it has the runner's home too.
+_TOOL_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER")
 
 
 class SandboxError(RuntimeError):
@@ -115,9 +117,7 @@ def _python_fingerprint() -> str:
     prefix = Path(python()).parents[1]
     total = hashlib.sha256(f"{python()} {sys.version}".encode())
     if not any(prefix.is_relative_to(system) for system in _SYSTEM):
-        for path in sorted(prefix.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts:
-                total.update(f"{path.relative_to(prefix)} {fingerprint(path)}\n".encode())
+        total.update(tree_digest(prefix, but_not="__pycache__").encode())
     return f"python {total.hexdigest()}"
 
 
@@ -177,9 +177,11 @@ class Host:
     pass_secrets: tuple[str, ...] = ()
     # Copied into every agent's otherwise empty home, for a harness that logs in with files.
     home: Path | None = None
-    # Names of the runner's own credentials, which the agent never gets. Their values are
-    # removed from what the build tool says.
+    # Names of the runner's own credentials. The build tool gets them, and the agent never does:
+    # their values are removed from what the tool says. They may be renewed too.
     redact: tuple[str, ...] = ()
+    # Names of other variables for the build tool. Every build has to get the same values.
+    build_env: tuple[str, ...] = ()
 
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
@@ -188,6 +190,15 @@ class Host:
         secrets = sorted(name for name in self.pass_secrets if name in os.environ)
         parts = {"env": env, "secrets": secrets, "home": home, "shows": self.sandbox.describe()}
         return json.dumps(parts, sort_keys=True)
+
+    def tool_env(self) -> dict[str, str]:
+        names = (*_TOOL_VARIABLES, *self.build_env, *self.redact)
+        return {n: os.environ[n] for n in names if n in os.environ}
+
+    def describe_tool_env(self) -> str:
+        """What can change how something is built, and no secret."""
+        names = {*_TOOL_VARIABLES, *self.build_env} - {*self.redact}
+        return json.dumps(sorted(map(_setting, names)))
 
     def make_home(self, target: Path, hidden: tuple[Path, ...]) -> None:
         if self.home is None:

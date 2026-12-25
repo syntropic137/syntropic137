@@ -58,7 +58,10 @@ def _parser() -> argparse.ArgumentParser:
         "--agent-secret", action="append", default=[], help="same, for a credential"
     )
     parser.add_argument(
-        "--redact", action="append", default=[], help="the runner's own credential, to hide"
+        "--redact", action="append", default=[], help="credential for the build tool, to hide"
+    )
+    parser.add_argument(
+        "--build-env", action="append", default=[], help="other variable for the build tool"
     )
     parser.add_argument("--agent-home", type=Path, help="copied into every agent's home")
     parser.add_argument(
@@ -92,6 +95,7 @@ def _run(args: argparse.Namespace) -> int:
         tuple(args.agent_secret),
         args.agent_home,
         tuple(args.redact),
+        tuple(args.build_env),
     )
     runner = Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
     tasks = [t for t in pack.tasks if not args.task or t.id in args.task]
@@ -117,6 +121,10 @@ def _check(runner: Runner, tasks: list[Task]) -> int:
 
 
 def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int) -> None:
+    # All of them first: a task that cannot be used should not show up between paid sessions.
+    for task in tasks:
+        if not all(runner.is_done(task, arm, n + 1) for arm in arms for n in range(trials)):
+            runner.prepare(task)
     # Trial by trial, so an interrupted run leaves every arm about equally far.
     for trial, task, arm in itertools.product(range(1, trials + 1), tasks, arms):
         if not runner.is_done(task, arm, trial):
