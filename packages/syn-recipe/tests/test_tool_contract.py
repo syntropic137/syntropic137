@@ -205,7 +205,12 @@ def test_every_test_that_started_has_to_end(
     (tmp_path / "bin/bs").write_text(FAKE_BS.replace('("ok", "core::one"), ', events))
     monkeypatch.setenv("FAKE_EXIT", str(code))
     monkeypatch.setenv("FAKE_RESULT", f'{{"outcome": "{outcome}"}}')
-    assert call(build_service, "test-report", GOOD).outcome is expected
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is expected
+    if expected is not ExitClass.NO_VERDICT:
+        lost = ["core::lost"] if outcome == "CRASH" else []
+        assert result.data["unfinished_tests"] == lost
+        assert result.data["tests"]["core::one"] == "ok"
 
 
 @pytest.mark.parametrize(

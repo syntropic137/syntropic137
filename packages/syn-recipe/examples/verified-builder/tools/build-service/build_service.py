@@ -174,7 +174,8 @@ def run(operation, target, package, *, list_tests):
     if code == 1:
         answer["log_tail"] = done.stdout[-8000:]
     if listed:
-        answer["tests"] = listed[0]
+        # After a crash, some tests started and never ended. One of them may be the reason.
+        answer |= {"tests": listed[0], "unfinished_tests": listed[2]}
     return code, answer
 
 

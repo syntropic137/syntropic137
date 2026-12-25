@@ -24,7 +24,7 @@ contract:
           sha: { type: string, pattern: "[0-9a-f]{40}" }
           package: { type: string, pattern: "[A-Za-z0-9_][A-Za-z0-9_-]{0,63}" }
     - name: test-report
-      description: Like test, and lists every test by name. Long; use test unless you need the list.
+      description: Like test, and lists every test by name, after a crash also those that never ended. Long; use test unless you need the list.
       argv: [test, "{repo}@{sha}", "{package}", --list-tests]
       effects: remote-compute
       input: *commit_package
