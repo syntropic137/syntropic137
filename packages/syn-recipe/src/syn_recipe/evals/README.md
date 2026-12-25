@@ -91,8 +91,9 @@ model, did not write most of its output with the arm's own model, or used a help
 
 `cost_limit_usd` is allowed only when every arm is Claude Code. No other harness here has such a
 switch, and an arm must not lose at a limit that another never meets. Otherwise the clock stops
-everyone. A session that ends by itself but cost more than the limit is a `limit` too, and one without a
-list price is `invalid`, also if the harness stopped it at the limit.
+everyone. A session that ends by itself but cost more than the limit is a `limit` too.
+If the clock ends it, that counts as a loss even when the harness has not reported a price, unless a build gave no verdict.
+For other sessions under a cost cap, a missing list price makes the session `invalid`, also if the harness stopped it at the limit.
 
 ## What the build tool returns
 

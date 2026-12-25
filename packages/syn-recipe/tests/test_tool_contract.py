@@ -158,6 +158,23 @@ def test_a_line_break_in_the_name_of_a_test_is_part_of_the_name(
     assert result.data["tests"] == {"core::one": "ok", "core::two\u2028": "ok"}
 
 
+@pytest.mark.parametrize("damage", ["'   ' + chr(10)", "chr(10)", "'{' + chr(10)"])
+@pytest.mark.parametrize("is_alone", [True, False])
+def test_a_damaged_list_of_tests_is_no_verdict(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+    is_alone: bool,
+) -> None:
+    written = '(job / "tests.jsonl").write_text('
+    raw = FAKE_BS.replace(written, f"{written}{damage}{' or ' if is_alone else ' + '}")
+    assert raw != FAKE_BS
+    (tmp_path / "bin/bs").write_text(raw)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test-report", GOOD).outcome is ExitClass.NO_VERDICT
+
+
 @pytest.mark.parametrize("order", [("failed", "ok"), ("ignored", "failed"), ("ok", "failed")])
 def test_nothing_hides_a_failure_of_the_same_name(
     build_service: Tool,
