@@ -263,6 +263,7 @@ syntropic137/
 │   ├── syn-collector/           # Event ingestion API
 │   ├── syn-shared/              # Settings, configuration
 │   ├── syn-tokens/              # Token vending and spend tracking
+│   ├── syn-recipe/              # Recipe hooks + tool contracts, one adapter per harness
 │   ├── syn-perf/                # Performance benchmarking
 │   └── openclaw-plugin/         # OpenClaw integration
 ├── lib/                         # Git submodules (our own projects)

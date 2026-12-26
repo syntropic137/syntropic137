@@ -816,7 +816,7 @@ It derives them from `[tool.uv.workspace]` in the root `pyproject.toml` - the
 same members/exclude globs uv resolves - so a package added under `apps/` or
 `packages/` is bumped and checked from the day it is added. Today that resolves
 to the root plus `syn-api`, `syn-adapters`, `syn-collector`, `syn-domain`,
-`syn-perf`, `syn-shared` and `syn-tokens`.
+`syn-perf`, `syn-recipe`, `syn-shared` and `syn-tokens`.
 
 **Also written by the bump:**
 - `apps/syn-cli-node/package.json`, `apps/syn-dashboard-ui/package.json`,

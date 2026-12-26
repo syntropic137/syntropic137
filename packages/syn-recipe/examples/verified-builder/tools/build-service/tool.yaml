@@ -1,0 +1,40 @@
+# An example of a deployment's own tool. The platform names no tool (ADR-080): this
+# recipe does, and the credential is a name that the connector proxy resolves.
+name: build-service
+description: Build, lint and test one package at a pushed commit on a remote build pool.
+command: ./build_service.py
+protocol: subprocess
+contract:
+  id: example.build-service
+  version: 1.0.0
+  implementation: { version: 0.4.3 }
+  credential: { ref: build-service, delivery: proxy-injected }
+  timeout_s: 5400
+  operations:
+    - name: test
+      description: Run one package's tests at a pushed commit.
+      argv: [test, "{repo}@{sha}", "{package}"]
+      effects: remote-compute
+      input: &commit_package
+        type: object
+        additionalProperties: false
+        required: [repo, sha, package]
+        properties:
+          repo: { type: string, pattern: "[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*" }
+          sha: { type: string, pattern: "[0-9a-f]{40}" }
+          package: { type: string, pattern: "[A-Za-z0-9_][A-Za-z0-9_-]{0,63}" }
+    - name: test-report
+      description: Like test, and lists every test by name, after a crash also those that never ended. Long; use test unless you need the list.
+      argv: [test, "{repo}@{sha}", "{package}", --list-tests]
+      effects: remote-compute
+      input: *commit_package
+    - { name: build, argv: [build, "{repo}@{sha}", "{package}"], effects: remote-compute, input: *commit_package }
+    - { name: check, argv: [check, "{repo}@{sha}", "{package}"], effects: remote-compute, input: *commit_package }
+    - { name: clippy, argv: [clippy, "{repo}@{sha}", "{package}"], effects: remote-compute, input: *commit_package }
+    - { name: doc, argv: [doc, "{repo}@{sha}", "{package}"], effects: remote-compute, input: *commit_package }
+  exit_codes:
+    - { code: 0, class: pass, retry: never, meaning: "The commit passed" }
+    - { code: 1, class: fail, retry: after-change, meaning: "The commit failed: a verdict, not a tool error" }
+    - { code: 2, class: refused, retry: after-fix-of-request, meaning: "Refused before a job was queued" }
+    - { code: 3, class: no-verdict, retry: inspect-first, meaning: "The pool gave no verdict; read data.outcome before retrying" }
+    - { code: 4, class: unknown, retry: inspect-first, meaning: "A job may still be running" }

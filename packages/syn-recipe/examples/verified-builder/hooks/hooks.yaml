@@ -1,0 +1,30 @@
+schema: apss.recipe-hooks/v1
+required_capabilities: [pre_tool_block, pre_tool_fail_closed, post_tool_context, stop_continue]
+hooks:
+  - id: protect-generated
+    description: Generated files are rebuilt, never edited. For shell writes, see clean-before-done.
+    event: pre-tool
+    match: { tools: [write, edit], paths: ["**/generated/**"] }
+    run: { tool: protected-paths }
+    effect: block
+    on_failure: deny
+    timeout_ms: 3000
+  - id: python-syntax
+    description: Tell the agent at once when an edit left a file that does not parse.
+    event: post-tool
+    match: { tools: [write, edit], paths: ["**/*.py"] }
+    run: { tool: python-syntax }
+    effect: context
+    on_failure: warn
+    timeout_ms: 5000
+  - id: clean-before-done
+    description: >-
+      The turn may not end while git shows an uncommitted change to a generated file. It does not
+      see ignored files or changes the agent committed; CI has to compare against the base.
+    event: stop
+    run: { tool: protected-paths }
+    effect: continue
+    on_failure: warn
+    timeout_ms: 10000
+    max_continuations: 2
+    verify_after_exit: true

@@ -43,6 +43,8 @@ dev = [
     # The load-test contract and its tests (#1310). No image installs the root
     # project, so this reaches developers and CI only.
     "syn-perf",
+    # Recipe hooks and tool contracts. Nothing in the platform imports it yet (#2453).
+    "syn-recipe",
 ]
 
 [build-system]
@@ -82,6 +84,7 @@ syn-adapters = { workspace = true }
 syn-shared = { workspace = true }
 syn-perf = { workspace = true }
 syn-tokens = { workspace = true }
+syn-recipe = { workspace = true }
 # Submodule dependencies (editable so source changes apply without reinstall)
 event-sourcing-python = { path = "lib/event-sourcing-platform/event-sourcing/python", editable = true }
 agentic-logging = { path = "lib/agentic-workspace/lib/python/agentic_logging", editable = true }
@@ -163,6 +166,7 @@ testpaths = [
     "packages/syn-shared/tests",
     "packages/syn-shared/src",  # co-located tests, same convention
     "packages/syn-tokens/tests",
+    "packages/syn-recipe/tests",
     "packages/syn-perf/tests",
     "scripts/workflows",
     "scripts/tests",
@@ -185,6 +189,7 @@ pythonpath = [
     "packages/syn-adapters/src",
     "packages/syn-shared/src",
     "packages/syn-tokens/tests",
+    "packages/syn-recipe/tests",
     "scripts/workflows",
     "scripts/tests",
     ".",  # infra/scripts importable from repo root

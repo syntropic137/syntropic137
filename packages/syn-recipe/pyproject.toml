@@ -1,0 +1,20 @@
+[project]
+name = "syn-recipe"
+version = "1.0.6"
+description = "Mechanical hooks and versioned tool contracts for agent recipes, on every harness"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Syn137 Team" }]
+
+dependencies = [
+    "pydantic>=2.12.5",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+syn-recipe = "syn_recipe.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.13"]
+build-backend = "uv_build"

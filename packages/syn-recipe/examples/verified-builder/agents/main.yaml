@@ -1,0 +1,5 @@
+name: main
+description: Implements one change and proves it on the build pool.
+# harness is absent on purpose: the hooks and tools below work on any supported one.
+model:
+  effort: high

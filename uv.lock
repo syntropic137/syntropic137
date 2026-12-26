@@ -21,6 +21,7 @@ members = [
     "syn-collector",
     "syn-domain",
     "syn-perf",
+    "syn-recipe",
     "syn-shared",
     "syn-tokens",
     "syntropic137",
@@ -1556,6 +1557,21 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [[package]]
+name = "syn-recipe"
+version = "1.0.6"
+source = { editable = "packages/syn-recipe" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = ">=2.12.5" },
+    { name = "pyyaml", specifier = ">=6.0" },
+]
+
+[[package]]
 name = "syn-shared"
 version = "1.0.6"
 source = { editable = "packages/syn-shared" }
@@ -1620,6 +1636,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "ruff" },
     { name = "syn-perf" },
+    { name = "syn-recipe" },
     { name = "testcontainers" },
     { name = "ui-feedback-api" },
 ]
@@ -1649,6 +1666,7 @@ dev = [
     { name = "pytest-xdist", specifier = "==3.8.0" },
     { name = "ruff", specifier = ">=0.14.7" },
     { name = "syn-perf", editable = "packages/syn-perf" },
+    { name = "syn-recipe", editable = "packages/syn-recipe" },
     { name = "testcontainers", specifier = ">=4.13.3" },
     { name = "ui-feedback-api", editable = "lib/ui-feedback/backend/ui-feedback-api" },
 ]

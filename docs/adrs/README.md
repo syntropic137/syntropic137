@@ -2,7 +2,7 @@
 
 ## How to use
 
-- Next available number: **ADR-081** (ADR-078 is on `main`; ADR-079 is reserved by PR #2386)
+- Next available number: **ADR-082** (ADR-078 is on `main`; ADR-079 is reserved by PR #2386)
 - Template: Status, Date, Context, Decision, Consequences (Nygard format)
 - ADR-025 was never created (numbering gap)
 - ADR-027 has two files: `ADR-027-sdk-wrapper-architecture.md` (superseded) and `ADR-027-unified-workflow-executor.md` (accepted)
@@ -123,6 +123,7 @@
 | [ADR-071](ADR-071-session-inventory-and-discovery.md) | Session Inventory and Discovery | Accepted |
 | [ADR-072](ADR-072-workspace-platform-access.md) | Workspace Access to the Syntropic137 API | Accepted |
 | [ADR-080](ADR-080-external-tool-connectors.md) | Generic Secure External Tool Connectors | Proposed |
+| [ADR-081](ADR-081-recipe-hooks-and-tool-contracts.md) | Recipe Hooks and Tool Contracts | Proposed |
 
 ### Organization & Repos
 
