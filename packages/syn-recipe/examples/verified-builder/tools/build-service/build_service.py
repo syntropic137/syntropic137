@@ -49,12 +49,8 @@ def git(*args):
     return run.stdout.strip() if run.returncode == 0 else None
 
 
-def named_tests(store):
-    """Every finished test and how it ended, how many ended each way, and which did not end.
-
-    From the runner's event stream. Tests can share a name, so there may be fewer names.
-    """
-    found, ended, running = {}, dict.fromkeys(COUNTED_AS, 0), Counter()
+def test_events(store):
+    """The name of a test and what happened to it, line by line of the runner's event stream."""
     events = next(Path(store).glob("*/result.json")).with_name("tests.jsonl")
     # Not splitlines(): the name of a test can hold one of the line breaks of Unicode.
     text = events.read_text() if events.exists() else ""
@@ -63,24 +59,35 @@ def named_tests(store):
         event = read_object(line)
         if event.get("type") != "test":
             continue
-        name, how = event["name"], event["event"]
-        if not isinstance(name, str):
-            raise NoVerdict(f"a test has the name {name!r}")
+        if not isinstance(event["name"], str):
+            raise NoVerdict(f"a test has the name {event['name']!r}")
+        yield event["name"], event["event"]
+
+
+def named_tests(store):
+    """Every finished test and how it ended, how many ended each way, and which did not end.
+
+    Tests can share a name, so there may be fewer names.
+    """
+    found, ended, running = {}, dict.fromkeys(COUNTED_AS, 0), Counter()
+    for name, how in test_events(store):
         if how == "started":
             running[name] += 1
-            continue
-        if how == "timeout":
+        elif how == "timeout":
             # It only says that a running test is slow. How it ended comes later.
             if not running[name]:
                 raise NoVerdict(f"{name} is slow, but never started")
-            continue
-        # Not below zero: an ending too many must not make up for one that is missing.
-        running[name] = max(0, running[name] - 1)
-        ended[how] += 1
-        # Two tests can have one name. Then nothing may hide a failure, or a pass the rest.
-        if how == "failed" or found.get(name, "ok") == "ok":
-            found[name] = how
+        else:
+            # Not below zero: an ending too many must not make up for one that is missing.
+            running[name] = max(0, running[name] - 1)
+            ended[how] += 1
+            found[name] = worse(found.get(name, "ok"), how)
     return found, ended, sorted(running.elements())
+
+
+def worse(before, now):
+    """Two tests can have one name. Then nothing may hide a failure, or a pass the rest."""
+    return now if now == "failed" or before == "ok" else before
 
 
 def check_complete(result, ended, unfinished):
