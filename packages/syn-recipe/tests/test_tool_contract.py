@@ -455,6 +455,15 @@ CONTRACT = """
 """
 
 
+def test_a_tool_that_hangs_can_still_name_its_job_but_gives_no_verdict(tmp_path: Path) -> None:
+    said = '{"job_id": "j1", "outcome": "PASS"}'
+    body = f"import time\nprint({said!r}, flush=True)\ntime.sleep(600)"
+    # Enough for a busy machine to start Python.
+    tool = _tool(tmp_path, body, CONTRACT.replace("timeout_s: 1", "timeout_s: 10"))
+    result = call(tool, "go", {"a": "a", "b": "x"})
+    assert (result.outcome, result.data.get("job_id")) == (ExitClass.UNKNOWN, "j1")
+
+
 def test_a_value_that_looks_like_a_field_stays_a_value(tmp_path: Path) -> None:
     tool = _tool(tmp_path, "", CONTRACT)
     assert build_argv(tool, "go", {"a": "{b}", "b": "x"})[1:] == ("{b}", "x")

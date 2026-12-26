@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass
 from importlib import resources
@@ -17,6 +18,8 @@ from syn_recipe.manifest import HookEvent
 from syn_recipe.runtime import hook_dispatch
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from syn_recipe.adapters.base import HarnessAdapter, Layout, NativeConfig
     from syn_recipe.loader import RecipeExtensions
     from syn_recipe.manifest import Hook, HookManifest
@@ -48,6 +51,8 @@ class GateResult:
     hook: str
     passed: bool
     detail: str
+    # False if it crashed, ran out of time or said nothing usable. It has not passed then.
+    has_verdict: bool = True
 
 
 def _hook_argv(recipe: RecipeExtensions, hook: Hook) -> tuple[str, ...]:
@@ -140,6 +145,28 @@ def _check_free(workspace: Path, name: str) -> None:
             raise FileExistsError(msg)
 
 
+def tree_digest(root: Path, *, but_not: str = "") -> str:
+    """One id for ``root`` and all that is under it: names, contents and permissions.
+
+    Also for an empty directory, because a tool can look whether it is there. ``but_not`` is a
+    name that is left out wherever it is, with everything below.
+    """
+    total = hashlib.sha256()
+    for path in (root, *sorted(root.rglob("*"))):
+        name = path.relative_to(root)
+        if but_not in name.parts:
+            continue
+        if path.is_symlink():
+            total.update(f"{name}\0link\0{path.readlink()}\n".encode())
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0
+        if path.is_file():
+            total.update(f"{name}\0{mode:o}\0{_digest(path)}\n".encode())
+        elif not path.is_symlink():
+            kind = "directory" if path.is_dir() else "special"
+            total.update(f"{name}\0{kind}\0{mode:o}\n".encode())
+    return total.hexdigest()
+
+
 def compile_recipe(
     recipe: RecipeExtensions,
     adapter: HarnessAdapter,
@@ -208,7 +235,12 @@ def verify_bundle(bundle_dir: Path, workspace_dir: Path, expected_digest: str) -
     for root, base in (("bundle", bundle_dir), ("workspace", workspace_dir)):
         for name, digest in hook_dispatch.as_object(recorded[root]).items():
             path = base / name
-            if path.is_symlink() or not path.is_file() or _digest(path) != digest:
+            try:
+                is_same = not path.is_symlink() and path.is_file() and _digest(path) == digest
+            except OSError:
+                # An agent can close the directory above it.
+                is_same = False
+            if not is_same:
                 msg = f"{path} changed since it was compiled"
                 raise BundleChangedError(msg)
 
@@ -220,26 +252,35 @@ def run_exit_gates(recipe: RecipeExtensions, layout: Layout) -> tuple[GateResult
     the continuation limit. This result is the one that decides whether the work is done.
     Tools are taken from the recipe, not from the bundle the agent could reach.
     """
-    results: list[GateResult] = []
-    for hook in of_event(recipe.hooks.hooks if recipe.hooks else (), HookEvent.STOP):
-        runtime_hook = hook_dispatch.Hook(
-            id=hook.id,
-            event=hook.event.value,
-            tools=(),
-            paths=(),
-            argv=tuple(a.replace("{bundle}", str(recipe.root)) for a in _hook_argv(recipe, hook)),
-            effect=hook.effect.value,
-            on_failure=hook.on_failure.value,
-            timeout_s=hook.timeout_ms / 1000,
-            max_continuations=0,
-        )
-        event = hook_dispatch.Event(event="stop", session="", cwd=layout.workspace)
-        try:
-            verdict = hook_dispatch.run_tool(runtime_hook, event, layout.workspace, 0)
-        except hook_dispatch.HookFailure as err:
-            results.append(GateResult(hook.id, passed=False, detail=f"no verdict: {err}"))
-        else:
-            results.append(
-                GateResult(hook.id, passed=verdict.decision == "allow", detail=verdict.text)
-            )
-    return tuple(results)
+    return tuple(run_exit_gate(recipe, hook, layout.workspace) for hook in exit_gates(recipe))
+
+
+def exit_gates(recipe: RecipeExtensions) -> tuple[Hook, ...]:
+    return tuple(of_event(recipe.hooks.hooks if recipe.hooks else (), HookEvent.STOP))
+
+
+def run_exit_gate(
+    recipe: RecipeExtensions,
+    hook: Hook,
+    workspace: str,
+    wrap: Callable[[list[str]], list[str]] = lambda argv: argv,
+) -> GateResult:
+    """One gate. It may run the project's own code, so ``wrap`` can put it into a sandbox."""
+    root = str(recipe.root)
+    runtime_hook = hook_dispatch.Hook(
+        id=hook.id,
+        event=hook.event.value,
+        tools=(),
+        paths=(),
+        argv=tuple(wrap([a.replace("{bundle}", root) for a in _hook_argv(recipe, hook)])),
+        effect=hook.effect.value,
+        on_failure=hook.on_failure.value,
+        timeout_s=hook.timeout_ms / 1000,
+        max_continuations=0,
+    )
+    event = hook_dispatch.Event(event="stop", session="", cwd=workspace)
+    try:
+        verdict = hook_dispatch.run_tool(runtime_hook, event, workspace, 0)
+    except hook_dispatch.HookFailure as err:
+        return GateResult(hook.id, passed=False, detail=f"no verdict: {err}", has_verdict=False)
+    return GateResult(hook.id, passed=verdict.decision == "allow", detail=verdict.text)
