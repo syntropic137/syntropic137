@@ -235,27 +235,13 @@ class Runner:
         if self.out.resolve().is_relative_to(self.recipe.root.resolve()):
             msg = f"{self.out} is inside the recipe, which must not change during a run"
             raise ExperimentChangedError(msg)
-        # Answers behind a link would be in a place that nobody hides from the agent. What the
-        # agent itself made is further down, in its workspace and home.
-        ours = ("*", "references/*", "reports/*", "reports/*/*", "bound/*", "used-jobs/*")
-        for pattern in (*ours, "trials/*", "trials/*/*", "trials/*/reports/*"):
-            for path in self.out.glob(pattern):
-                if path.is_symlink():
-                    msg = (
-                        f"{path} is a link, so results would be kept elsewhere; use a new directory"
-                    )
-                    raise SandboxError(msg)
+        self._refuse_links()
         # The tool runs inside the agent's files. An interpreter could load its module from there.
         if not self.recipe.tool(self.pack.build_tool).manifest.command.startswith("./"):
             msg = (
                 f"the command of {self.pack.build_tool} must be a file in the recipe, as in ./build"
             )
             raise SandboxError(msg)
-        # A digest does not follow links, so a change behind one would go unseen.
-        links = [p for p in self.recipe.root.resolve().rglob("*") if p.is_symlink()]
-        if links:
-            msg = f"{links[0]} is a link; a recipe for an experiment has to hold its own files"
-            raise ExperimentChangedError(msg)
         ours = {
             "pack_sha": self.pack.sha,
             "recipe_sha": tree_digest(self.recipe.root.resolve()),
@@ -271,6 +257,23 @@ class Runner:
             msg = f"{self.out} was started with another {', '.join(other)}; use a new directory"
             raise ExperimentChangedError(msg)
         _listed(self.out, _JOBS)
+
+    def _refuse_links(self) -> None:
+        # Answers behind a link would be in a place that nobody hides from the agent. What the
+        # agent itself made is further down, in its workspace and home.
+        ours = ("*", "references/*", "reports/*", "reports/*/*", "bound/*", "used-jobs/*")
+        for pattern in (*ours, "trials/*", "trials/*/*", "trials/*/reports/*"):
+            for path in self.out.glob(pattern):
+                if path.is_symlink():
+                    msg = (
+                        f"{path} is a link, so results would be kept elsewhere; use a new directory"
+                    )
+                    raise SandboxError(msg)
+        # A digest does not follow links, so a change behind one would go unseen.
+        links = [p for p in self.recipe.root.resolve().rglob("*") if p.is_symlink()]
+        if links:
+            msg = f"{links[0]} is a link; a recipe for an experiment has to hold its own files"
+            raise ExperimentChangedError(msg)
 
     def _host_for_builds(self) -> Host:
         # Without a host no trial can run, but references can be made.
@@ -786,6 +789,10 @@ def _stopped(
         return Outcome.INVALID, f"time ran out, and {builder.lost} builds gave no verdict"
     if session.timed_out:
         return Outcome.LIMIT, "wall clock limit"
+    return _over_budget(session, budget_usd)
+
+
+def _over_budget(session: Session, budget_usd: float | None) -> tuple[Outcome, str] | None:
     if budget_usd is None:
         why = "stopped at a cost limit that the pack does not have"
         return (Outcome.INVALID, why) if session.over_budget else None

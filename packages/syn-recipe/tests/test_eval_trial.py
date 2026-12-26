@@ -75,6 +75,9 @@ turn.write_text(turn.read_text() + "x" if turn.exists() else "x")
 for word in ("new", "keep"):
     if f"{word}-flaky" in value and len(turn.read_text()) % 2:
         value = value.replace(word, "")
+if (control / "lucky").exists():
+    lucky = (control / "lucky").read_text()
+    value += " new" if lucky == "always" or len(turn.read_text()) % 2 else ""
 tests = {}
 texts = [test.read_text() for test in Path("tests").iterdir()]
 # "NEEDS x" in a test: it does not compile before value.txt says x.
@@ -867,6 +870,23 @@ def test_a_task_whose_tests_need_the_fix_to_compile(runner: Runner, tmp_path: Pa
     (tmp_path / "control/answer").write_text('{"outcome": "CRASH"}')
     with pytest.raises(NoVerdictError, match="does not fit"):
         replace(runner, out=tmp_path / "other").reference(task)
+
+
+@pytest.mark.parametrize("lucky", ["always", "sometimes"])
+@pytest.mark.parametrize(
+    "agent", ["pass", "open('tests/fixed.txt', 'w').write('old')"], ids=["nothing", "only a test"]
+)
+def test_who_changes_no_code_solves_nothing_even_if_a_flaky_test_passes(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str, lucky: str
+) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    reference = runner.reference(task)
+    (tmp_path / "control/lucky").write_text(lucky)
+    monkeypatch.setenv("AGENT", agent)
+    row = runner.run_trial(task, arm, 1)
+    assert row.submission == reference.unfixed
+    assert (row.outcome, row.quality.build_passed) == (Outcome.UNRESOLVED, lucky == "always")
+    assert "not fixed: pkg::fixed; passes now but failed before" in row.detail
 
 
 def test_a_crash_is_a_loss_but_breaks_no_test_it_did_not_reach(

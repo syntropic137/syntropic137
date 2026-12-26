@@ -188,35 +188,40 @@ def counts_in(data: JsonObject) -> dict[str, int]:
     return {k: n for k, n in known.items() if isinstance(n, int) and not isinstance(n, bool)}
 
 
-def _contradicts_itself(data: JsonObject) -> bool:
-    """The one place for this, so the agent is told no verdict that would not count."""
-    how, counts = data.get("outcome"), data.get("counts")
-    tests, named = data.get("tests", {}), data.get("failed")
-    if not (
-        isinstance(counts, dict | None)
-        and isinstance(named, list | None)
-        and isinstance(tests, dict)
-        and all(ended in ("ok", "failed", "ignored") for ended in tests.values())
-    ):
+def _is_malformed(data: JsonObject) -> bool:
+    counts, tests = data.get("counts"), data.get("tests", {})
+    if not (isinstance(counts, dict | None) and isinstance(data.get("failed"), list | None)):
+        return True
+    if not isinstance(tests, dict) or {*map(str, tests.values())} - {"ok", "failed", "ignored"}:
         return True
     numbers = counts_in(data)
-    if len(numbers) < len({*_COUNTS} & {*(counts or ())}) or any(n < 0 for n in numbers.values()):
+    is_all_numbers = len(numbers) == len({*_COUNTS} & {*(counts or ())})
+    return not is_all_numbers or any(n < 0 for n in numbers.values())
+
+
+def _fits_its_outcome(data: JsonObject, numbers: dict[str, int], ended: list[JsonValue]) -> bool:
+    named, how = data.get("failed"), data.get("outcome")
+    if how == "PASS":
+        return not (named or numbers.get("failed") or "failed" in ended)
+    if how == "BUILD_FAIL":
+        return not (named or ended or any(numbers.values()))
+    # Without a list of tests nobody has to say which one failed.
+    is_shown = "tests" not in data or "failed" in ended
+    return how != "TEST_FAIL" or (is_shown and numbers.get("failed") != 0)
+
+
+def _contradicts_itself(data: JsonObject) -> bool:
+    """The one place for this, so the agent is told no verdict that would not count."""
+    if _is_malformed(data):
         return True
-    names = set(as_texts(named))
+    how, tests, numbers = data.get("outcome"), as_object(data.get("tests")), counts_in(data)
+    names, ended = set(as_texts(data.get("failed"))), list(tests.values())
+    # The list may be cut short, or use other names. But a test on it did not pass.
+    is_denied = any(tests.get(name, "failed") != "failed" for name in names)
+    if is_denied or not _fits_its_outcome(data, numbers, ended):
+        return True
     # A failed test is one, also when nobody lists it.
     failures = max(len(names), how == "TEST_FAIL")
-    ended = list(tests.values())
-    # The list may be cut short, or use other names. But a test on it did not pass.
-    fits = {
-        "PASS": not (named or numbers.get("failed") or "failed" in ended),
-        "BUILD_FAIL": not (named or tests or any(numbers.values())),
-        # Without a list of tests nobody has to say which one failed.
-        "TEST_FAIL": ("tests" not in data or "failed" in ended) and numbers.get("failed") != 0,
-    }
-    if not fits.get(as_text(how), True) or any(
-        tests.get(name, "failed") != "failed" for name in names
-    ):
-        return True
     # After a crash nobody may have counted to the end.
     is_incomplete = "tests" in data and _leaves_out_a_test(numbers, ended, failures)
     return how != "CRASH" and (is_incomplete or _is_miscounted(numbers, ended, failures))

@@ -160,51 +160,73 @@ def _price(value: JsonValue) -> float | None:
 
 
 def _read(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
+    read = _read_antigravity if arm.harness is Harness.ANTIGRAVITY else _read_claude
+    return read(arm, report, wall_s, timed_out)
+
+
+def _read_antigravity(_: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
     usage = as_object(report.get("usage"))
-    if arm.harness is Harness.ANTIGRAVITY:
-        ok = report.get("status") == "SUCCESS"
-        return Session(
-            wall_s=wall_s,
-            timed_out=timed_out,
-            over_budget=False,
-            problem="" if ok or timed_out else f"agy ended with {report.get('status')}",
-            models=(),
-            usage=Usage(
-                input_tokens=_count(usage.get("input_tokens")),
-                cache_read_tokens=_count(usage.get("cache_read_tokens")),
-                output_tokens=_count(usage.get("output_tokens")),
-            ),
-        )
-    models = as_object(report.get("modelUsage"))
-    written = {m: _count(as_object(used).get("outputTokens")) for m, used in models.items()}
-    others = written.keys() - {arm.model, *arm.helper_models}
-    mine = written.get(arm.model, 0)
-    # Without full counts nobody knows how much a helper did. The counts per model include
-    # everything in `usage`, and may include more.
-    total = sum(written.values())
-    counted = all(_is_count(as_object(u).get("outputTokens")) for u in models.values())
-    counted = counted and _is_count(usage.get("output_tokens"))
-    counted = counted and total >= _count(usage.get("output_tokens"))
-    mostly_mine = counted and mine > total - mine
+    ok = report.get("status") == "SUCCESS"
+    return Session(
+        wall_s=wall_s,
+        timed_out=timed_out,
+        over_budget=False,
+        problem="" if ok or timed_out else f"agy ended with {report.get('status')}",
+        models=(),
+        usage=Usage(
+            input_tokens=_count(usage.get("input_tokens")),
+            cache_read_tokens=_count(usage.get("cache_read_tokens")),
+            output_tokens=_count(usage.get("output_tokens")),
+        ),
+    )
+
+
+def _wrote_alone(used: JsonObject, usage: JsonObject) -> bool:
+    """Nobody else to credit, so it may leave the count out. A wrong one is still wrong."""
+    total = usage.get("output_tokens", 0)
+    if not _is_count(total):
+        return False
+    if "outputTokens" not in used:
+        return bool(used)
+    return _is_count(used["outputTokens"]) and _count(used["outputTokens"]) >= _count(total)
+
+
+def _wrote_most(model: str, models: JsonObject, usage: JsonObject) -> bool:
+    """Without full counts nobody knows how much a helper did.
+
+    The counts per model include everything in `usage`, and may include more.
+    """
+    written = {name: as_object(used).get("outputTokens") for name, used in models.items()}
+    if not all(map(_is_count, (*written.values(), usage.get("output_tokens")))):
+        return False
+    total, mine = sum(map(_count, written.values())), _count(written.get(model))
+    return total >= _count(usage.get("output_tokens")) and mine > total - mine
+
+
+def _did_the_work(arm: Arm, models: JsonObject, usage: JsonObject) -> bool:
+    if arm.model not in models or models.keys() - {arm.model, *arm.helper_models}:
+        return False
     if len(models) == 1:
-        # Nobody else to credit, so it may leave the count out. A wrong one is still wrong.
-        only = as_object(next(iter(models.values())))
-        mostly_mine = _is_count(usage.get("output_tokens", 0)) and (
-            (bool(only) and "outputTokens" not in only)
-            or (_is_count(only.get("outputTokens")) and total >= _count(usage.get("output_tokens")))
-        )
-    ran = arm.model in models and not others and mostly_mine
-    subtype = as_text(report.get("subtype"))
-    over_budget = subtype == "error_max_budget_usd"
-    problem = ""
+        return _wrote_alone(as_object(models[arm.model]), usage)
+    return _wrote_most(arm.model, models, usage)
+
+
+def _problem(arm: Arm, report: JsonObject, models: JsonObject, *, was_stopped: bool) -> str:
+    ran = _did_the_work(arm, models, as_object(report.get("usage")))
     # Before the limits: a loss of another model is not a loss of this one.
     if models and not ran:
-        problem = f"asked for {arm.model}, ran {', '.join(models)}"
-    elif not (timed_out or over_budget):
-        if subtype != "success" or report.get("is_error") is not False:
-            problem = f"claude ended with {subtype or 'no report'}"
-        elif not ran:
-            problem = "claude does not say which model ran"
+        return f"asked for {arm.model}, ran {', '.join(models)}"
+    if was_stopped:
+        return ""
+    subtype = as_text(report.get("subtype"))
+    if subtype != "success" or report.get("is_error") is not False:
+        return f"claude ended with {subtype or 'no report'}"
+    return "" if ran else "claude does not say which model ran"
+
+
+def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
+    usage, models = as_object(report.get("usage")), as_object(report.get("modelUsage"))
+    over_budget = as_text(report.get("subtype")) == "error_max_budget_usd"
     # Claude Code prices each model itself and says on what basis.
     listed = bool(models) and all(
         as_object(used).get("costBasis") == "list" for used in models.values()
@@ -214,7 +236,7 @@ def _read(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Sessi
         wall_s=wall_s,
         timed_out=timed_out,
         over_budget=over_budget,
-        problem=problem,
+        problem=_problem(arm, report, models, was_stopped=timed_out or over_budget),
         models=tuple(sorted(models)),
         usage=Usage(
             input_tokens=_count(usage.get("input_tokens")),

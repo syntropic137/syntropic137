@@ -16,6 +16,8 @@ from syn_recipe.runtime.hook_dispatch import as_texts
 from syn_recipe.tools import InvalidCallError
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
     from syn_recipe.evals.broker import Builder
     from syn_recipe.evals.pack import Pack, Task
     from syn_recipe.tools import ToolResult
@@ -41,6 +43,8 @@ class Reference(Strict):
     task: str
     base: str
     gold: str
+    # Base with gold's tests, which was seen to fail. Who changes nothing submits this commit.
+    unfixed: str
     # Full names, as the build tool reports them.
     must_pass: tuple[str, ...]
     # Tests that pass both at base and at gold: the ones a solution may not break.
@@ -253,42 +257,54 @@ def _check_untouched_files_stay(task: Task, clone: Path) -> None:
         raise UnusableTaskError(msg)
 
 
-def make_reference(pack: Pack, task: Task, builder: Builder, kept: Path) -> Reference:
-    """Build gold, and base with gold's tests. Refuse a task that proves nothing."""
-    parents = git("rev-list", "--parents", "-n", "1", task.gold, cwd=builder.checkout).split()[1:]
+def _check_files(task: Task, clone: Path) -> None:
+    """Refuse a task whose commits do not belong together, or that lists a link."""
+    parents = git("rev-list", "--parents", "-n", "1", task.gold, cwd=clone).split()[1:]
     if parents[:1] != [task.base]:
         msg = f"{task.id}: base is {task.base}, but the parent of {task.gold} is {parents[:1]}"
         raise UnusableTaskError(msg)
-    _check_untouched_files_stay(task, builder.checkout)
+    _check_untouched_files_stay(task, clone)
     for path in task.trusted_files:
         # Behind a link would be a file that the agent can change, and nobody would put it back.
         # The fix can put a file where a directory was, but to delete one, its files are listed.
-        at_gold = git("ls-tree", task.gold, "--", path, cwd=builder.checkout)
-        at_base = git("ls-tree", task.base, "--", path, cwd=builder.checkout)
+        at_gold = git("ls-tree", task.gold, "--", path, cwd=clone)
+        at_base = git("ls-tree", task.base, "--", path, cwd=clone)
         was_fine = ("100", "040") if at_gold else ("100",)
         if not (at_gold or "100").startswith("100") or not (at_base or "100").startswith(was_fine):
             msg = f"{task.id}: {path} is not a regular file; list the file that it leads to"
             raise UnusableTaskError(msg)
+
+
+def _without_the_fix(
+    pack: Pack, task: Task, builder: Builder, kept: Path, must_pass: tuple[str, ...]
+) -> Report:
+    """The regression tests alone, for a task whose hidden tests do not compile there."""
+    others = commit_tree(
+        builder.checkout, task.base, take_from=task.gold, take=task.regression_test_files
+    )
+    known = _stable_report(
+        pack, task, builder, kept, others, "the regression tests without the fix"
+    )
+    if known.is_build_failure:
+        msg = f"{task.id}: its regression tests do not compile without the fix either"
+        raise UnusableTaskError(msg)
+    if early := sorted(known.passed.intersection(must_pass)):
+        msg = f"{task.id}: {early[0]} already passes without the fix"
+        raise UnusableTaskError(msg)
+    return known
+
+
+def make_reference(pack: Pack, task: Task, builder: Builder, kept: Path) -> Reference:
+    """Build gold, and base with gold's tests. Refuse a task that proves nothing."""
+    _check_files(task, builder.checkout)
     gold = _stable_report(pack, task, builder, kept, task.gold, "the merged fix")
     must_pass = tuple(_full_name(task, name, gold) for name in task.fail_to_pass)
     if not gold.build_passed:
         msg = f"{task.id}: other tests fail on the merged fix"
         raise UnusableTaskError(msg)
-
     known: Report | None = None
     if task.tests_need_the_fix_to_compile:
-        others = commit_tree(
-            builder.checkout, task.base, take_from=task.gold, take=task.regression_test_files
-        )
-        known = _stable_report(
-            pack, task, builder, kept, others, "the regression tests without the fix"
-        )
-        if known.is_build_failure:
-            msg = f"{task.id}: its regression tests do not compile without the fix either"
-            raise UnusableTaskError(msg)
-        if early := sorted(known.passed.intersection(must_pass)):
-            msg = f"{task.id}: {early[0]} already passes without the fix"
-            raise UnusableTaskError(msg)
+        known = _without_the_fix(pack, task, builder, kept, must_pass)
     with_tests = commit_tree(
         builder.checkout, task.base, take_from=task.gold, take=task.trusted_files
     )
@@ -307,6 +323,7 @@ def make_reference(pack: Pack, task: Task, builder: Builder, kept: Path) -> Refe
         task=task.id,
         base=task.base,
         gold=task.gold,
+        unfixed=with_tests,
         # Also those that the pack does not name: one that disappears must not go unseen.
         must_pass=tuple(dict.fromkeys((*must_pass, *sorted(gold.passed & without_fix.failed)))),
         must_still_pass=tuple(sorted(both)),
@@ -344,6 +361,14 @@ def submit(
     return commit
 
 
+def _without(names: Sequence[str], others: Collection[str]) -> list[str]:
+    return [name for name in names if name not in others]
+
+
+def _named(tests: dict[str, list[str]]) -> str:
+    return "; ".join(f"{what}: {', '.join(names[:5])}" for what, names in tests.items() if names)
+
+
 def grade(
     pack: Pack, task: Task, reference: Reference, builder: Builder, commit: str, kept: Path
 ) -> Grade:
@@ -352,17 +377,23 @@ def grade(
     build_passed = all(r.build_passed for r in reports)
     if all(r.is_build_failure for r in reports):
         return Grade(False, None, build_passed, "does not build")
-    missing = [n for n in reference.must_pass if not all(n in r.passed for r in reports)]
-    broken = [n for n in reference.must_still_pass if all(r.lost(n) for r in reports)]
-    unsteady = [
-        n
-        for n in reference.must_still_pass
-        if n not in broken and not all(n in r.passed for r in reports)
-    ]
-    detail = "; ".join(
-        f"{what}: {', '.join(tests[:5])}"
-        for what, tests in (("not fixed", missing), ("broke", broken), ("unsteady", unsteady))
-        if tests
+    in_every_build = frozenset.intersection(*(frozenset(r.passed) for r in reports))
+    missing, lucky = _without(reference.must_pass, in_every_build), list[str]()
+    if commit == reference.unfixed:
+        # The same files failed before. A test that passes in any build now is flaky.
+        in_any_build = frozenset[str]().union(*(r.passed for r in reports))
+        lucky = sorted(in_any_build.intersection(reference.must_pass))
+        missing = list(reference.must_pass)
+    lost = _without(reference.must_still_pass, in_every_build)
+    broken = [n for n in lost if all(r.lost(n) for r in reports)]
+    unsteady = _without(lost, broken)
+    detail = _named(
+        {
+            "not fixed": missing,
+            "passes now but failed before on the same files, so it is flaky": lucky,
+            "broke": broken,
+            "unsteady": unsteady,
+        }
     )
     if any(r.is_crash for r in reports):
         detail = f"the tests crashed; {detail}"

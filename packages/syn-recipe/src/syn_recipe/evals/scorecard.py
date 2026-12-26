@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -12,9 +13,9 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
-    from syn_recipe.evals.pack import Pack
+    from syn_recipe.evals.pack import Arm, Pack
 
 # Below this, resampling can call a difference clear that two or three tasks made.
 _ENOUGH_TASKS = 5
@@ -145,17 +146,21 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
         msg = f"scored more than once, or scored and still waiting: {twice[0]}"
         raise BadRowsError(msg)
     _check_surroundings(scored)
-    for arm in pack.arms:
-        for r in (r for r in scored if r.arm == arm.id):
-            e = r.effective
-            as_declared = (e.harness, e.model, e.effort) == (arm.harness, arm.model, arm.effort)
-            seen = set(e.observed_models)
-            # Antigravity never says which model ran, and a stopped run may not get to.
-            is_silent = arm.harness is Harness.ANTIGRAVITY or r.outcome is Outcome.LIMIT
-            is_right = seen - set(arm.helper_models) == {arm.model} or (is_silent and not seen)
-            if not (as_declared and is_right):
-                msg = f"a run of {arm.id} did not use what the pack declares for it"
-                raise BadRowsError(msg)
+    arms = {arm.id: arm for arm in pack.arms}
+    for row in scored:
+        if not _is_as_declared(arms[row.arm], row):
+            msg = f"a run of {row.arm} did not use what the pack declares for it"
+            raise BadRowsError(msg)
+
+
+def _is_as_declared(arm: Arm, row: Row) -> bool:
+    e = row.effective
+    if (e.harness, e.model, e.effort) != (arm.harness, arm.model, arm.effort):
+        return False
+    seen = set(e.observed_models)
+    # Antigravity never says which model ran, and a stopped run may not get to.
+    may_be_silent = arm.harness is Harness.ANTIGRAVITY or row.outcome is Outcome.LIMIT
+    return seen - set(arm.helper_models) == {arm.model} or (may_be_silent and not seen)
 
 
 def _check_sources(rows: Sequence[Row]) -> None:
@@ -193,43 +198,54 @@ def _median(values: Sequence[float]) -> float | None:
 
 def score_arms(pack: Pack, rows: Sequence[Row]) -> list[ArmScore]:
     _check(pack, rows)
-    weights = {t.id: t.weight for t in pack.tasks}
-    scores: list[ArmScore] = []
-    for arm in pack.arms:
-        mine = [r for r in rows if r.arm == arm.id]
-        scored = [r for r in mine if r.outcome in SCORED]
-        tasks = _by_task(scored)
+    return [_score(pack, arm, [r for r in rows if r.arm == arm.id]) for arm in pack.arms]
 
-        rates = [_mean([_resolved(r) for r in runs]) for runs in tasks.values()]
-        expected = len(pack.tasks) * pack.protocol.trials_per_arm
-        costs = [r.usage.cost_usd for r in scored]
-        known = [c for c in costs if c is not None]
-        cost = sum(known) if costs and len(known) == len(costs) else None
-        lost = [r.usage.cost_usd for r in mine if r.outcome is Outcome.INVALID]
-        value = sum(weights[r.task] * _resolved(r) for r in scored)
-        scores.append(
-            ArmScore(
-                arm=arm.id,
-                runs=len(scored),
-                expected_runs=expected,
-                resolved=sum(r.outcome is Outcome.RESOLVED for r in scored),
-                interval=_exact_interval(rates) if len(scored) == expected else None,
-                cost_usd=cost,
-                value_per_usd=value / cost if cost else None,
-                median_wall_s=_median([r.wall_s for r in scored]),
-                median_build_wait_s=_median([r.build_wait_s for r in scored]),
-                reruns=len(lost),
-                rerun_cost_usd=sum(c for c in lost if c is not None),
-                reruns_without_price=lost.count(None),
-                waiting=sum(r.outcome is Outcome.INFRA for r in mine),
-                to_look_at=tuple(
-                    f"{r.task} #{r.trial}: {one_line(', '.join(r.changed_tests))}"
-                    for r in scored
-                    if r.changed_tests and r.outcome is Outcome.RESOLVED
-                ),
-            )
-        )
-    return scores
+
+def _score(pack: Pack, arm: Arm, mine: list[Row]) -> ArmScore:
+    scored = [r for r in mine if r.outcome in SCORED]
+    solved = _ended(mine, Outcome.RESOLVED)
+    lost = _ended(mine, Outcome.INVALID)
+    rates = [_mean([_resolved(r) for r in runs]) for runs in _by_task(scored).values()]
+    expected = len(pack.tasks) * pack.protocol.trials_per_arm
+    paid, unknown = _paid(scored)
+    cost = None if unknown or not scored else paid
+    solved_tasks = Counter(r.task for r in solved)
+    value = sum(t.weight * solved_tasks[t.id] for t in pack.tasks)
+    lost_paid, lost_unknown = _paid(lost)
+    return ArmScore(
+        arm=arm.id,
+        runs=len(scored),
+        expected_runs=expected,
+        resolved=len(solved),
+        interval=_exact_interval(rates) if len(scored) == expected else None,
+        cost_usd=cost,
+        value_per_usd=value / cost if cost else None,
+        median_wall_s=_median([r.wall_s for r in scored]),
+        median_build_wait_s=_median([r.build_wait_s for r in scored]),
+        reruns=len(lost),
+        rerun_cost_usd=lost_paid,
+        reruns_without_price=lost_unknown,
+        waiting=len(_ended(mine, Outcome.INFRA)),
+        to_look_at=_to_look_at(solved),
+    )
+
+
+def _ended(rows: Sequence[Row], how: Outcome) -> list[Row]:
+    return [r for r in rows if r.outcome is how]
+
+
+def _to_look_at(solved: Sequence[Row]) -> tuple[str, ...]:
+    return tuple(
+        f"{r.task} #{r.trial}: {one_line(', '.join(r.changed_tests))}"
+        for r in solved
+        if r.changed_tests
+    )
+
+
+def _paid(rows: Sequence[Row]) -> tuple[float, int]:
+    """What is known to have been paid, and how many have no price."""
+    costs = [r.usage.cost_usd for r in rows]
+    return sum(c for c in costs if c is not None), costs.count(None)
 
 
 def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Difference | None:
@@ -293,6 +309,43 @@ def _dollars(score: ArmScore) -> str:
     return f"{value} | {each} | ${score.cost_usd:.2f}"
 
 
+def _line(s: ArmScore) -> str:
+    share = "" if s.rate is None else f" ({_percent(s.rate)})"
+    return (
+        f"| {s.arm} | {s.resolved}/{s.runs}{share} "
+        f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
+        f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
+    )
+
+
+def _notes(s: ArmScore) -> Iterator[str]:
+    if not s.is_complete:
+        yield f"- **{s.arm} is incomplete**: {s.runs} of {s.expected_runs} runs."
+    if s.waiting:
+        yield f"- {s.arm} has {s.waiting} submissions waiting for a verdict."
+    if s.reruns:
+        unknown = s.reruns_without_price
+        yield (
+            f"- {s.arm} also cost {'at least ' if unknown else ''}${s.rerun_cost_usd:.2f} in "
+            f"{s.reruns} invalid sessions{f', {unknown} without a price' if unknown else ''}."
+        )
+    for run in s.to_look_at:
+        yield f"- Look at {s.arm} {run}. The agent changed this test."
+
+
+def _gap(pack: Pack, rows: Sequence[Row], first: str, second: str) -> str:
+    d = compare(pack, rows, first, second)
+    if d is None:
+        return f"- {first} and {second} have no task in common."
+    spread = "the same on every task" if d.is_complete else "no range yet"
+    if d.interval:
+        spread = _range(d.interval, "+")
+    return (
+        f"- {d.first} minus {d.second}: {_percent(d.rate, '+')} ({spread}) on "
+        f"{d.tasks} shared tasks: {d.verdict}."
+    )
+
+
 def render(pack: Pack, rows: Sequence[Row]) -> str:
     scores = score_arms(pack, rows)
     lines = [
@@ -300,40 +353,10 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
         "",
         "| Arm | Resolved | 95% range | Value per $ | Cost per solve | Cost | Median time | Median build wait | Invalid |",
         "|---|---|---|---|---|---|---|---|---|",
-    ]
-    for s in scores:
-        lines.append(
-            f"| {s.arm} | {s.resolved}/{s.runs}{'' if s.rate is None else f' ({_percent(s.rate)})'} "
-            f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
-            f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
-        )
-    lines.append("")
-    for s in scores:
-        if not s.is_complete:
-            lines.append(f"- **{s.arm} is incomplete**: {s.runs} of {s.expected_runs} runs.")
-        if s.waiting:
-            lines.append(f"- {s.arm} has {s.waiting} submissions waiting for a verdict.")
-        if s.reruns:
-            unknown = s.reruns_without_price
-            lines.append(
-                f"- {s.arm} also cost {'at least ' if unknown else ''}${s.rerun_cost_usd:.2f} in "
-                f"{s.reruns} invalid sessions{f', {unknown} without a price' if unknown else ''}."
-            )
-        lines += [f"- Look at {s.arm} {run}. The agent changed this test." for run in s.to_look_at]
-    for i, first in enumerate(scores):
-        for second in scores[i + 1 :]:
-            d = compare(pack, rows, first.arm, second.arm)
-            if d is None:
-                lines.append(f"- {first.arm} and {second.arm} have no task in common.")
-                continue
-            spread = "the same on every task" if d.is_complete else "no range yet"
-            if d.interval:
-                spread = _range(d.interval, "+")
-            lines.append(
-                f"- {d.first} minus {d.second}: {_percent(d.rate, '+')} ({spread}) on "
-                f"{d.tasks} shared tasks: {d.verdict}."
-            )
-    lines += [
+        *map(_line, scores),
+        "",
+        *itertools.chain.from_iterable(map(_notes, scores)),
+        *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
         "Value per $ is the weight of the resolved tasks divided by the list price of all scored "
         "runs. Ranges come from resampling whole tasks; with few tasks they are too narrow.",

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
-from syn_recipe.evals.pack import Arm, Task, load_pack
+from syn_recipe.evals.pack import Arm, Pack, Task, load_pack
 from syn_recipe.evals.runner import (
     ExperimentChangedError,
     Runner,
@@ -85,6 +85,18 @@ def _run(args: argparse.Namespace) -> int:
         if lost := unfinished(args.out):
             print(f"{lost} sessions were interrupted. What they cost is not known.")
         return 0
+    runner = _runner(args, pack)
+    tasks = [t for t in pack.tasks if not args.task or t.id in args.task]
+    arms = [a for a in pack.arms if not args.arm or a.id in args.arm]
+    limit = pack.protocol.trials_per_arm
+    with exclusive(args.out):
+        if args.action == "check":
+            return _check(runner, tasks)
+        _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
+    return 0
+
+
+def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
     unknown = _unknown(args.task, pack.tasks) + _unknown(args.arm, pack.arms)
     if unknown:
         msg = f"not in {pack.name}: {', '.join(unknown)}"
@@ -101,15 +113,7 @@ def _run(args: argparse.Namespace) -> int:
         tuple(args.build_env),
         tuple(args.build_secret),
     )
-    runner = Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
-    tasks = [t for t in pack.tasks if not args.task or t.id in args.task]
-    arms = [a for a in pack.arms if not args.arm or a.id in args.arm]
-    limit = pack.protocol.trials_per_arm
-    with exclusive(args.out):
-        if args.action == "check":
-            return _check(runner, tasks)
-        _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
-    return 0
+    return Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
 
 
 def _check(runner: Runner, tasks: list[Task]) -> int:

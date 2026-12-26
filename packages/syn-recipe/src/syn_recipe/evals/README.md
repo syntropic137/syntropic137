@@ -138,6 +138,9 @@ for a new file whose path in the project has more than 2000 bytes.
 
 Every tree is built `builds_per_verdict` times (at least 2). To resolve the task, every build has to pass, so
 one flaky failure is enough to miss it. Something counts as broken only if it fails in every build.
+A submission that changes nothing except the listed tests never resolves the task, even if a flaky test passes this
+time; its result then names that test. **A change that fixes nothing can still be lucky with a flaky test.** More
+`builds_per_verdict` make that less likely.
 
 1. **The task is checked first**, on gold and on base with gold's tests. It is refused if a named
    test does not run and fail without the fix, does not pass with it, or could be two tests; if gold

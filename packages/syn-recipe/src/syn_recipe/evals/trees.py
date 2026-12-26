@@ -121,12 +121,22 @@ def check_clone(clone: Path) -> None:
     The build tool may use git too, without our settings. And nobody hides the other
     repository's files from the agent.
     """
+    # Not `--git-path objects`: git would follow the link and not tell.
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=clone))
+    _check_history(clone, common)
+    for private in (common / "info" / name for name in ("exclude", "attributes")):
+        lines = private.read_text().splitlines() if private.exists() else []
+        if any(line.strip() and not line.startswith("#") for line in lines):
+            msg = f"{private} has rules that the agent does not see; use a fresh clone"
+            raise GitError(msg)
+    _check_settings(clone)
+
+
+def _check_history(clone: Path, common: Path) -> None:
     if "alternate: " in git("count-objects", "-v", cwd=clone):
         msg = f"{clone} shares its objects with another repository; use a full clone"
         raise GitError(msg)
-    # Not `--git-path objects`: git would follow the link and not tell.
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=clone)
-    objects = Path(common, "objects")
+    objects = common / "objects"
     if links := [p for p in (objects, *objects.rglob("*")) if p.is_symlink()]:
         msg = f"{links[0]} is a link, so part of the history is elsewhere; use a full clone"
         raise GitError(msg)
@@ -134,11 +144,9 @@ def check_clone(clone: Path) -> None:
     if git("for-each-ref", "refs/replace", cwd=clone) or (clone / grafts).exists():
         msg = f"{clone} replaces commits by others, so a sha does not say what is in it"
         raise GitError(msg)
-    for private in (Path(common, "info", name) for name in ("exclude", "attributes")):
-        lines = private.read_text().splitlines() if private.exists() else []
-        if any(line.strip() and not line.startswith("#") for line in lines):
-            msg = f"{private} has rules that the agent does not see; use a fresh clone"
-            raise GitError(msg)
+
+
+def _check_settings(clone: Path) -> None:
     said = git("config", "--list", "--show-scope", "--includes", "-z", cwd=clone).split("\0")
     for scope, setting in zip(said[::2], said[1::2], strict=False):
         name, _, value = setting.partition("\n")
@@ -269,6 +277,24 @@ def _refuse_new_files_under(path: str, clone: Path, base: str, env: dict[str, st
         raise BadFilesError(msg)
 
 
+def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]) -> None:
+    """Put the version at ``take_from`` into the index."""
+    entry = git("ls-tree", take_from, "--", path, cwd=clone)
+    if not entry and git("ls-tree", base, "--", path, cwd=clone):
+        # The fix deletes this test, so it is deleted here too. Only that file: the agent
+        # may have made a directory of it, with tests of its own.
+        git("update-index", "--force-remove", "--", path, cwd=clone, env=env)
+        return
+    if not entry:
+        msg = f"{path} exists neither at {base} nor at {take_from}"
+        raise GitError(msg)
+    _refuse_new_files_under(path, clone, base, env)
+    mode, _, blob = entry.split()[:3]
+    # --replace: a file of the agent can be where this path needs a directory.
+    how = ("--add", "--replace", "--cacheinfo", f"{mode},{blob},{path}")
+    git("update-index", *how, cwd=clone, env=env)
+
+
 def commit_tree(
     clone: Path,
     base: str,
@@ -295,19 +321,6 @@ def commit_tree(
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
-            entry = git("ls-tree", str(take_from), "--", path, cwd=clone)
-            if not entry and git("ls-tree", base, "--", path, cwd=clone):
-                # The fix deletes this test, so it is deleted here too. Only that file: the agent
-                # may have made a directory of it, with tests of its own.
-                git("update-index", "--force-remove", "--", path, cwd=clone, env=env)
-                continue
-            if not entry:
-                msg = f"{path} exists neither at {base} nor at {take_from}"
-                raise GitError(msg)
-            _refuse_new_files_under(path, clone, base, env)
-            mode, _, blob = entry.split()[:3]
-            # --replace: a file of the agent can be where this path needs a directory.
-            how = ("--add", "--replace", "--cacheinfo", f"{mode},{blob},{path}")
-            git("update-index", *how, cwd=clone, env=env)
+            _take(path, str(take_from), clone, base, env)
         tree = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
