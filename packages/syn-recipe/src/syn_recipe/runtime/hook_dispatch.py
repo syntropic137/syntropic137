@@ -77,6 +77,8 @@ class Event:
     continuing: bool = False
     # False when the turn ended for a reason a hook must not override (error, cancel).
     may_continue: bool = True
+    # The harness named a tool this file does not know, so nobody can say what it does.
+    unknown_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,14 @@ _KINDS = {
         "read_file": "read",
         "write_file": "write",
         "edit_file": "edit",
+        # What agy's own init event calls them. Hooks have not been seen to get these.
+        "view_file": "read",
+        "list_dir": "read",
+        "find_by_name": "read",
+        "grep_search": "read",
+        "write_to_file": "write",
+        "replace_file_content": "edit",
+        "multi_replace_file_content": "edit",
     },
     "pi": {
         "bash": "shell",
@@ -161,6 +171,31 @@ _KINDS = {
         "write": "write",
         "edit": "edit",
     },
+}
+# Tools that neither run a command nor touch a file of the workspace. A guard does not
+# see them. It does see any other tool this file does not know.
+_NO_GUARD_NEEDED = {
+    "claude": {
+        "Agent",
+        "AskUserQuestion",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "Skill",
+        "Task",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskOutput",
+        "TaskStop",
+        "TaskUpdate",
+        "TodoWrite",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+    },
+    "codex": {"update_plan", "web_search"},
+    "antigravity": {"ask_question", "finish", "read_url_content", "search_web", "wait"},
+    "pi": set[str](),
 }
 _COMMAND_KEYS = ("command", "CommandLine")
 _PATH_KEYS = ("file_path", "notebook_path", "Path", "path")
@@ -184,8 +219,16 @@ def tool_kind(harness: str, name: str, tool_input: JsonObject) -> str | None:
     return None
 
 
+def is_unknown(harness: str, name: str) -> bool:
+    """Whether the kind of this tool is a guess: from its shape, or none at all."""
+    return not (
+        name in _KINDS[harness] or name in _NO_GUARD_NEEDED[harness] or name.startswith("mcp__")
+    )
+
+
 def tool_event(harness: str, base: Event, name: str, tool_input: JsonObject) -> Event:
     kind = tool_kind(harness, name, tool_input)
+    unknown = is_unknown(harness, name)
     command = next((t for k in _COMMAND_KEYS if (t := as_text(tool_input.get(k)))), None)
     paths = tuple(t for k in _PATH_KEYS if (t := as_text(tool_input.get(k))))
     if name == "apply_patch":
@@ -199,7 +242,8 @@ def tool_event(harness: str, base: Event, name: str, tool_input: JsonObject) -> 
         tool_kind=kind,
         tool_name=name,
         command=command if kind == "shell" else None,
-        paths=paths if kind != "shell" else (),
+        paths=paths if kind != "shell" or unknown else (),
+        unknown_tool=unknown,
     )
 
 
@@ -306,6 +350,9 @@ def matches(hook: Hook, event: Event, workspace: str) -> bool:
         return True
     # One patch can add and change files, so codex reports both as "edit".
     also_writes = event.tool_name == "apply_patch" and "write" in hook.tools
+    if event.unknown_tool and hook.on_failure == "deny":
+        # It could be the very thing this guard is for, under a new name.
+        return True
     if event.tool_kind not in hook.tools and not also_writes:
         return False
     if not hook.paths or event.tool_kind == "shell":

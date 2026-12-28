@@ -20,6 +20,32 @@ _FIELD = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 # An option may take a field as its value, never as part of its name.
 _FIXED_OPTION = re.compile(r"-[^{=]*=.*", re.S)
 
+# The regular expressions the standard allows (APS-V1-0005, section 5.3): what common
+# engines read the same way. The reference validator has the same grammar in contract.rs.
+_ESCAPE = r"\\[$(-+./?\[-^{|}]"
+_IN_CLASS = rf"{_ESCAPE}|\\-"
+_PATTERN_GRAMMAR = re.compile(
+    rf"""(?:
+        \( (?:\?:)?                                     # ( or (?:
+      | [|^$]                                          # never repeated
+      | (?: {_ESCAPE}
+          | \[ \^? (?:{_IN_CLASS}|[^\[\]\\^])         # a class, never empty
+                   (?:{_IN_CLASS}|[^\[\]\\])* \]
+          | \)
+          | [^\\\[\](){{}}*+?|^$]                        # any other character
+        ) (?: (?:[*+?]|\{{[0-9]+(?:,[0-9]*)?\}}) \?? )?  # repeated
+    )*""",
+    re.X,
+)
+# Inside a class, some engines read these as set operations.
+_SET_OPERATIONS = ("&&", "--", "~~", "||")
+
+
+def is_allowed_pattern(pattern: str) -> bool:
+    return _PATTERN_GRAMMAR.fullmatch(pattern) is not None and not any(
+        op in pattern for op in _SET_OPERATIONS
+    )
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -68,10 +94,15 @@ class OnFailure(StrEnum):
 
 class HookMatch(Strict):
     tools: Annotated[tuple[ToolKind, ...], Field(min_length=1)]
-    paths: tuple[Annotated[str, StringConstraints(min_length=1)], ...] = ()
+    paths: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _paths_need_a_file_tool(self) -> Self:
+        # Paths are compared relative to the workspace and normalized: "/src/**", "./a" and
+        # "a/../b" would never match, and a guard on them would watch nothing.
+        if any(part in ("", ".", "..") for path in self.paths for part in path.split("/")):
+            msg = "paths must be relative to the workspace, without empty, . or .. parts"
+            raise ValueError(msg)
         if self.paths and ToolKind.SHELL in self.tools:
             msg = "paths cannot scope a shell hook: a shell command can write any path"
             raise ValueError(msg)
@@ -183,6 +214,12 @@ class ToolInput(Strict):
             except (re.error, OverflowError) as err:
                 msg = f"pattern {self.pattern!r} is not a regular expression: {err}"
                 raise ValueError(msg) from err
+            if not is_allowed_pattern(self.pattern):
+                msg = (
+                    f"pattern {self.pattern!r} uses syntax that not every implementation reads "
+                    "the same way; keep to characters, classes, (?:...), | and repetition"
+                )
+                raise ValueError(msg)
         if self.enum is not None and (not self.enum or any(v.startswith("-") for v in self.enum)):
             msg = "enum values must exist and may not start with '-'"
             raise ValueError(msg)
@@ -296,9 +333,9 @@ class ToolContract(Strict):
 class ToolManifest(Strict):
     """The upstream 0.3.0 tool manifest plus an optional versioned contract."""
 
-    name: Annotated[str, StringConstraints(min_length=1)]
+    name: Annotated[str, StringConstraints(pattern=r"\S")]
     description: str = ""
-    command: Annotated[str, StringConstraints(min_length=1)]
+    command: Annotated[str, StringConstraints(pattern=r"\S")]
     args: tuple[str, ...] = ()
     protocol: Literal["mcp-stdio", "subprocess"] = "mcp-stdio"
     contract: ToolContract | None = None
