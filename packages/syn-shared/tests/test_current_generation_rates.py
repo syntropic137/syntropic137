@@ -69,6 +69,8 @@ READ_2026_12_28 = {
     ModelId.CLAUDE_HAIKU_5_5: ("0.10", "0.125", "0.20", "0.01", "0.50"),
     ModelId.GPT_6_3_ASTRA: ("8.00", "10.00", "10.00", "0.40", "40.00"),
     ModelId.GPT_6_2_SOL: ("2.00", "2.50", "2.50", "0.10", "10.00"),
+    # https://aistudio.google.com/docs/pricing ; it has no cache-write price.
+    ModelId.GEMINI_4_NEON: ("3.00", "3.00", "3.00", "0.15", "15.00"),
 }
 
 
@@ -245,12 +247,26 @@ class TestCodexAliasTranslation:
 
 @pytest.mark.unit
 class TestModelFamilies:
-    def test_the_two_families_partition_model_id(self) -> None:
+    def test_the_families_partition_model_id(self) -> None:
         """A new ModelId must declare which harness runs it."""
-        from syn_shared.agents import CLAUDE_MODEL_IDS, CODEX_MODEL_IDS
+        from syn_shared.agents import (
+            ANTIGRAVITY_MODEL_IDS,
+            CLAUDE_MODEL_IDS,
+            CODEX_MODEL_IDS,
+        )
 
-        assert not CLAUDE_MODEL_IDS & CODEX_MODEL_IDS
-        assert set(ModelId) == CLAUDE_MODEL_IDS | CODEX_MODEL_IDS
+        families = (CLAUDE_MODEL_IDS, CODEX_MODEL_IDS, ANTIGRAVITY_MODEL_IDS)
+        assert sorted(m for family in families for m in family) == sorted(ModelId)
+
+    @pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-neon-high"])
+    def test_no_current_provider_runs_gemini(self, model: str) -> None:
+        """Otherwise a claude phase would launch ``claude --model gemini-...``."""
+        from syn_shared.agents import AgentProvider, model_is_for_provider
+
+        for provider in (*AgentProvider, None):
+            assert model_is_for_provider(model, provider) is False
+        priced = price_tokens(model, 1_000_000, 1_000_000, 0, 1_000_000)
+        assert (priced.model, priced.cost) == (ModelId.GEMINI_4_NEON, Decimal("18.15"))
 
     def test_unknown_strings_are_not_judged(self) -> None:
         from syn_shared.agents import AgentProvider, model_is_for_provider
