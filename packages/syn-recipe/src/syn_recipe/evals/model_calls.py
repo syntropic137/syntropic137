@@ -23,12 +23,24 @@ class RefusedError(Exception):
 
 
 @dataclass(frozen=True)
+class Cost:
+    """The most tokens a request can cost."""
+
+    input: int
+    output: int
+
+    @property
+    def total(self) -> int:
+        return self.input + self.output
+
+
+@dataclass(frozen=True)
 class Provider:
     host: str
     # Path and query, exactly.
     targets: frozenset[str]
-    # Refuses, or returns the most tokens the answer can have.
-    check: Callable[[JsonObject, frozenset[str]], int]
+    # Path, body, the body's size in bytes, and the models of the trial. Refuses or says the cost.
+    check: Callable[[str, JsonObject, int, frozenset[str]], Cost]
     login_header: Callable[[str], Mapping[str, str]]
 
 
@@ -73,28 +85,49 @@ _CLAUDE_BLOCKS = frozenset(
 )
 
 
-def _check_blocks(content: JsonValue) -> None:
-    """Not what is inside a ``tool_use``: its input is the tool's own and can look like anything."""
+# A token is at least one byte of the request, except for these. A small file can hold a large
+# picture or many pages. A document can fill the whole context.
+_ATTACHMENT_TOKENS = {"image": 10_000, "document": 1_000_000}
+# What the provider adds for tools.
+_ADDED_TOKENS = 5_000
+
+
+def _check_blocks(content: JsonValue) -> int:
+    """How many tokens its attachments can have.
+
+    Does not look into a ``tool_use``: its input is the tool's own and can look like anything.
+    """
     if isinstance(content, str) or content is None:
-        return
+        return 0
     if not isinstance(content, list):
         raise RefusedError("the request has content of an unknown form")
+    attached = 0
     for item in content:
         block = as_object(item)
         kind = as_text(block.get("type"))
         if kind not in _CLAUDE_BLOCKS:
             raise RefusedError(f"content of type {kind[:40]!r} is not allowed")
+        attached += _ATTACHMENT_TOKENS.get(kind, 0)
         if "source" in block:
             source = as_object(block["source"])
             if source.get("type") not in _CLAUDE_SOURCES:
                 raise RefusedError("content has to be in the request, not behind a link")
             if source["type"] == "content":
-                _check_blocks(source.get("content"))
+                attached += _check_blocks(source.get("content"))
         if kind == "tool_result":
-            _check_blocks(block.get("content"))
+            attached += _check_blocks(block.get("content"))
+    return attached
 
 
-def _check_claude(body: JsonObject, models: frozenset[str]) -> int:
+def _check_context(settings: JsonValue) -> None:
+    """Clearing is free. A summary is a call of its own, and the usage does not count it."""
+    edits = as_object(settings).get("edits", [])
+    kinds = [as_text(as_object(e).get("type")) for e in edits] if isinstance(edits, list) else [""]
+    if not all(kind.startswith("clear_") for kind in kinds):
+        raise RefusedError("only edits that clear the context are allowed")
+
+
+def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]) -> Cost:
     if unknown := sorted(set(body) - _CLAUDE_FIELDS):
         raise RefusedError(f"the field {unknown[0][:40]!r} is not allowed")
     if body.get("model") not in models:
@@ -109,13 +142,15 @@ def _check_claude(body: JsonObject, models: frozenset[str]) -> int:
     messages = body.get("messages")
     if not isinstance(messages, list):
         raise RefusedError("the messages are not a list")
-    _check_blocks(body.get("system"))
-    for message in map(as_object, messages):
-        _check_blocks(message.get("content"))
-    most = body.get("max_tokens", 0)
-    if not isinstance(most, int) or isinstance(most, bool) or most < 0:
+    _check_context(body.get("context_management"))
+    attached = _check_blocks(body.get("system"))
+    attached += sum(_check_blocks(m.get("content")) for m in map(as_object, messages))
+    if "/count_tokens" in path:
+        return Cost(0, 0)
+    most = body.get("max_tokens")
+    if not isinstance(most, int) or isinstance(most, bool) or most < 1:
         raise RefusedError("max_tokens is not a number")
-    return most
+    return Cost(size + attached + _ADDED_TOKENS, most)
 
 
 CLAUDE = Provider(
@@ -135,24 +170,33 @@ PROVIDERS: dict[str, Provider] = {"claude": CLAUDE}
 
 # --- What it cost -----------------------------------------------------------------
 
-_COUNTED = (
-    "input_tokens",
-    "output_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-)
+_INPUT = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+_COUNTED = (*_INPUT, "output_tokens")
 _MAX_LINE = 4 * 1024 * 1024
 
 
 @dataclass
 class Spending:
-    """Reads the usage from an answer while it passes, streamed or not."""
+    """Reads the usage from an answer while it passes, streamed or not.
 
-    # What an answer can have cost if it was cut off before it said so.
-    most: int
+    What an answer did not say counts as the most it can be.
+    """
+
+    most: Cost
+    # Nothing was sent yet, or the provider said no. Both are free.
+    is_free: bool = True
+    # 0 until there is an answer.
+    status: int = 0
     _seen: dict[str, int] = field(default_factory=dict)
     _line: bytes = b""
     _is_whole: bool = False
+
+    def starts(self) -> None:
+        self.is_free = False
+
+    def answered(self, status: int) -> None:
+        self.status = status
+        self.is_free = 400 <= status < 500
 
     def see(self, part: bytes) -> None:
         *lines, rest = (self._line + part).split(b"\n")
@@ -168,17 +212,18 @@ class Spending:
             event = as_object(json.loads(text))
         except (ValueError, RecursionError):
             return
-        kind = event.get("type")
-        self._is_whole |= kind in ("message_stop", "message") or (
-            kind is None and "input_tokens" in event
-        )
+        self._is_whole |= event.get("type") in ("message_stop", "message")
         for usage in (event.get("usage"), as_object(event.get("message")).get("usage")):
             for name, count in as_object(usage).items():
                 if name in _COUNTED and isinstance(count, int) and not isinstance(count, bool):
                     self._seen[name] = max(count, self._seen.get(name, 0))
 
     def total(self) -> int:
+        if self.is_free:
+            return 0
         self._read(self._line)
         self._line = b""
-        missing = 0 if self._is_whole else self.most
-        return sum(self._seen.values()) + missing
+        given = sum(self._seen.get(name, 0) for name in _INPUT)
+        # The first event has the input already, but only a start of the output.
+        written = self._seen.get("output_tokens") if self._is_whole else None
+        return (given or self.most.input) + (self.most.output if written is None else written)

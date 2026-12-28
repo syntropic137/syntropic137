@@ -21,19 +21,23 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, cast
 
+from syn_recipe.evals.gate import Call, Gate, Limits
 from syn_recipe.evals.model_calls import RefusedError, Spending, read_body
 from syn_recipe.evals.sockets import listen
 from syn_recipe.evals.trial_certificates import TrialCertificates
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from syn_recipe.evals.model_calls import Provider
+    from syn_recipe.evals.model_calls import Cost, Provider
 
-MAX_BODY_BYTES = 32 * 1024 * 1024
+MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_CONNECTIONS = 32
 _CLIENT_TIMEOUT_S = 60
-_UPSTREAM_TIMEOUT_S = 600
+_CONNECT_TIMEOUT_S = 15
+_ANSWER_TIMEOUT_S = 600
 _LINGER_S = 5
 # The login the client sent, and what is about one connection only.
 _NOT_FORWARDED = frozenset(
@@ -49,53 +53,14 @@ _NOT_RETURNED = frozenset(
 
 
 @dataclass(frozen=True)
-class Call:
-    """One line of the log. No header and no body, because either can hold a secret."""
-
-    at: float
-    path: str
-    status: int
-    tokens: int
-    refused: str = ""
-
-
-@dataclass(frozen=True)
-class Limits:
-    """Checked before each request, so requests that run at the same time can exceed ``tokens``."""
-
-    requests: int
-    tokens: int
-
-
-@dataclass
-class Gate:
-    """What one trial may do, and what it did."""
+class Access:
+    """The one model of a trial, and the login for it."""
 
     provider: Provider
     models: frozenset[str]
-    limits: Limits
     # Read for every request, because the host may renew it.
     login: Callable[[], str] = field(repr=False)
-    note: Callable[[Call], None]
     connect: Callable[[], http.client.HTTPConnection]
-    is_over: threading.Event = field(default_factory=threading.Event)
-    requests: int = 0
-    tokens: int = 0
-    _turn: threading.Lock = field(default_factory=threading.Lock)
-
-    def admit(self) -> None:
-        with self._turn:
-            if self.is_over.is_set():
-                raise RefusedError("the trial is over")
-            if self.requests >= self.limits.requests:
-                raise RefusedError("this trial has used all its requests")
-            if self.tokens >= self.limits.tokens:
-                raise RefusedError("this trial has used all its tokens")
-            self.requests += 1
-
-    def spend(self, tokens: int) -> None:
-        with self._turn:
-            self.tokens += tokens
 
 
 def login_from(path: Path) -> Callable[[], str]:
@@ -121,39 +86,43 @@ def _to_provider(host: str) -> Callable[[], http.client.HTTPConnection]:
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     return lambda: http.client.HTTPSConnection(
-        host, 443, timeout=_UPSTREAM_TIMEOUT_S, context=context
+        host, 443, timeout=_CONNECT_TIMEOUT_S, context=context
     )
 
 
 class _Quiet(BaseHTTPRequestHandler):
     timeout = _CLIENT_TIMEOUT_S
     gate: Gate
+    access: Access
 
     def log_message(self, format: str, *args: object) -> None:
         """The gate keeps the record. The default one would print the request line."""
 
     def refuse(self, why: str) -> None:
         shown = "".join(c if c.isprintable() else "?" for c in self.path[:200])
-        self.gate.note(Call(time.time(), f"{self.command} {shown}", 403, 0, why))
+        self.gate.refused(Call(time.time(), f"{self.command} {shown}", 403, 0, why))
+        self.fail(403, "permission_error", why)
+
+    def fail(self, status: int, kind: str, why: str) -> None:
         body = json.dumps(
-            {"type": "error", "error": {"type": "permission_error", "message": f"eval: {why}"}}
+            {"type": "error", "error": {"type": kind, "message": f"eval: {why}"}}
         ).encode()
         self.close_connection = True
-        self.send_response(403)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
-        self._let_it_finish()
+        with contextlib.suppress(OSError):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self._let_it_finish()
 
     def _let_it_finish(self) -> None:
         """A client that is still sending would only see a broken connection, and not why."""
         end = time.monotonic() + _LINGER_S
         self.connection.settimeout(1)
-        with contextlib.suppress(OSError):
-            while time.monotonic() < end and self.connection.recv(65_536):
-                pass
+        while time.monotonic() < end and self.connection.recv(65_536):
+            pass
 
     def _no(self) -> None:
         self.refuse("this method is not allowed")
@@ -167,7 +136,12 @@ class _Inside(_Quiet):
 
     protocol_version = "HTTP/1.1"
 
-    def _body(self) -> bytes:
+    def _size(self) -> int:
+        provider = self.access.provider
+        if self.headers.get_all("Host") not in ([provider.host], [f"{provider.host}:443"]):
+            raise RefusedError("this host is not allowed")
+        if self.path not in provider.targets:
+            raise RefusedError("this path is not allowed")
         lengths = self.headers.get_all("Content-Length") or []
         if "Transfer-Encoding" in self.headers or len(lengths) != 1:
             raise RefusedError("a request needs exactly one Content-Length")
@@ -175,52 +149,58 @@ class _Inside(_Quiet):
             raise RefusedError("the request is too large")
         if self.headers.get("Content-Encoding", "identity").lower() != "identity":
             raise RefusedError("turn compression of requests off: it cannot be checked")
-        raw = self.rfile.read(int(lengths[0]))
-        if len(raw) != int(lengths[0]):
-            raise RefusedError("the request ended early")
-        return raw
+        return int(lengths[0])
 
     def do_POST(self) -> None:
-        gate = self.gate
         try:
-            if self.headers.get_all("Host") not in (
-                [gate.provider.host],
-                [f"{gate.provider.host}:443"],
-            ):
-                raise RefusedError("this host is not allowed")
-            if self.path not in gate.provider.targets:
-                raise RefusedError("this path is not allowed")
-            raw = self._body()
-            most = gate.provider.check(read_body(raw), gate.models)
-            gate.admit()
+            size = self._size()
+            with self.gate.room_for(size):
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise RefusedError("the request ended early")
+                with self.gate.parsing:
+                    cost = self.access.provider.check(
+                        self.path, read_body(raw), len(raw), self.access.models
+                    )
+                self.gate.reserve(cost.total)
+                self._call(raw, cost)
         except RefusedError as err:
             self.refuse(str(err))
-            return
-        self._forward(raw, most)
 
-    def _forward(self, raw: bytes, most: int) -> None:
-        gate = self.gate
-        spending = Spending(most)
-        status = 502
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in _NOT_FORWARDED}
-        upstream = gate.connect()
+    def _call(self, raw: bytes, cost: Cost) -> None:
+        """One line in the log for every call, whatever happens to it."""
+        spending = Spending(cost)
+        problem = ""
         try:
-            login = gate.provider.login_header(gate.login())
-            headers |= {**login, "Accept-Encoding": "identity"}
-            upstream.request("POST", self.path, body=raw, headers=headers)
-            response = upstream.getresponse()
-            status = response.status
-            self._return(response, spending)
-        except (OSError, ValueError, http.client.HTTPException):
-            # What went wrong can name the login file, so the client only sees that it ended.
-            self.close_connection = True
-            if status == 502:
-                self.refuse("no answer from the provider")
+            self._exchange(raw, spending)
+        except (OSError, ValueError, http.client.HTTPException, RefusedError):
+            # What went wrong can name the login file, so nobody is told the details.
+            problem = "cut off" if spending.status else "no answer from the provider"
         finally:
-            upstream.close()
-            tokens = spending.total() if status == 200 else 0
-            gate.spend(tokens)
-            gate.note(Call(time.time(), self.path, status, tokens))
+            tokens = spending.total()
+            self.gate.settle(cost.total, tokens)
+            self.gate.note(Call(time.time(), self.path, spending.status or 502, tokens, problem))
+        if problem:
+            self.close_connection = True
+            if not spending.status:
+                self.fail(502, "api_error", problem)
+
+    def _exchange(self, raw: bytes, spending: Spending) -> None:
+        access = self.access
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in _NOT_FORWARDED}
+        headers |= {**access.provider.login_header(access.login()), "Accept-Encoding": "identity"}
+        upstream = access.connect()
+        with contextlib.closing(upstream):
+            upstream.connect()
+            connection = cast("socket.socket", upstream.sock)
+            connection.settimeout(_ANSWER_TIMEOUT_S)
+            # Refused if the trial ended in the meantime, and nothing was sent then.
+            with self.gate.holding(connection):
+                spending.starts()
+                upstream.request("POST", self.path, body=raw, headers=headers)
+                response = upstream.getresponse()
+                spending.answered(response.status)
+                self._return(response, spending)
 
     def _return(self, response: http.client.HTTPResponse, spending: Spending) -> None:
         self.send_response(response.status)
@@ -230,34 +210,40 @@ class _Inside(_Quiet):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         while part := response.read1(65_536):
-            if self.gate.is_over.is_set():
-                self.close_connection = True
-                return
             spending.see(part)
             self.wfile.write(b"%x\r\n%b\r\n" % (len(part), part))
+        if self.gate.is_over:
+            msg = "the trial is over"
+            raise ConnectionAbortedError(msg)
         # Only now does the client know that nothing is missing.
         self.wfile.write(b"0\r\n\r\n")
 
 
-def _outside(gate: Gate, context: ssl.SSLContext) -> type[_Quiet]:
-    inside = cast("type[_Inside]", type("Inside", (_Inside,), {"gate": gate}))
+def _outside(gate: Gate, access: Access, context: ssl.SSLContext) -> type[BaseHTTPRequestHandler]:
+    known = {"gate": gate, "access": access}
+    inside = cast("type[_Inside]", type("Inside", (_Inside,), known))
 
     class Outside(_Quiet):
+        def handle(self) -> None:
+            with contextlib.suppress(RefusedError), gate.holding(self.connection):
+                super().handle()
+
         def do_CONNECT(self) -> None:
-            if self.path != f"{gate.provider.host}:443":
+            if self.path != f"{access.provider.host}:443":
                 self.refuse("this host is not allowed")
                 return
             self.close_connection = True
             self.send_response(200)
             self.end_headers()
+            secure = context.wrap_socket(
+                self.connection, server_side=True, do_handshake_on_connect=False
+            )
             # A client that does not trust the trial's certificate, or leaves in the middle.
-            with (
-                contextlib.suppress(OSError),
-                context.wrap_socket(self.connection, server_side=True) as secure,
-            ):
+            with contextlib.suppress(OSError), secure, gate.holding(secure):
+                secure.do_handshake()
                 inside(secure, self.client_address, self.server)
 
-    Outside.gate = gate
+    Outside.gate, Outside.access = gate, access
     return Outside
 
 
@@ -274,7 +260,7 @@ def serve(
     """Yields the directory to mount into the container: the socket and the certificate to trust.
 
     ``place`` must not exist yet. It is closed to other users of the host. The directory in it is
-    not, because the container's user is another one.
+    not, because the container's user is another one. When this ends, no call is running any more.
     """
     place.mkdir(mode=0o700)
     try:
@@ -284,18 +270,19 @@ def serve(
         certificates = TrialCertificates.create(provider.host)
         (shown / "ca.pem").write_bytes(certificates.authority)
         (shown / "ca.pem").chmod(0o644)
-        gate = Gate(provider, models, limits, login, note, connect or _to_provider(provider.host))
+        gate = Gate(limits, note)
+        access = Access(provider, models, login, connect or _to_provider(provider.host))
         path = shown / "model.sock"
-        server = listen(path, _outside(gate, certificates.context), mode=0o666)
-        # The end of a trial does not wait for a client that says nothing.
-        server.daemon_threads = True
+        handler = _outside(gate, access, certificates.context)
+        server = listen(path, handler, mode=0o666, most=MAX_CONNECTIONS)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield shown
         finally:
-            gate.is_over.set()
             path.unlink(missing_ok=True)
             server.shutdown()
+            gate.end()
+            # Waits for the handlers. Each of them has just lost its connections.
             server.server_close()
     finally:
         shutil.rmtree(place)

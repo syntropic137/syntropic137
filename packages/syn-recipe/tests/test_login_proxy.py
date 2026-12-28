@@ -10,14 +10,18 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from syn_recipe.evals.login_proxy import Call, Limits, login_from, serve
-from syn_recipe.evals.model_calls import CLAUDE, RefusedError, Spending, read_body
+from syn_recipe.evals import gate as gates
+from syn_recipe.evals import login_proxy
+from syn_recipe.evals.gate import Call, Gate, Limits
+from syn_recipe.evals.login_proxy import login_from, serve
+from syn_recipe.evals.model_calls import CLAUDE, Cost, RefusedError, Spending, read_body
 from syn_recipe.runtime import forward
 
 if TYPE_CHECKING:
@@ -51,6 +55,9 @@ class World:
         self.calls: list[Call] = []
         self.received: list[tuple[str, dict[str, str], bytes]] = []
         self.answer = STREAM + STOP
+        self.status = 200
+        self.arrived, self.may_answer = threading.Event(), threading.Event()
+        self.may_answer.set()
         self.limits = Limits(requests=100, tokens=100_000)
         world = self
 
@@ -59,7 +66,9 @@ class World:
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 world.received.append((self.path, headers, raw))
-                self.send_response(200)
+                world.arrived.set()
+                world.may_answer.wait(30)
+                self.send_response(world.status)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Set-Cookie", "session=secret")
                 self.end_headers()
@@ -108,7 +117,11 @@ def _secure(shown: Path) -> http.client.HTTPConnection:
     client = _raw(shown)
     said = b""
     while not said.endswith(b"\r\n\r\n"):
-        said += client.recv(1)
+        part = client.recv(1)
+        if not part:
+            client.close()
+            raise ConnectionResetError
+        said += part
     assert b" 200 " in said.split(b"\r\n")[0]
     context = ssl.create_default_context(cafile=str(shown / "ca.pem"))
     connection = http.client.HTTPConnection("api.anthropic.com")
@@ -151,7 +164,7 @@ def test_the_provider_gets_the_real_login_and_the_client_never_does(world: World
     assert REAL.encode() not in said + in_the_container
     assert b"PRIVATE KEY" not in in_the_container
     (call,) = world.calls
-    assert (call.path, call.status, call.tokens, call.refused) == (path, 200, 22, "")
+    assert (call.path, call.status, call.tokens, call.problem) == (path, 200, 22, "")
 
 
 def _with(**more: object) -> JsonObject:
@@ -194,6 +207,8 @@ LINK = {"type": "image", "source": {"type": "url", "url": "https://x.test/secret
             ]
         ),
         _with(max_tokens="many"),
+        {k: v for k, v in ASK.items() if k != "max_tokens"},
+        _with(context_management={"edits": [{"type": "compact_20260112"}]}),
         json.dumps(ASK).replace('"max_tokens"', '"tools": [], "tools"').encode(),
         b'{"model": NaN}',
         b"[]",
@@ -207,7 +222,7 @@ def test_what_could_reach_out_at_the_provider_is_refused(
     with world.open() as shown:
         status, _ = ask(shown, body)
     assert (status, world.received) == (403, [])
-    assert [call.refused != "" for call in world.calls] == [True]
+    assert [call.problem != "" for call in world.calls] == [True]
 
 
 def test_the_agents_own_tools_may_look_like_anything(world: World) -> None:
@@ -280,29 +295,136 @@ def test_no_tunnel_leads_elsewhere(world: World, target: str) -> None:
     assert world.received == []
 
 
+# What the request can cost at most, as the proxy sees it.
+MOST = len(json.dumps(ASK)) + 5_000 + 1_000
+
+
 def test_a_trial_cannot_spend_more_than_its_share(world: World) -> None:
-    world.limits = Limits(requests=100, tokens=40)
+    # The first call really costs 22, so the second still fits, and the third does not.
+    world.limits = Limits(requests=100, tokens=MOST + 22)
     with world.open() as shown:
         assert [ask(shown)[0] for _ in range(3)] == [200, 200, 403]
-    world.limits = Limits(requests=1, tokens=100)
+    world.limits = Limits(requests=100, tokens=MOST - 1)
+    with world.open() as shown:
+        assert ask(shown)[0] == 403
+    world.limits = Limits(requests=1, tokens=MOST * 9)
     with world.open() as shown:
         assert [ask(shown)[0] for _ in range(2)] == [200, 403]
 
 
-def test_an_answer_that_was_cut_off_counts_in_full(world: World) -> None:
-    world.answer = STREAM
-    with world.open() as shown:
-        ask(shown)
-    assert world.calls[-1].tokens == 22 + 1000
+def test_two_calls_at_once_do_not_share_the_last_tokens(world: World) -> None:
+    world.limits = Limits(requests=100, tokens=MOST * 2 - 1)
+    world.may_answer.clear()
+    with world.open() as shown, ThreadPoolExecutor() as pool:
+        first = pool.submit(ask, shown)
+        assert world.arrived.wait(10)
+        assert ask(shown)[0] == 403
+        world.may_answer.set()
+        assert first.result(10)[0] == 200
+
+
+SAID = Cost(input=500, output=1000)
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "tokens"),
+    [
+        (STREAM + STOP, 200, 22),
+        # The input is known by then, the output is not.
+        (STREAM, 200, 15 + 1000),
+        (b"", 200, 1500),
+        (b"", 500, 1500),
+        (b'{"type":"error"}', 429, 0),
+        (b'{"type":"message","usage":{"input_tokens":3,"output_tokens":4}}', 200, 7),
+    ],
+)
+def test_what_an_answer_does_not_say_counts_in_full(
+    answer: bytes, status: int, tokens: int
+) -> None:
+    spending = Spending(SAID)
+    assert spending.total() == 0
+    spending.starts()
+    assert spending.total() == 1500
+    spending.answered(status)
+    spending.see(answer)
+    assert spending.total() == tokens
 
 
 @pytest.mark.parametrize("size", [1, 7, 10_000])
 def test_usage_is_found_wherever_the_answer_is_split(size: int) -> None:
     whole = STREAM + STOP
-    spending = Spending(1000)
+    spending = Spending(SAID)
+    spending.starts()
     for start in range(0, len(whole), size):
         spending.see(whole[start : start + size])
     assert spending.total() == 22
+
+
+def test_a_small_attachment_can_cost_a_lot() -> None:
+    def cost(kind: str) -> int:
+        block = {"type": kind, "source": {"type": "base64", "data": "aa"}}
+        inside = {"type": "tool_result", "tool_use_id": "t", "content": [block]}
+        body = _with(messages=[{"role": "user", "content": [inside]}])
+        return CLAUDE.check("/v1/messages", body, 100, frozenset({MODEL})).input
+
+    assert (cost("image"), cost("document")) == (15_100, 1_005_100)
+
+
+def test_counting_tokens_is_free(world: World) -> None:
+    world.limits = Limits(requests=100, tokens=0)
+    with world.open() as shown:
+        assert ask(shown, path="/v1/messages/count_tokens")[0] == 200
+
+
+def test_the_end_of_a_trial_cuts_a_call_that_is_running(world: World) -> None:
+    world.may_answer.clear()
+    with ThreadPoolExecutor() as pool:
+        with world.open() as shown:
+            running = pool.submit(ask, shown)
+            assert world.arrived.wait(10)
+            started = time.monotonic()
+        assert time.monotonic() - started < 10
+        # The call is in the log by now, at the most it can have cost.
+        (call,) = world.calls
+        assert (call.status, call.tokens, call.problem) == (
+            502,
+            MOST,
+            "no answer from the provider",
+        )
+        world.may_answer.set()
+        with pytest.raises((OSError, http.client.HTTPException)):
+            running.result(10)
+
+
+def test_more_clients_than_allowed_are_turned_away(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(login_proxy, "MAX_CONNECTIONS", 2)
+    with world.open() as shown:
+        held = [_secure(shown) for _ in range(2)]
+        with pytest.raises(ConnectionError):
+            _secure(shown)
+        for connection in held:
+            connection.close()
+
+
+def test_large_requests_do_not_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gates, "_MAX_HELD_BYTES", 100)
+    calls: list[Call] = []
+    gate = Gate(Limits(9, 9), calls.append)
+    with gate.room_for(60), pytest.raises(RefusedError), gate.room_for(60):
+        pass
+    with gate.room_for(60):
+        pass
+
+
+def test_a_trial_cannot_fill_the_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gates, "_MAX_LOGGED_REFUSALS", 2)
+    calls: list[Call] = []
+    gate = Gate(Limits(9, 9), calls.append)
+    for _ in range(5):
+        gate.refused(Call(0, "GET /", 403, 0, "no"))
+    assert len(calls) == 2
 
 
 def test_nothing_is_left_of_a_trial(world: World) -> None:
@@ -311,8 +433,9 @@ def test_nothing_is_left_of_a_trial(world: World) -> None:
         connection = _secure(shown)
     assert not world.place.exists()
     # Also not through a connection that was open already.
-    connection.request("POST", "/v1/messages", json.dumps(ASK))
-    assert connection.getresponse().status == 403
+    with pytest.raises((OSError, http.client.HTTPException)):
+        connection.request("POST", "/v1/messages", json.dumps(ASK))
+        connection.getresponse()
     assert world.received == []
 
 
@@ -347,10 +470,13 @@ def test_a_login_others_can_read_is_not_used(tmp_path: Path) -> None:
 def test_a_broken_login_says_nothing_about_the_host(world: World, tmp_path: Path) -> None:
     calls: list[Call] = []
     missing = login_from(tmp_path / "private-name")
-    models, limits = frozenset({MODEL}), Limits(9, 9)
+    models, limits = frozenset({MODEL}), Limits(9, MOST)
     with serve(CLAUDE, models, limits, missing, world.place, calls.append) as shown:
         status, said = ask(shown)
-    assert (status, b"private-name" in said) == (403, False)
+        assert (status, b"private-name" in said) == (502, False)
+        # Nothing was sent, so nothing is spent.
+        assert ask(shown)[0] == 502
+    assert [(call.status, call.tokens) for call in calls] == [(502, 0)] * 2
 
 
 def test_a_name_twice_is_refused_at_any_depth() -> None:
