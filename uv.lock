@@ -1561,12 +1561,14 @@ name = "syn-recipe"
 version = "1.0.6"
 source = { editable = "packages/syn-recipe" }
 dependencies = [
+    { name = "cryptography" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=46" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
