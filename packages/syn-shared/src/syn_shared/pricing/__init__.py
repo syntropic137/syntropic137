@@ -343,7 +343,53 @@ class ModelPricing:
 # ---------------------------------------------------------------------------
 
 MODEL_PRICING_TABLE: dict[ModelId, ModelPricing] = {
-    # --- Current generation (verified 2026-09-24) ---
+    # --- Current generation (read 2026-12-28) ---
+    # https://platform.claude.com/docs/en/about-claude/pricing . Fable 5.2 reads
+    # its cache at 0.025x of input, Opus 5.6 and Sonnet 5.6 at 0.05x.
+    ModelId.CLAUDE_FABLE_5_2: ModelPricing(
+        model_id=ModelId.CLAUDE_FABLE_5_2,
+        input_per_million=Decimal("8.00"),
+        output_per_million=Decimal("40.00"),
+        cache_creation_per_million=Decimal("10.00"),
+        cache_read_per_million=Decimal("0.20"),
+        cache_creation_1h_per_million=Decimal("16.00"),
+    ),
+    ModelId.CLAUDE_OPUS_5_6: ModelPricing(
+        model_id=ModelId.CLAUDE_OPUS_5_6,
+        input_per_million=Decimal("4.00"),
+        output_per_million=Decimal("20.00"),
+        cache_creation_per_million=Decimal("5.00"),
+        cache_read_per_million=Decimal("0.20"),
+        cache_creation_1h_per_million=Decimal("8.00"),
+    ),
+    ModelId.CLAUDE_SONNET_5_6: ModelPricing(
+        model_id=ModelId.CLAUDE_SONNET_5_6,
+        input_per_million=Decimal("2.00"),
+        output_per_million=Decimal("10.00"),
+        cache_creation_per_million=Decimal("2.50"),
+        cache_read_per_million=Decimal("0.10"),
+        cache_creation_1h_per_million=Decimal("4.00"),
+    ),
+    # https://developers.openai.com/api/docs/pricing , SHORT-CONTEXT (<=272K input)
+    # Standard tier, 30-minute cache write. The long-context tier (2x input and
+    # cache, 1.5x output) is not modelled, as for gpt-6.1-sol.
+    ModelId.GPT_6_3_ASTRA: ModelPricing(
+        model_id=ModelId.GPT_6_3_ASTRA,
+        input_per_million=Decimal("8.00"),
+        output_per_million=Decimal("40.00"),
+        cache_creation_per_million=Decimal("10.00"),
+        cache_read_per_million=Decimal("0.40"),
+        cache_creation_1h_per_million=Decimal("10.00"),
+    ),
+    ModelId.GPT_6_2_SOL: ModelPricing(
+        model_id=ModelId.GPT_6_2_SOL,
+        input_per_million=Decimal("2.00"),
+        output_per_million=Decimal("10.00"),
+        cache_creation_per_million=Decimal("2.50"),
+        cache_read_per_million=Decimal("0.10"),
+        cache_creation_1h_per_million=Decimal("2.50"),
+    ),
+    # --- Alias targets (verified 2026-09-24) ---
     # Opus 5.5: $4 in / $5 5-min cache write / $0.20 cache read / $20 out per
     # MTok. Native 1M context with no long-context premium. Cache read is an
     # explicit 0.05x of input, NOT the 0.10x multiplier above - do not derive it.
@@ -376,9 +422,8 @@ MODEL_PRICING_TABLE: dict[ModelId, ModelPricing] = {
     ),
     # Haiku 5.5: $0.10 in / $0.50 out per MTok for prompts up to 100K tokens
     # ($0.50 / $2.50 beyond; that tier is not modelled, so a long prompt is
-    # under-priced). Source: the claude-api skill bundled with claude-code
-    # 2.1.293, model table cached 2026-10-06. It states no cache rates; these
-    # are Haiku 4.5's ratios to input (1.25x write, 0.1x read), not a quote.
+    # under-priced). All five rates are published, read 2026-12-28:
+    # https://platform.claude.com/docs/en/about-claude/pricing
     # The `haiku` target since 2026-10-10, when Haiku 4.5 was retired.
     ModelId.CLAUDE_HAIKU_5_5: ModelPricing(
         model_id=ModelId.CLAUDE_HAIKU_5_5,

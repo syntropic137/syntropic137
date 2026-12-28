@@ -1,7 +1,8 @@
 """Pin the Opus 5.5, Sonnet 5.5, GPT-6-Sol, GPT-6.1-Sol and GPT-6-Luna rates field by field.
 
 Opus 5.5 and GPT-6-Sol were read 2026-09-24, GPT-6.1-Sol on 2026-10-06,
-Sonnet 5.5 and GPT-6-Luna on 2026-10-07.
+Sonnet 5.5 and GPT-6-Luna on 2026-10-07. The models in
+``READ_2026_12_28`` were read on that day.
 
 Same discipline as ``test_openai_published_rates``: the numbers are
 transcribed from the vendor pages and asserted literally, so a diff here is
@@ -55,6 +56,34 @@ GPT_6_1_SOL_PUBLISHED = ("2.00", "0.10", "2.50", "10.00")
 #: https://developers.openai.com/api/docs/pricing and
 #: https://developers.openai.com/api/docs/models/gpt-6-luna .
 GPT_6_LUNA_PUBLISHED = ("0.10", "0.01", "0.125", "0.50")
+
+
+#: (input, 5-min cache write, 1-hour cache write, cache read, output), from
+#: https://platform.claude.com/docs/en/about-claude/pricing and
+#: https://developers.openai.com/api/docs/pricing (short context, Standard).
+#: OpenAI has no 1-hour write; its rows repeat the 30-minute rate.
+READ_2026_12_28 = {
+    ModelId.CLAUDE_FABLE_5_2: ("8.00", "10.00", "16.00", "0.20", "40.00"),
+    ModelId.CLAUDE_OPUS_5_6: ("4.00", "5.00", "8.00", "0.20", "20.00"),
+    ModelId.CLAUDE_SONNET_5_6: ("2.00", "2.50", "4.00", "0.10", "10.00"),
+    ModelId.CLAUDE_HAIKU_5_5: ("0.10", "0.125", "0.20", "0.01", "0.50"),
+    ModelId.GPT_6_3_ASTRA: ("8.00", "10.00", "10.00", "0.40", "40.00"),
+    ModelId.GPT_6_2_SOL: ("2.00", "2.50", "2.50", "0.10", "10.00"),
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", READ_2026_12_28)
+def test_rates_match_the_vendor_page(model: ModelId) -> None:
+    pricing = resolve_model_pricing(model)
+    assert pricing is not None
+    assert (
+        pricing.input_per_million,
+        pricing.cache_creation_per_million,
+        pricing.cache_creation_1h_per_million,
+        pricing.cache_read_per_million,
+        pricing.output_per_million,
+    ) == tuple(Decimal(rate) for rate in READ_2026_12_28[model])
 
 
 @pytest.mark.unit
