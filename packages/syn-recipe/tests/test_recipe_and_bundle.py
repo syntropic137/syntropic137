@@ -207,6 +207,13 @@ def test_a_binary_key_cannot_quietly_win_either(tmp_path: Path) -> None:
         load_recipe(tmp_path / "recipe")
 
 
+def test_a_kelvin_sign_does_not_spell_hooks(tmp_path: Path) -> None:
+    root = write_recipe(tmp_path, [GUARD])
+    with (root / "recipe.yaml").open("a", encoding="utf-8") as f:
+        f.write('extra_paths: ["hoo\\u212As"]\n')
+    load_recipe(root)
+
+
 @pytest.mark.parametrize("path", ["./hooks/", "././hooks", "Hooks/a", "/hooks", "hooks/../a"])
 def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path, path: str) -> None:
     root = write_recipe(tmp_path, [GUARD])
