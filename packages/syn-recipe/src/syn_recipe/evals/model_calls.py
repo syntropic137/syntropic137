@@ -24,7 +24,7 @@ class RefusedError(Exception):
 
 @dataclass(frozen=True)
 class Cost:
-    """The most tokens a request can cost."""
+    """The most tokens a request can cost, as far as that can be told without its tokenizer."""
 
     input: int
     output: int
@@ -110,7 +110,7 @@ def _check_blocks(content: JsonValue) -> int:
         attached += _ATTACHMENT_TOKENS.get(kind, 0)
         if "source" in block:
             source = as_object(block["source"])
-            if source.get("type") not in _CLAUDE_SOURCES:
+            if as_text(source.get("type")) not in _CLAUDE_SOURCES:
                 raise RefusedError("content has to be in the request, not behind a link")
             if source["type"] == "content":
                 attached += _check_blocks(source.get("content"))
@@ -130,7 +130,7 @@ def _check_context(settings: JsonValue) -> None:
 def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]) -> Cost:
     if unknown := sorted(set(body) - _CLAUDE_FIELDS):
         raise RefusedError(f"the field {unknown[0][:40]!r} is not allowed")
-    if body.get("model") not in models:
+    if as_text(body.get("model")) not in models:
         raise RefusedError("this trial is for another model")
     tools = body.get("tools", [])
     if not isinstance(tools, list):

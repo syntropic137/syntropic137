@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +57,7 @@ class World:
         self.received: list[tuple[str, dict[str, str], bytes]] = []
         self.answer = STREAM + STOP
         self.status = 200
+        self.promised = 0
         self.arrived, self.may_answer = threading.Event(), threading.Event()
         self.may_answer.set()
         self.limits = Limits(requests=100, tokens=100_000)
@@ -71,6 +73,8 @@ class World:
                 self.send_response(world.status)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Set-Cookie", "session=secret")
+                if world.promised:
+                    self.send_header("Content-Length", str(world.promised))
                 self.end_headers()
                 self.wfile.write(world.answer)
 
@@ -207,6 +211,10 @@ LINK = {"type": "image", "source": {"type": "url", "url": "https://x.test/secret
             ]
         ),
         _with(max_tokens="many"),
+        _with(model=[MODEL]),
+        _with(model={"a": 1}),
+        _with(system=[{"type": "image", "source": {"type": ["url"]}}]),
+        _with(system=[{"type": ["text"]}]),
         {k: v for k, v in ASK.items() if k != "max_tokens"},
         _with(context_management={"edits": [{"type": "compact_20260112"}]}),
         json.dumps(ASK).replace('"max_tokens"', '"tools": [], "tools"').encode(),
@@ -394,6 +402,86 @@ def test_the_end_of_a_trial_cuts_a_call_that_is_running(world: World) -> None:
         world.may_answer.set()
         with pytest.raises((OSError, http.client.HTTPException)):
             running.result(10)
+
+
+def test_an_answer_that_was_cut_off_does_not_look_complete(world: World) -> None:
+    world.promised = len(world.answer) + 1
+    with world.open() as shown, pytest.raises((OSError, http.client.HTTPException)):
+        ask(shown)
+    assert [(call.status, call.problem) for call in world.calls] == [(200, "cut off")]
+
+
+def test_the_end_of_a_trial_does_not_wait_for_a_connection(world: World, tmp_path: Path) -> None:
+    connecting, may_connect = threading.Event(), threading.Event()
+    calls: list[Call] = []
+
+    class Slow(http.client.HTTPConnection):
+        def connect(self) -> None:
+            connecting.set()
+            may_connect.wait(30)
+            super().connect()
+
+    models, limits = frozenset({MODEL}), Limits(9, MOST)
+    port = world.provider.server_port
+    with ThreadPoolExecutor() as pool:
+        with serve(
+            CLAUDE,
+            models,
+            limits,
+            lambda: REAL,
+            tmp_path / "slow",
+            calls.append,
+            connect=lambda: Slow("127.0.0.1", port, timeout=10),
+        ) as shown:
+            running = pool.submit(ask, shown)
+            assert connecting.wait(10)
+            started = time.monotonic()
+        assert time.monotonic() - started < 10
+        may_connect.set()
+        with pytest.raises((OSError, http.client.HTTPException)):
+            running.result(10)
+    assert [(call.status, call.tokens) for call in calls] == [(502, 0)]
+    assert world.received == []
+
+
+def test_nothing_of_a_refused_body_is_left_while_the_client_is_told(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Body(dict[str, object]):
+        pass
+
+    bodies: list[weakref.ref[Body]] = []
+    left: list[object] = []
+
+    def read(raw: bytes) -> Body:
+        body = Body(json.loads(raw))
+        bodies.append(weakref.ref(body))
+        return body
+
+    def refuse(handler: login_proxy._Quiet, why: str) -> None:
+        left.extend(body() for body in bodies)
+        left.append(handler.gate._held_bytes)
+        told(handler, why)
+
+    told = login_proxy._Quiet.refuse
+    monkeypatch.setattr(login_proxy, "read_body", read)
+    monkeypatch.setattr(login_proxy._Quiet, "refuse", refuse)
+    with world.open() as shown:
+        assert ask(shown, _with(model="another"))[0] == 403
+    assert left == [None, 0]
+
+
+def test_a_bug_does_not_fill_the_hosts_log(
+    world: World, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def read(raw: bytes) -> None:
+        raise TypeError(raw)
+
+    monkeypatch.setattr(login_proxy, "read_body", read)
+    with world.open() as shown, pytest.raises((OSError, http.client.HTTPException)):
+        ask(shown)
+    assert [(call.status, call.problem) for call in world.calls] == [(500, "a bug: TypeError")]
+    assert "Traceback" not in capfd.readouterr().err
 
 
 def test_more_clients_than_allowed_are_turned_away(

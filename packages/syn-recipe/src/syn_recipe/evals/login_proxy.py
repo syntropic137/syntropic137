@@ -90,6 +90,37 @@ def _to_provider(host: str) -> Callable[[], http.client.HTTPConnection]:
     )
 
 
+def _connected(upstream: http.client.HTTPConnection, gate: Gate) -> http.client.HTTPConnection:
+    """Connects in a thread of its own, because nothing can interrupt a name lookup.
+
+    If the trial ends first, that thread may stay a little longer. It knows no login.
+    """
+    done, is_unwanted = threading.Event(), threading.Event()
+    problems: list[Exception] = []
+
+    def connect() -> None:
+        try:
+            upstream.connect()
+        except (OSError, http.client.HTTPException) as err:
+            problems.append(err)
+        done.set()
+        if is_unwanted.is_set():
+            upstream.close()
+
+    threading.Thread(target=connect, daemon=True).start()
+    end = time.monotonic() + _CONNECT_TIMEOUT_S
+    while not done.wait(0.05):
+        if gate.is_over or time.monotonic() > end:
+            is_unwanted.set()
+            if done.is_set():
+                upstream.close()
+            msg = "no connection"
+            raise ConnectionAbortedError(msg)
+    if problems:
+        raise problems[0]
+    return upstream
+
+
 class _Quiet(BaseHTTPRequestHandler):
     timeout = _CLIENT_TIMEOUT_S
     gate: Gate
@@ -155,17 +186,36 @@ class _Inside(_Quiet):
         try:
             size = self._size()
             with self.gate.room_for(size):
-                raw = self.rfile.read(size)
-                if len(raw) != size:
-                    raise RefusedError("the request ended early")
-                with self.gate.parsing:
-                    cost = self.access.provider.check(
-                        self.path, read_body(raw), len(raw), self.access.models
-                    )
-                self.gate.reserve(cost.total)
-                self._call(raw, cost)
+                why = self._take(size)
         except RefusedError as err:
-            self.refuse(str(err))
+            why = str(err)
+        # Only here, because it can take a while and nothing of the body is left by now.
+        if why:
+            self.refuse(why)
+
+    def _take(self, size: int) -> str:
+        """Returns why not. An exception would keep the body for as long as somebody has it."""
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            return "the request ended early"
+        with self.gate.parsing:
+            cost = self._cost(raw)
+        if isinstance(cost, str):
+            return cost
+        try:
+            self.gate.reserve(cost.total)
+        except RefusedError as err:
+            return str(err)
+        self._call(raw, cost)
+        return ""
+
+    def _cost(self, raw: bytes) -> Cost | str:
+        try:
+            return self.access.provider.check(
+                self.path, read_body(raw), len(raw), self.access.models
+            )
+        except RefusedError as err:
+            return str(err)
 
     def _call(self, raw: bytes, cost: Cost) -> None:
         """One line in the log for every call, whatever happens to it."""
@@ -189,9 +239,7 @@ class _Inside(_Quiet):
         access = self.access
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _NOT_FORWARDED}
         headers |= {**access.provider.login_header(access.login()), "Accept-Encoding": "identity"}
-        upstream = access.connect()
-        with contextlib.closing(upstream):
-            upstream.connect()
+        with contextlib.closing(_connected(access.connect(), self.gate)) as upstream:
             connection = cast("socket.socket", upstream.sock)
             connection.settimeout(_ANSWER_TIMEOUT_S)
             # Refused if the trial ended in the meantime, and nothing was sent then.
@@ -212,8 +260,8 @@ class _Inside(_Quiet):
         while part := response.read1(65_536):
             spending.see(part)
             self.wfile.write(b"%x\r\n%b\r\n" % (len(part), part))
-        if self.gate.is_over:
-            msg = "the trial is over"
+        if self.gate.is_over or response.length:
+            msg = "the answer is not complete"
             raise ConnectionAbortedError(msg)
         # Only now does the client know that nothing is missing.
         self.wfile.write(b"0\r\n\r\n")
@@ -225,8 +273,14 @@ def _outside(gate: Gate, access: Access, context: ssl.SSLContext) -> type[BaseHT
 
     class Outside(_Quiet):
         def handle(self) -> None:
-            with contextlib.suppress(RefusedError), gate.holding(self.connection):
-                super().handle()
+            try:
+                with gate.holding(self.connection):
+                    super().handle()
+            except (RefusedError, OSError):
+                pass
+            except Exception as err:
+                # The server would print a traceback for each, as often as the agent likes.
+                gate.refused(Call(time.time(), "", 500, 0, f"a bug: {type(err).__name__}"))
 
         def do_CONNECT(self) -> None:
             if self.path != f"{access.provider.host}:443":
@@ -279,9 +333,10 @@ def serve(
         try:
             yield shown
         finally:
+            # First, so that nothing is sent while the rest stops.
+            gate.end()
             path.unlink(missing_ok=True)
             server.shutdown()
-            gate.end()
             # Waits for the handlers. Each of them has just lost its connections.
             server.server_close()
     finally:
