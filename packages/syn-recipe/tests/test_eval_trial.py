@@ -6,10 +6,12 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import yaml
@@ -17,7 +19,7 @@ from recipe_fixtures import ALLOW, STOP, write_recipe
 
 from syn_recipe.bundle import GateResult, tree_digest
 from syn_recipe.evals import broker, grading, harness
-from syn_recipe.evals.broker import clean
+from syn_recipe.evals.broker import Submission, clean, serve
 from syn_recipe.evals.grading import NoVerdictError, UnusableTaskError
 from syn_recipe.evals.pack import Outcome, Pack
 from syn_recipe.evals.runner import ExperimentChangedError, Runner, exclusive, read_rows, unfinished
@@ -48,6 +50,7 @@ from syn_recipe.tools import InvalidCallError, ToolResult
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from syn_recipe.evals.broker import Builder
     from syn_recipe.evals.pack import Task
     from syn_recipe.manifest import Hook
     from syn_recipe.runtime.hook_dispatch import JsonObject
@@ -3179,3 +3182,18 @@ def test_a_submission_leaves_the_runners_clone_alone(runner: Runner, tmp_path: P
     assert git("ls-tree", "-r", "--name-only", sha, cwd=runner.clone) == "value.txt"
     assert git("rev-parse", f"{sha}^", cwd=runner.clone) == task.base
     assert git("status", "--porcelain", "--branch", cwd=runner.clone) == before
+
+
+def test_the_broker_answers_on_a_socket_that_ends_with_the_trial(tmp_path: Path) -> None:
+    # Longer than the path of a socket may be.
+    place = tmp_path / ("a" * 120) / "bin"
+    submission = Submission(tmp_path, "base", (), "pkg", ("test",))
+    # The broker refuses this operation before it needs a builder.
+    builder = cast("Builder", None)
+    with serve(builder, submission, place, sys.executable) as client:
+        assert stat.S_IMODE((place / "build.sock").stat().st_mode) == 0o600
+        asked = subprocess.run([client, "push"], capture_output=True, text=True, check=False)
+    assert (asked.returncode, "use one of: test" in asked.stdout) == (2, True), asked.stderr
+    assert sorted(path.name for path in place.iterdir()) == ["build"]
+    late = subprocess.run([client, "test"], capture_output=True, text=True, check=False)
+    assert (late.returncode, "no answer from the build broker" in late.stdout) == (3, True)

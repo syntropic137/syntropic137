@@ -53,7 +53,7 @@ sandbox could not start the right program through it. If a harness needs more th
 with `--expose`. A change to the harness's own file, to Python, to this package or to an exposed path stops the experiment. A change to the system directories
 is not noticed, so install nothing there between runs.
 
-It builds its uncommitted files through a local broker, which commits them on the real base in the
+It builds its uncommitted files through a local broker on a Unix socket, which commits them on the real base in the
 runner's own checkout. The agent chooses only the operation. Nothing is pushed.
 
 **The network is not isolated**, because the agent has to reach its model. An agent that can reach the

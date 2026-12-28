@@ -11,12 +11,14 @@ import itertools
 import json
 import os
 import re
-import secrets
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from importlib import resources
+from pathlib import Path
+from socketserver import ThreadingUnixStreamServer
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
@@ -26,7 +28,6 @@ from syn_recipe.tools import InvalidCallError, ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
@@ -341,15 +342,14 @@ def _for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
 def serve(
     builder: Builder, submission: Submission, client_dir: Path, python: str
 ) -> Iterator[Path]:
-    """Accept builds until the block ends. Yields the client the agent runs."""
-    # Another process of this user could find the port. The path makes that useless.
-    secret = f"/{secrets.token_urlsafe(24)}"
+    """Accept builds until the block ends. Yields the client the agent runs.
+
+    On a socket beside the client, not a port: whoever sees that directory may build, and in
+    the sandbox that is the agent of this trial alone.
+    """
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            if not secrets.compare_digest(self.path, secret):
-                self.send_error(404)
-                return
             request = as_object(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             status, answer = _answer(builder, submission, request)
             body = json.dumps(answer).encode()
@@ -366,17 +366,19 @@ def serve(
         # A client that connects and says nothing must not hold up the end of the trial.
         timeout = 30
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    # server_close() then waits for a build that is still running: it uses the checkout.
-    server.daemon_threads = False
     client = client_dir / "build"
     client_dir.mkdir(parents=True, exist_ok=True)
     source = resources.files("syn_recipe.runtime").joinpath("build_client.py").read_text()
     client.write_text(f"#!{python}\n{source}")
     client.chmod(0o755)
-    address = client_dir / "build.address"
-    address.touch(mode=0o600)
-    address.write_text(f"http://127.0.0.1:{server.server_port}{secret}")
+    path = client_dir / "build.sock"
+    # The path of a socket has room for about 100 bytes, so it is bound through a short link.
+    with tempfile.TemporaryDirectory() as short:
+        link = Path(short) / "d"
+        link.symlink_to(client_dir.resolve(), target_is_directory=True)
+        # server_close() waits for a build that is still running: it uses the checkout.
+        server = ThreadingUnixStreamServer(str(link / path.name), Handler)
+    path.chmod(0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield client
@@ -384,6 +386,7 @@ def serve(
         submission.is_over.set()
         server.shutdown()
         server.server_close()
+        path.unlink(missing_ok=True)
 
 
 def _answer(
