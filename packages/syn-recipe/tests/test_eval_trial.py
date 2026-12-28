@@ -1010,7 +1010,8 @@ def test_a_job_with_an_incomplete_report_grades_nothing_later(
 
     with pytest.raises(NoVerdictError, match="did not list the tests"):
         builder._checked(bare, "c", "pkg", keep)
-    assert builder._checked(bare, "c", "pkg", None).outcome is ExitClass.NO_VERDICT
+    checked = builder._checked(bare, "c", "pkg", None)
+    assert (checked.outcome, checked.retry) == (ExitClass.NO_VERDICT, Retry.INSPECT_FIRST)
 
 
 @pytest.mark.parametrize(
