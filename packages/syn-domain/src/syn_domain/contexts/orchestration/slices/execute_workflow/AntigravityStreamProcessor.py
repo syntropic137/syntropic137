@@ -59,6 +59,7 @@ from syn_shared.antigravity_stream import (
     ANTIGRAVITY_STATUS_SUCCESS,
     ANTIGRAVITY_TOOL_NAMES,
     AntigravityEvent,
+    AntigravityLine,
     AntigravityResult,
     AntigravityStep,
     AntigravityStepState,
@@ -120,6 +121,11 @@ class _ToolCall:
             changes_nothing=tool_call_changes_nothing(name, given.command),
             outside=tool_call_reaches_outside(name, given.command),
         )
+
+
+def _is_finished(step: AntigravityStep) -> bool:
+    """Only a state known to be final ends a step; its outcome is read once, then."""
+    return step.state in (AntigravityStepState.DONE, AntigravityStepState.ERROR)
 
 
 def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
@@ -279,23 +285,27 @@ class AntigravityStreamProcessor:
         return True, over
 
     async def _process_line(self, line: str) -> None:
-        event = parse_antigravity_line(line)
-        if event is None:
-            if line.lstrip().startswith("{"):
-                # It may have been a tool call in a shape a newer agy uses, so a
-                # restart on another agent must not assume nothing happened.
-                self._collector.note_agent_activity(outside=True)
-                logger.warning("Unreadable antigravity line: %s", line[:100])
+        if not line.lstrip().startswith("{"):
             return
-        if event.event == AntigravityEvent.INIT and event.init is not None:
-            self._note_leader(event.conversation_id)
-            if self._announced_model is None:
-                self._announced_model = announced_model_from(event.init.model)
-                self._collector.note_observed_model(self._announced_model)
-        elif event.event == AntigravityEvent.STEP_UPDATE and event.step_update is not None:
+        event = parse_antigravity_line(line)
+        if event is not None and event.event == AntigravityEvent.INIT:
+            self._note_init(event)
+        elif event is not None and event.event == AntigravityEvent.RESULT:
+            if event.result is not None:
+                self._handle_result(event.result)
+        elif event is not None and event.step_update is not None:
             await self._handle_step(event.step_update)
-        elif event.event == AntigravityEvent.RESULT and event.result is not None:
-            self._handle_result(event.result)
+        else:
+            # It may be a tool call in a shape a newer agy uses, so a restart on
+            # another agent must not assume that nothing happened.
+            self._collector.note_agent_activity(outside=True)
+            logger.warning("Unreadable antigravity line: %s", line[:100])
+
+    def _note_init(self, event: AntigravityLine) -> None:
+        self._note_leader(event.conversation_id)
+        if self._announced_model is None and event.init is not None:
+            self._announced_model = announced_model_from(event.init.model)
+            self._collector.note_observed_model(self._announced_model)
 
     def _note_leader(self, conversation_id: str | None) -> None:
         """FIRST wins: a delegate's line must not rebind the leader (#895)."""
@@ -315,7 +325,7 @@ class AntigravityStreamProcessor:
             # A step type nobody has seen may have done anything, anywhere.
             self._collector.note_agent_activity(outside=True)
         await self._record_usage(step_id, step)
-        if step.state != AntigravityStepState.ACTIVE:
+        if _is_finished(step):
             self._finished_steps.add(step_id)
 
     async def _handle_tool(self, step_id: str, step: AntigravityStep) -> None:
@@ -325,7 +335,7 @@ class AntigravityStreamProcessor:
         )
         if step_id in self._finished_steps:
             return
-        if step.state == AntigravityStepState.ACTIVE:
+        if not _is_finished(step):
             if step_id in self._started_calls:
                 return
             self._started_calls.add(step_id)
@@ -355,7 +365,7 @@ class AntigravityStreamProcessor:
         if step.conversation_id != self._leader_id or step_id in self._finished_steps:
             return
         said = self._partial_text.pop(step_id, "") + (step.text_delta or "")
-        if step.state == AntigravityStepState.ACTIVE:
+        if not _is_finished(step):
             self._partial_text[step_id] = said
         else:
             self._take_message(said)
@@ -367,11 +377,7 @@ class AntigravityStreamProcessor:
 
     async def _record_usage(self, step_id: str, step: AntigravityStep) -> None:
         used = step.usage
-        if (
-            used is None
-            or step_id in self._finished_steps
-            or step.state == AntigravityStepState.ACTIVE
-        ):
+        if used is None or step_id in self._finished_steps or not _is_finished(step):
             return
         self._observed = self._observed.plus(used)
         self._tokens.record(used.input_tokens, used.output_tokens, 0, used.cache_read_tokens)

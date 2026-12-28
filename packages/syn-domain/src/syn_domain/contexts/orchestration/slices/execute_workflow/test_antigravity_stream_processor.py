@@ -269,8 +269,22 @@ async def test_an_unknown_tool_or_step_may_have_done_anything() -> None:
 
 
 async def test_a_step_in_a_shape_we_cannot_read_may_have_done_anything() -> None:
-    _, seen, _ = await _run([_tool_line("DONE", tool_name="edit_file", tool_info="new shape")])
-    assert seen.activity == [(False, True)]
+    lines = [
+        _tool_line("DONE", tool_name="edit_file", tool_info="new shape"),
+        '{"event": "step_update", "step": {"step_type": "tool", "tool_name": "run_command"}}',
+        '{"event": "tool_call", "tool_call": {"name": "run_command"}}',
+    ]
+    _, seen, _ = await _run(lines)
+    assert seen.activity == [(False, True)] * 3
+
+
+@pytest.mark.parametrize("state", [None, "PENDING"])
+async def test_a_step_in_no_known_final_state_has_no_outcome_yet(state: str | None) -> None:
+    failure = {"error": {"message": "file does not exist"}}
+    unclear = _tool_line("ACTIVE", tool_name="edit_file").replace('"ACTIVE"', json.dumps(state))
+    lines = [unclear, _tool_line("ERROR", tool_name="edit_file", tool_info=failure)]
+    _, seen, _ = await _run(lines)
+    assert seen.completed == [("Edit", False, "file does not exist")]
 
 
 async def test_a_subagent_does_not_speak_for_the_phase() -> None:
