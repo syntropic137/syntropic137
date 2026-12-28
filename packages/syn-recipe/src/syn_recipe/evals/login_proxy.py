@@ -95,14 +95,12 @@ def _connected(upstream: http.client.HTTPConnection, gate: Gate) -> http.client.
 
     If the trial ends first, that thread may stay a little longer. It knows no login.
     """
-    done, is_unwanted = threading.Event(), threading.Event()
-    problems: list[Exception] = []
+    done, is_open, is_unwanted = threading.Event(), threading.Event(), threading.Event()
 
     def connect() -> None:
-        try:
+        with contextlib.suppress(OSError, http.client.HTTPException):
             upstream.connect()
-        except (OSError, http.client.HTTPException) as err:
-            problems.append(err)
+            is_open.set()
         done.set()
         if is_unwanted.is_set():
             upstream.close()
@@ -114,10 +112,11 @@ def _connected(upstream: http.client.HTTPConnection, gate: Gate) -> http.client.
             is_unwanted.set()
             if done.is_set():
                 upstream.close()
-            msg = "no connection"
-            raise ConnectionAbortedError(msg)
-    if problems:
-        raise problems[0]
+            break
+    # Not the exception of the other thread: with it, the request would stay in memory.
+    if is_unwanted.is_set() or not is_open.is_set():
+        msg = "no connection"
+        raise ConnectionAbortedError(msg)
     return upstream
 
 
@@ -238,12 +237,14 @@ class _Inside(_Quiet):
     def _exchange(self, raw: bytes, spending: Spending) -> None:
         access = self.access
         headers = {k: v for k, v in self.headers.items() if k.lower() not in _NOT_FORWARDED}
-        headers |= {**access.provider.login_header(access.login()), "Accept-Encoding": "identity"}
         with contextlib.closing(_connected(access.connect(), self.gate)) as upstream:
             connection = cast("socket.socket", upstream.sock)
             connection.settimeout(_ANSWER_TIMEOUT_S)
             # Refused if the trial ended in the meantime, and nothing was sent then.
             with self.gate.holding(connection):
+                # Not earlier, so that an attempt that fails never holds the login.
+                headers |= access.provider.login_header(access.login())
+                headers["Accept-Encoding"] = "identity"
                 spending.starts()
                 upstream.request("POST", self.path, body=raw, headers=headers)
                 response = upstream.getresponse()

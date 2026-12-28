@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import http.client
 import json
 import socket
@@ -469,6 +470,42 @@ def test_nothing_of_a_refused_body_is_left_while_the_client_is_told(
     with world.open() as shown:
         assert ask(shown, _with(model="another"))[0] == 403
     assert left == [None, 0]
+
+
+def test_nothing_of_a_call_is_left_when_there_is_no_connection(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spendings: list[weakref.ref[Spending]] = []
+    logins: list[str] = []
+
+    def spending(cost: Cost) -> Spending:
+        made = Spending(cost)
+        spendings.append(weakref.ref(made))
+        return made
+
+    class Broken(http.client.HTTPConnection):
+        def connect(self) -> None:
+            raise ConnectionRefusedError
+
+    def login() -> str:
+        logins.append(REAL)
+        return REAL
+
+    monkeypatch.setattr(login_proxy, "Spending", spending)
+    calls: list[Call] = []
+    models, limits = frozenset({MODEL}), Limits(9, MOST)
+    place = tmp_path / "broken"
+    # What only the collector would find counts as left.
+    gc.disable()
+    try:
+        with serve(
+            CLAUDE, models, limits, login, place, calls.append, connect=lambda: Broken("x.test")
+        ) as shown:
+            assert [ask(shown)[0] for _ in range(3)] == [502] * 3
+        assert [made() for made in spendings] == [None] * 3
+    finally:
+        gc.enable()
+    assert logins == []
 
 
 def test_a_bug_does_not_fill_the_hosts_log(
