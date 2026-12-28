@@ -63,6 +63,8 @@ def test_the_non_anthropic_set_is_the_openai_rows() -> None:
     # Guards the classifier above: a Claude id that stopped matching "claude-"
     # would silently move its row to the weaker rule.
     openai_rows = {
+        ModelId.GPT_6_3_ASTRA,
+        ModelId.GPT_6_2_SOL,
         ModelId.GPT_6_1_SOL,
         ModelId.GPT_6_SOL,
         ModelId.GPT_6_LUNA,

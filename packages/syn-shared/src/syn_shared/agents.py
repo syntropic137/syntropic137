@@ -351,7 +351,14 @@ class ModelId(StrEnum):
     fallback.
     """
 
-    # --- Current generation (verified 2026-09-24; gpt-6.1-sol 2026-10-06) ---
+    # --- Current generation (verified 2026-12-28) ---
+    # No alias targets these yet: see CLAUDE_MODEL_ALIAS_TARGETS.
+    CLAUDE_FABLE_5_2 = "claude-fable-5-2"
+    CLAUDE_OPUS_5_6 = "claude-opus-5-6"
+    CLAUDE_SONNET_5_6 = "claude-sonnet-5-6"
+    GPT_6_3_ASTRA = "gpt-6.3-astra"
+    GPT_6_2_SOL = "gpt-6.2-sol"
+    # --- Alias targets (verified 2026-09-24; gpt-6.1-sol 2026-10-06) ---
     CLAUDE_OPUS_5_5 = "claude-opus-5-5"
     CLAUDE_SONNET_5_5 = "claude-sonnet-5-5"  # verified 2026-10-07
     CLAUDE_HAIKU_5_5 = "claude-haiku-5-5"  # in claude-code 2.1.293, 2026-10-10
@@ -403,6 +410,10 @@ CODEX_MODEL_ALIAS_TARGETS: dict[CodexModelAlias, ModelId] = {
 
 
 CLAUDE_MODEL_ALIAS_TARGETS: dict[ModelAlias, ModelId] = {
+    # `opus` and `sonnet` wait for a newer CLI in the workspace image. Probed
+    # 2026-12-28: the pinned claude-code 2.1.293 runs claude-opus-5-6 and
+    # claude-sonnet-5-6, but does not recognize them and gives claude-opus-5-6
+    # a 200K context window, where claude-opus-5-5 gets 1M.
     # claude-code 2.1.280 moved `opus` to Opus 5.5; probed on 2.1.281, the CLI
     # reports it as exactly `claude-opus-5-5` (no `[1m]` suffix).
     ModelAlias.OPUS: ModelId.CLAUDE_OPUS_5_5,
@@ -622,6 +633,9 @@ class PhaseModelDefaults:
 
 CLAUDE_MODEL_IDS: frozenset[ModelId] = frozenset(
     {
+        ModelId.CLAUDE_FABLE_5_2,
+        ModelId.CLAUDE_OPUS_5_6,
+        ModelId.CLAUDE_SONNET_5_6,
         ModelId.CLAUDE_OPUS_5_5,
         ModelId.CLAUDE_SONNET_5_5,
         ModelId.CLAUDE_HAIKU_5_5,
@@ -643,6 +657,8 @@ CLAUDE_MODEL_IDS: frozenset[ModelId] = frozenset(
 
 CODEX_MODEL_IDS: frozenset[ModelId] = frozenset(
     {
+        ModelId.GPT_6_3_ASTRA,
+        ModelId.GPT_6_2_SOL,
         ModelId.GPT_6_1_SOL,
         ModelId.GPT_6_SOL,
         ModelId.GPT_6_LUNA,
