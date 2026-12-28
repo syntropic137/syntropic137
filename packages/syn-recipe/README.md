@@ -56,8 +56,10 @@ in the state directory; a missing dispatcher leaves none.
 
 Path patterns are relative to the workspace and ignore letter case.
 
-A tool the dispatcher does not know is treated as a shell if it carries a command line.
-Otherwise no `tools` entry matches it.
+Every hook with `on_failure: deny` sees a tool the dispatcher does not know, because it could be
+the very thing the guard is for under a new name. Its `kind` is a guess (`shell` if it carries a
+command line, `mcp` if its name says so) or `null`. Known harmless tools, such as `TodoWrite`, are not
+shown to guards. The list is `_NO_GUARD_NEEDED` in `runtime/hook_dispatch.py`.
 
 ## Write a tool contract
 

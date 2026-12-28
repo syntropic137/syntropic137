@@ -105,6 +105,46 @@ def test_a_path_that_cannot_be_read_is_looked_at_only_by_a_guard() -> None:
     assert not matches(hook(("edit",), ("generated/**",), on_failure="warn"), event, "/w")
 
 
+@pytest.mark.parametrize("tools", [("shell",), ("write",), ("mcp",)])
+def test_a_guard_sees_a_tool_nobody_knows(tools: tuple[str, ...]) -> None:
+    renamed = read_event("claude", "pre-tool", claude("NewRunner", {"argv": ["rm", "a"]}))
+    assert renamed.tool_kind is None
+    assert matches(hook(tools), renamed, "/w")
+    assert not matches(hook(tools, on_failure="warn"), renamed, "/w")
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input"),
+    [
+        ("edit_mcp_config", {"path": "mcp.json"}),
+        ("text_editor", {"command": "create", "path": "mcp.json"}),
+    ],
+)
+def test_a_guessed_kind_does_not_hide_a_tool_from_a_guard(
+    name: str, tool_input: dict[str, str]
+) -> None:
+    event = read_event("claude", "pre-tool", claude(name, tool_input))
+    assert matches(hook(("edit",), ("mcp.json",)), event, "/w")
+    assert event.paths == ("mcp.json",)
+
+
+def test_only_a_harness_with_mcp_vouches_for_an_mcp_name() -> None:
+    guard = hook(("edit",), ("mcp.json",))
+    payload = claude("mcp__edit_config", {"path": "mcp.json"})
+    assert matches(guard, read_event("pi", "pre-tool", payload), "/w")
+    assert not matches(guard, read_event("claude", "pre-tool", payload), "/w")
+
+
+def test_a_guard_does_not_see_a_tool_known_to_be_harmless() -> None:
+    for harness, payload in (
+        ("claude", claude("TodoWrite", {})),
+        ("codex", claude("update_plan", {})),
+        ("antigravity", agy("search_web", {})),
+    ):
+        event = read_event(harness, "pre-tool", payload)
+        assert not matches(hook(("shell",)), event, "/w")
+
+
 def test_a_codex_patch_that_adds_a_file_is_a_write_too() -> None:
     event = read_event("codex", "pre-tool", claude("apply_patch", {"command": PATCH}))
     assert matches(hook(("write",), ("gen/**",)), event, "/w")

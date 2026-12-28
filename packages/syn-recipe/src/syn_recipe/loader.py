@@ -78,21 +78,61 @@ def read_yaml[M: BaseModel](path: Path, model: type[M]) -> M:
         raise RecipeError(msg) from err
 
 
+def _names_a_program(command: str) -> bool:
+    """A name on PATH, an absolute path, or ./file inside the tool's own directory.
+
+    Anything else could also mean a file in the workspace, where an agent can write. That
+    includes a backslash and C:run, on Windows.
+    """
+    if "\\" in command:
+        return False
+    if command.startswith("./"):
+        return command != "./" and ".." not in command.split("/")
+    return command.startswith("/") or not (command.startswith(".") or set(command) & {"/", ":"})
+
+
 def _load_tool(directory: Path) -> Tool:
     links = [p for p in directory.rglob("*") if p.is_symlink()]
     if directory.is_symlink() or links:
         msg = f"{directory}: a tool may not contain symlinks, they would escape the bundle digest"
         raise RecipeError(msg)
+    if not directory.is_dir():
+        msg = f"{directory}: everything in tools/ has to be a folder with a tool.yaml"
+        raise RecipeError(msg)
     manifest = read_yaml(directory / "tool.yaml", ToolManifest)
-    if manifest.command.startswith("."):
-        script = directory / manifest.command
-        if not script.resolve().is_relative_to(directory.resolve()) or not script.is_file():
-            msg = f"{directory}/tool.yaml: command {manifest.command} is not a file in this tool"
-            raise RecipeError(msg)
-    elif "/" in manifest.command and not manifest.command.startswith("/"):
-        msg = f"{directory}/tool.yaml: start command {manifest.command} with ./ to mean this tool"
+    if not _names_a_program(manifest.command):
+        msg = (
+            f"{directory}/tool.yaml: command {manifest.command} has to be a program name, an "
+            "absolute path, or ./file for a file in this tool"
+        )
+        raise RecipeError(msg)
+    if manifest.command.startswith("./") and not (directory / manifest.command).is_file():
+        msg = f"{directory}/tool.yaml: command {manifest.command} is not a file in this tool"
         raise RecipeError(msg)
     return Tool(ref=directory.name, directory=directory, manifest=manifest)
+
+
+def _read_hooks(folder: Path) -> HookManifest | None:
+    """Hooks somebody wrote and nothing loads are the failure hooks exist to prevent."""
+    # Not only exists(): it follows links, and a dangling one is an entry too.
+    if not folder.exists() and not folder.is_symlink():
+        return None
+    names = {p.name for p in folder.iterdir()} if folder.is_dir() else set[str]()
+    if names != {"hooks.yaml"}:
+        found = ", ".join(sorted(names)) or "nothing"
+        msg = f"{folder}: has to hold hooks.yaml and nothing else, and holds {found}"
+        raise RecipeError(msg)
+    return read_yaml(folder / "hooks.yaml", HookManifest)
+
+
+def _first_part(path: str) -> str:
+    """The first real part of a path, by the rule the standard's own loader uses."""
+    return next((part for part in path.split("/") if part not in ("", ".")), "")
+
+
+def _is_hooks(part: str) -> bool:
+    """ASCII letter case only, as in the standard: a Kelvin sign is not a ``k``."""
+    return part.isascii() and part.lower() == "hooks"
 
 
 def load_recipe(root: Path) -> RecipeExtensions:
@@ -100,17 +140,16 @@ def load_recipe(root: Path) -> RecipeExtensions:
     root = root.resolve()
     tools_dir, hooks_file = root / "tools", root / "hooks" / "hooks.yaml"
     recipe = read_yaml(root / "recipe.yaml", _RecipeRoot)
-    if any(p.strip("./").split("/")[0] == "hooks" for p in recipe.extra_paths):
+    if any(_is_hooks(_first_part(p)) for p in recipe.extra_paths):
         msg = (
             f"{root}/recipe.yaml: extra_paths may not name hooks; an older loader would ignore them"
         )
         raise RecipeError(msg)
-    tools = (
-        tuple(_load_tool(d) for d in sorted(tools_dir.iterdir()) if d.is_dir() or d.is_symlink())
-        if tools_dir.is_dir()
-        else ()
-    )
-    hooks = read_yaml(hooks_file, HookManifest) if hooks_file.exists() else None
+    if tools_dir.is_symlink():
+        msg = f"{tools_dir}: may not be a symlink, its target is not part of the recipe"
+        raise RecipeError(msg)
+    tools = tuple(_load_tool(d) for d in sorted(tools_dir.iterdir())) if tools_dir.is_dir() else ()
+    hooks = _read_hooks(hooks_file.parent)
     recipe_extensions = RecipeExtensions(root=root, hooks=hooks, tools=tools)
     for hook in hooks.hooks if hooks else ():
         if recipe_extensions.tool(hook.run.tool).manifest.protocol != "subprocess":

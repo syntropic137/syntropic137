@@ -76,11 +76,112 @@ def test_a_key_that_is_not_plain_is_refused(tmp_path: Path, key: str) -> None:
         read_yaml(tmp_path / "tool.yaml", ToolManifest)
 
 
-@pytest.mark.parametrize("pattern", ["[", "a{4294967296}"])
+@pytest.mark.parametrize("pattern", ["[", "a{4294967296}", "^?a"])
 def test_a_broken_pattern_is_named(tmp_path: Path, pattern: str) -> None:
     (tmp_path / "input.yaml").write_text(json.dumps({"type": "string", "pattern": pattern}))
     with pytest.raises(RecipeError, match="is not a regular expression"):
         read_yaml(tmp_path / "input.yaml", ToolInput)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"(?=a)a",
+        r"(?!a)b",
+        r"(?i)a",
+        r"(?P<n>a)",
+        r"(a)\1",
+        r"\Aa",
+        r"\w+",
+        r"[^]a[b]",
+        r"a\-b",
+        r"[\d]",
+        r"\ba",
+        r"a*+",
+        r"a++",
+        r"(?x)a # b",
+        r"\<a",
+        r"a{,3}",
+        r"[a||b]",
+        r"[a&&b]",
+        r"[[a]",
+        "\\é",
+    ],
+)
+def test_a_pattern_other_implementations_read_differently_is_refused(
+    tmp_path: Path, pattern: str
+) -> None:
+    (tmp_path / "input.yaml").write_text(json.dumps({"type": "string", "pattern": pattern}))
+    with pytest.raises(RecipeError, match="not every implementation"):
+        read_yaml(tmp_path / "input.yaml", ToolInput)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [
+        ("[0-9a-f]{40}", "a" * 40),
+        (r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", "org/repo"),
+        (r"(?:a|b)+?c", "abc"),
+        (r"[a-z0-9]+(\.[0-9]{1,3})*", "v1.20"),
+        (r"[\-a]\/[\^b]", "a/^"),
+        (r"[^\]\[]*", "x"),
+        (r"a{2,}?", "aaa"),
+    ],
+)
+def test_ordinary_patterns_still_work(tmp_path: Path, pattern: str, value: str) -> None:
+    (tmp_path / "input.yaml").write_text(json.dumps({"type": "string", "pattern": pattern}))
+    assert read_yaml(tmp_path / "input.yaml", ToolInput).accepts(value)
+
+
+def test_hooks_that_nothing_would_load_are_refused(tmp_path: Path) -> None:
+    root = write_recipe(tmp_path, [GUARD])
+    (root / "hooks/.env").write_text("TOKEN=x")
+    with pytest.raises(RecipeError, match="nothing else"):
+        load_recipe(root)
+    (root / "hooks/.env").unlink()
+    (root / "hooks/hooks.yaml").rename(root / "hooks/hooks.yml")
+    with pytest.raises(RecipeError, match=r"holds hooks\.yml"):
+        load_recipe(root)
+    shutil.rmtree(root / "hooks")
+    assert load_recipe(root).hooks is None
+    (root / "hooks").symlink_to("nowhere")
+    with pytest.raises(RecipeError, match="holds nothing"):
+        load_recipe(root)
+
+
+def test_everything_in_tools_is_a_tool(tmp_path: Path) -> None:
+    root = write_recipe(tmp_path, [GUARD])
+    (root / "tools/.env").write_text("TOKEN=x")
+    with pytest.raises(RecipeError, match="has to be a folder"):
+        load_recipe(root)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bin\\guard.exe", "C:guard.exe", "bin/run", ".bin/run", "./bin/../run", "../run", "./"],
+)
+def test_a_command_may_not_depend_on_the_workspace(tmp_path: Path, command: str) -> None:
+    root = write_recipe(tmp_path, [GUARD])
+    (root / "tools/probe/tool.yaml").write_text(
+        f"name: probe\ncommand: '{command}'\nprotocol: subprocess\n"
+    )
+    with pytest.raises(RecipeError, match="has to be a program name"):
+        load_recipe(root)
+
+
+def test_the_tools_folder_may_not_be_a_link(tmp_path: Path) -> None:
+    root = write_recipe(tmp_path / "recipe", [GUARD])
+    (root / "tools").rename(tmp_path / "elsewhere")
+    (root / "tools").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(RecipeError, match="may not be a symlink"):
+        load_recipe(root)
+
+
+@pytest.mark.parametrize("path", ["/src/**", "./a", "a/../b", "a//b", "a/", ""])
+def test_a_path_that_can_never_match_is_refused(tmp_path: Path, path: str) -> None:
+    guard = {**GUARD, "match": {"tools": ["write"], "paths": [path]}}
+    with pytest.raises(RecipeError, match="relative to the workspace"):
+        load_recipe(write_recipe(tmp_path, [guard]))
 
 
 def test_a_second_key_cannot_quietly_win(tmp_path: Path) -> None:
@@ -106,31 +207,30 @@ def test_a_binary_key_cannot_quietly_win_either(tmp_path: Path) -> None:
         load_recipe(tmp_path / "recipe")
 
 
-def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path) -> None:
+def test_a_kelvin_sign_does_not_spell_hooks(tmp_path: Path) -> None:
+    root = write_recipe(tmp_path, [GUARD])
+    with (root / "recipe.yaml").open("a", encoding="utf-8") as f:
+        f.write('extra_paths: ["hoo\\u212As"]\n')
+    load_recipe(root)
+
+
+@pytest.mark.parametrize("path", ["./hooks/", "././hooks", "Hooks/a", "/hooks", "hooks/../a"])
+def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path, path: str) -> None:
     root = write_recipe(tmp_path, [GUARD])
     with (root / "recipe.yaml").open("a") as f:
-        f.write("extra_paths: [./hooks/]\n")
+        f.write(f"extra_paths: [{path}]\n")
     with pytest.raises(RecipeError, match="extra_paths"):
         load_recipe(root)
 
 
-@pytest.mark.parametrize("command", ["../probe/../../outside.sh", "./absent.sh"])
+@pytest.mark.parametrize("command", ["./../../outside.sh", "./absent.sh"])
 def test_a_tool_command_stays_in_its_tool(tmp_path: Path, command: str) -> None:
     root = write_recipe(tmp_path / "recipe", [GUARD])
     (tmp_path / "recipe/outside.sh").write_text("")
     (root / "tools/probe/tool.yaml").write_text(
         f"name: probe\ncommand: {command}\nprotocol: subprocess\n"
     )
-    with pytest.raises(RecipeError, match="not a file in this tool"):
-        load_recipe(root)
-
-
-def test_a_relative_command_says_so(tmp_path: Path) -> None:
-    root = write_recipe(tmp_path, [GUARD])
-    (root / "tools/probe/tool.yaml").write_text(
-        "name: probe\ncommand: bin/check\nprotocol: subprocess\n"
-    )
-    with pytest.raises(RecipeError, match=r"with \./"):
+    with pytest.raises(RecipeError, match="file in this tool"):
         load_recipe(root)
 
 
