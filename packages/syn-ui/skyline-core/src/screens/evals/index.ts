@@ -60,7 +60,7 @@ const AGENT_NAME = { claude: 'Claude', codex: 'Codex', other: 'Agent' } as const
 
 /** "claude-opus-5-5" -> "opus", "gpt-5.6-terra" -> "terra". */
 export function shortModel(model: string): string {
-  const known = model.match(/(opus|sonnet|haiku)/)
+  const known = model.match(/(opus|sonnet|haiku|fable)/)
   if (known) return known[1]!
   const parts = model.split('-').filter(Boolean)
   return parts[parts.length - 1] ?? model

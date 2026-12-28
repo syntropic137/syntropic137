@@ -142,6 +142,7 @@ describe('evals screen helpers', () => {
     expect(agentOfModel('gpt-5.6-sol')).toBe('codex')
     expect(agentOfModel('llama')).toBe('other')
     expect(shortModel('claude-sonnet-5-5')).toBe('sonnet')
+    expect(shortModel('claude-fable-5-2')).toBe('fable')
     expect(shortModel('gpt-5.6-terra')).toBe('terra')
     expect(suiteOf('verifier-seed-v1 v2: x')).toBe('verifier-seed-v1 · v2')
     expect(suiteOf('plain')).toBeNull()
