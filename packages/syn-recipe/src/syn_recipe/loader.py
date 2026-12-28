@@ -125,12 +125,17 @@ def _read_hooks(folder: Path) -> HookManifest | None:
     return read_yaml(folder / "hooks.yaml", HookManifest)
 
 
+def _first_part(path: str) -> str:
+    """The first real part of a path, by the rule the standard's own loader uses."""
+    return next((part for part in path.split("/") if part not in ("", ".")), "")
+
+
 def load_recipe(root: Path) -> RecipeExtensions:
     # Absolute, because tools are later started from inside the agent's workspace.
     root = root.resolve()
     tools_dir, hooks_file = root / "tools", root / "hooks" / "hooks.yaml"
     recipe = read_yaml(root / "recipe.yaml", _RecipeRoot)
-    if any(p.removeprefix("./").split("/")[0].lower() == "hooks" for p in recipe.extra_paths):
+    if any(_first_part(p).lower() == "hooks" for p in recipe.extra_paths):
         msg = (
             f"{root}/recipe.yaml: extra_paths may not name hooks; an older loader would ignore them"
         )

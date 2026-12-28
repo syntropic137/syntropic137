@@ -207,10 +207,11 @@ def test_a_binary_key_cannot_quietly_win_either(tmp_path: Path) -> None:
         load_recipe(tmp_path / "recipe")
 
 
-def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", ["./hooks/", "././hooks", "Hooks/a", "/hooks", "hooks/../a"])
+def test_hooks_may_not_hide_in_extra_paths(tmp_path: Path, path: str) -> None:
     root = write_recipe(tmp_path, [GUARD])
     with (root / "recipe.yaml").open("a") as f:
-        f.write("extra_paths: [./hooks/]\n")
+        f.write(f"extra_paths: [{path}]\n")
     with pytest.raises(RecipeError, match="extra_paths"):
         load_recipe(root)
 
