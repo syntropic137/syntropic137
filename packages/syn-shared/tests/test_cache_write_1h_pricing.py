@@ -59,10 +59,11 @@ def test_non_anthropic_rows_price_a_1h_write_as_their_cache_write(model: ModelId
     assert pricing.cache_creation_1h_per_million == pricing.cache_creation_per_million
 
 
-def test_the_non_anthropic_set_is_the_openai_rows() -> None:
+def test_the_non_anthropic_set_is_the_openai_and_google_rows() -> None:
     # Guards the classifier above: a Claude id that stopped matching "claude-"
     # would silently move its row to the weaker rule.
-    openai_rows = {
+    other_rows = {
+        ModelId.GEMINI_4_NEON,
         ModelId.GPT_6_3_ASTRA,
         ModelId.GPT_6_2_SOL,
         ModelId.GPT_6_1_SOL,
@@ -73,7 +74,7 @@ def test_the_non_anthropic_set_is_the_openai_rows() -> None:
         ModelId.GPT_5_6_LUNA,
         ModelId.GPT_5_6,
     }
-    assert openai_rows == _NON_ANTHROPIC
+    assert other_rows == _NON_ANTHROPIC
 
 
 def _legacy_split(pricing: ModelPricing, i: int, o: int, cw: int, cr: int) -> TokenTypeCost:

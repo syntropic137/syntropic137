@@ -358,6 +358,7 @@ class ModelId(StrEnum):
     CLAUDE_SONNET_5_6 = "claude-sonnet-5-6"
     GPT_6_3_ASTRA = "gpt-6.3-astra"
     GPT_6_2_SOL = "gpt-6.2-sol"
+    GEMINI_4_NEON = "gemini-4-neon"
     # --- Alias targets (verified 2026-09-24; gpt-6.1-sol 2026-10-06) ---
     CLAUDE_OPUS_5_5 = "claude-opus-5-5"
     CLAUDE_SONNET_5_5 = "claude-sonnet-5-5"  # verified 2026-10-07
@@ -668,8 +669,19 @@ CODEX_MODEL_IDS: frozenset[ModelId] = frozenset(
         ModelId.GPT_5_6,
     }
 )
-"""Every ``ModelId`` only codex can run. With ``CLAUDE_MODEL_IDS`` this
-partitions ``ModelId`` (pinned by a test), so a new member must pick a side."""
+"""Every ``ModelId`` only codex can run."""
+
+ANTIGRAVITY_MODEL_IDS: frozenset[ModelId] = frozenset({ModelId.GEMINI_4_NEON})
+"""Every ``ModelId`` only the Antigravity CLI (``agy``) can run. With the two
+sets above this partitions ``ModelId`` (pinned by a test), so a new member must
+pick a side. No ``AgentProvider`` runs these yet."""
+
+ANTIGRAVITY_MODEL_SLUGS: dict[str, ModelId] = {
+    f"{ModelId.GEMINI_4_NEON}-{effort}": ModelId.GEMINI_4_NEON
+    for effort in ("low", "medium", "high", "xhigh")
+}
+"""What ``agy --model`` takes, and reports back in ``init``: the model plus how
+hard it thinks. The price depends on the model alone."""
 
 
 def _is_codex_provider(provider: str | None) -> bool:
@@ -688,6 +700,8 @@ def model_is_for_provider(model: str, provider: str | None) -> bool | None:
         return not _is_codex_provider(provider)
     if model in _CODEX_ALIASES or model in CODEX_MODEL_IDS:
         return _is_codex_provider(provider)
+    if model in ANTIGRAVITY_MODEL_SLUGS or model in ANTIGRAVITY_MODEL_IDS:
+        return False
     return None
 
 

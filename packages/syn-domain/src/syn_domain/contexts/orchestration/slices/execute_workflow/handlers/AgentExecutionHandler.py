@@ -578,6 +578,8 @@ class AgentExecutionHandler:
                 rollout=workspace,
                 cost_limit=cost_limit,
             )
+        if runner != AgentRunner.CLAUDE:
+            raise ValueError(f"no stream processor for runner {runner!r}")
         return EventStreamProcessor(
             tokens=tokens,
             subagents=subagents,

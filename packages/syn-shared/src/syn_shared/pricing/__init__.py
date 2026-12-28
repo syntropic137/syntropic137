@@ -30,6 +30,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, overload
 
 from syn_shared.agents import (
+    ANTIGRAVITY_MODEL_SLUGS,
     CLAUDE_MODEL_ALIAS_TARGETS,
     CODEX_MODEL_ALIAS_TARGETS,
     ModelId,
@@ -389,6 +390,18 @@ MODEL_PRICING_TABLE: dict[ModelId, ModelPricing] = {
         cache_read_per_million=Decimal("0.10"),
         cache_creation_1h_per_million=Decimal("2.50"),
     ),
+    # https://aistudio.google.com/docs/pricing , paid Standard tier, read
+    # 2026-12-28. One rate at every prompt length; output includes thinking.
+    # Caching is implicit: no write is billed or reported apart from input, so
+    # the write rates repeat the input rate and price nothing.
+    ModelId.GEMINI_4_NEON: ModelPricing(
+        model_id=ModelId.GEMINI_4_NEON,
+        input_per_million=Decimal("3.00"),
+        output_per_million=Decimal("15.00"),
+        cache_creation_per_million=Decimal("3.00"),
+        cache_read_per_million=Decimal("0.15"),
+        cache_creation_1h_per_million=Decimal("3.00"),
+    ),
     # --- Alias targets (verified 2026-09-24) ---
     # Opus 5.5: $4 in / $5 5-min cache write / $0.20 cache read / $20 out per
     # MTok. Native 1M context with no long-context premium. Cache read is an
@@ -663,6 +676,8 @@ MODEL_ALIASES: dict[str, ModelId] = {
     **CODEX_MODEL_ALIAS_TARGETS,
     # Claude aliases: the same map definition surfaces show (single source).
     **CLAUDE_MODEL_ALIAS_TARGETS,
+    # agy reports the model it ran with its effort attached.
+    **ANTIGRAVITY_MODEL_SLUGS,
     # Undated family names the CLI also accepts. Only ids that DIFFER from a
     # ModelId value need an entry: canonical_model_id() already falls back to
     # ModelId(value), so the Claude 5 ids (which are undated) resolve on their
