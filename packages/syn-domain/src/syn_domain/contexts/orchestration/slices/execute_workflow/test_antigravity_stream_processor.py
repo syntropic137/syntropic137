@@ -42,6 +42,13 @@ pytestmark = pytest.mark.unit
 _FIXTURES = Path(__file__).resolve().parents[6] / "tests" / "fixtures" / "antigravity"
 
 
+@dataclass(frozen=True)
+class _Summary:
+    input_tokens: int
+    num_turns: int | None
+    authoritative: bool
+
+
 @dataclass
 class _Collector:
     started: list[tuple[str, str]] = field(default_factory=list)
@@ -50,7 +57,7 @@ class _Collector:
     usage: list[tuple[int, int, int, str | None]] = field(default_factory=list)
     activity: list[tuple[bool, bool]] = field(default_factory=list)
     models: list[str | None] = field(default_factory=list)
-    summaries: list[dict[str, object]] = field(default_factory=list)
+    summaries: list[_Summary] = field(default_factory=list)
 
     def note_agent_activity(self, *, changed_nothing: bool = False, outside: bool = False) -> None:
         self.activity.append((changed_nothing, outside))
@@ -95,8 +102,18 @@ class _Collector:
     ) -> None:
         self.usage.append((input_tokens, output_tokens, cache_read, model))
 
-    async def record_session_summary(self, **kwargs: object) -> None:
-        self.summaries.append(kwargs)
+    async def record_session_summary(
+        self,
+        total_cost_usd: float | None,
+        input_tokens: int,
+        output_tokens: int,
+        cache_creation: int,
+        cache_read: int,
+        num_turns: int | None,
+        duration_ms: int | None,
+        totals_are_authoritative: bool = True,
+    ) -> None:
+        self.summaries.append(_Summary(input_tokens, num_turns, totals_are_authoritative))
 
 
 class _Workspace:
@@ -174,7 +191,8 @@ async def test_every_model_call_is_counted_once_and_priced() -> None:
     assert result.reported_usage.cache_read == sum(u[2] for u in seen.usage) == 79892
     # (29076 * 3 + 921 * 15 + 79892 * 0.15) / 1M
     assert result.total_cost_usd == pytest.approx(0.1130268)
-    assert seen.summaries[0]["totals_are_authoritative"] is True
+    assert seen.summaries == [_Summary(29076, num_turns=1, authoritative=True)]
+    assert (result.num_turns, result.duration_ms) == (1, 31814)
     assert result.announced_model == "gemini-4-neon-low"
     assert result.leader_native_session_id == "74cd8f51-ce1b-47f7-a1a8-6cf7f28b1ff8"
 
@@ -185,6 +203,7 @@ async def test_a_repeated_line_is_not_billed_or_recorded_twice() -> None:
     _, twice, _ = await _run([line for line in lines for _ in range(2)])
     assert twice.usage == once.usage
     assert twice.completed == once.completed
+    assert twice.started == once.started
 
 
 async def test_a_cost_limit_stops_the_run_part_way() -> None:
@@ -196,6 +215,13 @@ async def test_a_cost_limit_stops_the_run_part_way() -> None:
     assert result.interrupt_requested
     assert workspace.interrupted == 1
     assert len(seen.usage) == 1
+
+
+async def test_a_call_whose_line_was_lost_still_counts_against_the_limit() -> None:
+    lines = _recorded("tools_and_failures")
+    assert '"input_tokens":17499' in lines[2]
+    result, _, _ = await _run([*lines[:2], *lines[3:]], cost_limit=PhaseCostLimit(0.10))
+    assert result.cost_limit_reason is not None
 
 
 async def test_a_missing_login_is_an_auth_failure() -> None:
@@ -214,8 +240,7 @@ async def test_a_stream_cut_before_its_result_is_an_estimate_and_a_failure() -> 
     result, seen, _ = await _run(_recorded("tools_and_failures")[:-1])
     assert result.error_reason == MISSING_RESULT_REASON
     assert result.reported_usage is None
-    assert seen.summaries[0]["totals_are_authoritative"] is False
-    assert seen.summaries[0]["input_tokens"] == 29076
+    assert seen.summaries == [_Summary(29076, num_turns=None, authoritative=False)]
 
 
 @pytest.mark.parametrize("status", ["CANCELED", "WAITING", "SOMETHING_NEW", ""])
@@ -241,6 +266,11 @@ async def test_an_unknown_tool_or_step_may_have_done_anything() -> None:
     )
     assert seen.activity == [(False, True), (False, True)]
     assert seen.started[0][1] == "deploy_site"
+
+
+async def test_a_step_in_a_shape_we_cannot_read_may_have_done_anything() -> None:
+    _, seen, _ = await _run([_tool_line("DONE", tool_name="edit_file", tool_info="new shape")])
+    assert seen.activity == [(False, True)]
 
 
 async def test_a_subagent_does_not_speak_for_the_phase() -> None:

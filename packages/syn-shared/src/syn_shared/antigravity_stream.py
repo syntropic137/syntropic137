@@ -1,4 +1,4 @@
-"""Shared identifiers for the ``agy --output-format stream-json`` stream shape.
+"""The ``agy --output-format stream-json`` stream shape, typed.
 
 ``agy`` is the Antigravity CLI. Each stdout line is an object whose ``event``
 names it, with the payload under a key of the same name::
@@ -14,6 +14,8 @@ marked "recorded" were read off real runs on 2026-12-28 and are not in that page
 from __future__ import annotations
 
 from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
 class AntigravityEvent(StrEnum):
@@ -58,3 +60,95 @@ These are the names in ``step_update``, which are NOT those ``init.tools``
 lists (``view_file``, ``write_to_file``, ...). A name that is not here keeps its
 own spelling, so the platform treats it as a tool that may have done anything.
 """
+
+
+class _Payload(BaseModel):
+    """Read-only. Fields the platform does not use are dropped."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+
+class AntigravityUsage(_Payload):
+    """``input_tokens`` excludes cached reads; ``output_tokens`` includes thinking."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    def plus(self, other: AntigravityUsage) -> AntigravityUsage:
+        return AntigravityUsage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+        )
+
+    def beyond(self, other: AntigravityUsage) -> AntigravityUsage:
+        """What this counts that ``other`` does not, never below zero."""
+        return AntigravityUsage(
+            input_tokens=max(0, self.input_tokens - other.input_tokens),
+            output_tokens=max(0, self.output_tokens - other.output_tokens),
+            cache_read_tokens=max(0, self.cache_read_tokens - other.cache_read_tokens),
+        )
+
+
+class AntigravityToolParameters(_Payload):
+    """The two parameters the platform reads. The others stay for the preview."""
+
+    model_config = ConfigDict(extra="allow")
+
+    command: str | None = Field(default=None, alias="CommandLine")
+    path: str | None = Field(default=None, alias="Path")
+
+
+class AntigravityToolError(_Payload):
+    message: str | None = None
+
+
+class AntigravityToolInfo(_Payload):
+    parameters: AntigravityToolParameters | None = None
+    output: str | None = None
+    error: AntigravityToolError | None = None
+
+
+class AntigravityStep(_Payload):
+    conversation_id: str | None = None
+    step_index: int | None = None
+    state: str | None = None
+    step_type: str | None = None
+    tool_name: str | None = None
+    text_delta: str | None = None
+    usage: AntigravityUsage | None = None
+    tool_info: AntigravityToolInfo | None = None
+
+
+class AntigravityInit(_Payload):
+    model: str | None = None
+
+
+class AntigravityResult(_Payload):
+    status: str | None = None
+    response: str | None = None
+    error: str | None = None
+    num_turns: int | None = None
+    duration_seconds: float | None = None
+    usage: AntigravityUsage | None = None
+
+
+class AntigravityLine(_Payload):
+    """One stdout line. Only the payload its ``event`` names is set."""
+
+    event: str
+    conversation_id: str | None = None
+    init: AntigravityInit | None = None
+    step_update: AntigravityStep | None = None
+    result: AntigravityResult | None = None
+
+
+def parse_antigravity_line(line: str) -> AntigravityLine | None:
+    """The event on ``line``, or None: stdout also carries text that is not one."""
+    if not line.lstrip().startswith("{"):
+        return None
+    try:
+        return AntigravityLine.model_validate_json(line)
+    except ValidationError:
+        return None

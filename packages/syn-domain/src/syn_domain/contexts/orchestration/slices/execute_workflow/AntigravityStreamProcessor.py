@@ -23,12 +23,11 @@ What the real recordings under ``tests/fixtures/antigravity`` establish:
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Final
 
 from syn_domain.contexts.orchestration.slices.execute_workflow.announced_model import (
     announced_model_from,
@@ -60,8 +59,14 @@ from syn_shared.antigravity_stream import (
     ANTIGRAVITY_STATUS_SUCCESS,
     ANTIGRAVITY_TOOL_NAMES,
     AntigravityEvent,
+    AntigravityResult,
+    AntigravityStep,
     AntigravityStepState,
     AntigravityStepType,
+    AntigravityToolInfo,
+    AntigravityToolParameters,
+    AntigravityUsage,
+    parse_antigravity_line,
 )
 from syn_shared.observed_model import RecordedModel
 from syn_shared.pricing import cost_json_number, resolve_model_pricing
@@ -90,70 +95,6 @@ _COMMAND_EXIT = re.compile(r"Command exited with code (-?\d+)\.")
 _AUTH_FAULT = re.compile(r"authentication (?:failed|required)", re.IGNORECASE)
 
 
-class _Usage(TypedDict, total=False):
-    input_tokens: int
-    output_tokens: int
-    cache_read_tokens: int
-
-
-class _ToolError(TypedDict, total=False):
-    message: str
-
-
-class _ToolInfo(TypedDict, total=False):
-    parameters: dict[str, object]
-    output: str
-    error: _ToolError
-
-
-class _Step(TypedDict, total=False):
-    conversation_id: str
-    step_index: int
-    state: str
-    step_type: str
-    tool_name: str
-    text_delta: str
-    usage: _Usage
-    tool_info: _ToolInfo
-
-
-class _Result(TypedDict, total=False):
-    conversation_id: str
-    status: str
-    response: str
-    error: str
-    num_turns: int
-    usage: _Usage
-
-
-def _count(value: object) -> int:
-    return int(value) if isinstance(value, int | float) else 0
-
-
-@dataclass(frozen=True)
-class _Tokens:
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cache_read: int = 0
-
-    @classmethod
-    def read(cls, usage: object) -> _Tokens | None:
-        if not isinstance(usage, dict):
-            return None
-        return cls(
-            input_tokens=_count(usage.get("input_tokens")),
-            output_tokens=_count(usage.get("output_tokens")),
-            cache_read=_count(usage.get("cache_read_tokens")),
-        )
-
-    def __add__(self, other: _Tokens) -> _Tokens:
-        return _Tokens(
-            self.input_tokens + other.input_tokens,
-            self.output_tokens + other.output_tokens,
-            self.cache_read + other.cache_read,
-        )
-
-
 @dataclass(frozen=True)
 class _ToolCall:
     """One tool step, in the vocabulary the platform uses for every harness."""
@@ -166,42 +107,32 @@ class _ToolCall:
     outside: bool
 
     @classmethod
-    def read(cls, use_id: str, step: _Step) -> _ToolCall:
-        native = str(step.get("tool_name", "unknown"))
+    def read(cls, use_id: str, step: AntigravityStep) -> _ToolCall:
+        native = step.tool_name or "unknown"
         name = ANTIGRAVITY_TOOL_NAMES.get(native, native)
-        parameters = _tool_info(step).get("parameters")
-        if not isinstance(parameters, dict):
-            parameters = {}
-        command = parameters.get("CommandLine")
-        subject = command if isinstance(command, str) else parameters.get("Path")
+        info = step.tool_info or AntigravityToolInfo()
+        given = info.parameters or AntigravityToolParameters()
         return cls(
             use_id=use_id,
             name=name,
             is_command=native == ANTIGRAVITY_COMMAND_TOOL,
-            subject=subject if isinstance(subject, str) else json.dumps(parameters),
-            changes_nothing=tool_call_changes_nothing(name, command),
-            outside=tool_call_reaches_outside(name, command),
+            subject=given.command or given.path or given.model_dump_json(exclude_none=True),
+            changes_nothing=tool_call_changes_nothing(name, given.command),
+            outside=tool_call_reaches_outside(name, given.command),
         )
 
 
-def _tool_info(step: _Step) -> _ToolInfo:
-    info = step.get("tool_info")
-    return info if isinstance(info, dict) else {}
-
-
-def _tool_outcome(call: _ToolCall, step: _Step) -> tuple[bool, str]:
+def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
     """Whether the tool did what it was asked, and what it printed.
 
     A command succeeded only if its output SAYS it exited 0. One that states no
     exit status, a command moved to the background for example, has not been
     seen to succeed, and the ledger of shipped work reads this.
     """
-    info = _tool_info(step)
-    error = info.get("error")
-    if step.get("state") == AntigravityStepState.ERROR or error:
-        message = error.get("message") if isinstance(error, dict) else error
-        return False, str(message or "")
-    output = str(info.get("output") or "")
+    info = step.tool_info or AntigravityToolInfo()
+    if step.state == AntigravityStepState.ERROR or info.error is not None:
+        return False, (info.error.message if info.error is not None else None) or ""
+    output = info.output or ""
     if not call.is_command:
         return True, output
     exit_line = _COMMAND_EXIT.match(output)
@@ -240,15 +171,16 @@ class AntigravityStreamProcessor:
         self._cancel_poller = CancelSignalPoller(controller=controller, execution_id=execution_id)
         self._announced_model: str | None = None
         self._leader_id: str | None = None
-        self._observed = _Tokens()
-        self._model_calls = 0
+        self._observed = AntigravityUsage()
+        #: Tool calls whose start is recorded, so a repeated ACTIVE is not a second one.
+        self._started_calls: set[str] = set()
         #: Steps already counted, so a repeated DONE is not billed twice.
         self._finished_steps: set[str] = set()
         #: Text of the leader's response steps that have not finished yet.
         self._partial_text: dict[str, str] = {}
         self._last_agent_message: str | None = None
         self._verdict_reader = VerdictReader()
-        self._result: _Result | None = None
+        self._result: AntigravityResult | None = None
 
     @property
     def leader_native_session_id(self) -> str | None:
@@ -257,9 +189,9 @@ class AntigravityStreamProcessor:
 
     def note_unforwarded_line(self, line: str) -> None:
         """Take the leader id from a line the stream read but never delivered (#859)."""
-        event = _parse(line)
-        if event is not None and event.get("event") == AntigravityEvent.INIT:
-            self._note_leader(event.get("conversation_id"))
+        event = parse_antigravity_line(line)
+        if event is not None and event.event == AntigravityEvent.INIT:
+            self._note_leader(event.conversation_id)
 
     async def process_stream(
         self,
@@ -279,7 +211,8 @@ class AntigravityStreamProcessor:
                     read.stop(reason)
                     break
 
-        reported = _Tokens.read(self._result.get("usage")) if self._result else None
+        result = self._result or AntigravityResult()
+        reported = result.usage
         if reported is not None and reported != self._observed:
             logger.warning(
                 "Antigravity reported %s but its steps add up to %s (phase=%s)",
@@ -289,14 +222,18 @@ class AntigravityStreamProcessor:
             )
         totals = reported or self._observed
         cost = self._estimate_cost(totals)
-        duration_ms = int((time.monotonic() - started_at) * 1000)
+        # The harness's own turn count and clock when it gave them, as for claude.
+        seconds = result.duration_seconds
+        if seconds is None:
+            seconds = time.monotonic() - started_at
+        duration_ms = int(seconds * 1000)
         await self._collector.record_session_summary(
             total_cost_usd=cost,
             input_tokens=totals.input_tokens,
             output_tokens=totals.output_tokens,
             cache_creation=0,
-            cache_read=totals.cache_read,
-            num_turns=self._model_calls or None,
+            cache_read=totals.cache_read_tokens,
+            num_turns=result.num_turns,
             duration_ms=duration_ms,
             totals_are_authoritative=reported is not None,
         )
@@ -311,12 +248,12 @@ class AntigravityStreamProcessor:
                 input_tokens=reported.input_tokens,
                 output_tokens=reported.output_tokens,
                 cache_creation=0,
-                cache_read=reported.cache_read,
+                cache_read=reported.cache_read_tokens,
             )
             if reported is not None
             else None,
             duration_ms=duration_ms,
-            num_turns=self._model_calls,
+            num_turns=result.num_turns,
             error_reason=self._error_reason(),
             leader_native_session_id=self._leader_id,
             last_agent_message=self._last_agent_message,
@@ -342,53 +279,56 @@ class AntigravityStreamProcessor:
         return True, over
 
     async def _process_line(self, line: str) -> None:
-        event = _parse(line)
+        event = parse_antigravity_line(line)
         if event is None:
+            if line.lstrip().startswith("{"):
+                # It may have been a tool call in a shape a newer agy uses, so a
+                # restart on another agent must not assume nothing happened.
+                self._collector.note_agent_activity(outside=True)
+                logger.warning("Unreadable antigravity line: %s", line[:100])
             return
-        kind = event.get("event")
-        payload = event.get(kind) if isinstance(kind, str) else None
-        if not isinstance(payload, dict):
-            return
-        if kind == AntigravityEvent.INIT:
-            self._note_leader(event.get("conversation_id"))
+        if event.event == AntigravityEvent.INIT and event.init is not None:
+            self._note_leader(event.conversation_id)
             if self._announced_model is None:
-                self._announced_model = announced_model_from(payload.get("model"))
+                self._announced_model = announced_model_from(event.init.model)
                 self._collector.note_observed_model(self._announced_model)
-        elif kind == AntigravityEvent.STEP_UPDATE:
-            await self._handle_step(cast("_Step", payload))
-        elif kind == AntigravityEvent.RESULT:
-            self._handle_result(cast("_Result", payload))
+        elif event.event == AntigravityEvent.STEP_UPDATE and event.step_update is not None:
+            await self._handle_step(event.step_update)
+        elif event.event == AntigravityEvent.RESULT and event.result is not None:
+            self._handle_result(event.result)
 
-    def _note_leader(self, conversation_id: object) -> None:
+    def _note_leader(self, conversation_id: str | None) -> None:
         """FIRST wins: a delegate's line must not rebind the leader (#895)."""
-        if self._leader_id is None and isinstance(conversation_id, str) and conversation_id.strip():
+        if self._leader_id is None and conversation_id and conversation_id.strip():
             self._leader_id = conversation_id
 
-    async def _handle_step(self, step: _Step) -> None:
-        step_type = step.get("step_type")
-        if step_type == AntigravityStepType.USER_INPUT:
+    async def _handle_step(self, step: AntigravityStep) -> None:
+        if step.step_type == AntigravityStepType.USER_INPUT:
             return
-        step_id = f"{step.get('conversation_id', '')}:{step.get('step_index', '')}"
-        if step_type == AntigravityStepType.TOOL:
+        step_id = f"{step.conversation_id}:{step.step_index}"
+        if step.step_type == AntigravityStepType.TOOL:
             await self._handle_tool(step_id, step)
-        elif step_type == AntigravityStepType.AGENT_RESPONSE:
+        elif step.step_type == AntigravityStepType.AGENT_RESPONSE:
             self._collector.note_agent_activity(changed_nothing=True)
             self._read_text(step_id, step)
         else:
             # A step type nobody has seen may have done anything, anywhere.
             self._collector.note_agent_activity(outside=True)
         await self._record_usage(step_id, step)
-        if step.get("state") != AntigravityStepState.ACTIVE:
+        if step.state != AntigravityStepState.ACTIVE:
             self._finished_steps.add(step_id)
 
-    async def _handle_tool(self, step_id: str, step: _Step) -> None:
+    async def _handle_tool(self, step_id: str, step: AntigravityStep) -> None:
         call = _ToolCall.read(step_id, step)
         self._collector.note_agent_activity(
             changed_nothing=call.changes_nothing, outside=call.outside
         )
         if step_id in self._finished_steps:
             return
-        if step.get("state") == AntigravityStepState.ACTIVE:
+        if step.state == AntigravityStepState.ACTIVE:
+            if step_id in self._started_calls:
+                return
+            self._started_calls.add(step_id)
             await self._collector.record_tool_started(
                 tool_name=call.name,
                 tool_use_id=call.use_id,
@@ -407,15 +347,15 @@ class AntigravityStreamProcessor:
             changes_nothing=call.changes_nothing,
         )
 
-    def _read_text(self, step_id: str, step: _Step) -> None:
+    def _read_text(self, step_id: str, step: AntigravityStep) -> None:
         """Collect a response's text, and read it once the response is complete.
 
         Only the leader's: what a subagent says is not the phase's conclusion.
         """
-        if step.get("conversation_id") != self._leader_id or step_id in self._finished_steps:
+        if step.conversation_id != self._leader_id or step_id in self._finished_steps:
             return
-        said = self._partial_text.pop(step_id, "") + str(step.get("text_delta") or "")
-        if step.get("state") == AntigravityStepState.ACTIVE:
+        said = self._partial_text.pop(step_id, "") + (step.text_delta or "")
+        if step.state == AntigravityStepState.ACTIVE:
             self._partial_text[step_id] = said
         else:
             self._take_message(said)
@@ -425,55 +365,58 @@ class AntigravityStreamProcessor:
             self._last_agent_message = said
             self._verdict_reader.read(said)
 
-    async def _record_usage(self, step_id: str, step: _Step) -> None:
-        used = _Tokens.read(step.get("usage"))
+    async def _record_usage(self, step_id: str, step: AntigravityStep) -> None:
+        used = step.usage
         if (
             used is None
             or step_id in self._finished_steps
-            or step.get("state") == AntigravityStepState.ACTIVE
+            or step.state == AntigravityStepState.ACTIVE
         ):
             return
-        self._observed += used
-        self._model_calls += 1
-        self._tokens.record(used.input_tokens, used.output_tokens, 0, used.cache_read)
+        self._observed = self._observed.plus(used)
+        self._tokens.record(used.input_tokens, used.output_tokens, 0, used.cache_read_tokens)
         await self._collector.record_token_usage(
             used.input_tokens,
             used.output_tokens,
             cache_creation=0,
-            cache_read=used.cache_read,
+            cache_read=used.cache_read_tokens,
             model=self._announced_model,
         )
+        self._spend(used)
+
+    def _spend(self, used: AntigravityUsage) -> None:
         spend(
             self._cost_limit,
             self._pricing_model(),
             used.input_tokens,
             used.output_tokens,
             0,
-            used.cache_read,
+            used.cache_read_tokens,
         )
 
-    def _handle_result(self, result: _Result) -> None:
+    def _handle_result(self, result: AntigravityResult) -> None:
+        if self._result is None and result.usage is not None:
+            # A call whose own line was lost still spent from the phase's budget.
+            self._spend(result.usage.beyond(self._observed))
         self._result = result
         # Repeats the last response, so reading it again changes nothing. It is
         # the only copy if that step's own lines were lost.
-        self._take_message(str(result.get("response") or ""))
+        self._take_message(result.response or "")
 
     def _error_reason(self) -> str | None:
         if self._result is None:
             return MISSING_RESULT_REASON
-        status = str(self._result.get("status") or "")
+        status = self._result.status
         if status == ANTIGRAVITY_STATUS_SUCCESS:
             return None
-        return antigravity_fault_reason(
-            str(self._result.get("error") or f"status {status or 'missing'}")
-        )
+        return antigravity_fault_reason(self._result.error or f"status {status or 'missing'}")
 
     def _pricing_model(self) -> str | None:
         return RecordedModel(
             observed=self._announced_model, requested=self._agent_model
         ).pricing_model
 
-    def _estimate_cost(self, totals: _Tokens) -> float | None:
+    def _estimate_cost(self, totals: AntigravityUsage) -> float | None:
         """What the run costs at published rates; None, never a guess, without one.
 
         On a fixed plan nobody is billed this. It is what makes runs comparable.
@@ -487,18 +430,6 @@ class AntigravityStreamProcessor:
                 totals.input_tokens,
                 totals.output_tokens,
                 cache_creation=0,
-                cache_read=totals.cache_read,
+                cache_read=totals.cache_read_tokens,
             )
         )
-
-
-def _parse(line: str) -> dict[str, object] | None:
-    """The event on ``line``, or None: stdout also carries text that is not one."""
-    if not line.lstrip().startswith("{"):
-        return None
-    try:
-        event = json.loads(line)
-    except json.JSONDecodeError:
-        logger.debug("Unparseable `{`-leading antigravity line: %s", line[:100])
-        return None
-    return event if isinstance(event, dict) else None
