@@ -137,6 +137,9 @@ _DELEGATION_TARGET_SKILL: dict[str, str] = {
     AgentProvider.CLAUDE: "delegating-to-codex",  # claude learns to call codex exec
 }
 
+# Delegation is between these two CLIs only, whatever other providers exist.
+_DELEGATION_PAIR = frozenset({AgentProvider.CLAUDE, AgentProvider.CODEX})
+
 
 # Callable types for dependency injection
 PromptBuilder = Callable[
@@ -154,13 +157,13 @@ def _auth_staging_for(provider: str, allow_delegation: bool) -> tuple[bool, bool
     codex ``~/.codex/auth.json`` file for codex phases, the claude env
     otherwise).
 
-    Validates the provider first: ``!= AgentProvider.CODEX`` is a fall-through
-    that would hand claude credentials to any unrecognised provider, so an
-    unrunnable one must fail before auth is staged into a workspace.
+    Each credential names the one provider it belongs to. ``!= CODEX`` would
+    hand the claude credential to every provider added later. An unrunnable
+    provider fails here, before any auth is staged into a workspace.
     """
     known = require_executable_provider(provider)
     include_codex_auth = allow_delegation or known is AgentProvider.CODEX
-    needs_claude_env = allow_delegation or known is not AgentProvider.CODEX
+    needs_claude_env = allow_delegation or known is AgentProvider.CLAUDE
     return include_codex_auth, needs_claude_env
 
 
@@ -199,9 +202,10 @@ def _agents_that_may_run(phase: ExecutablePhase) -> frozenset[AgentProvider]:
     workspace is prepared once, so it is prepared for all of them.
     """
     agents = (phase.agent_config, *((phase.fallback_agent,) if phase.fallback_agent else ()))
+    declared = frozenset(require_executable_provider(a.provider) for a in agents)
     if any(a.allow_delegation for a in agents):
-        return frozenset(AgentProvider)
-    return frozenset(require_executable_provider(a.provider) for a in agents)
+        return declared | _DELEGATION_PAIR
+    return declared
 
 
 def _append_claude_plugin_dirs(
@@ -766,7 +770,7 @@ class WorkspaceProvisionHandler:
         # `--plugin-dir` is a claude-only flag; appending it to a `codex exec`
         # argv (after the prompt) produces an invalid command, so restrict the
         # plugin-dir augmentation to the claude headless path.
-        if phase.agent_config.provider != AgentProvider.CODEX:
+        if phase.agent_config.provider == AgentProvider.CLAUDE:
             _append_claude_plugin_dirs(claude_cmd, phase)
 
         # Codex authenticates via the injected ~/.codex/auth.json file, NOT the
