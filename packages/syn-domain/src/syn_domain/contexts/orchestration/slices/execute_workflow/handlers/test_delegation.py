@@ -142,6 +142,15 @@ def test_delegation_stages_both_regardless_of_provider() -> None:
     assert _auth_staging_for(AgentProvider.CLAUDE, True) == (True, True)
 
 
+def test_a_provider_added_later_gets_nobody_elses_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        _auth_staging_for.__globals__, "require_executable_provider", lambda provider: provider
+    )
+    assert _auth_staging_for("a-third-one", False) == (False, False)
+
+
 # === B4: baked delegation skill install (rides #772's `skills add`) ===
 
 
