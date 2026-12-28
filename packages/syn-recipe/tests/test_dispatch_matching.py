@@ -128,6 +128,13 @@ def test_a_guessed_kind_does_not_hide_a_tool_from_a_guard(
     assert event.paths == ("mcp.json",)
 
 
+def test_only_a_harness_with_mcp_vouches_for_an_mcp_name() -> None:
+    guard = hook(("edit",), ("mcp.json",))
+    payload = claude("mcp__edit_config", {"path": "mcp.json"})
+    assert matches(guard, read_event("pi", "pre-tool", payload), "/w")
+    assert not matches(guard, read_event("claude", "pre-tool", payload), "/w")
+
+
 def test_a_guard_does_not_see_a_tool_known_to_be_harmless() -> None:
     for harness, payload in (
         ("claude", claude("TodoWrite", {})),

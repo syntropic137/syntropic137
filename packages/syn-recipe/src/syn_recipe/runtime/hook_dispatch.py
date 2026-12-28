@@ -221,9 +221,9 @@ def tool_kind(harness: str, name: str, tool_input: JsonObject) -> str | None:
 
 def is_unknown(harness: str, name: str) -> bool:
     """Whether the kind of this tool is a guess: from its shape, or none at all."""
-    return not (
-        name in _KINDS[harness] or name in _NO_GUARD_NEEDED[harness] or name.startswith("mcp__")
-    )
+    # Pi has no MCP of its own: an extension may give its tool any name, this one too.
+    is_mcp = name.startswith("mcp__") and harness != "pi"
+    return not (is_mcp or name in _KINDS[harness] or name in _NO_GUARD_NEEDED[harness])
 
 
 def tool_event(harness: str, base: Event, name: str, tool_input: JsonObject) -> Event:

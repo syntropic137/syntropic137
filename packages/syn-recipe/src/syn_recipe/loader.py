@@ -130,7 +130,7 @@ def load_recipe(root: Path) -> RecipeExtensions:
     root = root.resolve()
     tools_dir, hooks_file = root / "tools", root / "hooks" / "hooks.yaml"
     recipe = read_yaml(root / "recipe.yaml", _RecipeRoot)
-    if any(p.strip("./").split("/")[0].lower() == "hooks" for p in recipe.extra_paths):
+    if any(p.removeprefix("./").split("/")[0].lower() == "hooks" for p in recipe.extra_paths):
         msg = (
             f"{root}/recipe.yaml: extra_paths may not name hooks; an older loader would ignore them"
         )
