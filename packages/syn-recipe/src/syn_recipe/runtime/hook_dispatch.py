@@ -343,6 +343,20 @@ def _below(root: str, target: str) -> str | None:
     return unicodedata.normalize("NFC", "/".join(parts[len(above) :]) or ".") if same else None
 
 
+def _covers_path(hook: Hook, event: Event, workspace: str) -> bool:
+    if not hook.paths or event.tool_kind == "shell":
+        return True
+    if not event.paths:
+        # A file tool whose path we cannot read. A blocking guard must look at it.
+        return hook.on_failure == "deny"
+    return any(
+        path_matches(pattern, candidate)
+        for path in event.paths
+        for candidate in workspace_paths(workspace, event.cwd, path)
+        for pattern in hook.paths
+    )
+
+
 def matches(hook: Hook, event: Event, workspace: str) -> bool:
     if hook.event != event.event:
         return False
@@ -355,17 +369,7 @@ def matches(hook: Hook, event: Event, workspace: str) -> bool:
         return True
     if event.tool_kind not in hook.tools and not also_writes:
         return False
-    if not hook.paths or event.tool_kind == "shell":
-        return True
-    if not event.paths:
-        # A file tool whose path we cannot read. A blocking guard must look at it.
-        return hook.on_failure == "deny"
-    return any(
-        path_matches(pattern, candidate)
-        for path in event.paths
-        for candidate in workspace_paths(workspace, event.cwd, path)
-        for pattern in hook.paths
-    )
+    return _covers_path(hook, event, workspace)
 
 
 # --- running a hook tool ------------------------------------------------------
