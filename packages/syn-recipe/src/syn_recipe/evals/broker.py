@@ -20,7 +20,7 @@ from importlib import resources
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
-from syn_recipe.manifest import ExitClass
+from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import InvalidCallError, ToolResult, call
 
@@ -118,7 +118,13 @@ class Builder:
             # It proves nothing, not even which commit its details are about.
             checked = replace(result, data={})
         elif problem := self._problem(result, commit, package, job if is_plain else ""):
-            checked = replace(result, outcome=ExitClass.NO_VERDICT, detail=problem, data={})
+            checked = replace(
+                result,
+                outcome=ExitClass.NO_VERDICT,
+                retry=Retry.INSPECT_FIRST,
+                detail=problem,
+                data={},
+            )
         else:
             try:
                 if keep:
