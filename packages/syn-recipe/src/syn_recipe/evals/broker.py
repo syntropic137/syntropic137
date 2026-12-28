@@ -373,7 +373,8 @@ def serve(
     client.chmod(0o755)
     path = client_dir / "build.sock"
     # The path of a socket has room for about 100 bytes, so it is bound through a short link.
-    with tempfile.TemporaryDirectory() as short:
+    # Not in TMPDIR, which can be long as well.
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:
         link = Path(short) / "d"
         link.symlink_to(client_dir.resolve(), target_is_directory=True)
         # server_close() waits for a build that is still running: it uses the checkout.

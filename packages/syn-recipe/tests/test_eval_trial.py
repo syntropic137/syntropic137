@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -3184,9 +3185,13 @@ def test_a_submission_leaves_the_runners_clone_alone(runner: Runner, tmp_path: P
     assert git("status", "--porcelain", "--branch", cwd=runner.clone) == before
 
 
-def test_the_broker_answers_on_a_socket_that_ends_with_the_trial(tmp_path: Path) -> None:
-    # Longer than the path of a socket may be.
+def test_the_broker_answers_on_a_socket_that_ends_with_the_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both are longer than the path of a socket may be.
     place = tmp_path / ("a" * 120) / "bin"
+    (tmp_path / ("t" * 120)).mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / ("t" * 120)))
     submission = Submission(tmp_path, "base", (), "pkg", ("test",))
     # The broker refuses this operation before it needs a builder.
     builder = cast("Builder", None)
