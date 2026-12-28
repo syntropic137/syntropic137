@@ -23,7 +23,7 @@ and we want to add the next tool without changing the platform. Three pieces exi
 
 They do not fit together yet. The broker knows only builds and only evals. A connector limits paths
 and methods, but any workspace can use any connector, and it does not know what an operation means.
-A contract is checked in the same process that asks, so an agent with a shell can go around it.
+A contract is checked on the side that asks, so an agent with a shell can go around it.
 
 ## Decision
 
@@ -43,16 +43,23 @@ A socket, not a port: nothing to scan or guess, no address on the workspace netw
 permissions decide who may connect. The socket is the job's identity, so a request carries no token.
 It goes away with the job.
 
-### D2. A phase gets the tools it declares, and no others
+### D2. A phase asks for tools, the operator decides what runs
 
-The recipe's agent lists its tools. The platform resolves each against what the operator has
-registered, by contract id, major version and implementation commit, before it provisions anything:
+The recipe's agent lists the contracts it needs: an id and a major version. That is a request and
+nothing more. **What runs outside the sandbox comes only from the operator's registration**: the
+executable, its fixed arguments, the argument templates and the contract that is enforced. The
+broker never runs a `command` or `args` from a recipe. A recipe author could otherwise name a
+trusted id, bring their own command and leave the sandbox.
+
+An operator registers a tool by installing it and recording its digest. The broker checks the digest
+before each job. The phase is settled before anything is provisioned:
 
 | Situation | Result |
 |---|---|
-| Declared, registered, versions fit | The broker serves it |
-| Declared, not registered, or the wrong version | The phase is refused at dispatch |
-| Not declared | The broker answers `refused` |
+| Requested, registered, versions fit | The broker serves the registered tool |
+| Requested, not registered, or the wrong version | The phase is refused at dispatch |
+| The recipe's `tool.yaml` differs from the registered contract | The phase is refused at dispatch |
+| Not requested | The broker answers `refused` |
 
 `required_capabilities` keeps its meaning from ADR-081: what the *harness* must be able to enforce.
 A tool is a separate grant from the *platform*, so it gets its own list and its own error.
@@ -65,12 +72,18 @@ claim a verdict for files it did not write. The client shows only the unbound in
 
 ### D4. Credentials stay where ADR-080 puts them
 
-- An HTTP tool is reached through its connector. The broker sends no credential.
-- A command-line tool runs beside the broker. If it can use a proxy it does, and holds nothing.
-  Otherwise its secret goes to that one process from a file, never to the workspace.
+A tool with a credential reaches its service through a connector, and the injector adds the
+credential. Neither the workspace, nor the broker, nor the tool's process holds it. A tool that can
+only work with a secret in its own process is not supported. ADR-081's contract cannot express one
+either: `delivery` is `proxy-injected` or `none`.
+
+A brokered connector accepts requests **from the broker only**, permanently. Per-phase authorization
+(ADR-080 D8) does not replace this. It would let a workspace use the tool, and the proxy sees a path
+and a method, not which repository or commit is in the body. A workspace with direct access could
+skip D3.
 
 What a tool prints passes through the existing `clean` filter before the agent sees it. That is a
-second line of defence, not the reason the secret is safe.
+second line of defence. It finds known values and usual patterns, not every secret.
 
 ### D5. Every call is one record
 
@@ -91,17 +104,20 @@ one. The first real registration is AweHelm's build service, in AweHelm's deploy
 - **Unpushed work.** `bs` uploads a thin bundle to its coordinator. No push, no GitHub credential.
 - **Credential.** `bs` has a proxy mode (`BS_AUTH=proxy`, `BS_HOST`) that sends no token. It goes
   through an ADR-080 connector of class `tailscale_http`.
-- **Long jobs.** A connector closes a request after at most 120 seconds and a build can take longer.
-  The broker has to submit and then poll. Whether `bs remote` already does so within that limit has
-  to be measured first.
+- **Long jobs.** A connector closes a request after at most 120 seconds. The coordinator's API is made
+  of short calls, submit and then poll, so a long build is not a long request.
 - **Cache.** The workers' target slots and compile cache are reused without the agent doing anything.
-  The broker reports `build_secs`, `crates_compiled` and `fetch_skipped` from the result, so a run
-  shows whether the cache helped.
+  The coordinator's results carry `build_secs` and `crates_compiled` for most jobs. Today's example
+  adapter drops both, so it has to pass them on before a run can show whether the cache helped. They
+  go to the call record. The agent does not need them.
 - **Cache control is not offered.** `bs cache trim` deletes work other jobs depend on. Trimming
   belongs to the pool's owner.
-- **Trust.** Pool workers compile code an agent wrote, and share a cache between jobs. A cache entry
-  must never be readable as a verdict: the broker keeps today's rule that a verdict counts only if it
-  names this commit and comes from a job id not used before.
+- **Cache trust, a condition for use.** Workers run code an agent wrote, build scripts included. If
+  such a job can change artifacts that a later job reuses, that job can run them and still report
+  the right commit and a new job id. Checking the verdict does not catch this. So agent jobs must
+  not share writable artifacts with other callers, or with other arms and trials of an eval. The
+  build service has to key its targets that finely, or build cold. The registration asks for it, and
+  the pool refuses a job it cannot give it to.
 
 ## How this compares
 
@@ -109,8 +125,8 @@ one. The first real registration is AweHelm's build service, in AweHelm's deploy
 |---|---|---|---|
 | CLI and token inside the sandbox | In the sandbox | Yes, it has the token | Change the image and its secrets |
 | Proxy adds the token on the way out (ADR-080 alone) | Outside | Only within the allowed paths; the proxy sees HTTP, not operations | Register an endpoint |
-| Remote MCP server | At the server | No, but each server sets its own rules and result format | Run and register a server |
-| **Contract, broker and connector (this ADR)** | Outside | No: the broker checks operation and inputs, and binds the rest | Add `tool.yaml` and register it |
+| Remote MCP server | At the server | Not around the server, but each server sets its own rules and result format | Run and register a server |
+| **Contract, broker and connector (this ADR)** | Outside | No, as long as only the broker reaches the connector: it checks operation and inputs, and binds the rest | Install it, register it, name it in the recipe |
 
 The broker costs one process per job. It buys two things the others leave to each tool: typed
 outcomes, and inputs the agent cannot pick. MCP stays possible as a front door. The broker can offer
@@ -120,9 +136,11 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 
 - `evals/broker.py` splits in two: a general broker, and the build-specific part that makes a commit
   and checks a build report.
-- `tools.json` needs a registration for command-line tools as well as HTTP ones.
-- A workspace that can reach the connector directly can still skip the broker. Until ADR-080's
-  per-phase authorization exists (its D8), a brokered tool must be reachable from the broker only.
+- Command-line tools need a registration of their own, next to `tools.json`.
+- ADR-080 lets any workspace in a deployment use any connector. It needs a second kind that only the
+  broker can reach, for example on a listener that is not on the workspace network.
+- Adding a tool needs an operator, not only a recipe. That is the price of running it outside the
+  sandbox.
 - A Unix socket cannot be bind-mounted into a container from macOS through Docker Desktop. Linux
   hosts are the target. Local development on a Mac needs the runner in a container too.
 
@@ -130,8 +148,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 
 1. General broker over a Unix socket, with the eval runner as its first user. The verdict rules and
    their tests stay as they are.
-2. Registration, and refusal at dispatch.
-3. The build service through its connector, measured for jobs longer than 120 seconds.
+2. Registration with digests, refusal at dispatch, and connectors only the broker can reach.
+3. The build service through its connector, once the pool isolates agent jobs.
 4. The call record, and the scorecard reading it.
 
 ## Open
