@@ -115,9 +115,11 @@ one. The first real registration is AweHelm's build service, in AweHelm's deploy
 - **Cache trust, a condition for use.** Workers run code an agent wrote, build scripts included. If
   such a job can change artifacts that a later job reuses, that job can run them and still report
   the right commit and a new job id. Checking the verdict does not catch this. So agent jobs must
-  not share writable artifacts with other callers, or with other arms and trials of an eval. The
-  build service has to key its targets that finely, or build cold. The registration asks for it, and
-  the pool refuses a job it cannot give it to.
+  not share writable artifacts with other callers, or with other arms and trials of an eval.
+  **Grading never reuses anything an agent's build could write, not even from the same trial**: an
+  agent could plant an artifact, remove the script that made it, and be graded on the planted one.
+  The build service has to key its targets that finely, or build cold. The registration asks for it,
+  and the pool refuses a job it cannot give it to.
 
 ## How this compares
 
@@ -146,8 +148,9 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 
 ## Order of work
 
-1. General broker over a Unix socket, with the eval runner as its first user. The verdict rules and
-   their tests stay as they are.
+1. General broker over a Unix socket, with the eval runner as its first user. The rules for
+   which verdict counts stay as they are. A verdict the broker rejects gets the retry advice of its new
+   outcome, not of the old one.
 2. Registration with digests, refusal at dispatch, and connectors only the broker can reach.
 3. The build service through its connector, once the pool isolates agent jobs.
 4. The call record, and the scorecard reading it.
