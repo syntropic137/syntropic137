@@ -93,10 +93,19 @@ class World:
             lambda: REAL,
             self.place,
             self.calls.append,
-            connect=lambda: http.client.HTTPConnection(
-                "127.0.0.1", self.provider.server_port, timeout=10
-            ),
+            connect=self.connect,
         )
+
+    def connect(self) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection("127.0.0.1", self.provider.server_port, timeout=10)
+
+
+@pytest.fixture(autouse=True)
+def no_real_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(host: str) -> None:
+        pytest.fail(f"a test wanted to call {host}")
+
+    monkeypatch.setattr(login_proxy, "_to_provider", refuse)
 
 
 @pytest.fixture
@@ -595,13 +604,27 @@ def test_a_login_others_can_read_is_not_used(tmp_path: Path) -> None:
 def test_a_broken_login_says_nothing_about_the_host(world: World, tmp_path: Path) -> None:
     calls: list[Call] = []
     missing = login_from(tmp_path / "private-name")
+    errors: list[str] = []
+
+    def login() -> str:
+        try:
+            return missing()
+        except OSError as err:
+            errors.append(str(err))
+            raise
+
     models, limits = frozenset({MODEL}), Limits(9, MOST)
-    with serve(CLAUDE, models, limits, missing, world.place, calls.append) as shown:
+    with serve(
+        CLAUDE, models, limits, login, world.place, calls.append, connect=world.connect
+    ) as shown:
         status, said = ask(shown)
         assert (status, b"private-name" in said) == (502, False)
         # Nothing was sent, so nothing is spent.
         assert ask(shown)[0] == 502
     assert [(call.status, call.tokens) for call in calls] == [(502, 0)] * 2
+    assert ["private-name" in error for error in errors] == [True, True]
+    assert "private-name" not in str(calls)
+    assert world.received == []
 
 
 def test_a_name_twice_is_refused_at_any_depth() -> None:
