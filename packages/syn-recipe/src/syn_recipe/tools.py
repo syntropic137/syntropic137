@@ -16,6 +16,8 @@ from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_obje
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
+    from typing import IO
 
     from syn_recipe.loader import Tool
 
@@ -77,7 +79,22 @@ def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[s
     return (command, *tool.manifest.args, *filled)
 
 
-def call(tool: Tool, operation: str, inputs: Mapping[str, str]) -> ToolResult:
+def _answer(stdout: IO[bytes]) -> JsonObject | None:
+    stdout.seek(0)
+    out = stdout.read(MAX_OUTPUT_BYTES + 1)
+    try:
+        return parse_object(out, "stdout") if len(out) <= MAX_OUTPUT_BYTES else None
+    except HookFailure:
+        return None
+
+
+def call(
+    tool: Tool,
+    operation: str,
+    inputs: Mapping[str, str],
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> ToolResult:
     argv = build_argv(tool, operation, inputs)
     contract = tool.manifest.contract
     assert contract is not None  # build_argv refused otherwise
@@ -96,7 +113,12 @@ def call(tool: Tool, operation: str, inputs: Mapping[str, str]) -> ToolResult:
     with tempfile.TemporaryFile() as stdout:
         try:
             process = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=stdout, start_new_session=True
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
             )
         except OSError as err:
             return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
@@ -105,12 +127,11 @@ def call(tool: Tool, operation: str, inputs: Mapping[str, str]) -> ToolResult:
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            # The remote side may still be working, so "try again" would be bad advice.
-            return result(
-                ExitClass.UNKNOWN, Retry.INSPECT_FIRST, f"no answer within {contract.timeout_s} s"
-            )
-        stdout.seek(0)
-        out = stdout.read(MAX_OUTPUT_BYTES + 1)
+            # The remote side may still be working, so "try again" would be bad advice. What the
+            # tool did say is no verdict, but it can name the job to inspect.
+            detail = f"no answer within {contract.timeout_s} s"
+            return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, detail, data=_answer(stdout))
+        data = _answer(stdout)
     code = process.returncode
     meaning = next(
         (c for c in contract.exit_codes if c.code == code),
@@ -118,10 +139,6 @@ def call(tool: Tool, operation: str, inputs: Mapping[str, str]) -> ToolResult:
             {"code": 0, "class": "unknown", "retry": "inspect-first", "meaning": _UNDECLARED}
         ),
     )
-    try:
-        data = parse_object(out, "stdout") if len(out) <= MAX_OUTPUT_BYTES else None
-    except HookFailure:
-        data = None
     if data is None:
         # The verdict is the exit code AND the JSON. A bare exit 0 proves nothing, and a
         # bare exit 1 is also what a crashed script gives.

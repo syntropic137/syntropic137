@@ -82,6 +82,11 @@ The workspace needs `/bin/sh`, `sleep` and Python 3.11 or newer. With an older `
 4. After it exits: `verify_bundle(...)` again, then `run_exit_gates(...)`. Those gates, not the
    agent's own word, say whether the work is done.
 
+## Compare harnesses and models
+
+[`src/syn_recipe/evals/README.md`](src/syn_recipe/evals/README.md): run the same recipe on real,
+already merged changes, and get a scorecard computed from named test results.
+
 ## Prove a harness
 
 ```bash

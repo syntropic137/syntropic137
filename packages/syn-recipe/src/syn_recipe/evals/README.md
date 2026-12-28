@@ -1,0 +1,204 @@
+# Evals
+
+Which harness and model gets the most real work right per dollar? A pack holds changes that were
+already merged. Each arm (one harness, model and effort) gets the code from before the change and
+the same request, and is graded by the tests that came with the real fix.
+
+**Status: no real arm has been run yet.** The rules below are tested with a fake agent and a fake
+build tool. The first real run waits for a build pool.
+
+**When to use this and not `scripts/eval_suite.py`.** That one runs a Syntropic137 workflow and
+grades with pytest in a container. This one runs a harness on its own, on a repository whose tests
+only run on a remote build service. It records nothing on the platform.
+
+```bash
+python -m syn_recipe.evals check pack.yaml --recipe RECIPE --clone CLONE --out OUT
+python -m syn_recipe.evals run   pack.yaml --recipe RECIPE --clone CLONE --out OUT --trials 1 \
+  --agent-secret ANTHROPIC_API_KEY
+python -m syn_recipe.evals score pack.yaml --out OUT
+```
+
+`run` starts paid agent sessions. An interrupted run continues where it stopped. A session
+that was cut off is not replaced by itself: look at its directory, then make an empty file `given-up` in it. Do not
+delete or move any directory in `OUT/trials`: the runner remembers every session it started, and `run` and `score` stop if
+one is gone, or has neither a result nor that file. If only the verdict is
+missing, because a build worker or the runner itself was lost, `run` grades the same commit again and
+starts no session. Verdicts that were written down are kept and count; a build that was still
+running, or whose verdict was not written yet, is repeated, and so are exit gates that had not finished.
+For that, start it with the same options as before. A credential named with `--redact` or `--build-secret` has to be named again
+every time; you can add more. Two runs cannot use one `OUT` at the same time.
+`OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
+own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
+and Antigravity.
+
+## What the agent can see
+
+`run` needs Linux with `bwrap` (Bubblewrap) and refuses to start without it, or with a relative directory in `PATH`. The clone, the hidden
+tests and earlier results belong to the same user, so only a separate view of the disk hides them.
+
+| The agent gets | How |
+|---|---|
+| its workspace: one commit, no history, no remote | read and write |
+| the compiled guards and the build client | read only |
+| an empty home, or a copy of `--agent-home` | for harnesses that log in with files |
+| `PATH`, language, time zone, and what `--agent-env` and `--agent-secret` name | no other variable of the runner; a changed value stops the experiment, except for `--agent-secret`, which may be renewed |
+| system programs, the harness's own file, Python, and `--expose PATH` | read only, and the same for every arm except for the harness itself; refused if it holds the answers, the pack or the clone's history; the recipe may not overlap with any of them, so keep it outside the repository |
+
+The build command in its prompt holds a random path of fixed length, so prompts differ in that alone.
+The runner knows the clone, its worktrees and the pack. It also finds them behind a link or a
+bind mount. **It does not know other copies of the repository or of single
+files from it, hard links included**, so keep none in a system directory such as `/opt` or under an exposed path.
+`claude` and `agy` have to lead to the program itself. A launcher such as a `mise` shim is refused, because the
+sandbox could not start the right program through it. If a harness needs more than its own file, name that
+with `--expose`. A change to the harness's own file, to Python, to this package or to an exposed path stops the experiment. A change to the system directories
+is not noticed, so install nothing there between runs.
+
+It builds its uncommitted files through a local broker, which commits them on the real base in the
+runner's own checkout. The agent chooses only the operation. Nothing is pushed.
+
+**The network is not isolated**, because the agent has to reach its model. An agent that can reach the
+repository's host can look up the fix. Run it where that is impossible, or do not trust the result.
+
+## A pack
+
+```yaml
+schema: apss.eval-pack/v1
+id: demo
+version: 1.0.0
+repo: OWNER/NAME
+build_tool: build-service        # a contracted tool in the recipe
+report_operation: test-report    # lists every test, see "What the build tool returns"
+agent_operations: [test, build, check, clippy]   # what the agent may ask for, tests first
+protocol: { trials_per_arm: 3, wall_limit_s: 3600 }
+arms:
+  - { id: opus, harness: claude, model: claude-opus-5-6, effort: high, helper_models: [claude-haiku-5-5] }
+tasks:
+  - id: truncated-output
+    package: bridge
+    kind: bugfix
+    weight: 2
+    base: 40-character sha of the merge's first parent
+    gold: 40-character sha of the merge
+    prompt: What is wrong and what must be true afterwards, without naming the fix.
+    hidden_test_files: [crates/bridge/src/tests.rs]
+    regression_test_files: [crates/bridge/tests/protocol.rs]
+    fail_to_pass: [long_output_is_read_whole]
+    tests_need_the_fix_to_compile: false   # true if the tests use something only the fix adds
+```
+
+Claude Code uses a small model for jobs of its own. Name it in `helper_models`; a run that used any other
+model, did not write most of its output with the arm's own model, or used a helper without counts that cover all output, is `invalid`.
+
+`cost_limit_usd` is allowed only when every arm is Claude Code. No other harness here has such a
+switch, and an arm must not lose at a limit that another never meets. Otherwise the clock stops
+everyone. A session that ends by itself but cost more than the limit is a `limit` too.
+If the clock ends it, that counts as a loss even when the harness has not reported a price, unless a build gave no verdict.
+For other sessions under a cost cap, a missing list price makes the session `invalid`, also if the harness stopped it at the limit.
+
+## What the build tool returns
+
+The tool runs on the runner's side, in a checkout of the agent's files. It gets `PATH`, `HOME`, `USER`, language and time zone, and
+what `--build-env` and `--build-secret` name. A changed value stops the experiment, except for a credential, which may be
+renewed, but not come, go or become empty. The runner does not look into the configuration files that the tool reads in `HOME`, or at the build service itself: keep both as they are. Its command has to
+be a file in the recipe (`./build`), and it must never load or run anything from that checkout. A clone with
+other settings than a plain `git clone` makes is refused, because one could run a program or change what is submitted. So is one with rules in
+`.git/info/exclude` or `.git/info/attributes`, which the agent does not see, and one that borrows objects from another repository
+or keeps them behind a link.
+
+For a pass or a fail, `data` has `outcome`, `repo`, `commit`, `packages: [P]` and a `job_id`. A result about
+anything else, or with the id of a job this experiment has already seen, also without a verdict, is no verdict. So the tool
+must really build each time and never answer from a cache. `report_operation` adds `tests: {name: "ok" | "failed" | "ignored"}`; if two tests share a name, the
+worse result. Better put the test target into the name: a task whose `counts` show more tests than names is refused,
+because one of them could disappear unseen. Without `counts` the runner cannot notice that. The agent is shown `outcome`, `reason`, `counts`, `failed` and `log_tail`. The broker
+removes the runner's own secrets of four or more characters and what looks like one. It knows a secret by the name
+of its variable (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`); it also knows what `--build-secret` names, and you can name any other with `--redact`. That is only a
+second line of defence: the tool must not put any in its answer, also not in the names of tests, which are
+stored as they are.
+
+`outcome` is `PASS` for a pass, and `TEST_FAIL`, `BUILD_FAIL` (compiling failed, so no tests are listed) or
+`CRASH` for a fail. Exit class `refused` means that the tool does not accept the request itself, never that
+it dislikes the files: the session is then `invalid`, because the runner made the request. Anything else is no verdict, and so is a `PASS` that lists
+or counts a failed test. `counts` is optional and holds whole numbers, all zero for a `BUILD_FAIL`. Except after a `CRASH`, its `passed`, `failed` and
+`ignored` may not be lower than what `tests` lists, nor `total` lower than those three together and `skipped`
+(tests that were left out, which `tests` does not list). With all five given, they have to add up; a single missing one is worked out
+from the others. If that does not say how many were skipped, the runner takes it that none were. `failed` is optional, a
+list of names, and may not hold a test that `tests` calls anything else. `CRASH` means that the code under test crashed. It is never
+`resolved`, and a test it did not get to is not called broken. A lost worker must not be reported as `CRASH`.
+
+`job_id` is stored as it is. It must not be a secret.
+
+A task is refused if git changes a file at `base` that nobody touched, because its `.gitattributes` were never applied
+to it (`git add --renormalize .` shows which): doing nothing could then solve the task.
+
+A submission with a new or changed symlink is `unresolved` and is never built: a build could follow it
+to the hidden tests or out of the tree. The same goes for files that git cannot commit, such as an empty repository inside the workspace, and
+for a new file whose path in the project has more than 2000 bytes.
+
+## How a run is graded
+
+Every tree is built `builds_per_verdict` times (at least 2). To resolve the task, every build has to pass, so
+one flaky failure is enough to miss it. Something counts as broken only if it fails in every build.
+A submission that changes nothing except the listed tests never resolves the task, even if a flaky test passes this
+time; its result then names that test. **A change that fixes nothing can still be lucky with a flaky test.** More
+`builds_per_verdict` make that less likely.
+
+1. **The task is checked first**, on gold and on base with gold's tests. It is refused if a named
+   test does not run and fail without the fix, does not pass with it, or could be two tests; if gold
+   fails any test; if no test passes both before and after the fix; or if two builds of one tree differ.
+   With `tests_need_the_fix_to_compile`, no test runs without the fix. The runner then checks only that the
+   hidden tests break the build and that no named test passes before. That each one needs the fix is up to you.
+   A test that fails without the fix and passes with it has to pass in a submission, also if `fail_to_pass` does not
+   name it. **Name every test that cannot run without the fix**: the runner never sees those fail, so it does
+   not miss one that is gone.
+2. **The agent works**, alone in its sandbox.
+3. **Gold's versions of the listed test files replace the agent's.** Tests inside a source file cannot
+   be protected like this, so prefer tasks whose regression tests have files of their own. **Never list a
+   file with production code**: the agent would be given that part of the fix. Only the name is
+   checked: it needs the word `test`, `tests`, `conftest` or `spec` in its path. A listed file that the fix deletes is deleted.
+   A listed test has to be a regular file, not a link.
+   If the agent made a directory with new files at that path, the run is `unresolved`.
+   **List every file with tests that must still pass.** The runner cannot tell which file a test is in. If the
+   agent changed an existing test file that is not listed, the scorecard names the run if it is `resolved`, for you to look at.
+   It knows test files only by those same four words, so it misses one called `checks.rs`.
+4. The result is fixed as a commit. Then the exit gates run, each on a fresh copy of it, as uncommitted work on base,
+   in a sandbox like the agent's with the recipe's tools and an empty home, because a gate may run the agent's code. They get no credentials. A gate that gives no verdict is asked again,
+   three times in all; then it counts as a refusal, because the submission may be what makes it hang.
+   Before the first session, `run` tries every exit gate on the merged fix. A task whose own fix does not get through is refused.
+5. The commit is built and tested.
+
+| Outcome | Meaning |
+|---|---|
+| `resolved` | in every build all tests pass, the named ones included; no guard was changed; every exit gate passes |
+| `unresolved` | any of that is missing |
+| `regressed` | a test that passes both before and after the real fix now fails in every build, or is gone |
+| `limit` | stopped by the clock or the budget; counts as a loss |
+| `invalid`, `infra` | the wrong model ran, the harness broke, there was no verdict, or time ran out in a session that had a build without one; repeated, never scored |
+
+## Reading the scorecard
+
+- **Value per $** is the weight of the resolved tasks over the cost of all scored runs, failures
+  included. If a run has no list price there is none: nothing is estimated. What invalid
+  sessions cost is listed below the table.
+- **Ranges** appear when an arm has done every run. They resample whole tasks, because three tries at one task are not three results. With few
+  tasks they are still too narrow. Six tasks can show a large gap, not rank close models.
+- Two tasks may not be the same merged change, also not in two packages. Tasks from related changes are not independent either, and
+  nothing checks that.
+- **Two arms are compared** on the tasks both have run, and every task counts the same. Below five
+  shared tasks, or before both arms have done every run of the pack, there is no conclusion.
+- An arm without a result is still listed. Rows from another pack, recipe, version or effort are
+  refused, not averaged.
+
+## What it does not do
+
+- **It does not prove that a solution is honest.** The agent's code decides which tests get compiled and run, so
+  an agent can swap a hidden test for an empty one with the same name. Read the diff of every `resolved` run
+  before you act on a scorecard: `git diff BASE SUBMISSION` in the clone, with `submission` from its `row.json`.
+- It submits what a normal commit would hold. A new file that `.gitignore` covers is left out of the agent's
+  builds and of grading, even if the agent staged it by force.
+- **It does not protect `OUT` from its owner.** What is stored there is checked for belonging to this experiment and for
+  making sense, so a mix-up is noticed: every `OUT` has an id, and everything stored in it names that id. **Do not move, rename or delete anything in `OUT`.** The runner
+  notices most of that, but not when several files that vouch for each other are lost together. Do not continue two copies
+  of one `OUT` and then join them. Somebody who edits it by hand can still change any result.
+- It runs the recipe where it lies, and checks it after every build. Do not edit it during a run.
+- It does not apply the recipe's `agents/*.yaml`. Every arm gets the harness's own system prompt.
+- Antigravity does not report which model ran, so `observed_models` is empty in its rows.
