@@ -108,7 +108,8 @@ What it does not do yet:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
   and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in
-  there.
+  there. The client starts with your own Python by its full path; `--client-python` names another one
+  if the sandbox does not have it.
 - It does not apply the recipe's hooks, system prompt or model. `compile` prints what a harness needs
   for the hooks.
 - It does not repeat the recipe's stop checks after the agent has ended. Until it does, an agent that

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.trees import GitError
 from syn_recipe.jobs.registry import file_digest
 from syn_recipe.jobs.run import Order, run
@@ -35,6 +36,9 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--base", required=True, help="the commit to start from")
     start.add_argument("--out", type=Path, required=True, help="a new directory for the job")
     start.add_argument("--wall-limit-s", type=float, default=3600)
+    start.add_argument(
+        "--client-python", default=python(), help="Python 3.11 or newer, where the command sees it"
+    )
     start.add_argument("command", nargs="+", help="after --")
     return parser
 
@@ -72,6 +76,7 @@ def _run(args: argparse.Namespace) -> int:
         out=args.out.resolve(),
         command=tuple(args.command),
         wall_limit_s=args.wall_limit_s,
+        client_python=args.client_python,
     )
     done = run(order)
     print(json.dumps(done, indent=2))

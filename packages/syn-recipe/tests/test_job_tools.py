@@ -279,6 +279,21 @@ def test_without_arguments_the_client_lists_what_there_is(setup: Setup) -> None:
     assert setup.said() == {"tools": {"builder": {"test": about}}}
 
 
+def test_the_client_starts_with_the_python_of_the_sandbox(setup: Setup) -> None:
+    theirs = setup.root / "python-in-there"
+    theirs.symlink_to(sys.executable)
+    script = f"head -1 $(command -v tool) > {setup.root}/first; tool > {setup.root}/said"
+    done = run(replace(setup.order(script), client_python=str(theirs)))
+    assert (done["exit_code"], (setup.root / "first").read_text()) == (0, f"#!{theirs}\n")
+    assert "builder" in json.dumps(setup.said())
+
+
+@pytest.mark.parametrize("python", ["python3", "/a b/python3", "/usr/bin/python3\nx", ""])
+def test_a_python_that_the_first_line_cannot_hold_is_refused(setup: Setup, python: str) -> None:
+    with pytest.raises(RecipeError, match="no absolute path"):
+        replace(setup.order("true"), client_python=python)
+
+
 def test_the_tool_gets_only_the_registered_variables(setup: Setup) -> None:
     run(setup.order(f"tool builder test package=core > {setup.root}/said"))
     data = setup.said()["data"]

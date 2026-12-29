@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,7 @@ from syn_recipe.evals.trees import (
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
+from syn_recipe.loader import RecipeError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -56,6 +58,13 @@ class Order:
     out: Path
     command: tuple[str, ...]
     wall_limit_s: float
+    # What starts the client where ``command`` runs it. Its first line has room for a plain path.
+    client_python: str = field(default_factory=python)
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"/[^\s\0]+", self.client_python):
+            msg = f"{self.client_python!r} is no absolute path without spaces"
+            raise RecipeError(msg)
 
 
 @contextlib.contextmanager
@@ -128,7 +137,7 @@ def run(order: Order) -> JsonObject:
             order.out / "calls.jsonl",
         )
         desk.record.touch()
-        with desk.open(order.out / "bin", python()) as client:
+        with desk.open(order.out / "bin", order.client_python) as client:
             code = _run(order, workspace, client)
     if desk.broken:
         raise desk.broken

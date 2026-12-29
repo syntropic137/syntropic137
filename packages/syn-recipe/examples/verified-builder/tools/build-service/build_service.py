@@ -169,10 +169,10 @@ def run_bs(operation, target, package, store):
     )
     print(done.stdout, file=sys.stderr)
     found = list(Path(store).glob("*/result.json"))
-    if len(found) > 1 or (done.returncode in VERDICTS and not found):
-        raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
     try:
-        return done, read_object(found[0].read_text()) if found else {}
+        if len(found) != 1:
+            raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
+        return done, read_object(found[0].read_text())
     except Exception:
         if done.returncode in VERDICTS:
             raise
