@@ -29,6 +29,10 @@ _REMOVE_TIMEOUT_S = 300
 _RETRY_S = 1.0
 # How long docker may still finish a creation that was given up.
 _LATE_S = 60
+# A container that was not started by then belongs to no trial any more.
+_STALE_S = 3600
+_TRIAL = "syn-eval-trial"
+_MADE = "syn-eval-made"
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -92,20 +96,47 @@ class Container:
             raise SandboxError(msg)
         inside = ["python3", _FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
         # Of this one only, so that no other container is ever removed.
-        label = f"syn-eval-trial={uuid.uuid4().hex}"
-        options = self._options()
+        label = f"{_TRIAL}={uuid.uuid4().hex}"
+        options = [*self._options(), "--label", label, "--label", f"{_MADE}={int(time.time())}"]
+        _remove_stale()
         late_s = 0
         try:
-            made = _docker("create", *options, "--label", label, self.image, *inside)
+            made = _docker("create", *options, self.image, *inside)
             if made.returncode:
                 late_s = _LATE_S
             # A warning means that docker left out a limit.
             if made.returncode or made.stderr.strip():
                 msg = f"no container as asked for: {made.stderr.strip()[:500]}"
                 raise SandboxError(msg)
-            yield ["docker", "start", "--attach", "--interactive", made.stdout.strip()]
+            container = made.stdout.strip()
+            _check_mounts(container)
+            yield ["docker", "start", "--attach", "--interactive", container]
         finally:
             _remove(label, late_s)
+
+
+def _check_mounts(container: str) -> None:
+    """An image can declare volumes. They are writable, and no limit holds for them."""
+    kinds = "{{range .Mounts}}{{.Type}} {{end}}"
+    found = _docker("container", "inspect", "--format", kinds, container)
+    if found.returncode or found.stdout.split() != ["bind", "bind"]:
+        msg = f"the container has other mounts than asked for: {found.stdout.strip()[:200]}"
+        raise SandboxError(msg)
+
+
+def _remove_stale() -> None:
+    """What docker made so late that its own trial no longer looked for it.
+
+    Only what never ran. If this fails, the next trial does it.
+    """
+    shown = f'{{{{.ID}}}} {{{{.Label "{_MADE}"}}}}'
+    filters = ("--filter", "status=created", "--filter", f"label={_TRIAL}")
+    found = _docker("ps", "--all", "--no-trunc", *filters, "--format", shown)
+    for line in found.stdout.splitlines():
+        container, _, made = line.partition(" ")
+        if made.isdecimal() and time.time() - int(made) > _STALE_S:
+            # Without force, so that it stays if it was started in the meantime.
+            _docker("rm", "--volumes", container)
 
 
 def _remove(label: str, late_s: float) -> None:
