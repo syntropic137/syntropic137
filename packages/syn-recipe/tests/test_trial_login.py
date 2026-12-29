@@ -81,7 +81,7 @@ def test_fewer_are_not() -> None:
 
 
 @pytest.mark.parametrize("other", ["sk-ant-abc", "ya29.abc", "eyJhbGciOiJSUzI1NiJ9.eyJ"])
-@pytest.mark.parametrize("before", ["", "key: ", '"'])
+@pytest.mark.parametrize("before", ["", "key: ", '"', "auth="])
 def test_a_login_of_somebody_else_is_found_by_its_beginning(before: str, other: str) -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=f"{before}{other}".encode())
@@ -127,9 +127,18 @@ def test_ordinary_words_are_no_beginning() -> None:
     LOGIN.check(stdout=b"they Just work\nthey\nJoin 100% of it")
 
 
-def test_a_blank_before_it_does_not_hide_an_escaped_login() -> None:
+@pytest.mark.parametrize("before", ["%", "% ", "100%\n", "%2", "%%"])
+def test_what_is_before_it_does_not_hide_an_escaped_login(before: str) -> None:
     with pytest.raises(LeakError):
-        Login("LOGIN", "Abcdefghijklmno+").check(stdout=b"% Abcdefghijklmno%2B")
+        Login("LOGIN", "ABcdefghijklmno+").check(stdout=f"{before}ABcdefghijklmno%2B".encode())
+
+
+@pytest.mark.parametrize("width", range(1, 12))
+def test_a_list_of_bytes_is_found_wherever_its_lines_end(width: int) -> None:
+    shown = ", ".join(f"0x{byte:02x}" for byte in b"abcdefgh")
+    lines = "\n".join(shown[i : i + width] for i in range(0, len(shown), width))
+    with pytest.raises(LeakError):
+        Login("LOGIN", "abcdefghijklmnop").check(stdout=lines.encode())
 
 
 def test_the_error_tells_where_and_not_what() -> None:
@@ -186,7 +195,7 @@ def test_a_login_that_is_refused_is_not_printed() -> None:
 
 
 def test_a_search_that_is_interrupted_keeps_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupted(text: bytes, parts: set[bytes]) -> bool:
+    def interrupted(text: bytes, parts: set[bytes], _: str) -> bool:
         assert (text, len(parts) > 100) == (b"s3cret", True)
         raise KeyboardInterrupt
 

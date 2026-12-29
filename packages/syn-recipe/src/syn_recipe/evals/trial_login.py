@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import re
 import traceback
-from urllib.parse import unquote_to_bytes
 
 # A part of the login this long counts as the login.
 _PART = 16
@@ -22,13 +21,15 @@ _MOST = 16_384
 _BLANKS = b" \t\r\n\v\f"
 _HEX = b"0123456789abcdefABCDEF"
 _NOT_HEX = bytes(set(range(256)) - set(_HEX))
+_ESCAPED = re.compile(rb"%([2-7][0-9a-fA-F])")
+_PLAIN = bytes(range(0x21, 0x7F))
 # As in a list of bytes.
 _PREFIXED = re.compile(rb"0[xX]([0-9a-fA-F]{2})")
 # How the logins of the providers begin, for one that is not this trial's. The last one also begins
 # ordinary Base64, so it needs a beginning of its own and the length of a login.
 _PREFIXES = (b"sk-ant-", b"ya29.")
 # Its own beginning is checked last, because looking for a fixed text first is much faster.
-_JSON_TOKEN = re.compile(rb"eyJ(?<![A-Za-z0-9_+/=-]eyJ)[A-Za-z0-9_-]{16}")
+_JSON_TOKEN = re.compile(rb"eyJ(?<![A-Za-z0-9_+/-]eyJ)[A-Za-z0-9_-]{16}")
 
 
 class LeakError(RuntimeError):
@@ -75,7 +76,7 @@ class Login:
 def _shown(left: dict[str, bytes], token: str) -> list[str]:
     forms = _forms(token.encode())
     parts = {form[i : i + _PART] for form in forms for i in range(len(form) - _PART + 1)}
-    return [name for name, text in left.items() if _shows(text, parts)]
+    return [n for n, text in left.items() if _is_others(text) or _shows(text, parts, token)]
 
 
 def _forms(raw: bytes) -> set[bytes]:
@@ -93,24 +94,36 @@ def _in_base64(raw: bytes) -> set[bytes]:
     return found
 
 
-def _shows(text: bytes, parts: set[bytes]) -> bool:
-    # Which characters are escaped in an address depends on the tool, so this undoes them all.
-    plain = unquote_to_bytes(text)
-    if _is_others(text) or _is_others(plain):
-        return True
+def _shows(text: bytes, parts: set[bytes], token: str) -> bool:
     # Tools for bytes print them in groups, and others break long lines.
     joined = text.translate(None, _BLANKS)
-    # Each on its own, because leaving out blanks can make an escape that was not there.
-    forms = {text, plain, joined, unquote_to_bytes(joined), plain.translate(None, _BLANKS)}
     # Whatever is between the digits. What is left of ordinary text is never the login by chance.
     # Both ways, because "0x" can also be a last digit and what comes after it.
-    unprefixed = _PREFIXED.sub(rb"\1", text)
-    forms |= {form.translate(None, _NOT_HEX).lower() for form in (text, unprefixed)}
+    listed = (_PREFIXED.sub(rb"\1", form) for form in (text, joined))
+    forms = {form.translate(None, _NOT_HEX).lower() for form in (text, *listed)}
+    # Which characters are escaped in an address depends on the tool. Only those of the login are
+    # undone, or a "%" before it would take its first ones. Most tools leave letters and digits.
+    signs = "".join(c for c in token if not c.isalnum())
+    # Each on its own, because leaving out blanks can make an escape that was not there.
+    for form in (text, joined):
+        plain = [_unescaped(form, wanted.encode()) for wanted in (token, signs)]
+        forms |= {form, *plain, *(each.translate(None, _BLANKS) for each in plain)}
     return any(_has_part(form, parts) for form in forms)
 
 
+def _unescaped(text: bytes, wanted: bytes) -> bytes:
+    def undo(found: re.Match[bytes]) -> bytes:
+        character = bytes.fromhex(found[1].decode())
+        return character if character in wanted else found[0]
+
+    return _ESCAPED.sub(undo, text)
+
+
 def _is_others(text: bytes) -> bool:
-    return any(prefix in text for prefix in _PREFIXES) or _JSON_TOKEN.search(text) is not None
+    return any(
+        any(prefix in form for prefix in _PREFIXES) or _JSON_TOKEN.search(form)
+        for form in (text, _unescaped(text, _PLAIN))
+    )
 
 
 def _has_part(text: bytes, parts: set[bytes]) -> bool:
