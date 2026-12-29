@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from syn_recipe.evals import container as containers
-from syn_recipe.evals.container import Container
+from syn_recipe.evals.container import Container, Output
 from syn_recipe.evals.gate import Limits
 from syn_recipe.evals.login_proxy import serve
 from syn_recipe.evals.model_calls import CLAUDE
@@ -34,7 +35,8 @@ IMAGE = "python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec2
 # An address that can never exist.
 FAKE = replace(CLAUDE, host="provider.test")
 MODEL = "claude-opus-5-6"
-REAL = "the-real-login"
+# What the probe sends. The proxy lets only this one through.
+LOGIN = "placeholder"
 
 # Runs in the container and tells what worked.
 PROBE = (Path(__file__).parent / "_container_probe.py").read_text()
@@ -114,15 +116,14 @@ def test_the_model_is_all_an_agent_can_reach(
             FAKE,
             frozenset({MODEL}),
             Limits(requests=10, tokens=100_000),
-            lambda: REAL,
+            LOGIN,
             tmp_path / "trial",
             calls.append,
             connect=lambda: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10),
         ) as shown,
-        Container(image, shown).ready(["python3", "-c", PROBE, *target]) as command,
     ):
-        ran = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
-    assert ran.returncode == 0, ran.stderr
+        ran = Container(image, shown).run(["python3", "-c", PROBE, *target], timeout_s=180)
+    assert (ran.returncode, ran.stderr) == (0, b"")
     found = json.loads(ran.stdout)
     assert (found["reached"], found["resolved"]) == ([], False)
     assert found["uid"] == 65534
@@ -131,16 +132,18 @@ def test_the_model_is_all_an_agent_can_reach(
     # 4 GB, no swap, 512 processes, and 2 seconds of processor per second.
     assert found["limits"] == [str(4 * 1024**3), "0", "512", "200000 100000"]
     assert (found["wrote"], found["removed_the_socket"]) == ([], False)
+    assert found["tmp"] == ["rw", "nosuid", "nodev", "noexec"]
+    assert found["runs_from_tmp"] is False
 
     status, answer = found["answer"]
     assert (status, json.loads(answer)["type"]) == (200, "message")
-    assert (found["search"], found["tunnels"]) == (403, ["403"] * 3)
-    assert logins == [f"Bearer {REAL}"]
-    assert REAL not in found["sees"] + ran.stderr
+    assert (found["search"], found["other_login"]) == (403, 403)
+    assert found["tunnels"] == ["403"] * 3
+    assert logins == [f"Bearer {LOGIN}"]
     assert found["files"] == ["/run/model/ca.pem"]
     assert "PRIVATE KEY" not in found["sees"]
     assert "the-hosts-password" not in found["sees"]
-    assert [call.status for call in calls] == [200, 403, 403, 403, 403]
+    assert [call.status for call in calls] == [200, 403, 403, 403, 403, 403]
 
 
 @pytest.mark.integration
@@ -150,23 +153,25 @@ def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> Non
         "ENTRYPOINT echo something else\n"
         "HEALTHCHECK --interval=1s CMD echo something more\n"
         "WORKDIR /etc\n"
+        "ENV ANTHROPIC_API_KEY=of-the-image\n"
     )
     built = _docker("build", "--quiet", str(tmp_path))
     options = Container(image, tmp_path)._options()
     try:
-        said = _docker("run", "--rm", *options, built, "-c", "import os; print(os.getcwd())")
+        program = "import os; print([os.getcwd(), os.environ['ANTHROPIC_API_KEY']])"
+        said = _docker("run", "--rm", *options, built, "-c", program)
         made = _docker("create", *options, built)
         checks = _docker("inspect", "--format", "{{json .Config.Healthcheck}}", made)
         _docker("rm", "--force", made)
     finally:
         _docker("rmi", "--force", built)
-    assert said == "/tmp"
+    assert said == "['/tmp', '']"
     assert json.loads(checks)["Test"] == ["NONE"]
 
 
 @pytest.mark.integration
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
-    with Container(image, tmp_path).ready(["sleep", "600"]) as command:
+    with Container(image, tmp_path)._ready(["sleep", "600"]) as command:
         alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
         with subprocess.Popen(command) as client:
             end = time.monotonic() + 60
@@ -179,12 +184,30 @@ def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("program", "timeout_s", "problem"),
+    [
+        ("while True: print('x' * 65536)", 60, "more than 1000000 bytes"),
+        ("import time; print('x', flush=True); time.sleep(600)", 5, "too long"),
+    ],
+)
+def test_a_trial_that_does_not_end_is_ended(
+    image: str, tmp_path: Path, program: str, timeout_s: float, problem: str
+) -> None:
+    label = ("ps", "--all", "--quiet", "--filter", "label=syn-eval-trial")
+    before = _docker(*label)
+    with pytest.raises(SandboxError, match=problem):
+        Container(image, tmp_path).run(["python3", "-c", program], timeout_s, most=1_000_000)
+    assert _docker(*label) == before
+
+
+@pytest.mark.integration
 def test_docker_shows_the_volume_of_an_image(image: str, tmp_path: Path) -> None:
     (tmp_path / "Dockerfile").write_text(f"FROM {image}\nVOLUME /data\n")
     built = _docker("build", "--quiet", str(tmp_path))
     made = _docker("create", "--network", "none", built, "true")
     try:
-        with pytest.raises(SandboxError, match="other mounts"):
+        with pytest.raises(SandboxError, match="volume:true"):
             containers._check_mounts(made)
         with pytest.raises(SandboxError, match="/data"):
             containers._check_volumes(built)
@@ -202,7 +225,7 @@ class Docker:
         self.there: list[str] = []
         # How many times it is asked before a new container shows.
         self.late = 0
-        self.mounts = "bind bind "
+        self.mounts = "bind:false bind:false "
         self.volumes = "null\n"
         self.problems: dict[str, list[tuple[int, str]]] = {}
         monkeypatch.setattr(containers, "_docker", self)
@@ -247,8 +270,8 @@ def test_removing_is_tried_again_until_docker_says_it_is_gone(
     docker: Docker, tmp_path: Path
 ) -> None:
     docker.problems = {"rm": [SLOW, (1, "busy")], "ps": [SLOW]}
-    with Container(IMAGE, tmp_path).ready(["agent"]) as command:
-        assert command == ["docker", "start", "--attach", "--interactive", "ours"]
+    with Container(IMAGE, tmp_path)._ready(["agent"]) as command:
+        assert command == ["docker", "start", "--attach", "ours"]
     assert docker.there == []
     assert [call[-1] for call in docker.calls if call[0] == "rm"] == ["ours"] * 3
 
@@ -261,7 +284,7 @@ def test_a_container_that_cannot_be_removed_is_an_error(
     docker.problems = {"rm": [SLOW] * 10_000}
     with (
         pytest.raises(SandboxError, match="may still be running"),
-        Container(IMAGE, tmp_path).ready(["agent"]),
+        Container(IMAGE, tmp_path)._ready(["agent"]),
     ):
         pass
     assert [call[0] for call in docker.calls].count("rm") > 1
@@ -276,7 +299,7 @@ def test_a_container_that_docker_makes_too_late_is_removed_as_well(
     docker.late = 3
     with (
         pytest.raises(SandboxError, match="as asked for"),
-        Container(IMAGE, tmp_path).ready(["agent"]),
+        Container(IMAGE, tmp_path)._ready(["agent"]),
     ):
         pytest.fail("it was given out")
     assert docker.there == []
@@ -288,18 +311,23 @@ def test_an_image_with_a_volume_is_refused(docker: Docker, tmp_path: Path) -> No
     docker.volumes = '{"/data":{}}\n'
     with (
         pytest.raises(SandboxError, match="has volumes"),
-        Container(IMAGE, tmp_path).ready(["agent"]),
+        Container(IMAGE, tmp_path)._ready(["agent"]),
     ):
         pytest.fail("it was given out")
     assert "create" not in [call[0] for call in docker.calls]
 
 
 @pytest.mark.unit
-def test_a_container_with_another_mount_is_never_started(docker: Docker, tmp_path: Path) -> None:
-    docker.mounts = "bind bind volume "
+@pytest.mark.parametrize(
+    "mounts", ["bind:false bind:false volume:true ", "bind:false bind:true ", "bind:false ", ""]
+)
+def test_a_container_with_another_mount_is_never_started(
+    docker: Docker, tmp_path: Path, mounts: str
+) -> None:
+    docker.mounts = mounts
     with (
         pytest.raises(SandboxError, match="other mounts"),
-        Container(IMAGE, tmp_path).ready(["agent"]),
+        Container(IMAGE, tmp_path)._ready(["agent"]),
     ):
         pytest.fail("it was given out")
     assert docker.there == []
@@ -318,7 +346,7 @@ def test_an_interrupt_does_not_leave_a_late_container(
         return result
 
     monkeypatch.setattr(containers, "_docker", interrupted)
-    with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path).ready(["agent"]):
+    with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path)._ready(["agent"]):
         pytest.fail("it was given out")
     assert docker.there == []
 
@@ -330,7 +358,7 @@ def test_a_limit_cannot_be_turned_off(
     docker: Docker, tmp_path: Path, limit: str, value: int
 ) -> None:
     container = replace(Container(IMAGE, tmp_path), **{limit: value})
-    with pytest.raises(SandboxError, match="limit"), container.ready(["agent"]):
+    with pytest.raises(SandboxError, match="limit"), container._ready(["agent"]):
         pass
     assert docker.calls == []
 
@@ -343,10 +371,91 @@ def test_a_container_that_is_not_as_asked_for_is_never_started(
     docker.problems = {"create": [problem]}
     with (
         pytest.raises(SandboxError, match="as asked for"),
-        Container(IMAGE, tmp_path).ready(["agent"]),
+        Container(IMAGE, tmp_path)._ready(["agent"]),
     ):
         pytest.fail("it was given out")
     assert docker.there == []
+
+
+def _python(program: str) -> list[str]:
+    return [sys.executable, "-c", f"import sys, time\n{program}"]
+
+
+@pytest.mark.unit
+def test_what_a_trial_prints_comes_back_whole() -> None:
+    program = "sys.stdout.write('o' * 300_000); sys.stderr.write('e' * 300_000); sys.exit(3)"
+    ran = containers._capture(_python(program), 30, 300_000)
+    assert ran == Output(3, b"o" * 300_000, b"e" * 300_000)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_trial_that_prints_too_much_is_ended(stream: str) -> None:
+    program = f"while True: sys.{stream}.write('s3cret' * 1000)"
+    started = time.monotonic()
+    with pytest.raises(SandboxError, match="more than 100000 bytes") as caught:
+        containers._capture(_python(program), 30, 100_000)
+    assert time.monotonic() - started < 20
+    assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.unit
+def test_a_trial_that_takes_too_long_is_ended() -> None:
+    started = time.monotonic()
+    with pytest.raises(SandboxError, match="too long") as caught:
+        containers._capture(_python("print('s3cret', flush=True); time.sleep(60)"), 1, 1000)
+    assert time.monotonic() - started < 20
+    assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.unit
+def test_a_program_that_keeps_the_output_open_does_not_stop_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(containers, "_DRAIN_TIMEOUT_S", 0.2)
+    program = (
+        "import subprocess\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])"
+    )
+    with pytest.raises(SandboxError, match="did not end"):
+        containers._capture(_python(program), 30, 1000)
+
+
+@pytest.mark.unit
+def test_an_error_does_not_show_what_a_trial_printed() -> None:
+    assert "s3cret" not in repr(Output(1, b"s3cret", b"s3cret"))
+
+
+@pytest.mark.unit
+def test_a_trial_that_was_ended_leaves_no_container(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = containers._capture
+
+    def printing(command: list[str], timeout_s: float, most: int) -> Output:
+        assert (command[-1], docker.there) == ("ours", ["ours"])
+        return capture(_python("while True: print('x' * 1000)"), timeout_s, most)
+
+    monkeypatch.setattr(containers, "_capture", printing)
+    with pytest.raises(SandboxError, match="more than"):
+        Container(IMAGE, tmp_path).run(["agent"], 30, most=1000)
+    assert docker.there == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("runtime", ["", "kata", "runc --privileged", "--privileged"])
+def test_only_a_known_runtime_is_used(docker: Docker, tmp_path: Path, runtime: str) -> None:
+    container = Container(IMAGE, tmp_path, runtime=runtime)
+    with pytest.raises(SandboxError, match="runtime"), container._ready(["agent"]):
+        pass
+    assert docker.calls == []
+
+
+@pytest.mark.unit
+def test_no_key_of_the_image_is_left(docker: Docker, tmp_path: Path) -> None:
+    with Container(IMAGE, tmp_path)._ready(["agent"]):
+        pass
+    keys = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
+    assert {f"--env={key}=" for key in keys} <= set(docker.options)
 
 
 @pytest.mark.unit
@@ -369,7 +478,7 @@ def test_a_slow_docker_is_a_failed_command(monkeypatch: pytest.MonkeyPatch) -> N
     ],
 )
 def test_only_an_image_with_a_digest_is_used(docker: Docker, tmp_path: Path, image: str) -> None:
-    with pytest.raises(SandboxError, match="digest"), Container(image, tmp_path).ready(["agent"]):
+    with pytest.raises(SandboxError, match="digest"), Container(image, tmp_path)._ready(["agent"]):
         pass
     assert docker.calls == []
 
@@ -377,7 +486,7 @@ def test_only_an_image_with_a_digest_is_used(docker: Docker, tmp_path: Path, ima
 @pytest.mark.unit
 def test_a_path_that_docker_would_split_is_refused(docker: Docker, tmp_path: Path) -> None:
     container = Container(IMAGE, tmp_path / "a,readonly=false")
-    with pytest.raises(SandboxError, match="comma"), container.ready(["agent"]):
+    with pytest.raises(SandboxError, match="comma"), container._ready(["agent"]):
         pass
     assert docker.calls == []
 
@@ -385,7 +494,7 @@ def test_a_path_that_docker_would_split_is_refused(docker: Docker, tmp_path: Pat
 @pytest.mark.unit
 def test_the_agents_arguments_are_not_options_of_docker(docker: Docker, tmp_path: Path) -> None:
     container = Container(IMAGE, tmp_path, runtime="runsc")
-    with container.ready(["agent", "--network", "host"]):
+    with container._ready(["agent", "--network", "host"]):
         pass
     split = docker.options.index(IMAGE)
     options, inside = docker.options[:split], docker.options[split:]

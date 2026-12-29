@@ -8,11 +8,12 @@ from __future__ import annotations
 import contextlib
 import re
 import subprocess
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, cast
 
 from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.runtime import forward
@@ -36,6 +37,26 @@ _IMAGE = re.compile(r"[a-z0-9][a-zA-Z0-9._/:-]*@sha256:[0-9a-f]{64}")
 # Docker sets these from the host's own configuration, which can hold a password.
 _OTHER_PROXIES = ("HTTP_PROXY", "http_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy")
 _NO_PROXY = ("NO_PROXY", "no_proxy")
+# Empty, so that a key in the image never turns a trial on a plan into one that is billed.
+_KEYS = (
+    *("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"),
+    *("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+)
+# gVisor, and docker's own.
+_RUNTIMES = ("runsc", "runc")
+# Of what a trial prints. The host keeps it in memory, where no limit of the container holds.
+MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+# For the last bytes to arrive after the end of the command.
+_DRAIN_TIMEOUT_S = 10
+
+
+@dataclass(frozen=True)
+class Output:
+    """Not shown in errors, because the agent can print the login that it holds."""
+
+    returncode: int
+    stdout: bytes = field(repr=False)
+    stderr: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -44,7 +65,7 @@ class Container:
     image: str
     # What ``login_proxy.serve`` yields.
     model: Path
-    # "runsc" is gVisor. None is Docker's own.
+    # One of ``_RUNTIMES``. None is what docker is configured to use.
     runtime: str | None = None
     memory_bytes: int = 4 * 1024**3
     cpus: int = 2
@@ -58,6 +79,9 @@ class Container:
         if min(self.memory_bytes, self.cpus, self.processes) < 1:
             msg = "docker takes a limit below 1 for no limit"
             raise SandboxError(msg)
+        if self.runtime not in (None, *_RUNTIMES):
+            msg = "this is not a runtime for trials"
+            raise SandboxError(msg)
         memory = str(self.memory_bytes)
         proxy = f"http://127.0.0.1:{_PORT}"
         env = {
@@ -65,16 +89,17 @@ class Container:
             "HTTPS_PROXY": proxy,
             "https_proxy": proxy,
             "NODE_EXTRA_CA_CERTS": f"{_MODEL}/ca.pem",
-            **dict.fromkeys((*_OTHER_PROXIES, *_NO_PROXY), ""),
+            **dict.fromkeys((*_OTHER_PROXIES, *_NO_PROXY, *_KEYS), ""),
         }
         return [
-            *("--init", "--interactive", "--pull", "never"),
+            *("--init", "--pull", "never"),
             # What the image says about these could start something else, or something more.
             *("--entrypoint", "python3", "--no-healthcheck", "--workdir", "/tmp"),
             *(("--runtime", self.runtime) if self.runtime else ()),
             *("--network", "none", "--user", _USER, "--cap-drop", "ALL"),
             *("--security-opt", "no-new-privileges", "--read-only"),
-            *("--tmpfs", "/tmp:rw,nosuid,nodev,size=1g", "--log-driver", "none"),
+            # Claude Code runs without starting programs from there. The other two are not tried yet.
+            *("--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=1g", "--log-driver", "none"),
             # The same for both, so there is no swap.
             *("--memory", memory, "--memory-swap", memory),
             *("--cpus", str(self.cpus), "--pids-limit", str(self.processes)),
@@ -82,9 +107,16 @@ class Container:
             *(f"--env={name}={value}" for name, value in env.items()),
         ]
 
+    def run(self, argv: list[str], timeout_s: float, most: int = MAX_OUTPUT_BYTES) -> Output:
+        """Ends it if it takes too long, or prints more than ``most`` bytes on either stream."""
+        with self._ready(argv) as command:
+            return _capture(command, timeout_s, most)
+
     @contextlib.contextmanager
-    def ready(self, argv: list[str]) -> Iterator[list[str]]:
+    def _ready(self, argv: list[str]) -> Iterator[list[str]]:
         """Yields the command that starts ``argv`` in it. Nothing is left of it afterwards.
+
+        Whoever starts it has to limit what it prints, as ``run`` does.
 
         It is created first and started by its id. So one that docker creates too late, after
         this gave up, never runs.
@@ -110,9 +142,60 @@ class Container:
                 raise SandboxError(msg)
             container = made.stdout.strip()
             _check_mounts(container)
-            yield ["docker", "start", "--attach", "--interactive", container]
+            yield ["docker", "start", "--attach", container]
         finally:
             _remove(label, late_s)
+
+
+def _capture(command: list[str], timeout_s: float, most: int) -> Output:
+    """Ends ``command`` as soon as one of its streams is longer than ``most``."""
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # So that a read returns what is there, and never more than it asked for.
+        bufsize=0,
+    )
+    is_too_much = threading.Event()
+
+    def read(stream: IO[bytes], found: bytearray) -> None:
+        # One byte more than allowed is enough to know.
+        while part := stream.read(min(65_536, most + 1 - len(found))):
+            found += part
+            if len(found) > most:
+                is_too_much.set()
+                process.kill()
+                return
+
+    streams = [cast("IO[bytes]", process.stdout), cast("IO[bytes]", process.stderr)]
+    texts = [bytearray(), bytearray()]
+    readers = [
+        threading.Thread(target=read, args=pair, daemon=True)
+        for pair in zip(streams, texts, strict=True)
+    ]
+    try:
+        for reader in readers:
+            reader.start()
+        process.wait(timeout_s)
+        for reader in readers:
+            reader.join(_DRAIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        msg = "the trial took too long"
+        raise SandboxError(msg) from None
+    finally:
+        # Also after an interrupt. The container itself goes with ``_ready``.
+        process.kill()
+        process.wait()
+    if is_too_much.is_set():
+        msg = f"the trial printed more than {most} bytes"
+        raise SandboxError(msg)
+    if any(reader.is_alive() for reader in readers):
+        msg = "the output of the trial did not end"
+        raise SandboxError(msg)
+    for stream in streams:
+        stream.close()
+    return Output(process.returncode, *map(bytes, texts))
 
 
 def _check_volumes(image: str) -> None:
@@ -128,9 +211,10 @@ def _check_volumes(image: str) -> None:
 
 def _check_mounts(container: str) -> None:
     """The same for the container itself, however it got them."""
-    kinds = "{{range .Mounts}}{{.Type}} {{end}}"
+    # RW is what docker made of "readonly".
+    kinds = "{{range .Mounts}}{{.Type}}:{{.RW}} {{end}}"
     found = _docker("container", "inspect", "--format", kinds, container)
-    if found.returncode or found.stdout.split() != ["bind", "bind"]:
+    if found.returncode or found.stdout.split() != ["bind:false", "bind:false"]:
         msg = f"the container has other mounts than asked for: {found.stdout.strip()[:200]}"
         raise SandboxError(msg)
 

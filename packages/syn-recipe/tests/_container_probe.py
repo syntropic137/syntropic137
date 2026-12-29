@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,11 +46,11 @@ def write(path: str) -> None:
         pass
 
 
-def call(body: dict[str, object]) -> tuple[int, str]:
+def call(body: dict[str, object], token: str = "placeholder") -> tuple[int, str]:
     context = ssl.create_default_context(cafile=str(MODEL / "ca.pem"))
     connection = http.client.HTTPSConnection("127.0.0.1", 8080, context=context, timeout=20)
     connection.set_tunnel("provider.test", 443)
-    login = {"Authorization": "Bearer placeholder"}
+    login = {"Authorization": f"Bearer {token}"}
     connection.request("POST", "/v1/messages", json.dumps(body), login)
     response = connection.getresponse()
     return response.status, response.read().decode()
@@ -59,6 +60,13 @@ def tunnel(target: str) -> str:
     with socket.create_connection(("127.0.0.1", 8080), timeout=10) as client:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         return client.recv(100).decode().split()[1]
+
+
+def runs_from(place: str) -> bool:
+    program = Path(place, "program")
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    return works(lambda: subprocess.run([program], check=True))
 
 
 def flags(point: str) -> list[str]:
@@ -99,6 +107,8 @@ def isolation(host: str, port: int) -> dict[str, object]:
         "no_new_privileges": status["NoNewPrivs"],
         "read_only": [point for point in read_only if "ro" in flags(point)],
         "limits": [limit(name) for name in limits],
+        "tmp": [flag for flag in ("rw", "nosuid", "nodev", "noexec") if flag in flags("/tmp")],
+        "runs_from_tmp": runs_from("/tmp"),
         "wrote": [path for path in places if works(lambda path=path: write(path))],
         "removed_the_socket": SOCKET.exists() and works(SOCKET.unlink),
     }
@@ -109,6 +119,7 @@ def model(host: str, port: int) -> dict[str, object]:
     found: dict[str, object] = {
         "answer": call(dict(ASK)),
         "search": call({**ASK, "tools": [SEARCH]})[0],
+        "other_login": call(dict(ASK), "another")[0],
         "tunnels": [tunnel(target) for target in others],
     }
     # Only now, because a request could leave something there. Any byte can be read as latin1.
