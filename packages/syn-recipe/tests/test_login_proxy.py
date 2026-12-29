@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import http.client
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -13,6 +14,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.unit
 
+# Claude's rules at an address that can never exist, so no test can reach the real one.
+FAKE = replace(CLAUDE, host="provider.test")
 MODEL = "claude-opus-5-6"
 REAL = "the-real-login"
 ASK: JsonObject = {
@@ -87,7 +91,7 @@ class World:
 
     def open(self) -> AbstractContextManager[Path]:
         return serve(
-            CLAUDE,
+            FAKE,
             frozenset({MODEL}),
             self.limits,
             lambda: REAL,
@@ -116,7 +120,7 @@ def world(tmp_path: Path) -> Iterator[World]:
     made.provider.server_close()
 
 
-def _raw(shown: Path, connect_to: str = "api.anthropic.com:443") -> socket.socket:
+def _raw(shown: Path, connect_to: str = "provider.test:443") -> socket.socket:
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(10)
     # As in the container, where the path is short.
@@ -138,8 +142,8 @@ def _secure(shown: Path) -> http.client.HTTPConnection:
         said += part
     assert b" 200 " in said.split(b"\r\n")[0]
     context = ssl.create_default_context(cafile=str(shown / "ca.pem"))
-    connection = http.client.HTTPConnection("api.anthropic.com")
-    connection.sock = context.wrap_socket(client, server_hostname="api.anthropic.com")
+    connection = http.client.HTTPConnection("provider.test")
+    connection.sock = context.wrap_socket(client, server_hostname="provider.test")
     return connection
 
 
@@ -264,7 +268,7 @@ def test_the_agents_own_tools_may_look_like_anything(world: World) -> None:
         "/api/oauth/usage",
         "/v1/messages/../files",
         "/v1/messages%2f..%2ffiles",
-        "https://api.anthropic.com/v1/messages",
+        "https://provider.test/v1/messages",
     ],
 )
 def test_other_paths_are_refused(world: World, path: str) -> None:
@@ -302,8 +306,8 @@ def test_a_request_that_can_be_read_in_two_ways_is_refused(
     "target",
     [
         "github.com:443",
-        "api.anthropic.com:80",
-        "api.anthropic.com.x.test:443",
+        "provider.test:80",
+        "provider.test.x.test:443",
         "169.254.169.254:80",
     ],
 )
@@ -435,7 +439,7 @@ def test_the_end_of_a_trial_does_not_wait_for_a_connection(world: World, tmp_pat
     port = world.provider.server_port
     with ThreadPoolExecutor() as pool:
         with serve(
-            CLAUDE,
+            FAKE,
             models,
             limits,
             lambda: REAL,
@@ -508,7 +512,7 @@ def test_nothing_of_a_call_is_left_when_there_is_no_connection(
     gc.disable()
     try:
         with serve(
-            CLAUDE, models, limits, login, place, calls.append, connect=lambda: Broken("x.test")
+            FAKE, models, limits, login, place, calls.append, connect=lambda: Broken("x.test")
         ) as shown:
             assert [ask(shown)[0] for _ in range(3)] == [502] * 3
         assert [made() for made in spendings] == [None] * 3
@@ -615,7 +619,7 @@ def test_a_broken_login_says_nothing_about_the_host(world: World, tmp_path: Path
 
     models, limits = frozenset({MODEL}), Limits(9, MOST)
     with serve(
-        CLAUDE, models, limits, login, world.place, calls.append, connect=world.connect
+        FAKE, models, limits, login, world.place, calls.append, connect=world.connect
     ) as shown:
         status, said = ask(shown)
         assert (status, b"private-name" in said) == (502, False)
@@ -625,6 +629,10 @@ def test_a_broken_login_says_nothing_about_the_host(world: World, tmp_path: Path
     assert ["private-name" in error for error in errors] == [True, True]
     assert "private-name" not in str(calls)
     assert world.received == []
+
+
+def test_claude_is_called_at_its_real_address() -> None:
+    assert CLAUDE.host == "api.anthropic.com"
 
 
 def test_a_name_twice_is_refused_at_any_depth() -> None:
@@ -642,7 +650,7 @@ opener = urllib.request.build_opener(
     urllib.request.ProxyHandler({{"https": "http://127.0.0.1:{port}"}}),
     urllib.request.HTTPSHandler(context=context),
 )
-request = urllib.request.Request("https://api.anthropic.com/v1/messages", {json.dumps(ASK).encode()!r})
+request = urllib.request.Request("https://provider.test/v1/messages", {json.dumps(ASK).encode()!r})
 request.add_header("Authorization", "Bearer placeholder")
 print(opener.open(request, timeout=20).read().decode())
 raise SystemExit(7)
@@ -653,6 +661,8 @@ raise SystemExit(7)
         ran = subprocess.run(
             [*command, sys.executable, "-c", program],
             cwd=shown,
+            # Without NO_PROXY and its relatives.
+            env={"PATH": os.environ["PATH"]},
             capture_output=True,
             text=True,
             timeout=60,

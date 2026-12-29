@@ -101,22 +101,32 @@ def _check_blocks(content: JsonValue) -> int:
         return 0
     if not isinstance(content, list):
         raise RefusedError("the request has content of an unknown form")
-    attached = 0
-    for item in content:
-        block = as_object(item)
-        kind = as_text(block.get("type"))
-        if kind not in _CLAUDE_BLOCKS:
-            raise RefusedError(f"content of type {kind[:40]!r} is not allowed")
-        attached += _ATTACHMENT_TOKENS.get(kind, 0)
-        if "source" in block:
-            source = as_object(block["source"])
-            if as_text(source.get("type")) not in _CLAUDE_SOURCES:
-                raise RefusedError("content has to be in the request, not behind a link")
-            if source["type"] == "content":
-                attached += _check_blocks(source.get("content"))
-        if kind == "tool_result":
-            attached += _check_blocks(block.get("content"))
+    return sum(_check_block(as_object(item)) for item in content)
+
+
+def _check_block(block: JsonObject) -> int:
+    kind = as_text(block.get("type"))
+    if kind not in _CLAUDE_BLOCKS:
+        raise RefusedError(f"content of type {kind[:40]!r} is not allowed")
+    attached = _ATTACHMENT_TOKENS.get(kind, 0)
+    if "source" in block:
+        source = as_object(block["source"])
+        if as_text(source.get("type")) not in _CLAUDE_SOURCES:
+            raise RefusedError("content has to be in the request, not behind a link")
+        if source["type"] == "content":
+            attached += _check_blocks(source.get("content"))
+    if kind == "tool_result":
+        attached += _check_blocks(block.get("content"))
     return attached
+
+
+def _check_tools(tools: JsonValue) -> None:
+    if not isinstance(tools, list):
+        raise RefusedError("the tools are not a list")
+    for tool in map(as_object, tools):
+        # Every tool with another type runs at the provider, or could.
+        if tool.get("type", "custom") != "custom":
+            raise RefusedError(f"the tool type {as_text(tool.get('type'))[:40]!r} is not allowed")
 
 
 def _check_context(settings: JsonValue) -> None:
@@ -132,13 +142,7 @@ def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]
         raise RefusedError(f"the field {unknown[0][:40]!r} is not allowed")
     if as_text(body.get("model")) not in models:
         raise RefusedError("this trial is for another model")
-    tools = body.get("tools", [])
-    if not isinstance(tools, list):
-        raise RefusedError("the tools are not a list")
-    for tool in map(as_object, tools):
-        # Every tool with another type runs at the provider, or could.
-        if tool.get("type", "custom") != "custom":
-            raise RefusedError(f"the tool type {as_text(tool.get('type'))[:40]!r} is not allowed")
+    _check_tools(body.get("tools", []))
     messages = body.get("messages")
     if not isinstance(messages, list):
         raise RefusedError("the messages are not a list")
