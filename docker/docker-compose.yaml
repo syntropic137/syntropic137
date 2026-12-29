@@ -286,7 +286,8 @@ services:
   # =============================================================================
   # Shared Envoy proxy that routes agent traffic. Credential injection is
   # handled by the token-injector service via ext_authz (port 9002).
-  # Agents never see real API keys — only "proxy-managed" placeholder.
+  # A plan login (CLAUDE_CODE_OAUTH_TOKEN) is held and sent by Claude Code itself. The proxy
+  # lets only that one pass and never adds it (ADR-024).
   #
   # Architecture:
   #   Agent (agent-net only) → envoy-proxy → token-injector (ext_authz) → external APIs
@@ -354,9 +355,8 @@ networks:
     internal: true
   agent-net:
     # Not internal: agents need egress for git operations (clone/push to github.com).
-    # API key security is enforced via ANTHROPIC_BASE_URL routing to the proxy -
-    # agents only hold a "proxy-managed" placeholder, so direct api.anthropic.com
-    # calls fail. Full network isolation (internal: true) deferred to Phase 2
+    # Agents hold the credential they run with, so this network does not keep it in
+    # (ADR-024). Full network isolation (internal: true) deferred to Phase 2
     # when git traffic is also routed through the proxy via CONNECT tunneling.
 
 volumes:

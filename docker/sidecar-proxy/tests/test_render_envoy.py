@@ -68,6 +68,8 @@ def test_base_envoy_hardening_and_filter_order() -> None:
     assert "x-forwarded-host" not in req_patterns
     assert "host" in req_patterns
     assert "x-syn-tools-generation" in req_patterns
+    # The injector compares these with the plan login (ADR-024).
+    assert {"authorization", "x-api-key"} <= set(req_patterns)
 
     # Catch-all blocked vhost disables ext_authz.
     vhosts = hcm["route_config"]["virtual_hosts"]

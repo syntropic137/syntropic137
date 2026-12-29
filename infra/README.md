@@ -255,7 +255,7 @@ These credentials are loaded by the shared Envoy proxy (`envoy-proxy` service) a
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `CLAUDE_CODE_OAUTH_TOKEN` | **One required** | — | Claude Code OAuth token (preferred, supports all features). Injected as `Authorization: Bearer` by the proxy. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | **One required** | — | Claude Code OAuth token (preferred, supports all features). Claude Code sends it itself; the proxy only checks that it is this one. Used before `ANTHROPIC_API_KEY` if both are set. |
 | `ANTHROPIC_API_KEY` | **One required** | — | Anthropic API key (fallback). Injected as `x-api-key` by the proxy. |
 
 ### Proxy Configuration (ISS-43)

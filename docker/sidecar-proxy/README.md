@@ -18,7 +18,8 @@ Shared Envoy Proxy (envoy-proxy:8081 — bridges agent-net + default/syn-interna
   ├─ header_mutation (strips client x-forwarded-host & x-syn-tools-generation globally;
   │                   on *.tool.syn strips client auth headers and stamps generation SHA-256)
   ├─ ext_authz → token-injector:9002 (Host-only auth, bounded concurrency, 5s header deadline)
-  │   ├─ api.anthropic.com / envoy-proxy → injects x-api-key or Authorization: Bearer
+  │   ├─ api.anthropic.com / envoy-proxy → plan login: passes unchanged, any other is refused;
+  │   │                                    API key: injects x-api-key
   │   ├─ api.github.com / github.com / raw.githubusercontent.com → passthrough (ADR-024)
   │   ├─ <name>.tool.syn → checks x-syn-tools-generation, method, path; injects secret_file credential
   │   └─ * → 403 Forbidden (local direct_response; ext_authz disabled)
@@ -101,7 +102,7 @@ Updating `tools.json` or rotating a tool secret requires restarting both `envoy-
 
 | Host | Behavior |
 |------|----------|
-| `api.anthropic.com`, `envoy-proxy:8081` | Injects `x-api-key` or `Authorization: Bearer` via `token-injector` (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) |
+| `api.anthropic.com`, `envoy-proxy:8081` | With `CLAUDE_CODE_OAUTH_TOKEN`: nothing is injected. Claude Code sends its own login, and only this one passes. Without it: injects `x-api-key` (`ANTHROPIC_API_KEY`) |
 | `envoy-proxy:8081/syn-platform/*` | Workspace platform API route gated by `SYN_PLATFORM_ACCESS_ENABLED` (ADR-072; `ext_authz` disabled) |
 | `api.github.com`, `github.com`, `raw.githubusercontent.com` | Passthrough (agents use setup-phase repo-scoped installation tokens; ADR-024 / #725) |
 | `<name>.tool.syn` | External Tool Connectors declared in `/etc/syn-tools/tools.json` (ADR-080) |
