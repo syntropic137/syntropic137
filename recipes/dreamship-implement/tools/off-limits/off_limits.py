@@ -16,9 +16,15 @@ WHY = (
 
 def git(*args, **env):
     done = subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True, env=os.environ | env
+        ["git", *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=os.environ | {"LC_ALL": "C"} | env,
     )
-    return done.stdout
+    # Git leaves out what it cannot open, and only warns. That is no "nothing changed".
+    closed = [line for line in done.stderr.splitlines(True) if "could not open directory" in line]
+    return done.stdout + "".join(closed)
 
 
 event = json.load(sys.stdin)

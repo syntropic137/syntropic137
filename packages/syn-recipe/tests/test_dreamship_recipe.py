@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -66,6 +67,21 @@ def test_what_a_shell_wrote_is_seen_at_the_end(
         git("add", "-A")
         git("commit", "-q", "-m", "mine")
     assert _ask({"event": "stop"}, tmp_path)["decision"] == decision
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+def test_a_closed_directory_hides_no_new_file(tmp_path: Path) -> None:
+    who = ("-c", "user.name=a", "-c", "user.email=a@example.invalid")
+    for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "base")):
+        subprocess.run(["git", *who, *args], cwd=tmp_path, check=True)
+    closed = tmp_path / ".github/workflows"
+    closed.mkdir(parents=True)
+    (closed / "new.yml").write_text("x")
+    closed.chmod(0)
+    try:
+        assert _ask({"event": "stop"}, tmp_path)["decision"] == "deny"
+    finally:
+        closed.chmod(0o755)
 
 
 def test_a_mark_in_the_index_hides_no_change(tmp_path: Path) -> None:

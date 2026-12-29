@@ -40,6 +40,10 @@ def read_object(text):
     return value
 
 
+# `syn_recipe.tools` reads 4 MiB. In ASCII, as `json.dumps` writes it, a character is a byte.
+LONGEST_ANSWER = 4 * 1024 * 1024 - 1
+
+
 def git(*args):
     """What git printed, or None when it could not answer."""
     try:
@@ -216,7 +220,12 @@ def main():
     # Everything: an uncaught error would exit 1, which means "the commit failed".
     except Exception as err:
         code, answer = NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"}
-    print(json.dumps(answer))
+    said = json.dumps(answer)
+    if len(said) > LONGEST_ANSWER:
+        # Nobody would read it. What it cost still has to arrive.
+        reason = f"the report has {len(said)} bytes, and only {LONGEST_ANSWER} are read"
+        code, said = NO_VERDICT, json.dumps({"reason": reason} | spent(answer))
+    print(said)
     return code
 
 

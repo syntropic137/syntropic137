@@ -155,6 +155,18 @@ def test_a_report_that_proves_nothing_still_says_what_it_cost(
     assert spent == {"job_id": "job-1", "build_secs": 1.5, "crates_compiled": 7}
 
 
+def test_a_report_that_is_too_long_still_says_what_it_cost(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long = FAKE_BS.replace('"core::one"', '"core::" + "o" * 4_300_000')
+    (tmp_path / "bin/bs").write_text(long)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", '{"build_secs": 1.5}')
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, "bytes" in result.data["reason"]) == (ExitClass.NO_VERDICT, True)
+    assert (result.data["job_id"], result.data["build_secs"]) == ("job-1", 1.5)
+
+
 def test_a_test_report_does_not_answer_for_anything_else(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
