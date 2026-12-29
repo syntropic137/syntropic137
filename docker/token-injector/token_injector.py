@@ -196,10 +196,14 @@ def _build_anthropic_entry(
     """
     source = os.environ if env is None else env
     api_key = source.get("ANTHROPIC_API_KEY", "").strip()
-    oauth_token = source.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if oauth_token:
-        if has_control_chars(oauth_token):
-            logger.error("CLAUDE_CODE_OAUTH_TOKEN contains disallowed control characters; ignoring")
+    configured_login = source.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    if configured_login:
+        oauth_token = configured_login.strip()
+        if not oauth_token or has_control_chars(oauth_token):
+            logger.error(
+                "CLAUDE_CODE_OAUTH_TOKEN is blank or contains disallowed control characters; "
+                "ignoring"
+            )
             return None
         if api_key:
             logger.warning(

@@ -63,7 +63,7 @@ The selfhost stack runs as Docker Compose services on an internal bridge network
 
 1. **GitHub webhook** hits `gateway` at `/api/v1/webhooks/github` (auth-exempt, HMAC-verified).
 2. **gateway** proxies to **api**, which matches the event against trigger rules.
-3. **api** spawns a **workspace container** on the internal `agent-net` network via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. Claude Code holds the credential it runs with (ADR-024) and calls the model through the shared **envoy-proxy**, which checks a plan login or injects the API key.
+3. **api** spawns a **workspace container** on the `agent-net` network, which has internet access, via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. Claude Code holds the credential it runs with (ADR-024) and calls the model through the shared **envoy-proxy**, which checks a plan login or injects the API key.
 4. Agent JSONL stdout flows to the **collector**, which batches events and writes directly to **timescaledb** via `AgentEventStore` (COPY-based batch inserts).
 5. Domain events (workflow state, aggregates) flow through the **event-store** (Rust gRPC) to **timescaledb**.
 6. The **api** reads events back for the SPA frontend via REST and WebSocket/SSE connections.

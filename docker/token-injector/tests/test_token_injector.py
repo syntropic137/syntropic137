@@ -305,11 +305,18 @@ def test_a_second_login_header_is_refused(plan_server: tuple[str, int]) -> None:
         assert sock.recv(4096).startswith(b"HTTP/1.0 403")
 
 
+@pytest.mark.parametrize("login", ["two\nlines", " ", "\n"])
 def test_a_plan_login_that_cannot_be_used_does_not_fall_back_to_the_key(
-    injector: ModuleType,
+    injector: ModuleType, login: str
 ) -> None:
-    env = {"CLAUDE_CODE_OAUTH_TOKEN": "two\nlines", "ANTHROPIC_API_KEY": API_KEY}
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": login, "ANTHROPIC_API_KEY": API_KEY}
     assert injector._build_registry(env) == {}
+
+
+def test_an_empty_plan_login_is_none(injector: ModuleType) -> None:
+    """Compose sets it to an empty value if the operator has none."""
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_API_KEY": API_KEY}
+    assert injector._build_registry(env)["envoy-proxy"].header_value == API_KEY
 
 
 def test_the_registry_has_only_a_digest_of_the_plan_login(injector: ModuleType) -> None:

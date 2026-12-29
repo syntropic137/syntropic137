@@ -215,12 +215,12 @@ httpx.delete(
 
 ### 4. Network Isolation
 
-Agent containers run on a restricted Docker network (`agent-net`):
+Agent containers run on their own Docker network (`agent-net`). It is not internal: they can reach the internet directly, without the proxy. For requests through the proxy:
 
 - **Anthropic API**: Routed through shared Envoy proxy (`envoy-proxy:8081`). Agents hold the credential they run with (ADR-024). The token injector (`ext_authz`) lets a plan login pass unchanged, or injects the API key. The network does not block direct calls to `api.anthropic.com`.
 - **GitHub API**: Passthrough — agents use the repo-scoped installation token in `~/.git-credentials` and `~/.config/gh/hosts.yml`, written during setup and rewritten by each renewal. The token injector does not handle GitHub auth; a per-workspace credential sidecar that would is tracked by #725 (Tier 1).
-- **Package registries**: Passthrough (pypi.org, npmjs.org, etc.)
-- **All other hosts**: Blocked by the Envoy allowlist (returns 403).
+- **External tools**: `<name>.tool.syn`, if the operator set them up (ADR-080)
+- **All other hosts**, package registries too: refused by Envoy (403). Agents reach those directly.
 
 ### 5. Audit Trail
 
@@ -304,7 +304,7 @@ The token injector is an HTTP service implementing Envoy's `ext_authz` protocol.
 
 **What it does NOT handle:**
 - **GitHub API** — passthrough. Agents use repo-scoped installation tokens written by the setup phase and renewed while they run (#725).
-- **Package registries** — passthrough (pypi.org, npmjs.org, etc.)
+- **Package registries** — agents reach them directly, not through the proxy
 
 ```
 Agent Container                 Envoy Proxy              Token Injector (ext_authz)
