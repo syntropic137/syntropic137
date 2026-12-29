@@ -30,14 +30,22 @@ _SILENCE_S = 30
 class Server(ThreadingUnixStreamServer):
     """``server_close`` waits for every handler. At most ``most`` clients at once."""
 
+    # The system refuses who comes while this many wait, and then nobody here knows of it.
+    request_queue_size = 128
+
     def __init__(self, path: str, handler: type[BaseHTTPRequestHandler], most: int) -> None:
         self._free = threading.BoundedSemaphore(most)
         self._open: set[socket.socket] = set()
+        # Told of each client beyond ``most``, whose request is never read.
+        self.turned_away: Callable[[], object] = lambda: None
         super().__init__(path, handler)
 
     def verify_request(self, request: object, client_address: object) -> bool:  # noqa: ARG002
         # A client that is turned away is closed at once, so it costs no thread.
-        return self._free.acquire(blocking=False)
+        if self._free.acquire(blocking=False):
+            return True
+        self.turned_away()
+        return False
 
     def process_request(self, request: socket.socket, client_address: object) -> None:  # type: ignore[override]
         self._open.add(request)
@@ -150,6 +158,7 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         request_version, requestline = "HTTP/1.0", ""
 
     server = listen(path, Handler, mode=0o600)
+    server.turned_away = lambda: answer({"unreadable": "too many requests at once"})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield

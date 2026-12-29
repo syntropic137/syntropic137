@@ -246,8 +246,9 @@ def test_a_pass_with_an_unfinished_test_is_no_verdict(setup: Setup) -> None:
     assert json.loads((setup.root / "out/job.json").read_text())["passed"] == []
 
 
-def test_a_report_about_another_operation_is_no_verdict(setup: Setup) -> None:
-    _answer_with(setup, 0, operation="check")
+@pytest.mark.parametrize("key", ["op", "operation"])
+def test_a_report_about_another_operation_is_no_verdict(setup: Setup, key: str) -> None:
+    _answer_with(setup, 0, **{key: "check"})
     assert setup.calls()[0]["outcome"] == "no-verdict"
 
 
@@ -429,6 +430,23 @@ def test_a_verdict_that_is_not_on_record_does_not_count(setup: Setup) -> None:
     with pytest.raises(IsADirectoryError):
         run(setup.order(script))
     assert setup.said()["outcome"] == "unknown"
+
+
+def test_a_client_that_finds_no_room_is_recorded_too(setup: Setup) -> None:
+    client = setup.root / "client.py"
+    client.write_text(
+        "import socket\nheld = []\n"
+        "for _ in range(33):\n    s = socket.socket(socket.AF_UNIX)\n    s.connect('tool.sock')\n"
+        "    held.append(s)\n"
+        "assert held[32].recv(9) == b''\n"
+        "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text("
+        "pathlib.Path('../calls.jsonl').read_text())\n"
+    )
+    early = setup.root / "early"
+    done = run(setup.order(f"cd ../bin && {sys.executable} {client} {early}"))
+    assert done["exit_code"] == 0
+    # Of the others nothing was read yet.
+    assert [json.loads(x)["outcome"] for x in early.read_text().splitlines()] == ["refused"]
 
 
 def test_a_request_that_ends_early_is_not_carried_out(setup: Setup) -> None:
