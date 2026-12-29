@@ -6,7 +6,10 @@ The runner does not use this yet.
 from __future__ import annotations
 
 import contextlib
+import re
 import subprocess
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,17 +23,23 @@ if TYPE_CHECKING:
 _MODEL = "/run/model"
 _FORWARD = "/run/forward.py"
 _PORT = 8080
-_DOCKER_TIMEOUT_S = 60
+# For one command, and for all attempts to remove a container.
+_COMMAND_TIMEOUT_S = 60
+_REMOVE_TIMEOUT_S = 300
+_RETRY_S = 1.0
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
+# With its digest, so that every trial gets the same one. And never an option of docker.
+_IMAGE = re.compile(r"[a-z0-9][a-zA-Z0-9._/:-]*@sha256:[0-9a-f]{64}")
+# Docker sets these from the host's own configuration, which can hold a password.
+_OTHER_PROXIES = ("HTTP_PROXY", "http_proxy", "FTP_PROXY", "ftp_proxy", "ALL_PROXY", "all_proxy")
+_NO_PROXY = ("NO_PROXY", "no_proxy")
 
 
 @dataclass(frozen=True)
 class Container:
-    # With its digest, so that every trial gets the same one. It needs python3.
+    # It needs python3.
     image: str
-    # Of this trial only.
-    name: str
     # What ``login_proxy.serve`` yields.
     model: Path
     # "runsc" is gVisor. None is Docker's own.
@@ -45,8 +54,15 @@ class Container:
             msg = "docker cannot mount a path with a comma"
             raise SandboxError(msg)
         proxy = f"http://127.0.0.1:{_PORT}"
+        env = {
+            "HOME": "/tmp",
+            "HTTPS_PROXY": proxy,
+            "https_proxy": proxy,
+            "NODE_EXTRA_CA_CERTS": f"{_MODEL}/ca.pem",
+            **dict.fromkeys((*_OTHER_PROXIES, *_NO_PROXY), ""),
+        }
         return [
-            *("--rm", "--init", "--interactive", "--pull", "never", "--name", self.name),
+            *("--init", "--interactive", "--pull", "never"),
             *(("--runtime", self.runtime) if self.runtime else ()),
             *("--network", "none", "--user", _USER, "--cap-drop", "ALL"),
             *("--security-opt", "no-new-privileges", "--read-only"),
@@ -55,31 +71,57 @@ class Container:
             *("--memory", self.memory, "--memory-swap", self.memory),
             *("--cpus", str(self.cpus), "--pids-limit", str(self.processes)),
             *(f"--mount=type=bind,source={a},target={b},readonly" for a, b in mounts),
-            *("--env", "HOME=/tmp", "--env", f"HTTPS_PROXY={proxy}"),
-            *("--env", f"NODE_EXTRA_CA_CERTS={_MODEL}/ca.pem"),
+            *(f"--env={name}={value}" for name, value in env.items()),
         ]
 
-    def wrap(self, argv: list[str]) -> list[str]:
-        if "@sha256:" not in self.image:
-            msg = "the image needs a digest"
+    @contextlib.contextmanager
+    def ready(self, argv: list[str]) -> Iterator[list[str]]:
+        """Yields the command that starts ``argv`` in it. Nothing is left of it afterwards.
+
+        It is created first and started by its id. So one that docker creates too late, after
+        this gave up, never runs.
+        """
+        if not _IMAGE.fullmatch(self.image):
+            msg = "the image needs a name and a digest"
             raise SandboxError(msg)
         inside = ["python3", _FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
-        return ["docker", "run", *self._options(), self.image, *inside]
-
-    @contextlib.contextmanager
-    def removed_afterwards(self) -> Iterator[None]:
-        """Ending ``docker run`` does not end what it started, so this does."""
+        # Of this one only, so that no other container is ever removed.
+        label = f"syn-eval-trial={uuid.uuid4().hex}"
+        options = self._options()
         try:
-            yield
-        finally:
-            _docker("rm", "--force", self.name)
-            left = _docker("ps", "--all", "--quiet", "--filter", f"name=^/?{self.name}$")
-            if left.returncode or left.stdout.strip():
-                msg = f"the container {self.name} may still be running"
+            made = _docker("create", *options, "--label", label, self.image, *inside)
+            # A warning means that docker left out a limit.
+            if made.returncode or made.stderr.strip():
+                msg = f"no container as asked for: {made.stderr.strip()[:500]}"
                 raise SandboxError(msg)
+            yield ["docker", "start", "--attach", "--interactive", made.stdout.strip()]
+        finally:
+            _remove(label)
+
+
+def _remove(label: str) -> None:
+    """Ending ``docker start`` does not end the container, so this does."""
+    end = time.monotonic() + _REMOVE_TIMEOUT_S
+    while True:
+        found = _docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}")
+        ids = found.stdout.split()
+        if found.returncode == 0 and not ids:
+            return
+        if time.monotonic() > end:
+            msg = f"a container with the label {label} may still be running"
+            raise SandboxError(msg)
+        if ids:
+            _docker("rm", "--force", "--volumes", *ids)
+        else:
+            time.sleep(_RETRY_S)
 
 
 def _docker(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=_DOCKER_TIMEOUT_S, check=False
-    )
+    """A command that takes too long has failed, like any other."""
+    argv = ["docker", *args]
+    try:
+        return subprocess.run(
+            argv, capture_output=True, text=True, timeout=_COMMAND_TIMEOUT_S, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "docker did not answer in time")

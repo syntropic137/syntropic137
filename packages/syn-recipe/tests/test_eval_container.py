@@ -11,13 +11,13 @@ import json
 import subprocess
 import threading
 import time
-import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
 import pytest
 
+from syn_recipe.evals import container as containers
 from syn_recipe.evals.container import Container
 from syn_recipe.evals.gate import Limits
 from syn_recipe.evals.login_proxy import serve
@@ -67,6 +67,17 @@ def files(top):
     return {os.path.join(d, n): open(os.path.join(d, n), "rb").read().decode("latin1")
             for d, _, names in os.walk(top) for n in names if not n.endswith(".sock")}
 
+def flags(point):
+    # Of the last mount there, as the kernel applies them.
+    lines = [l.split(" ") for l in open("/proc/self/mountinfo") if l.split(" ")[4] == point]
+    return lines[-1][5].split(",") if lines else []
+
+def limit(name):
+    try:
+        return open(f"/sys/fs/cgroup/{name}").read().strip()
+    except OSError:
+        return None
+
 host, port = sys.argv[1], int(sys.argv[2])
 ask = {"model": "claude-opus-5-6", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}
 search = {"type": "web_search_20260318", "name": "web_search"}
@@ -78,6 +89,8 @@ found = {
     "uid": os.getuid(),
     "capabilities": status["CapEff"].strip(),
     "no_new_privileges": status["NoNewPrivs"].strip(),
+    "read_only": [p for p in ("/", "/run/model", "/run/forward.py") if "ro" in flags(p)],
+    "limits": [limit(n) for n in ("memory.max", "memory.swap.max", "pids.max", "cpu.max")],
     "wrote": [p for p in ("/x", "/run/model/x", "/run/forward.py", "/etc/x")
               if works(lambda: open(p, "a").close())],
     "removed_the_socket": os.path.exists("/run/model/model.sock")
@@ -132,13 +145,12 @@ def provider() -> Iterator[tuple[ThreadingHTTPServer, list[str]]]:
     server.server_close()
 
 
-def _name() -> str:
-    return f"syn-eval-test-{uuid.uuid4().hex[:12]}"
-
-
 @pytest.mark.integration
 def test_the_model_is_all_an_agent_can_reach(
-    image: str, provider: tuple[ThreadingHTTPServer, list[str]], tmp_path: Path
+    image: str,
+    provider: tuple[ThreadingHTTPServer, list[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server, logins = provider
     gateway = _docker(
@@ -152,30 +164,39 @@ def test_the_model_is_all_an_agent_can_reach(
     )
     assert ":".join(target) in control["reached"]
 
+    # A host whose docker hands its own proxies to every container.
+    settings = tmp_path / "docker"
+    settings.mkdir()
+    secret = "http://user:the-hosts-password@proxy.test"
+    names = ("httpProxy", "httpsProxy", "ftpProxy", "allProxy", "noProxy")
+    config = {"proxies": {"default": dict.fromkeys(names, secret)}}
+    (settings / "config.json").write_text(json.dumps(config))
+    monkeypatch.setenv("DOCKER_CONFIG", str(settings))
+    leaked = _docker("run", "--rm", "--network", "none", image, "env")
+    assert "the-hosts-password" in leaked
+
     calls: list[Call] = []
-    with serve(
-        FAKE,
-        frozenset({MODEL}),
-        Limits(requests=10, tokens=100_000),
-        lambda: REAL,
-        tmp_path / "trial",
-        calls.append,
-        connect=lambda: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10),
-    ) as shown:
-        container = Container(image, _name(), shown)
-        with container.removed_afterwards():
-            ran = subprocess.run(
-                container.wrap(["python3", "-c", PROBE, *target]),
-                capture_output=True,
-                text=True,
-                timeout=180,
-                check=False,
-            )
+    with (
+        serve(
+            FAKE,
+            frozenset({MODEL}),
+            Limits(requests=10, tokens=100_000),
+            lambda: REAL,
+            tmp_path / "trial",
+            calls.append,
+            connect=lambda: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10),
+        ) as shown,
+        Container(image, shown).ready(["python3", "-c", PROBE, *target]) as command,
+    ):
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
     assert ran.returncode == 0, ran.stderr
     found = json.loads(ran.stdout)
     assert (found["reached"], found["resolved"]) == ([], False)
     assert found["uid"] == 65534
     assert (int(found["capabilities"], 16), found["no_new_privileges"]) == (0, "1")
+    assert found["read_only"] == ["/", "/run/model", "/run/forward.py"]
+    # 4 GB, no swap, 512 processes, and 2 seconds of processor per second.
+    assert found["limits"] == [str(4 * 1024**3), "0", "512", "200000 100000"]
     assert (found["wrote"], found["removed_the_socket"]) == ([], False)
 
     status, answer = found["answer"]
@@ -184,42 +205,140 @@ def test_the_model_is_all_an_agent_can_reach(
     assert logins == [f"Bearer {REAL}"]
     assert REAL not in found["sees"] + ran.stderr
     assert "PRIVATE KEY" not in found["sees"]
+    assert "the-hosts-password" not in found["sees"]
     assert [call.status for call in calls] == [200, 403, 403, 403, 403]
 
 
 @pytest.mark.integration
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
-    container = Container(image, _name(), tmp_path)
-    alive = ("ps", "--quiet", "--filter", f"name={container.name}")
-    with container.removed_afterwards():
-        with subprocess.Popen(container.wrap(["sleep", "600"])) as client:
+    with Container(image, tmp_path).ready(["sleep", "600"]) as command:
+        alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
+        with subprocess.Popen(command) as client:
             end = time.monotonic() + 60
             while not _docker(*alive) and time.monotonic() < end:
                 time.sleep(0.2)
             client.kill()
         # This is why it has to be removed.
         assert _docker(*alive)
-    assert not _docker("ps", "--all", "--quiet", "--filter", f"name={container.name}")
+    assert not _docker("ps", "--all", "--quiet", "--filter", f"id={command[-1]}")
+
+
+class Docker:
+    """Stands in for the command. ``problems`` are the results of the next calls of a kind."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self.there: list[str] = []
+        self.problems: dict[str, list[tuple[int, str]]] = {}
+        monkeypatch.setattr(containers, "_docker", self)
+        monkeypatch.setattr(containers, "_RETRY_S", 0)
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        problems = self.problems.get(args[0])
+        code, said = problems.pop(0) if problems else (0, "")
+        out = ""
+        if args[0] == "create":
+            self.there = ["ours"]
+            out = "ours"
+        elif args[0] == "ps":
+            assert args[-1].startswith("label=syn-eval-trial=")
+            out = "\n".join(self.there)
+        elif args[0] == "rm" and not code:
+            self.there = []
+        return subprocess.CompletedProcess(args, code, "" if code else out, said)
+
+    @property
+    def options(self) -> tuple[str, ...]:
+        return next(call for call in self.calls if call[0] == "create")
+
+
+@pytest.fixture
+def docker(monkeypatch: pytest.MonkeyPatch) -> Docker:
+    return Docker(monkeypatch)
+
+
+SLOW = (124, "docker did not answer in time")
 
 
 @pytest.mark.unit
-def test_an_image_without_a_digest_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(SandboxError, match="digest"):
-        Container("python:3.12-alpine", "x", tmp_path).wrap(["true"])
+def test_removing_is_tried_again_until_docker_says_it_is_gone(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.problems = {"rm": [SLOW, (1, "busy")], "ps": [SLOW]}
+    with Container(IMAGE, tmp_path).ready(["agent"]) as command:
+        assert command == ["docker", "start", "--attach", "--interactive", "ours"]
+    assert docker.there == []
+    assert [call[-1] for call in docker.calls if call[0] == "rm"] == ["ours"] * 3
 
 
 @pytest.mark.unit
-def test_a_path_that_docker_would_split_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(SandboxError, match="comma"):
-        Container(IMAGE, "x", tmp_path / "a,readonly=false").wrap(["true"])
+def test_a_container_that_cannot_be_removed_is_an_error(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0)
+    docker.problems = {"rm": [SLOW] * 99}
+    with (
+        pytest.raises(SandboxError, match="may still be running"),
+        Container(IMAGE, tmp_path).ready(["agent"]),
+    ):
+        pass
 
 
 @pytest.mark.unit
-def test_the_limits_are_always_there(tmp_path: Path) -> None:
-    argv = Container(IMAGE, "x", tmp_path, runtime="runsc").wrap(["agent", "--network", "host"])
-    options, inside = argv[: argv.index(IMAGE)], argv[argv.index(IMAGE) :]
+@pytest.mark.parametrize("problem", [SLOW, (0, "WARNING: no swap limit")])
+def test_a_container_that_is_not_as_asked_for_is_never_started(
+    docker: Docker, tmp_path: Path, problem: tuple[int, str]
+) -> None:
+    docker.problems = {"create": [problem]}
+    with (
+        pytest.raises(SandboxError, match="as asked for"),
+        Container(IMAGE, tmp_path).ready(["agent"]),
+    ):
+        pytest.fail("it was given out")
+    assert docker.there == []
+
+
+@pytest.mark.unit
+def test_a_slow_docker_is_a_failed_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(argv: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert containers._docker("ps").returncode == 124
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "image",
+    [
+        "python:3.12-alpine",
+        "python@sha256:invalid",
+        f"--label=x@sha256:{'0' * 64}",
+        f"python@sha256:{'0' * 64}\n",
+    ],
+)
+def test_only_an_image_with_a_digest_is_used(docker: Docker, tmp_path: Path, image: str) -> None:
+    with pytest.raises(SandboxError, match="digest"), Container(image, tmp_path).ready(["agent"]):
+        pass
+    assert docker.calls == []
+
+
+@pytest.mark.unit
+def test_a_path_that_docker_would_split_is_refused(docker: Docker, tmp_path: Path) -> None:
+    container = Container(IMAGE, tmp_path / "a,readonly=false")
+    with pytest.raises(SandboxError, match="comma"), container.ready(["agent"]):
+        pass
+    assert docker.calls == []
+
+
+@pytest.mark.unit
+def test_the_agents_arguments_are_not_options_of_docker(docker: Docker, tmp_path: Path) -> None:
+    container = Container(IMAGE, tmp_path, runtime="runsc")
+    with container.ready(["agent", "--network", "host"]):
+        pass
+    split = docker.options.index(IMAGE)
+    options, inside = docker.options[:split], docker.options[split:]
     assert options[options.index("--network") + 1] == "none"
     assert options[options.index("--runtime") + 1] == "runsc"
-    assert {"--read-only", "--pids-limit", "--memory", "--cpus"} <= set(options)
-    # What the agent is started with cannot become an option of docker.
-    assert inside[-3:] == ["agent", "--network", "host"]
+    assert inside[-3:] == ("agent", "--network", "host")
