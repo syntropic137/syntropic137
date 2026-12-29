@@ -7,6 +7,7 @@ operator's registry (ADR-082, D2), and all of it is settled before a job starts.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,8 +76,9 @@ class Grant:
     contract: ToolContract
     registration: Registration
 
-    def env(self, ours: Mapping[str, str]) -> dict[str, str]:
-        return {name: ours[name] for name in ("PATH", *self.registration.env) if name in ours}
+    def env(self) -> dict[str, str]:
+        names = ("PATH", *self.registration.env)
+        return {name: os.environ[name] for name in names if name in os.environ}
 
     def check(self) -> None:
         """Raises unless every file is still the registered one."""

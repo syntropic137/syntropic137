@@ -101,7 +101,7 @@ def _builders(
             used_jobs=order.out / "used-jobs",
             unchanged=unchanged,
             clean=lambda text: clean(text, ()),
-            env=grant.env(os.environ),
+            env=grant.env(),
             turn=turn,
         )
         for ref, grant in grants.items()

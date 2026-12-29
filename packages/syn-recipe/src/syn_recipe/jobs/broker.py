@@ -29,6 +29,24 @@ if TYPE_CHECKING:
 _COST = ("build_secs", "crates_compiled")
 
 
+@dataclass(frozen=True)
+class Ask:
+    """What an agent wants. Anything can be in it."""
+
+    ref: str
+    operation: str
+    inputs: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def read(cls, request: JsonObject) -> Ask:
+        inputs = as_object(request.get("inputs")).items()
+        return cls(
+            as_text(request.get("tool")),
+            as_text(request.get("operation")),
+            tuple((name, as_text(value)) for name, value in inputs),
+        )
+
+
 @dataclass
 class Desk:
     """One job's tools and the record of their use."""
@@ -49,18 +67,17 @@ class Desk:
     def answer(self, request: JsonObject) -> tuple[int, JsonObject]:
         if not request:
             return 200, {"tools": self._menu()}
-        ref, operation = as_text(request.get("tool")), as_text(request.get("operation"))
-        inputs = {name: as_text(value) for name, value in as_object(request.get("inputs")).items()}
+        ask = Ask.read(request)
         started = time.monotonic()
-        if problem := self._problem(ref, operation, inputs):
-            result = self._refused(ref, operation, problem)
+        if problem := self._problem(ask):
+            result = self._refused(ask, problem)
             # Such a request may hold anything the agent likes, so it is only counted.
             asked: JsonObject = {}
         else:
-            result = self._build(ref, operation, inputs["package"])
-            asked = {"tool": ref, "operation": operation, "inputs": dict(inputs)}
+            result = self._build(ask)
+            asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
         self._write(asked, result, time.monotonic() - started)
-        return 200, self._shown(ref, result)
+        return 200, self._shown(ask.ref, result)
 
     def _menu(self) -> JsonObject:
         menu: JsonObject = {}
@@ -72,45 +89,46 @@ class Desk:
             menu[ref] = operations
         return menu
 
-    def _problem(self, ref: str, operation: str, inputs: Mapping[str, str]) -> str:
+    def _problem(self, ask: Ask) -> str:
         """In the operator's words alone: nothing the agent wrote is repeated."""
-        grant = self.grants.get(ref)
+        grant = self.grants.get(ask.ref)
         if grant is None:
             return f"this job has these tools: {', '.join(sorted(self.grants))}"
-        asked = next((op for op in grant.contract.operations if op.name == operation), None)
-        if asked is None:
-            return f"{ref} can: {', '.join(op.name for op in grant.contract.operations)}"
-        free = {name: i for name, i in asked.input.properties.items() if name not in BOUND}
-        if set(inputs) != set(free):
-            return f"{operation} takes exactly: {', '.join(sorted(free))}"
-        bad = [name for name, value in inputs.items() if not free[name].accepts(value)]
-        return f"{operation} does not accept that {bad[0]}" if bad else ""
+        operation = next((o for o in grant.contract.operations if o.name == ask.operation), None)
+        if operation is None:
+            return f"{ask.ref} can: {', '.join(op.name for op in grant.contract.operations)}"
+        free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
+        if {name for name, _ in ask.inputs} != set(free):
+            return f"{operation.name} takes exactly: {', '.join(sorted(free))}"
+        bad = [name for name, value in ask.inputs if not free[name].accepts(value)]
+        return f"{operation.name} does not accept that {bad[0]}" if bad else ""
 
-    def _refused(self, ref: str, operation: str, why: str) -> ToolResult:
-        grant = self.grants.get(ref)
+    def _refused(self, ask: Ask, why: str) -> ToolResult:
+        grant = self.grants.get(ask.ref)
         contract = f"{grant.contract.id}@{grant.contract.version}" if grant else ""
         retry = Retry.AFTER_FIX_OF_REQUEST
-        return ToolResult(contract, operation, ExitClass.REFUSED, retry, None, why, {})
+        return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _build(self, ref: str, operation: str, package: str) -> ToolResult:
+    def _build(self, ask: Ask) -> ToolResult:
+        package = dict(ask.inputs)["package"]
         submission = replace(self.submission, package=package)
         try:
             # Before it runs. The builder looks again afterwards, before a verdict counts.
-            self.grants[ref].check()
-            result = build_workspace(self.builders[ref], submission, operation)
+            self.grants[ask.ref].check()
+            result = build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
-            return self._refused(ref, operation, str(err))
+            return self._refused(ask, str(err))
         except Exception as err:
             # The operator's side failed. The job is stopped for it, and the agent told nothing.
             self.broken = err
             retry = Retry.INSPECT_FIRST
             return replace(
-                self._refused(ref, operation, "the broker failed"),
+                self._refused(ask, "the broker failed"),
                 outcome=ExitClass.UNKNOWN,
                 retry=retry,
             )
         if result.outcome is ExitClass.PASS:
-            about = f"{ref} {operation} {package}"
+            about = f"{ask.ref} {ask.operation} {package}"
             self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
         return result
 

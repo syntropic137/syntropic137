@@ -109,6 +109,8 @@ What it does not do yet:
   and show the sandbox `NEW_DIRECTORY/workspace` and `NEW_DIRECTORY/bin`, nothing else in there.
 - It does not apply the recipe's hooks, system prompt or model. `compile` prints what a harness needs
   for the hooks.
+- It does not repeat the recipe's stop checks after the agent has ended. Until it does, an agent that
+  rewrites its own history can get past a guard such as `off-limits`.
 - A registered variable may not be named like a credential, but a tool that gets `HOME` can read a
   login file there. ADR-082 wants a connector for that, which only the broker can reach.
 - `passed` means that the tests in the final files passed. The agent may have changed those tests.
