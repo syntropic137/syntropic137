@@ -143,6 +143,19 @@ def test_a_build_result_does_not_answer_for_the_tests(
         assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
 
 
+def test_a_test_report_does_not_answer_for_anything_else(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "bin/bs"
+    fake.write_text(FAKE_BS.replace('operation != "test"', "False"))
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    for operation in ("build", "check", "clippy", "doc"):
+        assert call(build_service, operation, GOOD).outcome is ExitClass.NO_VERDICT
+    monkeypatch.setenv("FAKE_RESULT", '{"operation": "build"}')
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
 @pytest.mark.parametrize("operation", ["build", "check", "clippy", "doc"])
 def test_an_operation_without_tests_gets_its_verdict(
     build_service: Tool, monkeypatch: pytest.MonkeyPatch, operation: str
@@ -154,7 +167,8 @@ def test_an_operation_without_tests_gets_its_verdict(
     monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL"}')
     assert call(build_service, operation, GOOD).outcome is ExitClass.FAIL
     # About another operation, another package, or without a word on either.
-    for other in ('{"op": "test"}', '{"packages": ["other"]}', '{"op": null}'):
+    others = ('{"op": "test"}', '{"packages": ["other"]}', '{"op": null}', '{"operation": "test"}')
+    for other in others:
         monkeypatch.setenv("FAKE_EXIT", "0")
         monkeypatch.setenv("FAKE_RESULT", other)
         assert call(build_service, operation, GOOD).outcome is ExitClass.NO_VERDICT

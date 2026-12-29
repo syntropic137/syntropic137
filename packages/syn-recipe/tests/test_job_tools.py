@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,12 +27,14 @@ pytestmark = pytest.mark.unit
 
 # Passes if value.txt holds "good". It counts its runs in a file that the test owns.
 BUILDER = """#!{python}
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 operation, target, package = sys.argv[1:]
 repo, _, sha = target.partition("@")
 turn = Path(os.environ["CONTROL"], "turn")
 turn.write_text(turn.read_text() + "x" if turn.exists() else "x")
+while Path(os.environ["CONTROL"], "wait").exists():
+    time.sleep(0.05)
 passed = "good" in Path("value.txt").read_text()
 print(json.dumps({{
     "outcome": "PASS" if passed else "BUILD_FAIL", "repo": repo, "commit": sha,
@@ -259,6 +262,40 @@ def test_a_tool_that_changes_during_the_job_ends_it(setup: Setup) -> None:
     assert not (setup.root / "control/turn").exists()
 
 
+def test_a_tool_that_changes_while_a_build_waits_its_turn_does_not_run(setup: Setup) -> None:
+    script = f"""
+        touch {setup.root}/control/wait
+        tool builder test package=core &
+        until test -e {setup.root}/control/turn; do sleep 0.1; done
+        tool builder test package=core &
+        sleep 2
+        echo x > {setup.installed}/more
+        rm {setup.root}/control/wait
+        wait
+    """
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(script))
+    assert (setup.root / "control/turn").read_text() == "x"
+
+
+def test_a_process_that_goes_on_sending_does_not_hold_the_job(setup: Setup) -> None:
+    drip = setup.root / "drip.py"
+    drip.write_text(
+        "import os, socket, sys, time\nfrom pathlib import Path\nos.setsid()\n"
+        "s = socket.socket(socket.AF_UNIX)\ns.connect('tool.sock')\n"
+        "s.sendall(b'POST / HTTP/1.0\\r\\nContent-Length: 999\\r\\n\\r\\n')\n"
+        "Path(sys.argv[1]).touch()\n"
+        "for _ in range(60):\n    s.sendall(b' ')\n    time.sleep(1)\n"
+    )
+    ready = setup.root / "ready"
+    script = (
+        f"cd ../bin; {sys.executable} {drip} {ready} & until test -e {ready}; do sleep 0.1; done"
+    )
+    started = time.monotonic()
+    assert run(setup.order(script))["exit_code"] == 0
+    assert time.monotonic() - started < 40
+
+
 def test_a_command_that_takes_too_long_is_stopped_with_its_children(setup: Setup) -> None:
     done = run(setup.order("(sleep 1; echo late > late) & sleep 30", wall_limit_s=0.3))
     assert (done["exit_code"], done["detail"]) == (None, "stopped after 0.3 s")
@@ -277,9 +314,17 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
     assert "made-up" not in json.dumps(setup.calls())
 
 
-def test_a_request_that_cannot_be_read_is_recorded_too(setup: Setup) -> None:
+@pytest.mark.parametrize(
+    "request_",
+    [
+        r"b'POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n{'",
+        r"b'POST / HTTP/1.0\r\nContent-Length: ' + b'9' * 5000 + b'\r\n\r\n'",
+        r"b'GET / HTTP/1.0\r\n\r\n'",
+    ],
+)
+def test_a_request_that_cannot_be_read_is_recorded_too(setup: Setup, request_: str) -> None:
     client = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('tool.sock'); "
-    client += "s.sendall(b'POST / HTTP/1.0\\r\\nContent-Length: 1\\r\\n\\r\\n{'); s.recv(99)"
+    client += f"s.sendall({request_}); s.recv(99)"
     script = f'cd ../bin && {sys.executable} -c "{client}"'
     assert run(setup.order(script))["exit_code"] == 0
     assert [call["outcome"] for call in setup.calls()] == ["refused"]
@@ -295,6 +340,13 @@ def test_files_that_git_cannot_commit_are_how_the_job_ended(setup: Setup) -> Non
     done = run(setup.order(script))
     assert (done["exit_code"], done["commit"]) == (0, None)
     assert "cannot be committed" in str(done["detail"])
+    assert (setup.root / "out/job.json").exists()
+
+
+def test_a_commit_that_git_cannot_name_is_how_the_job_ended(setup: Setup) -> None:
+    git("update-ref", "refs/syn/jobs", "HEAD", cwd=setup.clone)
+    done = run(setup.order("true"))
+    assert (done["exit_code"], done["commit"], done["passed"]) == (0, None, [])
     assert (setup.root / "out/job.json").exists()
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import socket
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler
@@ -15,7 +16,6 @@ from typing import TYPE_CHECKING
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
-    import socket
     from collections.abc import Callable, Iterator
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
@@ -29,16 +29,28 @@ class Server(ThreadingUnixStreamServer):
 
     def __init__(self, path: str, handler: type[BaseHTTPRequestHandler], most: int) -> None:
         self._free = threading.BoundedSemaphore(most)
+        self._open: set[socket.socket] = set()
         super().__init__(path, handler)
 
     def verify_request(self, request: object, client_address: object) -> bool:  # noqa: ARG002
         # A client that is turned away is closed at once, so it costs no thread.
         return self._free.acquire(blocking=False)
 
+    def process_request(self, request: socket.socket, client_address: object) -> None:  # type: ignore[override]
+        self._open.add(request)
+        super().process_request(request, client_address)
+
+    def hang_up(self) -> None:
+        """After ``shutdown``: read no more from anyone. What is being answered still is."""
+        for request in [*self._open]:
+            with contextlib.suppress(OSError):
+                request.shutdown(socket.SHUT_RD)
+
     def process_request_thread(self, request: socket.socket, client_address: object) -> None:  # type: ignore[override]
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._open.discard(request)
             self._free.release()
 
 
@@ -76,7 +88,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
     class Handler(BaseHTTPRequestHandler):
         def _request(self) -> JsonObject:
             length = self.headers.get("Content-Length", "")
-            if not (length.isascii() and length.isdigit() and int(length) <= _LONGEST_REQUEST):
+            is_short = len(length) <= len(str(_LONGEST_REQUEST))
+            is_number = is_short and length.isascii() and length.isdigit()
+            if not (is_number and int(length) <= _LONGEST_REQUEST):
                 msg = "the request needs a length, and may not be long"
                 raise HookFailure(msg)
             return parse_object(self.rfile.read(int(length)), "the request")
@@ -84,8 +98,17 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         def do_POST(self) -> None:
             try:
                 request: JsonObject = self._request()
-            except HookFailure as err:
+            except (HookFailure, OSError) as err:
                 request = {"unreadable": str(err)}
+            self._say(request)
+
+        def send_error(
+            self, code: int, message: str | None = None, explain: str | None = None
+        ) -> None:
+            """What the server itself turns away, such as another method."""
+            self._say({"unreadable": message or explain or str(code)})
+
+        def _say(self, request: JsonObject) -> None:
             status, said = answer(request)
             body = json.dumps(said).encode()
             # The agent may have been stopped while its request ran.
@@ -107,5 +130,7 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         yield
     finally:
         server.shutdown()
+        # A process that outlived the job could go on sending forever.
+        server.hang_up()
         server.server_close()
         path.unlink(missing_ok=True)

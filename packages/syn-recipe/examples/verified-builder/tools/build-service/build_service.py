@@ -112,8 +112,8 @@ def check_subject(result, repo, sha, package, tree, operation):
     same_code = source.get("tree") == tree if tree else source.get("commit") == sha
     if not same_code:
         raise NoVerdict(f"the result is about commit {source.get('commit')}")
-    # `bs` names the package for tests only. For the rest it names the operation instead.
-    is_unnamed = "packages" not in result and operation != "test" and result.get("op") == operation
+    # `bs` names the package for tests only.
+    is_unnamed = "packages" not in result and operation != "test"
     packages = [package] if is_unnamed else result.get("packages")
     if result.get("repo") != repo or packages != [package]:
         raise NoVerdict(f"the result is about {result.get('repo')} {packages}")
@@ -124,9 +124,10 @@ def check_verdict(result, code, operation):
     outcome = result.get("outcome")
     if outcome not in VERDICTS[code]:
         raise NoVerdict(f"bs exited {code} with outcome {outcome}")
-    if result.get("op", operation) != operation:
-        raise NoVerdict(f"the result is about {result['op']}, not {operation}")
-    # `bs` does not say so when it was a test, so the tests themselves have to show it.
+    # `bs` names every operation but a test, and there the tests themselves have to show it.
+    named = {result[key] for key in ("op", "operation") if key in result}
+    if named != {operation} and (named or operation != "test"):
+        raise NoVerdict(f"the result is about {named or 'no operation'}, not {operation}")
     if operation != "test":
         if outcome == "TEST_FAIL":
             raise NoVerdict(f"the result is about tests, not {operation}")

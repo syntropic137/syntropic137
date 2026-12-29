@@ -113,8 +113,6 @@ class Desk:
         package = dict(ask.inputs)["package"]
         submission = replace(self.submission, package=package)
         try:
-            # Before it runs. The builder looks again afterwards, before a verdict counts.
-            self.grants[ask.ref].check()
             result = build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
             return self._refused(ask, str(err))

@@ -150,18 +150,19 @@ def run(order: Order) -> JsonObject:
         "left_out": [],
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
-    # The agent could have named programs in its own repository's settings.
-    restore_git(order.clone, base, workspace)
     try:
+        # The agent could have named programs in its own repository's settings.
+        restore_git(order.clone, base, workspace)
         commit = commit_tree(order.clone, base, workspace)
+        # Named, or git would clean it up one day.
+        git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
+        left_out = _left_out(workspace)
     except GitError as err:
         # The command ran, so this is how the job ended, and no refusal of it.
         done["detail"] = clean(f"its files cannot be committed: {err}", ())
     else:
-        # Named, or git would clean it up one day.
-        git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
-        done["left_out"] = _left_out(workspace)
+        done["left_out"] = left_out
     write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done
