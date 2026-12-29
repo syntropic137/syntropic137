@@ -234,8 +234,16 @@ def test_the_agent_can_read_why_there_is_no_verdict(setup: Setup) -> None:
 
 def test_the_agent_gets_the_tests_that_the_tool_lists(setup: Setup) -> None:
     counts = {"passed": 1, "failed": 0, "ignored": 0}
-    data = _answer_with(setup, 0, tests={"a::b": "ok"}, unfinished_tests=["a::c"], counts=counts)
+    crash = {"outcome": "CRASH", "unfinished_tests": ["a::c"], "counts": counts}
+    data = _answer_with(setup, 1, tests={"a::b": "ok"}, **crash)
     assert (data["tests"], data["unfinished_tests"]) == ({"a::b": "ok"}, ["a::c"])
+
+
+def test_a_pass_with_an_unfinished_test_is_no_verdict(setup: Setup) -> None:
+    counts = {"passed": 1, "failed": 0, "ignored": 0}
+    _answer_with(setup, 0, tests={"a::b": "ok"}, unfinished_tests=["a::c"], counts=counts)
+    assert setup.calls()[0]["outcome"] == "no-verdict"
+    assert json.loads((setup.root / "out/job.json").read_text())["passed"] == []
 
 
 def test_a_cleaned_name_hides_no_failure_and_an_empty_list_is_shown(setup: Setup) -> None:
@@ -350,6 +358,26 @@ def test_a_new_link_is_not_submitted(setup: Setup) -> None:
     done = run(setup.order("ln -s /etc/passwd link"))
     assert done["commit"] is None
     assert "symlink" in str(done["detail"])
+
+
+def test_a_repository_inside_the_workspace_is_not_submitted(setup: Setup) -> None:
+    who = "git -c user.name=a -c user.email=a@example.invalid"
+    script = f"""
+        echo good > value.txt; mkdir inner; cd inner; echo 1 > file
+        git init -q; git add -A; {who} commit -q -m inner; cd ..
+        tool builder test package=core > {setup.root}/said; echo 2 > inner/file
+    """
+    done = run(setup.order(script))
+    assert (setup.said()["outcome"], done["commit"], done["passed"]) == ("refused", None, [])
+    assert "inner is a repository of its own" in str(done["detail"])
+
+
+def test_an_empty_submodule_of_the_project_is_no_obstacle(setup: Setup) -> None:
+    link = f"160000,{'a' * 40},module"
+    git("update-index", "--add", "--cacheinfo", link, cwd=setup.clone)
+    git("commit", "-q", "-m", "module", cwd=setup.clone)
+    done = run(setup.order("echo good > value.txt; tool builder test package=core"))
+    assert done["passed"] == ["builder test core"]
 
 
 def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None:

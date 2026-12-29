@@ -195,6 +195,26 @@ def _refuse_new_links(clone: Path, base: str, env: dict[str, str]) -> None:
             raise NewLinkError(msg)
 
 
+def _has_files(directory: Path) -> bool:
+    try:
+        return any(directory.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # Nobody can say what is in there.
+        return True
+
+
+def _refuse_repositories(source: Path, clone: Path, env: dict[str, str]) -> None:
+    """Of a repository inside the project, git submits a commit's name and none of the files."""
+    for entry in git("ls-files", "--stage", "-z", cwd=clone, env=env).split("\0"):
+        about, _, path = entry.partition("\t")
+        # The project's own submodules are empty directories here.
+        if about.startswith("160000 ") and _has_files(source / path):
+            msg = f"{path} is a repository of its own, whose files would not be submitted"
+            raise BadFilesError(msg)
+
+
 def _refuse_long_paths(clone: Path, base: str, env: dict[str, str]) -> None:
     """The grader's own directories have longer names than the agent's, so it may not fit there."""
     how = ("--cached", "-z", "--name-only", "--no-renames", "--diff-filter=A")
@@ -332,6 +352,8 @@ def commit_tree(
             _add_all(source, env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
+        if source is not None:
+            _refuse_repositories(source, clone, env)
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():

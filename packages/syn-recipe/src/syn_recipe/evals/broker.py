@@ -234,7 +234,9 @@ def _contradicts_itself(data: JsonObject) -> bool:
     names, ended = set(as_texts(data.get("failed"))), list(tests.values())
     # The list may be cut short, or use other names. But a test on it did not pass.
     is_denied = any(tests.get(name, "failed") != "failed" for name in names)
-    if is_denied or not _fits_its_outcome(data, numbers, ended):
+    # Only a crash leaves tests without an end.
+    is_cut_short = bool(data.get("unfinished_tests")) and how != "CRASH"
+    if is_denied or is_cut_short or not _fits_its_outcome(data, numbers, ended):
         return True
     # A failed test is one, also when nobody lists it.
     failures = max(len(names), how == "TEST_FAIL")
