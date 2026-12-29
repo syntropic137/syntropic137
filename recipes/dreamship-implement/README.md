@@ -11,30 +11,30 @@ real build service.
 |---|---|
 | `SYSTEM.md` | How to work, how to read a verdict, when the agent is done |
 | `tools/build-service` | The contract the agent asks for. It uploads the files as they are: no push, no GitHub credential |
-| `tools/off-limits`, `hooks/` | Refuses changes to `.github/workflows/` and `harness/sensors/baseline.json`, also those a shell made |
+| `tools/off-limits`, `hooks/` | Refuses changes to `.github/workflows/` and `harness/sensors/baseline.json`, also those a shell made. During the session it is a reminder, because an agent can rewrite its own history; the check after it ends is the gate, and `jobs run` does not run that yet |
 
 ## Run it
 
 The operator installs the tool once, outside any workspace, and registers what was installed. Its
 `tool.yaml` has the contract of this recipe and names a program of its own; the one in
-[`verified-builder`](../../../../packages/syn-recipe/examples/verified-builder/tools/build-service)
+[`verified-builder`](../../packages/syn-recipe/examples/verified-builder/tools/build-service)
 drives `bs`.
 
 ```bash
 uv run python -m syn_recipe.jobs register /path/to/build-service --program bs --env HOME > registry.yaml
 
-uv run python -m syn_recipe.jobs run workflows/dreamship/recipes/implement --agent main \
+uv run python -m syn_recipe.jobs run recipes/dreamship-implement --agent main \
   --registry registry.yaml --repo AweHelm/dream-ship-os --clone CLONE --base SHA --out NEW_DIRECTORY \
   -- COMMAND
 ```
 
 `COMMAND` starts the agent in a copy of the repository, with `tool` on its `PATH`. See
-[the package's README](../../../../packages/syn-recipe/README.md#give-a-job-its-tools) for what a job
+[the package's README](../../packages/syn-recipe/README.md#give-a-job-its-tools) for what a job
 leaves behind, and for what this command does not do.
 
 ## Check it
 
 ```bash
-apss-dev run agent-recipe validate workflows/dreamship/recipes/implement   # the standard's validator
-uv run syn-recipe check workflows/dreamship/recipes/implement
+apss-dev run agent-recipe validate recipes/dreamship-implement   # the standard's validator
+uv run syn-recipe check recipes/dreamship-implement
 ```

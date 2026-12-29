@@ -95,6 +95,8 @@ class Desk:
     def _build(self, ref: str, operation: str, package: str) -> ToolResult:
         submission = replace(self.submission, package=package)
         try:
+            # Before it runs. The builder looks again afterwards, before a verdict counts.
+            self.grants[ref].check()
             result = build_workspace(self.builders[ref], submission, operation)
         except RequestRefusedError as err:
             return self._refused(ref, operation, str(err))
@@ -126,7 +128,8 @@ class Desk:
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
             "contract": result.contract,
             "outcome": result.outcome.value,
-            "detail": result.detail,
+            # Why something is refused can name a file, and so say whatever the agent likes.
+            "detail": "" if result.outcome is ExitClass.REFUSED else result.detail,
             "seconds": round(seconds, 1),
             "commit": result.data.get("commit"),
             "build_job": result.data.get("job_id"),

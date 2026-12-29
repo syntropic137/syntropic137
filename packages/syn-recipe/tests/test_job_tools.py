@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -240,7 +239,7 @@ def test_a_job_that_does_not_fit_the_registry_never_starts(
 def test_the_program_behind_a_contract_may_be_a_newer_one(setup: Setup) -> None:
     setup.ask(implementation={"version": "0.9.0"})
     setup.register(programs={"git": file_digest(Path(str(shutil.which("git"))))})
-    grants = settle(load_recipe(setup.recipe), "main", setup.registry, os.environ["PATH"])
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
     # The operator's program, whatever the recipe's own tool.yaml would run.
     assert grants["builder"].tool.directory == setup.installed.resolve()
 
@@ -256,6 +255,8 @@ def test_a_tool_that_changes_during_the_job_ends_it(setup: Setup) -> None:
     with pytest.raises(NotSettledError, match="is not what was registered"):
         run(setup.order(script))
     assert setup.said()["detail"] == "the broker failed"
+    # Seen before it ran, not after.
+    assert not (setup.root / "control/turn").exists()
 
 
 def test_a_command_that_takes_too_long_is_stopped_with_its_children(setup: Setup) -> None:
@@ -268,6 +269,46 @@ def test_a_new_link_is_not_submitted(setup: Setup) -> None:
     done = run(setup.order("ln -s /etc/passwd link"))
     assert done["commit"] is None
     assert "symlink" in str(done["detail"])
+
+
+def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None:
+    run(setup.order(f"ln -s x made-up; tool builder test package=core > {setup.root}/said; true"))
+    assert "made-up" in str(setup.said()["detail"])
+    assert "made-up" not in json.dumps(setup.calls())
+
+
+def test_a_request_that_cannot_be_read_is_recorded_too(setup: Setup) -> None:
+    client = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('tool.sock'); "
+    client += "s.sendall(b'POST / HTTP/1.0\\r\\nContent-Length: 1\\r\\n\\r\\n{'); s.recv(99)"
+    script = f'cd ../bin && {sys.executable} -c "{client}"'
+    assert run(setup.order(script))["exit_code"] == 0
+    assert [call["outcome"] for call in setup.calls()] == ["refused"]
+
+
+def test_a_wrong_command_line_is_refused_and_no_failed_build(setup: Setup) -> None:
+    done = run(setup.order(f"tool builder > {setup.root}/said"))
+    assert (done["exit_code"], setup.said()["outcome"]) == (2, "refused")
+
+
+def test_files_that_git_cannot_commit_are_how_the_job_ended(setup: Setup) -> None:
+    script = "echo '*.txt working-tree-encoding=UTF-16' > .gitattributes; echo x > value.txt"
+    done = run(setup.order(script))
+    assert (done["exit_code"], done["commit"]) == (0, None)
+    assert "cannot be committed" in str(done["detail"])
+    assert (setup.root / "out/job.json").exists()
+
+
+def test_a_pipe_that_git_waits_for_does_not_hold_the_job(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("syn_recipe.evals.trees._ADD_LIMIT_S", 2)
+    done = run(setup.order("mkfifo .gitattributes"))
+    assert "could not read these files within 2 s" in str(done["detail"])
+
+
+def test_what_the_commit_leaves_out_is_named(setup: Setup) -> None:
+    done = run(setup.order("printf 'extra\\n' > .gitignore; echo x > extra"))
+    assert done["left_out"] == ["extra"]
 
 
 def test_a_directory_in_use_is_left_alone(setup: Setup) -> None:
@@ -304,7 +345,7 @@ def test_register_prints_a_registry_that_works(setup: Setup) -> None:
     command = (sys.executable, "-m", "syn_recipe.jobs", "register", setup.installed)
     ran = subprocess.run([*command, "--program", "git"], capture_output=True, text=True, check=True)
     setup.registry.write_text(ran.stdout)
-    grants = settle(load_recipe(setup.recipe), "main", setup.registry, os.environ["PATH"])
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
     assert [*grants] == ["builder"]
 
 

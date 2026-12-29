@@ -68,7 +68,10 @@ def install_client(directory: Path, name: str, python: str) -> Path:
 
 @contextlib.contextmanager
 def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
-    """Answer JSON with JSON until the block ends, and then wait for what is still running."""
+    """Answer JSON with JSON until the block ends, and then wait for what is still running.
+
+    ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
+    """
 
     class Handler(BaseHTTPRequestHandler):
         def _request(self) -> JsonObject:
@@ -80,9 +83,10 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
 
         def do_POST(self) -> None:
             try:
-                status, said = answer(self._request())
+                request: JsonObject = self._request()
             except HookFailure as err:
-                status, said = 400, {"error": str(err)}
+                request = {"unreadable": str(err)}
+            status, said = answer(request)
             body = json.dumps(said).encode()
             # The agent may have been stopped while its request ran.
             with contextlib.suppress(OSError):

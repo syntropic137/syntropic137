@@ -105,15 +105,18 @@ def check_complete(result, ended, unfinished):
         raise NoVerdict(f"the result counts {counts}, but its list of tests has {listed}")
 
 
-def check_subject(result, repo, sha, package, tree):
+def check_subject(result, repo, sha, package, tree, operation):
     """Refuse a result about another repository, package or version of the code."""
     source = result.get("source")
     source = source if isinstance(source, dict) else {}
     same_code = source.get("tree") == tree if tree else source.get("commit") == sha
     if not same_code:
         raise NoVerdict(f"the result is about commit {source.get('commit')}")
-    if result.get("repo") != repo or result.get("packages") != [package]:
-        raise NoVerdict(f"the result is about {result.get('repo')} {result.get('packages')}")
+    # `bs` names the package for tests only. For the rest it names the operation instead.
+    is_unnamed = "packages" not in result and operation != "test" and result.get("op") == operation
+    packages = [package] if is_unnamed else result.get("packages")
+    if result.get("repo") != repo or packages != [package]:
+        raise NoVerdict(f"the result is about {result.get('repo')} {packages}")
 
 
 def check_verdict(result, code, operation):
@@ -121,9 +124,9 @@ def check_verdict(result, code, operation):
     outcome = result.get("outcome")
     if outcome not in VERDICTS[code]:
         raise NoVerdict(f"bs exited {code} with outcome {outcome}")
-    if result.get("operation", operation) != operation:
-        raise NoVerdict(f"the result is about {result['operation']}, not {operation}")
-    # Today's `bs` does not record the operation, so the tests themselves have to show it.
+    if result.get("op", operation) != operation:
+        raise NoVerdict(f"the result is about {result['op']}, not {operation}")
+    # `bs` does not say so when it was a test, so the tests themselves have to show it.
     if operation != "test":
         if outcome == "TEST_FAIL":
             raise NoVerdict(f"the result is about tests, not {operation}")
@@ -172,12 +175,17 @@ def run(operation, target, package, *, list_tests):
         # Only for a verdict: a damaged list must not hide how anything else ended.
         listed = named_tests(store) if list_tests and code in VERDICTS else None
     if code in VERDICTS:
-        check_subject(result, repo, sha, package, tree)
+        check_subject(result, repo, sha, package, tree, operation)
         check_verdict(result, code, operation)
         if listed:
             check_complete(result, *listed[1:])
-    answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
-    answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
+    answer = {key: result.get(key) for key in ("outcome", "repo", "counts", "failed")}
+    answer |= {
+        "packages": [package],
+        "commit": sha,
+        "reason": result.get("reason"),
+        "job_id": result.get("job_id"),
+    }
     # What the build cost. It shows whether the pool's cache helped.
     answer |= {key: result.get(key) for key in ("build_secs", "crates_compiled")}
     if code == 1:

@@ -47,6 +47,10 @@ if code in (0, 1, 3):
         },
         "job_id": "job-1",
     }
+    if operation != "test":
+        # The real client counts nothing here, and names the operation but not the package.
+        result = {k: v for k, v in result.items() if k not in ("packages", "counts")}
+        result |= {"op": operation}
     (job / "result.json").write_text(
         json.dumps(result | json.loads(os.environ.get("FAKE_RESULT", "{}")))[: int(os.environ.get("FAKE_CUT", "9999"))]
     )
@@ -135,8 +139,25 @@ def test_a_build_result_does_not_answer_for_the_tests(
         assert call(build_service, "build", GOOD).outcome is ExitClass.PASS
     for code in "01":
         monkeypatch.setenv("FAKE_EXIT", code)
-        monkeypatch.setenv("FAKE_RESULT", '{"operation": "build"}')
+        monkeypatch.setenv("FAKE_RESULT", '{"op": "build"}')
         assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+@pytest.mark.parametrize("operation", ["build", "check", "clippy", "doc"])
+def test_an_operation_without_tests_gets_its_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    result = call(build_service, operation, GOOD)
+    assert (result.outcome, result.data["packages"]) == (ExitClass.PASS, ["core"])
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL"}')
+    assert call(build_service, operation, GOOD).outcome is ExitClass.FAIL
+    # About another operation, another package, or without a word on either.
+    for other in ('{"op": "test"}', '{"packages": ["other"]}', '{"op": null}'):
+        monkeypatch.setenv("FAKE_EXIT", "0")
+        monkeypatch.setenv("FAKE_RESULT", other)
+        assert call(build_service, operation, GOOD).outcome is ExitClass.NO_VERDICT
 
 
 def test_only_the_report_needs_the_list_of_tests(

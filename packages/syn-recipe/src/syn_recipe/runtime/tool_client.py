@@ -25,7 +25,8 @@ def read(words: list[str]) -> dict[str, object]:
     pairs = [word.partition("=") for word in words[2:]]
     names = {name for name, _, _ in pairs}
     if len(words) < 2 or len(names) != len(pairs) or not all(is_set for _, is_set, _ in pairs):
-        sys.exit(__doc__)
+        print(json.dumps({"outcome": "refused", "detail": __doc__}))
+        sys.exit(2)
     inputs = {name: value for name, _, value in pairs}
     return {"tool": words[0], "operation": words[1], "inputs": inputs}
 

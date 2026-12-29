@@ -57,6 +57,8 @@ _OUR_SETTINGS = (
 )
 
 
+# For all files of a project. Minutes on a large one, on a busy machine.
+_ADD_LIMIT_S = 900
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
 # What a plain `git clone` sets, and settings about talking to a server. Any other could run a
@@ -95,7 +97,9 @@ def check_path() -> None:
         raise GitError(msg)
 
 
-def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
+def git(
+    *args: str, cwd: Path, env: dict[str, str] | None = None, limit_s: float | None = None
+) -> str:
     check_path()
     # Without the caller's GIT_*: one can name another repository, index or template.
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -105,6 +109,7 @@ def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
         env={**inherited, **_ENV, **(env or {})},
         capture_output=True,
         check=False,
+        timeout=limit_s,
     )
     # The name of a file need not be UTF-8, and can hold any line break. So no text mode, which
     # would change one, and no strip().
@@ -295,6 +300,15 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
+def _add_all(source: Path, env: dict[str, str]) -> None:
+    try:
+        git("add", "-A", ".", cwd=source, env=env, limit_s=_ADD_LIMIT_S)
+    except subprocess.TimeoutExpired as err:
+        # Git waits forever for a pipe that has the name of one of its own files.
+        msg = f"git could not read these files within {_ADD_LIMIT_S} s"
+        raise BadFilesError(msg) from err
+
+
 def commit_tree(
     clone: Path,
     base: str,
@@ -315,7 +329,7 @@ def commit_tree(
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
             env["GIT_WORK_TREE"] = str(source)
-            git("add", "-A", ".", cwd=source, env=env)
+            _add_all(source, env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
         _refuse_new_links(clone, base, env)

@@ -98,7 +98,8 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   and fills in the repository and that commit.
 - **`calls.jsonl`** has one line for each call, with what the build cost. **`job.json`** has the
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
-  what passed for exactly that commit. An edit after the last build empties that list.
+  what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
+  keeps out of the commit; no build saw those files either.
 - **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
   did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
 

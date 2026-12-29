@@ -23,6 +23,8 @@ if event["event"] == "pre-tool":
     reason = f"{', '.join(event['tool']['paths']) or 'this file'} is off limits. {WHY}"
 else:
     # Against the commit this workspace started with, so a commit of the agent's counts too.
+    # An agent can rewrite that commit. So what decides is this same check after the agent has
+    # ended, in a repository the runner has made anew.
     first = git("rev-list", "--max-parents=0", "HEAD").split()[-1]
     changed = git("diff", "--name-only", first, "--", *FILES)
     changed += git("ls-files", "--others", "--", *FILES)

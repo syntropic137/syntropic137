@@ -15,7 +15,7 @@ from syn_recipe.loader import load_recipe
 
 pytestmark = pytest.mark.unit
 
-RECIPE = Path(__file__).parents[3] / "workflows/dreamship/recipes/implement"
+RECIPE = Path(__file__).parents[3] / "recipes/dreamship-implement"
 AGENTS = sorted(path.stem for path in (RECIPE / "agents").iterdir())
 
 

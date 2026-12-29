@@ -78,13 +78,13 @@ class Grant:
     def env(self, ours: Mapping[str, str]) -> dict[str, str]:
         return {name: ours[name] for name in ("PATH", *self.registration.env) if name in ours}
 
-    def check(self, path: str) -> None:
+    def check(self) -> None:
         """Raises unless every file is still the registered one."""
         if tree_digest(self.tool.directory) != self.registration.digest:
             msg = f"{self.contract.id}: {self.tool.directory} is not what was registered"
             raise NotSettledError(msg)
         for name, digest in self.registration.programs.items():
-            found = shutil.which(name, path=path)
+            found = shutil.which(name)
             if found is None or file_digest(Path(found)) != digest:
                 msg = f"{self.contract.id}: the program {name} is not the registered one"
                 raise NotSettledError(msg)
@@ -114,7 +114,7 @@ def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
     return tuple(own[ref] for ref in listed if ref in own and own[ref].manifest.contract)
 
 
-def settle(recipe: RecipeExtensions, agent: str, registry: Path, path: str) -> dict[str, Grant]:
+def settle(recipe: RecipeExtensions, agent: str, registry: Path) -> dict[str, Grant]:
     """Every tool the agent asks for, as the operator registered it, or a refusal."""
     known = read_yaml(registry, Registry).tools
     grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked_for(recipe, agent)}
@@ -122,7 +122,7 @@ def settle(recipe: RecipeExtensions, agent: str, registry: Path, path: str) -> d
         msg = f"the agent {agent} lists no tool with a contract, so there is nothing to broker"
         raise NotSettledError(msg)
     for grant in grants.values():
-        grant.check(path)
+        grant.check()
     return grants
 
 

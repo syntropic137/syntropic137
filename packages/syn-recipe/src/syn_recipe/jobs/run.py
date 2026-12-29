@@ -17,11 +17,12 @@ from typing import TYPE_CHECKING
 from syn_recipe.evals.broker import Builder, Submission, clean
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.trees import (
-    BadFilesError,
+    GitError,
     check_clone,
     commit_tree,
     export_base,
     git,
+    printable,
     restore_git,
     write_whole,
 )
@@ -33,7 +34,11 @@ if TYPE_CHECKING:
 
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.runtime.hook_dispatch import JsonObject
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+
+
+# A whole build directory is one entry.
+_MOST_NAMED = 50
 
 
 @dataclass(frozen=True)
@@ -81,11 +86,11 @@ def _run(order: Order, workspace: Path, client: Path) -> int | None:
 def _builders(
     order: Order, grants: Mapping[str, Grant], checkout: Path, job: str
 ) -> dict[str, Builder]:
-    turn, path = threading.RLock(), os.environ["PATH"]
+    turn = threading.RLock()
 
     def unchanged() -> None:
         for grant in grants.values():
-            grant.check(path)
+            grant.check()
 
     return {
         ref: Builder(
@@ -103,9 +108,17 @@ def _builders(
     }
 
 
+def _left_out(workspace: Path) -> list[JsonValue]:
+    """Files that a ``.gitignore`` keeps out of the commit. No build saw them either."""
+    how = ("--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    found = git("ls-files", *how, cwd=workspace).split("\0")
+    names: list[JsonValue] = [printable(name) for name in found if name]
+    return names[:_MOST_NAMED]
+
+
 def run(order: Order) -> JsonObject:
     """What the command left, as a commit on ``base``, and what passed for exactly that commit."""
-    grants = settle(order.recipe, order.agent, order.registry, os.environ["PATH"])
+    grants = settle(order.recipe, order.agent, order.registry)
     check_clone(order.clone)
     base = git("rev-parse", "--verify", f"{order.base}^{{commit}}", cwd=order.clone)
     order.out.mkdir(mode=0o700, parents=True)
@@ -134,18 +147,21 @@ def run(order: Order) -> JsonObject:
         "exit_code": code,
         "commit": None,
         "passed": [],
+        "left_out": [],
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
     # The agent could have named programs in its own repository's settings.
     restore_git(order.clone, base, workspace)
     try:
         commit = commit_tree(order.clone, base, workspace)
-    except BadFilesError as err:
-        done["detail"] = clean(str(err), ())
+    except GitError as err:
+        # The command ran, so this is how the job ended, and no refusal of it.
+        done["detail"] = clean(f"its files cannot be committed: {err}", ())
     else:
         # Named, or git would clean it up one day.
         git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
+        done["left_out"] = _left_out(workspace)
     write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done
