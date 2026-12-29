@@ -306,6 +306,24 @@ def test_a_container_with_another_mount_is_never_started(docker: Docker, tmp_pat
 
 
 @pytest.mark.unit
+def test_an_interrupt_does_not_leave_a_late_container(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.late = 3
+
+    def interrupted(*args: str) -> subprocess.CompletedProcess[str]:
+        result = docker(*args)
+        if args[0] == "create":
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(containers, "_docker", interrupted)
+    with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path).ready(["agent"]):
+        pytest.fail("it was given out")
+    assert docker.there == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("limit", ["memory_bytes", "cpus", "processes"])
 @pytest.mark.parametrize("value", [0, -1])
 def test_a_limit_cannot_be_turned_off(

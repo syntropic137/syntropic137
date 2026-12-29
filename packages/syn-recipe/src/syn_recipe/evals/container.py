@@ -98,11 +98,12 @@ class Container:
         label = f"syn-eval-trial={uuid.uuid4().hex}"
         options = [*self._options(), "--label", label]
         _check_volumes(self.image)
-        late_s = 0
+        # Until docker says that it is done. Not even an interrupt can skip that.
+        late_s = _LATE_S
         try:
             made = _docker("create", *options, self.image, *inside)
-            if made.returncode:
-                late_s = _LATE_S
+            if not made.returncode:
+                late_s = 0
             # A warning means that docker left out a limit.
             if made.returncode or made.stderr.strip():
                 msg = f"no container as asked for: {made.stderr.strip()[:500]}"
