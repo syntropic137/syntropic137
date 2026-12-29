@@ -171,7 +171,13 @@ def run_bs(operation, target, package, store):
     found = list(Path(store).glob("*/result.json"))
     if len(found) > 1 or (done.returncode in VERDICTS and not found):
         raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
-    return done, read_object(found[0].read_text()) if found else {}
+    try:
+        return done, read_object(found[0].read_text()) if found else {}
+    except Exception:
+        if done.returncode in VERDICTS:
+            raise
+        # Its exit code says enough, for example that the job may still run.
+        return done, {}
 
 
 def spent(result):

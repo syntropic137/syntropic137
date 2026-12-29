@@ -180,6 +180,18 @@ def test_a_long_reason_does_not_hide_that_a_job_may_still_run(
     assert (result.outcome, result.data["job_id"]) == (ExitClass.UNKNOWN, "job-1")
 
 
+def test_a_damaged_result_does_not_hide_that_a_job_may_still_run(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(fake)
+    monkeypatch.setenv("FAKE_CUT", "20")
+    monkeypatch.setenv("FAKE_EXIT", "4")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.UNKNOWN
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
 def test_a_test_report_does_not_answer_for_anything_else(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

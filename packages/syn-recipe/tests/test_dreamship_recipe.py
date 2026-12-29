@@ -13,6 +13,7 @@ import yaml
 from syn_recipe.capabilities import Harness
 from syn_recipe.jobs.registry import asked_for
 from syn_recipe.loader import load_recipe
+from syn_recipe.runtime.hook_dispatch import Hook, matches, read_event
 
 pytestmark = pytest.mark.unit
 
@@ -28,6 +29,50 @@ def test_every_agent_asks_for_the_build_service(agent: str) -> None:
 def test_there_is_an_agent_for_each_flagship_harness() -> None:
     named = {yaml.safe_load((RECIPE / f"agents/{a}.yaml").read_text())["harness"] for a in AGENTS}
     assert named == {"claude", "codex", "antigravity"} <= {str(h) for h in Harness}
+
+
+def _guards(agent: str, tool: str, **args: str) -> list[str]:
+    """The hooks before a tool call that the dispatcher would run for it."""
+    recipe = load_recipe(RECIPE)
+    harness = yaml.safe_load((RECIPE / f"agents/{agent}.yaml").read_text())["harness"]
+    if harness == "antigravity":
+        payload = {"cwd": "/w", "toolCall": {"name": tool, "args": args}}
+    else:
+        payload = {"cwd": "/w", "tool_name": tool, "tool_input": args}
+    event = read_event(harness, "pre-tool", payload)
+    hooks = [
+        Hook(
+            id=hook.id,
+            event=hook.event.value,
+            tools=tuple(kind.value for kind in hook.match.tools) if hook.match else (),
+            paths=tuple(hook.match.paths) if hook.match else (),
+            argv=(),
+            effect=hook.effect.value,
+            on_failure=hook.on_failure.value,
+            timeout_s=1,
+            max_continuations=0,
+        )
+        for hook in recipe.hooks.hooks
+    ]
+    return [hook.id for hook in hooks if matches(hook, event, "/w")]
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+def test_the_guard_leaves_every_listed_tool_usable(agent: str) -> None:
+    listed = yaml.safe_load((RECIPE / f"agents/{agent}.yaml").read_text())["tools"]
+    patch = "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"
+    for tool in {*listed} - {"build-service"}:
+        # Whatever name each harness uses for the file.
+        args = {"command": patch} if tool == "apply_patch" else {"file_path": "/w/src/a.rs"}
+        assert _guards(agent, tool, **args) == [], tool
+
+
+@pytest.mark.parametrize(
+    ("agent", "tool"),
+    [("main", "Write"), ("main", "MultiEdit"), ("antigravity", "replace_file_content")],
+)
+def test_the_guard_sees_an_edit_of_a_protected_file(agent: str, tool: str) -> None:
+    assert _guards(agent, tool, file_path="/w/.github/workflows/a.yml") == ["off-limits"]
 
 
 def _ask(event: dict[str, object], cwd: Path) -> dict[str, str]:
