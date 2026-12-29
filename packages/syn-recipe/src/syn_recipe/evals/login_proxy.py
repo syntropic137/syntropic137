@@ -310,6 +310,9 @@ def serve(
     ``place`` must not exist yet. It is closed to other users of the host. The directory in it is
     not, because the container's user is another one. When this ends, no call is running any more.
     """
+    known = digest(provider.authorization(login))
+    # This function stays around for the whole trial, and what it knows with it.
+    del login
     place.mkdir(mode=0o700)
     try:
         shown = place / "shown"
@@ -319,7 +322,6 @@ def serve(
         (shown / "ca.pem").write_bytes(certificates.authority)
         (shown / "ca.pem").chmod(0o644)
         gate = Gate(limits, note)
-        known = digest(provider.authorization(login))
         access = Access(provider, models, known, connect or _to_provider(provider.host))
         path = shown / "model.sock"
         handler = _outside(gate, access, certificates.context)

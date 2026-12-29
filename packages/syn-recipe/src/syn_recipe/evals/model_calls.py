@@ -91,6 +91,15 @@ _CLAUDE_FIELDS = frozenset(
         *("temperature", "top_p", "top_k", "cache_control", "diagnostics"),
     )
 )
+# A schema for the answer or for a strict tool would stay at the provider for a day, apart from the
+# conversation. Claude Code needs neither.
+_CLAUDE_OUTPUT = frozenset(("effort",))
+_CLAUDE_TOOL = frozenset(
+    (
+        *("type", "name", "description", "input_schema", "defer_loading"),
+        *("cache_control", "eager_input_streaming"),
+    )
+)
 # Text in the request itself. "url" and "file" make the provider fetch something.
 _CLAUDE_SOURCES = frozenset(("base64", "text", "content"))
 _CLAUDE_BLOCKS = frozenset(
@@ -136,6 +145,11 @@ def _check_block(block: JsonObject) -> int:
     return attached
 
 
+def _check_names(found: JsonObject, known: frozenset[str]) -> None:
+    if unknown := sorted(set(found) - known):
+        raise RefusedError("a field is not allowed", unknown[0])
+
+
 def _check_tools(tools: JsonValue) -> None:
     if not isinstance(tools, list):
         raise RefusedError("the tools are not a list")
@@ -143,6 +157,7 @@ def _check_tools(tools: JsonValue) -> None:
         # Every tool with another type runs at the provider, or could.
         if tool.get("type", "custom") != "custom":
             raise RefusedError("a tool of this type is not allowed", as_text(tool.get("type")))
+        _check_names(tool, _CLAUDE_TOOL)
 
 
 def _check_context(settings: JsonValue) -> None:
@@ -154,8 +169,8 @@ def _check_context(settings: JsonValue) -> None:
 
 
 def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]) -> Cost:
-    if unknown := sorted(set(body) - _CLAUDE_FIELDS):
-        raise RefusedError("a field is not allowed", unknown[0])
+    _check_names(body, _CLAUDE_FIELDS)
+    _check_names(as_object(body.get("output_config")), _CLAUDE_OUTPUT)
     if as_text(body.get("model")) not in models:
         raise RefusedError("this trial is for another model")
     _check_tools(body.get("tools", []))

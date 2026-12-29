@@ -26,7 +26,6 @@ from syn_recipe.evals import login_proxy
 from syn_recipe.evals.gate import Call, Gate, Limits
 from syn_recipe.evals.login_proxy import login_from, serve
 from syn_recipe.evals.model_calls import CLAUDE, Cost, RefusedError, Spending, read_body
-from syn_recipe.evals.request_head import digest
 from syn_recipe.runtime import forward
 
 if TYPE_CHECKING:
@@ -305,6 +304,9 @@ LINK = {"type": "image", "source": {"type": "url", "url": "https://x.test/secret
         _with(tools=[{"type": None, "name": "x"}]),
         _with(mcp_servers=[{"type": "url", "url": "https://x.test"}]),
         _with(container="c"),
+        _with(output_config={"effort": "high", "format": {"type": "json_schema", "schema": {}}}),
+        _with(tools=[{"name": "x", "input_schema": {}, "strict": True}]),
+        _with(tools=[{"name": "x", "input_schema": {}, "allowed_callers": ["code_execution"]}]),
         _with(model="claude-fable-5-2"),
         _with(messages=[{"role": "user", "content": [LINK]}]),
         _with(system=[{"type": "document", "source": {"type": "file", "file_id": "f"}}]),
@@ -712,10 +714,13 @@ def test_a_login_others_can_read_is_not_used(tmp_path: Path) -> None:
         login_from(path)
 
 
-def test_the_proxy_does_not_keep_the_login() -> None:
-    known = digest(CLAUDE.authorization(EVAL))
-    access = login_proxy.Access(CLAUDE, frozenset(), known, lambda: pytest.fail("no call"))
-    assert EVAL not in repr(access)
+def test_the_proxy_does_not_keep_the_login(world: World) -> None:
+    trial = world.open()
+    with trial as shown:
+        assert ask(shown)[0] == 200
+        known = trial.gen.gi_frame.f_locals  # type: ignore[attr-defined]
+        assert "access" in known
+        assert EVAL not in repr(known)
 
 
 def test_claude_is_called_at_its_real_address() -> None:
