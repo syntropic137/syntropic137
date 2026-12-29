@@ -32,8 +32,8 @@ _REMOVE_TIMEOUT_S = 300
 _RETRY_S = 1.0
 # How long docker may still finish a creation that was given up.
 _LATE_S = 60
-# How often the remover looks whether the trial's thread is still there.
-_WATCH_S = 1.0
+# How often a running trial looks whether it should end.
+_WATCH_S = 0.5
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -112,14 +112,18 @@ class Container:
 
     def run(self, argv: list[str], timeout_s: float, most: int = MAX_OUTPUT_BYTES) -> Output:
         """Ends it if it takes too long, or prints more than ``most`` bytes on either stream."""
-        with self._ready(argv) as command:
-            return _capture(command, timeout_s, most)
+
+        def work(is_over: Callable[[], bool]) -> Output:
+            with self._ready(argv) as command:
+                return _capture(command, timeout_s, most, is_over)
+
+        return _in_its_own_thread(work)
 
     @contextlib.contextmanager
     def _ready(self, argv: list[str]) -> Iterator[list[str]]:
         """Yields the command that starts ``argv`` in it. Nothing is left of it afterwards.
 
-        Whoever starts it has to limit what it prints, as ``run`` does.
+        Only for ``run``, which limits what it prints and keeps interrupts away.
 
         It is created first and started by its id. So one that docker creates too late, after
         this gave up, never runs.
@@ -133,12 +137,12 @@ class Container:
         label = f"syn-eval-trial={uuid.uuid4().hex}"
         options = [*self._options(), "--label", label]
         _check_volumes(self.image)
-        remover = _Remover(label)
+        # Until docker says that it is done.
+        late_s = _LATE_S
         try:
-            remover.start()
             made = _docker("create", *options, self.image, *inside)
             if not made.returncode:
-                remover.late_s = 0
+                late_s = 0
             # A warning means that docker left out a limit.
             if made.returncode or made.stderr.strip():
                 msg = f"no container as asked for: {made.stderr.strip()[:500]}"
@@ -147,10 +151,12 @@ class Container:
             _check_mounts(container)
             yield ["docker", "start", "--attach", container]
         finally:
-            remover.finish()
+            _remove(label, late_s)
 
 
-def _capture(command: list[str], timeout_s: float, most: int) -> Output:
+def _capture(
+    command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool]
+) -> Output:
     """Ends ``command`` as soon as one of its streams is longer than ``most``."""
     process = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
@@ -159,25 +165,27 @@ def _capture(command: list[str], timeout_s: float, most: int) -> Output:
     texts = (bytearray(), bytearray())
     end = time.monotonic() + timeout_s
     try:
-        _read(streams, texts, end, most)
+        _read(streams, texts, end, most, is_over)
         code = process.wait(max(0, end - time.monotonic()))
         return Output(code, bytes(texts[0]), bytes(texts[1]))
     except subprocess.TimeoutExpired:
         raise SandboxError(_TOO_LONG) from None
     finally:
-        try:
-            # An error keeps this function's variables for as long as somebody has the error.
-            for stream, text in zip(streams, texts, strict=True):
-                text.clear()
-                stream.close()
-        finally:
-            # Only the client. The container itself goes with ``_ready``.
-            process.kill()
-            _patiently(process.wait)
+        # Only the client. The container itself goes with ``_ready``.
+        process.kill()
+        process.wait()
+        # An error keeps this function's variables for as long as somebody has the error.
+        for stream, text in zip(streams, texts, strict=True):
+            stream.close()
+            text.clear()
 
 
 def _read(
-    streams: tuple[IO[bytes], IO[bytes]], texts: tuple[bytearray, bytearray], end: float, most: int
+    streams: tuple[IO[bytes], IO[bytes]],
+    texts: tuple[bytearray, bytearray],
+    end: float,
+    most: int,
+    is_over: Callable[[], bool],
 ) -> None:
     """Until both have ended. In one thread, so that nothing is left waiting for a stream."""
     with selectors.DefaultSelector() as selector:
@@ -186,7 +194,10 @@ def _read(
         while selector.get_map():
             if time.monotonic() >= end:
                 raise SandboxError(_TOO_LONG)
-            for key, _ in selector.select(end - time.monotonic()):
+            if is_over():
+                msg = "the trial was interrupted"
+                raise SandboxError(msg)
+            for key, _ in selector.select(min(_WATCH_S, max(0, end - time.monotonic()))):
                 before = len(key.data)
                 # One byte more than allowed is enough to know. Not in a variable, see ``_capture``.
                 key.data.extend(os.read(key.fd, min(65_536, most + 1 - before)))
@@ -197,58 +208,44 @@ def _read(
                     selector.unregister(key.fileobj)
 
 
-def _patiently(wait: Callable[[], object]) -> None:
-    """An interrupt has to wait as well, and comes afterwards."""
-    interrupt: KeyboardInterrupt | None = None
-    while True:
-        try:
-            wait()
-            break
-        except KeyboardInterrupt as err:
-            interrupt = err
-    if interrupt:
-        raise interrupt
+def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
+    """An interrupt only reaches the main thread, so none can get between the steps of ``work``.
 
-
-class _Remover:
-    """Removes the container of a trial. It is there before the container is.
-
-    So whatever happens to the thread of the trial, at whatever moment, nothing has to be started
-    any more. An interrupt only reaches the main thread, and python waits for this one at its end.
+    ``work`` can ask whether it should end: after an interrupt, or if nobody waits for it any more.
+    Python itself also waits for it before it ends.
     """
+    owner, is_interrupted = threading.current_thread(), threading.Event()
+    # Not ``join``: python 3.12 takes a thread for ended once a join of it was interrupted.
+    is_done = threading.Event()
+    outputs: list[Output] = []
+    problems: list[Exception] = []
 
-    def __init__(self, label: str) -> None:
-        # Until docker says that it is done. Not even an interrupt can skip that.
-        self.late_s: float = _LATE_S
-        self._label = label
-        self._owner = threading.current_thread()
-        self._is_over = threading.Event()
-        self._problem: Exception | None = None
-        self._thread = threading.Thread(target=self._run)
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def _run(self) -> None:
-        while not self._is_over.wait(_WATCH_S) and self._owner.is_alive():
-            pass
+    def act() -> None:
         try:
-            _remove(self._label, self.late_s)
+            outputs.append(work(lambda: is_interrupted.is_set() or not owner.is_alive()))
         except Exception as err:
-            self._problem = err
-
-    def finish(self) -> None:
-        self._is_over.set()
-        try:
-            _patiently(self._join)
+            problems.append(err)
         finally:
-            if self._problem:
-                raise self._problem
+            is_done.set()
 
-    def _join(self) -> None:
-        # One that never started has nothing to remove.
-        if self._thread.is_alive():
-            self._thread.join()
+    interrupt: KeyboardInterrupt | None = None
+    try:
+        threading.Thread(target=act).start()
+        while not is_done.is_set():
+            try:
+                is_done.wait()
+            except KeyboardInterrupt as err:
+                is_interrupted.set()
+                interrupt = err
+    except KeyboardInterrupt:
+        # Between two steps of this function. The trial ends without being waited for.
+        is_interrupted.set()
+        raise
+    if interrupt:
+        raise interrupt from (problems[0] if problems else None)
+    if problems:
+        raise problems[0]
+    return outputs[0]
 
 
 def _check_volumes(image: str) -> None:

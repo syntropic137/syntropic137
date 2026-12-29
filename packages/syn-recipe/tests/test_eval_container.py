@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -28,7 +29,7 @@ from syn_recipe.evals.model_calls import CLAUDE
 from syn_recipe.evals.sandbox import SandboxError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from syn_recipe.evals.gate import Call
 
@@ -193,13 +194,27 @@ def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> 
     ],
 )
 def test_a_trial_that_does_not_end_is_ended(
-    image: str, tmp_path: Path, program: str, timeout_s: float, problem: str
+    image: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    program: str,
+    timeout_s: float,
+    problem: str,
 ) -> None:
-    label = ("ps", "--all", "--quiet", "--filter", "label=syn-eval-trial")
-    before = _docker(*label)
+    made: list[str] = []
+    ask = containers._docker
+
+    def watched(*args: str) -> subprocess.CompletedProcess[str]:
+        result = ask(*args)
+        if args[0] == "create":
+            made.append(result.stdout.strip())
+        return result
+
+    monkeypatch.setattr(containers, "_docker", watched)
     with pytest.raises(SandboxError, match=problem):
         Container(image, tmp_path).run(["python3", "-c", program], timeout_s, most=1_000_000)
-    assert _docker(*label) == before
+    (container,) = made
+    assert not _docker("ps", "--all", "--quiet", "--filter", f"id={container}")
 
 
 @pytest.mark.integration
@@ -352,81 +367,70 @@ def test_an_interrupt_does_not_leave_a_late_container(
     assert docker.there == []
 
 
-def _interrupted(monkeypatch: pytest.MonkeyPatch, kind: type, name: str) -> list[BaseException]:
-    """The next two calls are interrupted."""
-    interrupts: list[BaseException] = [KeyboardInterrupt(), KeyboardInterrupt()]
-    real = getattr(kind, name)
-
-    def call(*args: object, **more: object) -> object:
-        if interrupts:
-            raise interrupts.pop()
-        return real(*args, **more)
-
-    monkeypatch.setattr(kind, name, call)
-    return interrupts
-
-
-@pytest.mark.unit
-def test_interrupts_do_not_stop_the_removal(
-    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    docker.problems = {"ps": [SLOW], "rm": [(1, "busy")]}
-    interrupts = _interrupted(monkeypatch, containers._Remover, "_join")
-    with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path)._ready(["agent"]):
-        pass
-    assert (interrupts, docker.there) == ([], [])
-
-
-@pytest.mark.unit
-def test_a_trial_whose_thread_is_gone_is_removed(
-    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """As after an interrupt at a moment when nothing here can catch it."""
-    monkeypatch.setattr(containers, "_WATCH_S", 0.01)
-    # Kept, or python would end it properly.
-    trials = [Container(IMAGE, tmp_path)._ready(["agent"])]
-    thread = threading.Thread(target=trials[0].__enter__)
-    thread.start()
-    thread.join()
-    end = time.monotonic() + 10
-    while (docker.there or docker.calls[-1][0] != "ps") and time.monotonic() < end:
-        time.sleep(0.01)
-    assert docker.there == []
-    assert "rm" in [call[0] for call in docker.calls]
-
-
-@pytest.mark.unit
-def test_a_trial_can_end_while_python_does(tmp_path: Path) -> None:
-    program = f"""
-import subprocess, threading, time
+def _trial(tmp_path: Path, after: str) -> str:
+    """A program with a trial that prints and would then go on for a minute."""
+    return f"""
+import signal, subprocess, sys, threading, time
 from pathlib import Path
+# Whoever started the tests may have turned interrupts off, as a shell does in the background.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 from syn_recipe.evals import container as c
 there = []
 def docker(*args):
     if args[0] == "create": there.append("ours")
-    if args[0] == "rm": there.clear(); print("removed", flush=True)
+    if args[0] == "rm": time.sleep(1); there.clear(); print("removed", flush=True)
     out = {{"image": "null", "container": "bind:false bind:false", "create": "ours"}}
     return subprocess.CompletedProcess(args, 0, out.get(args[0], "".join(there)), "")
 c._docker, c._RETRY_S = docker, 0.01
-def trial():
-    with c.Container({IMAGE!r}, Path({str(tmp_path)!r}))._ready(["agent"]):
-        time.sleep(1)
-threading.Thread(target=trial).start()
+capture = c._capture
+def slow(command, *more):
+    program = "print('running', flush=True); import time; time.sleep(60)"
+    print("started", flush=True)
+    return capture([sys.executable, "-c", program], *more)
+c._capture = slow
+trial = lambda: c.Container({IMAGE!r}, Path({str(tmp_path)!r})).run(["agent"], 60)
+{after}
 """
-    ran = subprocess.run(
-        [sys.executable, "-c", program], capture_output=True, text=True, timeout=30, check=False
-    )
-    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "removed\n", "")
 
 
 @pytest.mark.unit
-def test_an_interrupt_leaves_nothing_of_the_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    started = _started(monkeypatch)
-    interrupts = _interrupted(monkeypatch, subprocess.Popen, "wait")
-    with pytest.raises(KeyboardInterrupt) as caught:
-        containers._capture(_python("print('s3' 'cret' * 1000)"), 30, 100_000)
-    assert interrupts == []
-    _nothing_is_left(caught.value, started[0])
+def test_interrupts_end_a_trial_and_do_not_stop_its_removal(tmp_path: Path) -> None:
+    after = "try: trial()\nexcept KeyboardInterrupt: print('interrupted', there, flush=True)"
+    argv = [sys.executable, "-c", _trial(tmp_path, after)]
+    started = time.monotonic()
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as ran:
+        assert ran.stdout is not None
+        assert ran.stdout.readline() == "started\n"
+        # The first during the trial, the others while it is being removed.
+        for _ in range(3):
+            time.sleep(0.4)
+            ran.send_signal(signal.SIGINT)
+        said, problems = ran.communicate(timeout=30)
+    assert (ran.returncode, said, problems) == (0, "removed\ninterrupted []\n", "")
+    assert time.monotonic() - started < 25
+
+
+@pytest.mark.unit
+def test_a_trial_that_nobody_waits_for_is_ended(tmp_path: Path) -> None:
+    """As after an interrupt at a moment when nothing here can catch it."""
+    after = (
+        "wait = threading.Event.wait\n"
+        "def leave(self, *more):\n"
+        "    if sys._getframe(1).f_code.co_name == '_in_its_own_thread': raise SystemExit\n"
+        "    return wait(self, *more)\n"
+        "threading.Event.wait = leave\n"
+        "trial()"
+    )
+    started = time.monotonic()
+    ran = subprocess.run(
+        [sys.executable, "-c", _trial(tmp_path, after)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert sorted(ran.stdout.split()) == ["removed", "started"], ran.stderr
+    assert time.monotonic() - started < 25
 
 
 @pytest.mark.unit
@@ -459,10 +463,14 @@ def _python(program: str) -> list[str]:
     return [sys.executable, "-c", f"import sys, time\n{program}"]
 
 
+def _captured(command: list[str], timeout_s: float, most: int) -> Output:
+    return containers._capture(command, timeout_s, most, lambda: False)
+
+
 @pytest.mark.unit
 def test_what_a_trial_prints_comes_back_whole() -> None:
     program = "sys.stdout.write('o' * 300_000); sys.stderr.write('e' * 300_000); sys.exit(3)"
-    ran = containers._capture(_python(program), 30, 300_000)
+    ran = _captured(_python(program), 30, 300_000)
     assert ran == Output(3, b"o" * 300_000, b"e" * 300_000)
 
 
@@ -472,7 +480,7 @@ def test_a_trial_that_prints_too_much_is_ended(stream: str) -> None:
     program = f"while True: sys.{stream}.write('s3cret' * 1000)"
     started = time.monotonic()
     with pytest.raises(SandboxError, match="more than 100000 bytes") as caught:
-        containers._capture(_python(program), 30, 100_000)
+        _captured(_python(program), 30, 100_000)
     assert time.monotonic() - started < 20
     assert "s3cret" not in str(caught.value)
 
@@ -481,7 +489,7 @@ def test_a_trial_that_prints_too_much_is_ended(stream: str) -> None:
 def test_a_trial_that_takes_too_long_is_ended() -> None:
     started = time.monotonic()
     with pytest.raises(SandboxError, match="too long") as caught:
-        containers._capture(_python("print('s3cret', flush=True); time.sleep(60)"), 1, 1000)
+        _captured(_python("print('s3cret', flush=True); time.sleep(60)"), 1, 1000)
     assert time.monotonic() - started < 20
     assert "s3cret" not in str(caught.value)
 
@@ -491,7 +499,7 @@ def test_a_program_that_keeps_the_output_open_does_not_stop_the_host() -> None:
     other = "[sys.executable, '-c', 'import time; time.sleep(20)']"
     started = time.monotonic()
     with pytest.raises(SandboxError, match="too long"):
-        containers._capture(_python(f"import subprocess\nsubprocess.Popen({other})"), 2, 1000)
+        _captured(_python(f"import subprocess\nsubprocess.Popen({other})"), 2, 1000)
     assert time.monotonic() - started < 15
 
 
@@ -530,7 +538,7 @@ def test_an_error_that_is_kept_holds_nothing_of_the_trial(monkeypatch: pytest.Mo
     printing = printing.replace("s3cret", "s3' 'cret")
     for program, timeout_s in ((f"while True: {printing}", 30), (f"{printing}; time.sleep(60)", 1)):
         with pytest.raises(SandboxError) as caught:
-            containers._capture(_python(program), timeout_s, 100_000)
+            _captured(_python(program), timeout_s, 100_000)
         errors.append(caught.value)
     assert threading.active_count() == before
     for error, process in zip(errors, started, strict=True):
@@ -548,9 +556,11 @@ def test_a_trial_that_was_ended_leaves_no_container(
 ) -> None:
     capture = containers._capture
 
-    def printing(command: list[str], timeout_s: float, most: int) -> Output:
+    def printing(
+        command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool]
+    ) -> Output:
         assert (command[-1], docker.there) == ("ours", ["ours"])
-        return capture(_python("while True: print('x' * 1000)"), timeout_s, most)
+        return capture(_python("while True: print('x' * 1000)"), timeout_s, most, is_over)
 
     monkeypatch.setattr(containers, "_capture", printing)
     with pytest.raises(SandboxError, match="more than"):
