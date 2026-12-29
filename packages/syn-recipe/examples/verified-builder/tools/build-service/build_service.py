@@ -112,22 +112,27 @@ def check_subject(result, repo, sha, package, tree, operation):
     same_code = source.get("tree") == tree if tree else source.get("commit") == sha
     if not same_code:
         raise NoVerdict(f"the result is about commit {source.get('commit')}")
-    # `bs` names the package for tests only.
+    # `bs` names the package for tests only. For the rest nothing in the result shows it: what
+    # ties it to the package is that this call named it, and that the store held nothing else.
     is_unnamed = "packages" not in result and operation != "test"
     packages = [package] if is_unnamed else result.get("packages")
     if result.get("repo") != repo or packages != [package]:
         raise NoVerdict(f"the result is about {result.get('repo')} {packages}")
 
 
-def check_verdict(result, code, operation):
-    """Refuse a result that contradicts the exit code or comes from another operation."""
-    outcome = result.get("outcome")
-    if outcome not in VERDICTS[code]:
-        raise NoVerdict(f"bs exited {code} with outcome {outcome}")
+def check_operation(result, operation):
+    """Refuse a result of another operation."""
     # `bs` names every operation but a test, and there the tests themselves have to show it.
     named = {result[key] for key in ("op", "operation") if key in result}
     if named != {operation} and (named or operation != "test"):
         raise NoVerdict(f"the result is about {named or 'no operation'}, not {operation}")
+
+
+def check_verdict(result, code, operation):
+    """Refuse a result that contradicts the exit code or itself."""
+    outcome = result.get("outcome")
+    if outcome not in VERDICTS[code]:
+        raise NoVerdict(f"bs exited {code} with outcome {outcome}")
     if operation != "test":
         if outcome == "TEST_FAIL":
             raise NoVerdict(f"the result is about tests, not {operation}")
@@ -177,6 +182,7 @@ def run(operation, target, package, *, list_tests):
         listed = named_tests(store) if list_tests and code in VERDICTS else None
     if code in VERDICTS:
         check_subject(result, repo, sha, package, tree, operation)
+        check_operation(result, operation)
         check_verdict(result, code, operation)
         if listed:
             check_complete(result, *listed[1:])

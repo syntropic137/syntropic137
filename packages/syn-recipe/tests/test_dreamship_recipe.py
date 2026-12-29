@@ -68,6 +68,23 @@ def test_what_a_shell_wrote_is_seen_at_the_end(
     assert _ask({"event": "stop"}, tmp_path)["decision"] == decision
 
 
+def test_a_mark_in_the_index_hides_no_change(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        who = ("-c", "user.name=a", "-c", "user.email=a@example.invalid")
+        subprocess.run(["git", *who, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    baseline = tmp_path / "harness/sensors/baseline.json"
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text("1")
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    assert _ask({"event": "stop"}, tmp_path)["decision"] == "allow"
+    git("update-index", "--assume-unchanged", "harness/sensors/baseline.json")
+    baseline.write_text("2")
+    assert _ask({"event": "stop"}, tmp_path)["decision"] == "deny"
+
+
 def test_an_edit_is_refused_with_the_way_out(tmp_path: Path) -> None:
     event = {"event": "pre-tool", "tool": {"paths": ["harness/sensors/baseline.json"]}}
     said = _ask(event, tmp_path)

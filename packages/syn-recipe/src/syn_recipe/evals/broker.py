@@ -71,11 +71,11 @@ class Builder:
     ) -> ToolResult:
         """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
-            # Before it runs, and again before its verdict counts.
-            self.unchanged()
             started = time.monotonic()
             git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
             inputs = {"repo": self.repo, "sha": commit, "package": package}
+            # Right before it runs, and again before its verdict counts.
+            self.unchanged()
             result = call(self.tool, operation, inputs, cwd=self.checkout, env=self.env)
             self.times.append((started, time.monotonic()))
             self.unchanged()

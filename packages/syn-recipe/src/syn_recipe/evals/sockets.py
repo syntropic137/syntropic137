@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 # A request names an operation and a few short inputs.
 _LONGEST_REQUEST = 64 * 1024
+_SILENCE_S = 30
 
 
 class Server(ThreadingUnixStreamServer):
@@ -93,7 +94,11 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
             if not (is_number and int(length) <= _LONGEST_REQUEST):
                 msg = "the request needs a length, and may not be long"
                 raise HookFailure(msg)
-            return parse_object(self.rfile.read(int(length)), "the request")
+            body = self.rfile.read(int(length))
+            if len(body) != int(length):
+                msg = "the request ended early"
+                raise HookFailure(msg)
+            return parse_object(body, "the request")
 
         def do_POST(self) -> None:
             try:
@@ -107,6 +112,10 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         ) -> None:
             """What the server itself turns away, such as another method."""
             self._say({"unreadable": message or explain or str(code)})
+
+        def log_error(self, format: str, *args: object) -> None:  # noqa: ARG002
+            """Called when a client went silent before its request was complete."""
+            self._say({"unreadable": "the request did not come"})
 
         def _say(self, request: JsonObject) -> None:
             status, said = answer(request)
@@ -122,7 +131,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
             """The runner keeps its own record."""
 
         # A client that connects and says nothing must not hold up the end of the job.
-        timeout = 30
+        timeout = _SILENCE_S
+        # For an answer to a client that never got as far as saying it.
+        request_version = "HTTP/1.0"
 
     server = listen(path, Handler, mode=0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()

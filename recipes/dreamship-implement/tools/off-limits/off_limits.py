@@ -2,8 +2,10 @@
 """Refuse an edit up front, and look at git at the end for what the shell wrote."""
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 
 FILES = (".github/workflows", "harness/sensors/baseline.json")
 WHY = (
@@ -12,8 +14,11 @@ WHY = (
 )
 
 
-def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+def git(*args, **env):
+    done = subprocess.run(
+        ["git", *args], capture_output=True, text=True, check=True, env=os.environ | env
+    )
+    return done.stdout
 
 
 event = json.load(sys.stdin)
@@ -26,8 +31,12 @@ else:
     # An agent can rewrite that commit. So what decides is this same check after the agent has
     # ended, in a repository the runner has made anew.
     first = git("rev-list", "--max-parents=0", "HEAD").split()[-1]
-    changed = git("diff", "--name-only", first, "--", *FILES)
-    changed += git("ls-files", "--others", "--", *FILES)
+    with tempfile.TemporaryDirectory() as place:
+        # Not the agent's index: a mark in there can hide a change.
+        index = f"{place}/index"
+        git("read-tree", first, GIT_INDEX_FILE=index)
+        changed = git("diff", "--name-only", first, "--", *FILES, GIT_INDEX_FILE=index)
+        changed += git("ls-files", "--others", "--", *FILES, GIT_INDEX_FILE=index)
     if changed:
         decision, reason = "deny", f"off limits:\n{changed}{WHY}"
 print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": decision, "reason": reason}))

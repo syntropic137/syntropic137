@@ -320,14 +320,32 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
         r"b'POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n{'",
         r"b'POST / HTTP/1.0\r\nContent-Length: ' + b'9' * 5000 + b'\r\n\r\n'",
         r"b'GET / HTTP/1.0\r\n\r\n'",
+        # Silent in the middle of a header.
+        r"b'POST / HTTP/1.0\r\nContent-'",
     ],
 )
-def test_a_request_that_cannot_be_read_is_recorded_too(setup: Setup, request_: str) -> None:
+def test_a_request_that_cannot_be_read_is_recorded_too(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, request_: str
+) -> None:
+    monkeypatch.setattr("syn_recipe.evals.sockets._SILENCE_S", 2)
     client = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('tool.sock'); "
     client += f"s.sendall({request_}); s.recv(99)"
     script = f'cd ../bin && {sys.executable} -c "{client}"'
     assert run(setup.order(script))["exit_code"] == 0
     assert [call["outcome"] for call in setup.calls()] == ["refused"]
+
+
+def test_a_request_that_ends_early_is_not_carried_out(setup: Setup) -> None:
+    body = '{"tool": "builder", "operation": "test", "inputs": {"package": "core"}}'
+    client = setup.root / "client.py"
+    client.write_text(
+        "import socket\ns = socket.socket(socket.AF_UNIX)\ns.connect('tool.sock')\n"
+        f"s.sendall(b'POST / HTTP/1.0\\r\\nContent-Length: 99\\r\\n\\r\\n' + {body.encode()!r})\n"
+        "s.shutdown(socket.SHUT_WR)\ns.recv(99)\n"
+    )
+    assert run(setup.order(f"cd ../bin && {sys.executable} {client}"))["exit_code"] == 0
+    assert [call["outcome"] for call in setup.calls()] == ["refused"]
+    assert not (setup.root / "control/turn").exists()
 
 
 def test_a_wrong_command_line_is_refused_and_no_failed_build(setup: Setup) -> None:
