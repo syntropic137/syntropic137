@@ -160,7 +160,16 @@ def test_the_error_tells_where_and_not_what() -> None:
 
 
 @pytest.mark.parametrize(
-    "token", ["", "short", "x" * 15, "with a blank in it", "x" * 16_385, "é" * 20]
+    "token",
+    [
+        "",
+        "short",
+        "x" * 15,
+        "with a blank in it",
+        "x" * 16_385,
+        "abcdefghij%2F/klmnopqrst",
+        "é" * 20,
+    ],
 )
 def test_what_is_no_login_is_refused_and_not_repeated(token: str) -> None:
     with pytest.raises(ValueError, match="one word") as caught:

@@ -46,14 +46,15 @@ class Login:
     def __init__(self, variable: str, token: str) -> None:
         """``variable`` is where the agent's program looks for it."""
         is_name = re.fullmatch(r"[A-Z_]{1,64}", variable) is not None
-        is_token = re.fullmatch(rf"[\x21-\x7e]{{{_PART},{_MOST}}}", token) is not None
+        # Without "%", because nobody could tell what is an escape in it. No provider uses it.
+        is_token = re.fullmatch(rf"[\x21-\x24\x26-\x7e]{{{_PART},{_MOST}}}", token) is not None
         self.variable, self.token = variable, token
         del token
         if not is_name:
             msg = "this is not the name of a variable for a login"
             raise ValueError(msg)
         if not is_token:
-            msg = f"a login is one word of {_PART} to {_MOST} plain characters"
+            msg = f"a login is one word of {_PART} to {_MOST} plain characters, without %"
             raise ValueError(msg)
 
     def __repr__(self) -> str:
