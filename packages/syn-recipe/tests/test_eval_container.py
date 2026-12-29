@@ -412,7 +412,13 @@ def test_interrupts_end_a_trial_and_do_not_stop_its_removal(tmp_path: Path) -> N
 
 @pytest.mark.unit
 def test_the_trial_of_a_daemon_thread_is_removed_when_python_ends(tmp_path: Path) -> None:
-    after = "threading.Thread(target=trial, daemon=True).start(); time.sleep(1)"
+    # Without an error message, because python cannot take one from a daemon while it ends.
+    after = (
+        "def quiet():\n"
+        "    try: trial()\n"
+        "    except c.SandboxError: pass\n"
+        "threading.Thread(target=quiet, daemon=True).start(); time.sleep(1)"
+    )
     started = time.monotonic()
     ran = subprocess.run(
         [sys.executable, "-c", _trial(tmp_path, after)],
@@ -460,7 +466,7 @@ def test_a_trial_that_nobody_waits_for_is_ended(tmp_path: Path) -> None:
     after = (
         "wait = threading.Event.wait\n"
         "def leave(self, *more):\n"
-        "    if sys._getframe(1).f_code.co_name == '_in_its_own_thread': raise SystemExit\n"
+        "    if sys._getframe(1).f_code.co_name == '_wait_out': raise SystemExit\n"
         "    return wait(self, *more)\n"
         "threading.Event.wait = leave\n"
         "trial()"

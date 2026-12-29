@@ -198,14 +198,19 @@ def _read(
                 msg = "the trial was interrupted"
                 raise SandboxError(msg)
             for key, _ in selector.select(min(_WATCH_S, max(0, end - time.monotonic()))):
-                before = len(key.data)
-                # One byte more than allowed is enough to know. Not in a variable, see ``_capture``.
-                key.data.extend(os.read(key.fd, min(65_536, most + 1 - before)))
-                if len(key.data) > most:
-                    msg = f"the trial printed more than {most} bytes"
-                    raise SandboxError(msg)
-                if len(key.data) == before:
+                if not _take(key.fd, key.data, most):
                     selector.unregister(key.fileobj)
+
+
+def _take(stream: int, text: bytearray, most: int) -> bool:
+    """Adds what is there to ``text``. False if the stream has ended."""
+    before = len(text)
+    # One byte more than allowed is enough to know. Not in a variable, see ``_capture``.
+    text.extend(os.read(stream, min(65_536, most + 1 - before)))
+    if len(text) > most:
+        msg = f"the trial printed more than {most} bytes"
+        raise SandboxError(msg)
+    return len(text) > before
 
 
 def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
@@ -236,16 +241,10 @@ def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
         finally:
             is_done.set()
 
-    interrupt: KeyboardInterrupt | None = None
     try:
         # Said explicitly, because the thread of a daemon is one too, and python drops those.
         threading.Thread(target=act, daemon=False).start()
-        while not is_done.is_set():
-            try:
-                is_done.wait()
-            except KeyboardInterrupt as err:
-                is_interrupted.set()
-                interrupt = err
+        interrupt = _wait_out(is_done, is_interrupted)
     except BaseException:
         # Between two steps of this function. The trial ends without being waited for.
         is_interrupted.set()
@@ -257,6 +256,20 @@ def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
     if problems:
         raise problems[0]
     return outputs[0]
+
+
+def _wait_out(
+    is_done: threading.Event, is_interrupted: threading.Event
+) -> KeyboardInterrupt | None:
+    """Waits until it is done, whatever happens. Returns the last interrupt."""
+    interrupt: KeyboardInterrupt | None = None
+    while not is_done.is_set():
+        try:
+            is_done.wait()
+        except KeyboardInterrupt as err:
+            is_interrupted.set()
+            interrupt = err
+    return interrupt
 
 
 def _check_volumes(image: str) -> None:
