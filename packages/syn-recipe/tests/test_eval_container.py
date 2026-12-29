@@ -176,15 +176,16 @@ def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> Non
 
 @pytest.mark.integration
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
-    with Container(image, tmp_path)._ready(["sleep", "600"]) as command:
+    program = ["sh", "-c", "echo started; exec sleep 600"]
+    with Container(image, tmp_path)._ready(program) as command:
         alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
-        with subprocess.Popen(command, stdin=subprocess.PIPE) as client:
+        pipe = subprocess.PIPE
+        with subprocess.Popen(command, stdin=pipe, stdout=pipe) as client:
             assert client.stdin is not None
+            assert client.stdout is not None
             client.stdin.write(b"LOGIN=placeholder\n")
             client.stdin.flush()
-            end = time.monotonic() + 60
-            while not _docker(*alive) and time.monotonic() < end:
-                time.sleep(0.2)
+            assert client.stdout.readline() == b"started\n"
             client.kill()
         # This is why it has to be removed.
         assert _docker(*alive)

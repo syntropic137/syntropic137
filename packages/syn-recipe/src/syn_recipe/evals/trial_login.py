@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import base64
 import re
-from dataclasses import dataclass, field
-from urllib.parse import quote, unquote_to_bytes
+import traceback
+from urllib.parse import unquote_to_bytes
 
 # A part of the login this long counts as the login.
 _PART = 16
@@ -20,8 +20,15 @@ _PIECE = 8
 _STEP = _PART - _PIECE + 1
 _MOST = 16_384
 _BLANKS = b" \t\r\n\v\f"
-# What tools leave as it is in an address: nothing, a path, or a whole address.
-_UNESCAPED = ("", "/", ";/?:@&=+$,#")
+_HEX = b"0123456789abcdefABCDEF"
+_NOT_HEX = bytes(set(range(256)) - set(_HEX))
+# What tools leave as it is in an address, besides letters and digits.
+_UNESCAPED = (
+    # Everything escaped, a form, a part, a path.
+    *("", "*-._", "-._~", "-._~/"),
+    # JavaScript, for a part and for a whole address.
+    *("-_.!~*'()", "-_.!~*'();/?:@&=+$,#"),
+)
 # How the logins of the providers begin, for one that is not this trial's.
 _PREFIXES = (b"sk-ant-", b"ya29.", b"eyJ")
 
@@ -30,27 +37,38 @@ class LeakError(RuntimeError):
     """The login has to be renewed, and nobody may read what the trial left."""
 
 
-@dataclass(frozen=True)
 class Login:
-    """Never one that can renew itself: the host does that, before a trial."""
+    """Never one that can renew itself: the host does that, before a trial.
 
-    # Where the agent's program looks for it.
-    variable: str
-    token: str = field(repr=False)
+    An error keeps the variables of the functions it went through, and tools print them. So here
+    none of them holds the login or what a trial left once an error leaves.
+    """
 
-    def __post_init__(self) -> None:
-        if not re.fullmatch(r"[A-Z_]{1,64}", self.variable):
+    def __init__(self, variable: str, token: str) -> None:
+        """``variable`` is where the agent's program looks for it."""
+        is_name = re.fullmatch(r"[A-Z_]{1,64}", variable) is not None
+        is_token = re.fullmatch(rf"[\x21-\x7e]{{{_PART},{_MOST}}}", token) is not None
+        self.variable, self.token = variable, token
+        del token
+        if not is_name:
             msg = "this is not the name of a variable for a login"
             raise ValueError(msg)
-        if not re.fullmatch(rf"[\x21-\x7e]{{{_PART},{_MOST}}}", self.token):
+        if not is_token:
             msg = f"a login is one word of {_PART} to {_MOST} plain characters"
             raise ValueError(msg)
 
+    def __repr__(self) -> str:
+        return f"Login({self.variable})"
+
     def check(self, **left: bytes) -> None:
         """``left`` is what the trial left, by name. The error only tells the name."""
-        shown = _shown(left, self.token)
-        # An error keeps this function's variables, and tools print them. ``self`` hides its token.
-        left.clear()
+        try:
+            shown = _shown(left, self.token)
+        except BaseException as err:
+            traceback.clear_frames(err.__traceback__)
+            raise
+        finally:
+            left.clear()
         if shown:
             msg = f"a login is in {' and '.join(shown)} of the trial: renew the login"
             raise LeakError(msg)
@@ -63,10 +81,14 @@ def _shown(left: dict[str, bytes], token: str) -> list[str]:
 
 
 def _forms(raw: bytes) -> set[bytes]:
-    digits, escaped = raw.hex(), "".join(f"%{byte:02x}" for byte in raw)
-    texts = [form for text in (digits, escaped) for form in (text, text.upper())]
-    texts += [quote(raw, safe=kept) for kept in _UNESCAPED]
+    every = "".join(f"%{byte:02x}" for byte in raw)
+    texts = [raw.hex(), every, every.upper()]
+    texts += [_escaped(raw, kept, style) for kept in _UNESCAPED for style in ("%%%02x", "%%%02X")]
     return {raw, *(text.encode() for text in texts), *_in_base64(raw)}
+
+
+def _escaped(raw: bytes, kept: str, style: str) -> str:
+    return "".join(c if c.isalnum() or c in kept else style % ord(c) for c in raw.decode())
 
 
 def _in_base64(raw: bytes) -> set[bytes]:
@@ -90,6 +112,8 @@ def _shows(text: bytes, parts: set[bytes]) -> bool:
     joined = text.translate(None, _BLANKS)
     # Each on its own, because leaving out blanks can make an escape that was not there.
     forms = {text, plain, joined, unquote_to_bytes(joined), plain.translate(None, _BLANKS)}
+    # Whatever is between the digits. What is left of ordinary text is never the login by chance.
+    forms.add(text.replace(b"0x", b"").translate(None, _NOT_HEX).lower())
     return any(_has_part(form, parts) for form in forms)
 
 

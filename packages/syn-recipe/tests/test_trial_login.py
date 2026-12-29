@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 import pytest
 
+from syn_recipe.evals import trial_login
 from syn_recipe.evals.trial_login import LeakError, Login
 
 if TYPE_CHECKING:
@@ -39,6 +40,9 @@ WAYS: dict[str, Callable[[bytes], bytes]] = {
     "hex": lambda raw: raw.hex().encode(),
     "HEX": lambda raw: raw.hex().upper().encode(),
     "hex in groups": _grouped,
+    "hex with colons": lambda raw: raw.hex(":").encode(),
+    "hex in C": lambda raw: ", ".join(f"0x{b:02x}" for b in raw).encode(),
+    "hex in a string": lambda raw: "".join(f"\\x{b:02X}" for b in raw).encode(),
     "in an address": lambda raw: quote(raw, safe="").encode(),
     "in a path": lambda raw: quote(raw).encode(),
     "in a whole address": lambda raw: quote(raw, safe=";/?:@&=+$,#").encode(),
@@ -62,7 +66,8 @@ def test_any_16_characters_of_it_are_enough(way: str) -> None:
             LOGIN.check(stdout=b"?" * (start % 9) + WAYS[way](TOKEN[start : start + 16].encode()))
 
 
-@pytest.mark.parametrize("way", [way for way in WAYS if "lines" not in way and "groups" not in way])
+# With something between the digits, 16 characters hold only a few of the login.
+@pytest.mark.parametrize("way", [w for w in WAYS if "lines" not in w and not w.startswith("hex ")])
 @pytest.mark.parametrize("token", [TOKEN, TOKEN[:17], TOKEN[:16]], ids=["long", "17", "16"])
 def test_any_16_characters_of_its_other_forms_are_enough(way: str, token: str) -> None:
     form = WAYS[way](token.encode())
@@ -80,6 +85,14 @@ def test_fewer_are_not() -> None:
 def test_a_login_of_somebody_else_is_found_by_its_beginning(prefix: str) -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=f"key={prefix}abc".encode())
+
+
+@pytest.mark.parametrize("form", ["abcdef%7Eghijklmnopqrst", "abcdef~ghijklmnopqrst"])
+def test_tools_do_not_agree_on_what_to_escape(form: str) -> None:
+    login = Login("LOGIN", "abcdef~ghijklmnopqrst")
+    for start in range(len(form) - 15):
+        with pytest.raises(LeakError):
+            login.check(stdout=form[start : start + 16].encode())
 
 
 def test_an_escaped_beginning_is_found_too() -> None:
@@ -133,6 +146,33 @@ def test_an_error_that_is_kept_shows_no_part_of_the_login(token: str) -> None:
     assert "shown" in known
     assert "s3cret" not in known
     assert not [i for i in range(len(token) - 7) if token[i : i + 8] in known]
+
+
+def _printed(error: BaseException) -> str:
+    """With all variables of the module's functions, as some tools for errors do it."""
+    frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__)]
+    known = [f.f_locals for f in frames if f.f_code.co_filename.endswith("evals/trial_login.py")]
+    assert known != []
+    return repr(known)
+
+
+def test_a_login_that_is_refused_is_not_printed() -> None:
+    with pytest.raises(ValueError, match="one word") as caught:
+        Login("LOGIN", TOKEN + "\n")
+    assert TOKEN not in _printed(caught.value)
+
+
+def test_a_search_that_is_interrupted_keeps_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(text: bytes, parts: set[bytes]) -> bool:
+        assert (text, len(parts) > 100) == (b"s3cret", True)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trial_login, "_shows", interrupted)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        LOGIN.check(stdout=b"s3cret")
+    printed = _printed(caught.value)
+    assert "s3cret" not in printed
+    assert not [i for i in range(len(TOKEN) - 7) if TOKEN[i : i + 8] in printed]
 
 
 def test_as_much_as_a_trial_may_print_is_searched_in_time() -> None:

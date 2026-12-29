@@ -70,6 +70,8 @@ def login_from(path: Path) -> str:
             raise PermissionError(msg)
         token = file.read(16_384).strip()
     if not re.fullmatch(r"[\x21-\x7e]+", token):
+        # An error keeps this function's variables, and tools print them.
+        del token
         msg = "the login file does not hold one token"
         raise ValueError(msg)
     return token
