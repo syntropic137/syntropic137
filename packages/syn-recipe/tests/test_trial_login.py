@@ -130,6 +130,30 @@ def test_16_digits_of_a_list_of_bytes_are_enough(prefix: str) -> None:
             Login("LOGIN", "abcdefghijklmnop").check(stdout=shown.encode())
 
 
+def _dump(raw: bytes, width: int, cell: Callable[[bytes], str], text: bool) -> bytes:
+    lines = []
+    for at in range(0, len(raw), width):
+        row = raw[at : at + width]
+        cells = " ".join(cell(row[i : i + 2]) for i in range(0, len(row), 2))
+        lines.append(f"{at:08x}: {cells}" + (f"  {row.decode()}" if text else ""))
+    return "\n".join(lines).encode()
+
+
+@pytest.mark.parametrize("before", range(5))
+@pytest.mark.parametrize("width", [2, 4, 6, 8, 16])
+@pytest.mark.parametrize("tool", ["xxd", "hexdump", "od -c"])
+def test_a_dump_shows_it_however_wide_its_lines_are(tool: str, width: int, before: int) -> None:
+    """Written here, because not every machine has the tools."""
+    cells: dict[str, Callable[[bytes], str]] = {
+        "xxd": lambda pair: pair.hex(),
+        "hexdump": lambda pair: pair[::-1].hex(),
+        "od -c": lambda pair: "   ".join(pair.decode()),
+    }
+    raw = b"x" * before + TOKEN[:16].encode() + b"y" * (before % 2)
+    with pytest.raises(LeakError):
+        Login("LOGIN", TOKEN[:16]).check(stdout=_dump(raw, width, cells[tool], tool == "xxd"))
+
+
 def test_an_escaped_beginning_is_found_too() -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=b"key=%73k-ant-xyz")
