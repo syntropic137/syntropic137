@@ -134,6 +134,13 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
     """
 
     class Handler(BaseHTTPRequestHandler):
+        def parse_request(self) -> bool:
+            is_request = super().parse_request()
+            if not self.requestline.split():
+                # The one thing that the server drops without a word.
+                self._say({"unreadable": "the request has an empty first line"})
+            return is_request
+
         def do_POST(self) -> None:
             try:
                 request: JsonObject = _read_request(self.headers, self.rfile)

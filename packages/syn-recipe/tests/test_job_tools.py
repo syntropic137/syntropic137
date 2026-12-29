@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals import trees
 from syn_recipe.evals.sockets import listen
 from syn_recipe.evals.trees import GitError, git, restore_git
 from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
@@ -402,6 +403,7 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
         r"b'POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n{'",
         r"b'POST / HTTP/1.0\r\nContent-Length: ' + b'9' * 5000 + b'\r\n\r\n'",
         r"b'GET / HTTP/1.0\r\n\r\n'",
+        r"b'\r\nPOST / HTTP/1.0\r\n\r\n'",
         r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nContent-Length: 9\r\n\r\n{}'",
         r"b'POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}'",
         r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nno header\r\nTransfer-Encoding: chunked\r\n\r\n{}'",
@@ -513,6 +515,7 @@ def test_a_pipe_that_git_waits_for_does_not_hold_the_job(
     assert "could not read these files within 2 s" in str(done["detail"])
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
 def test_a_closed_directory_is_refused_and_does_not_end_the_job(setup: Setup) -> None:
     # What the client needs is outside of the directory that is closed.
     script = f"""
@@ -524,6 +527,41 @@ def test_a_closed_directory_is_refused_and_does_not_end_the_job(setup: Setup) ->
     done = run(setup.order(script))
     assert (done["exit_code"], done["passed"]) == (0, ["builder test core"])
     assert "gone or closed" in str(setup.said("closed")["detail"])
+
+
+def test_a_directory_that_opens_again_is_still_the_agents_doing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(name: object) -> Callable[..., str]:
+        def git_(*_: object, **__: object) -> str:
+            raise PermissionError(13, "closed", str(name))
+
+        return git_
+
+    monkeypatch.setattr(trees, "git", fails(tmp_path))
+    with pytest.raises(trees.BadFilesError, match="gone or closed"):
+        trees._read_files("add", source=tmp_path, env={})
+    monkeypatch.setattr(trees, "git", fails("git"))
+    with pytest.raises(PermissionError):
+        trees._read_files("add", source=tmp_path, env={})
+
+
+def test_half_a_character_is_refused_whatever_the_pattern_says(setup: Setup) -> None:
+    operation = {**CONTRACT["operations"][0]}  # type: ignore[index]
+    package = {"type": "string", "pattern": "[^/]+"}
+    operation["input"] = INPUT | {"properties": INPUT["properties"] | {"package": package}}  # type: ignore[operator]
+    (setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", operations=[operation]))
+    setup.ask(operations=[operation])
+    setup.register()
+    client = setup.root / "client.py"
+    body = r'{"tool": "builder", "operation": "test", "inputs": {"package": "\ud800"}}'
+    client.write_text(
+        "import socket\ns = socket.socket(socket.AF_UNIX)\ns.connect('tool.sock')\n"
+        f"b = {body.encode()!r}\n"
+        "s.sendall(b'POST / HTTP/1.0\\r\\nContent-Length: %d\\r\\n\\r\\n' % len(b) + b)\ns.recv(99)\n"
+    )
+    assert run(setup.order(f"cd ../bin && {sys.executable} {client}"))["exit_code"] == 0
+    assert [call["outcome"] for call in setup.calls()] == ["refused"]
 
 
 def test_a_directory_that_is_gone_is_how_the_job_ended(setup: Setup) -> None:

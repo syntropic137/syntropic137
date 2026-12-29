@@ -329,8 +329,8 @@ def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
         raise BadFilesError(msg) from err
     except OSError as err:
-        if os.access(source, os.R_OK | os.X_OK):
-            # Not for want of the directory, so it is git itself that did not start.
+        # The error names what could not be used. Looking now could show another state.
+        if str(err.filename) != str(source):
             raise
         msg = "the directory of these files is gone or closed"
         raise BadFilesError(msg) from err

@@ -124,7 +124,8 @@ class Desk:
         free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
         if {name for name, _ in ask.inputs} != set(free):
             return f"{operation.name} takes exactly: {', '.join(sorted(free))}"
-        bad = [name for name, value in ask.inputs if not free[name].accepts(value)]
+        # Whatever the pattern says: no program can be given half a character or a null.
+        bad = [n for n, v in ask.inputs if not (v.isprintable() and free[n].accepts(v))]
         return f"{operation.name} does not accept that {bad[0]}" if bad else ""
 
     def _refused(self, ask: Ask, why: str) -> ToolResult:
