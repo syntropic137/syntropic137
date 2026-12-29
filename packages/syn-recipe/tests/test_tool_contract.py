@@ -167,6 +167,19 @@ def test_a_report_that_is_too_long_still_says_what_it_cost(
     assert (result.data["job_id"], result.data["build_secs"]) == ("job-1", 1.5)
 
 
+def test_a_long_reason_does_not_hide_that_a_job_may_still_run(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(
+        fake.replace('"job_id"', '"reason": "x" * 4_300_000, "job_id"')
+    )
+    monkeypatch.setenv("FAKE_EXIT", "4")
+    monkeypatch.setenv("FAKE_CUT", "9999999")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["job_id"]) == (ExitClass.UNKNOWN, "job-1")
+
+
 def test_a_test_report_does_not_answer_for_anything_else(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

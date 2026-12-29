@@ -224,7 +224,9 @@ def main():
     if len(said) > LONGEST_ANSWER:
         # Nobody would read it. What it cost still has to arrive.
         reason = f"the report has {len(said)} bytes, and only {LONGEST_ANSWER} are read"
-        code, said = NO_VERDICT, json.dumps({"reason": reason} | spent(answer))
+        said = json.dumps({"reason": reason} | spent(answer))
+        # A verdict needs its report. Anything else, such as a job that may still run, stays.
+        code = NO_VERDICT if code in VERDICTS else code
     print(said)
     return code
 
