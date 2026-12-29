@@ -144,11 +144,13 @@ def _remove(label: str, late_s: float) -> None:
     """
     start = time.monotonic()
     while True:
+        # Before asking, because the answer is about that moment.
+        is_late = time.monotonic() - start >= late_s
         found = _docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}")
         ids = found.stdout.split()
         if ids:
             _docker("rm", "--force", "--volumes", *ids)
-        elif found.returncode == 0 and time.monotonic() - start >= late_s:
+        elif found.returncode == 0 and is_late:
             return
         # In every round, because a docker with a problem does not need more work.
         time.sleep(_RETRY_S)
