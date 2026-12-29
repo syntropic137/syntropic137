@@ -513,6 +513,25 @@ def test_a_pipe_that_git_waits_for_does_not_hold_the_job(
     assert "could not read these files within 2 s" in str(done["detail"])
 
 
+def test_a_closed_directory_is_refused_and_does_not_end_the_job(setup: Setup) -> None:
+    # What the client needs is outside of the directory that is closed.
+    script = f"""
+        echo good > value.txt; chmod 0 .
+        tool builder test package=core > {setup.root}/closed; code=$?
+        chmod 755 {setup.root}/out/workspace; test $code = 2 || exit 9
+        tool builder test package=core
+    """
+    done = run(setup.order(script))
+    assert (done["exit_code"], done["passed"]) == (0, ["builder test core"])
+    assert "gone or closed" in str(setup.said("closed")["detail"])
+
+
+def test_a_directory_that_is_gone_is_how_the_job_ended(setup: Setup) -> None:
+    done = run(setup.order(f"rm -r {setup.root}/out/workspace"))
+    assert (done["exit_code"], done["commit"], done["passed"]) == (0, None, [])
+    assert (setup.root / "out/job.json").exists()
+
+
 def test_a_change_to_the_new_repository_does_not_hold_the_job(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:

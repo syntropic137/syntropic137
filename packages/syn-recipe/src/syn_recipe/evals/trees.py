@@ -328,6 +328,12 @@ def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
         raise BadFilesError(msg) from err
+    except OSError as err:
+        if os.access(source, os.R_OK | os.X_OK):
+            # Not for want of the directory, so it is git itself that did not start.
+            raise
+        msg = "the directory of these files is gone or closed"
+        raise BadFilesError(msg) from err
 
 
 def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:

@@ -152,8 +152,9 @@ def run(order: Order) -> JsonObject:
         git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
         ignored = ignored_files(order.clone, commit, workspace)[:_MOST_NAMED]
         left_out: list[JsonValue] = [printable(name) for name in ignored]
-    except GitError as err:
-        # The command ran, so this is how the job ended, and no refusal of it.
+    except (GitError, OSError) as err:
+        # The command ran, so this is how the job ended, and no refusal of it. An agent can also
+        # have removed the whole directory.
         done["detail"] = clean(f"its files cannot be committed: {err}", ())
     else:
         # The same files on the same base are the same commit.
