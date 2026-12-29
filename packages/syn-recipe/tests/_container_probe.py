@@ -105,14 +105,15 @@ def isolation(host: str, port: int) -> dict[str, object]:
 
 
 def model(host: str, port: int) -> dict[str, object]:
-    shown = {p.name: p.read_text() for p in MODEL.iterdir() if p.is_file()}
     others = ("github.com:443", f"{host}:{port}", "169.254.169.254:80")
-    return {
+    found: dict[str, object] = {
         "answer": call(dict(ASK)),
         "search": call({**ASK, "tools": [SEARCH]})[0],
         "tunnels": [tunnel(target) for target in others],
-        "sees": json.dumps([dict(os.environ), shown]),
     }
+    # Only now, because a request could leave something there. Any byte can be read as latin1.
+    files = {str(p): p.read_bytes().decode("latin1") for p in MODEL.rglob("*") if p.is_file()}
+    return found | {"files": sorted(files), "sees": json.dumps([dict(os.environ), files])}
 
 
 def main() -> None:

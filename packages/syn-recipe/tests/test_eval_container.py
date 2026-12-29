@@ -137,6 +137,7 @@ def test_the_model_is_all_an_agent_can_reach(
     assert (found["search"], found["tunnels"]) == (403, ["403"] * 3)
     assert logins == [f"Bearer {REAL}"]
     assert REAL not in found["sees"] + ran.stderr
+    assert found["files"] == ["/run/model/ca.pem"]
     assert "PRIVATE KEY" not in found["sees"]
     assert "the-hosts-password" not in found["sees"]
     assert [call.status for call in calls] == [200, 403, 403, 403, 403]
