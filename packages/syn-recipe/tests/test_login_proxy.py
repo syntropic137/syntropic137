@@ -189,6 +189,13 @@ def _with(**more: object) -> JsonObject:
     return ASK | more  # type: ignore[operator]
 
 
+def _nested(depth: int) -> JsonObject:
+    block: JsonObject = {"type": "text", "text": "x"}
+    for _ in range(depth):
+        block = {"type": "tool_result", "tool_use_id": "t", "content": [block]}
+    return _with(messages=[{"role": "user", "content": [block]}])
+
+
 LINK = {"type": "image", "source": {"type": "url", "url": "https://x.test/secret"}}
 
 
@@ -245,6 +252,14 @@ def test_what_could_reach_out_at_the_provider_is_refused(
         status, _ = ask(shown, body)
     assert (status, world.received) == (403, [])
     assert [call.problem != "" for call in world.calls] == [True]
+
+
+def test_a_request_that_is_nested_too_deeply_is_refused(world: World) -> None:
+    with world.open() as shown:
+        assert ask(shown, _nested(20))[0] == 200
+        status, said = ask(shown, _nested(450))
+    assert (status, b"nested too deeply" in said) == (403, True)
+    assert [call.status for call in world.calls] == [200, 403]
 
 
 def test_the_agents_own_tools_may_look_like_anything(world: World) -> None:

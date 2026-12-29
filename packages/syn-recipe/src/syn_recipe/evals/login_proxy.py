@@ -215,6 +215,8 @@ class _Inside(_Quiet):
             )
         except RefusedError as err:
             return str(err)
+        except RecursionError:
+            return "the request is nested too deeply"
 
     def _call(self, raw: bytes, cost: Cost) -> None:
         """One line in the log for every call, whatever happens to it."""
