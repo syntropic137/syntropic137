@@ -27,6 +27,8 @@ _PORT = 8080
 _COMMAND_TIMEOUT_S = 60
 _REMOVE_TIMEOUT_S = 300
 _RETRY_S = 1.0
+# How long docker may still finish a creation that was given up.
+_LATE_S = 60
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -44,7 +46,7 @@ class Container:
     model: Path
     # "runsc" is gVisor. None is Docker's own.
     runtime: str | None = None
-    memory: str = "4g"
+    memory_bytes: int = 4 * 1024**3
     cpus: int = 2
     processes: int = 512
 
@@ -53,6 +55,10 @@ class Container:
         if any("," in str(source) for source, _ in mounts):
             msg = "docker cannot mount a path with a comma"
             raise SandboxError(msg)
+        if min(self.memory_bytes, self.cpus, self.processes) < 1:
+            msg = "docker takes a limit below 1 for no limit"
+            raise SandboxError(msg)
+        memory = str(self.memory_bytes)
         proxy = f"http://127.0.0.1:{_PORT}"
         env = {
             "HOME": "/tmp",
@@ -68,7 +74,7 @@ class Container:
             *("--security-opt", "no-new-privileges", "--read-only"),
             *("--tmpfs", "/tmp:rw,nosuid,nodev,size=1g", "--log-driver", "none"),
             # The same for both, so there is no swap.
-            *("--memory", self.memory, "--memory-swap", self.memory),
+            *("--memory", memory, "--memory-swap", memory),
             *("--cpus", str(self.cpus), "--pids-limit", str(self.processes)),
             *(f"--mount=type=bind,source={a},target={b},readonly" for a, b in mounts),
             *(f"--env={name}={value}" for name, value in env.items()),
@@ -88,32 +94,38 @@ class Container:
         # Of this one only, so that no other container is ever removed.
         label = f"syn-eval-trial={uuid.uuid4().hex}"
         options = self._options()
+        late_s = 0
         try:
             made = _docker("create", *options, "--label", label, self.image, *inside)
+            if made.returncode:
+                late_s = _LATE_S
             # A warning means that docker left out a limit.
             if made.returncode or made.stderr.strip():
                 msg = f"no container as asked for: {made.stderr.strip()[:500]}"
                 raise SandboxError(msg)
             yield ["docker", "start", "--attach", "--interactive", made.stdout.strip()]
         finally:
-            _remove(label)
+            _remove(label, late_s)
 
 
-def _remove(label: str) -> None:
-    """Ending ``docker start`` does not end the container, so this does."""
-    end = time.monotonic() + _REMOVE_TIMEOUT_S
+def _remove(label: str, late_s: float) -> None:
+    """Ending ``docker start`` does not end the container, so this does.
+
+    For ``late_s`` it also waits for one that is not there yet.
+    """
+    start = time.monotonic()
     while True:
         found = _docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}")
         ids = found.stdout.split()
-        if found.returncode == 0 and not ids:
-            return
-        if time.monotonic() > end:
-            msg = f"a container with the label {label} may still be running"
-            raise SandboxError(msg)
         if ids:
             _docker("rm", "--force", "--volumes", *ids)
-        else:
-            time.sleep(_RETRY_S)
+        elif found.returncode == 0 and time.monotonic() - start >= late_s:
+            return
+        # In every round, because a docker with a problem does not need more work.
+        time.sleep(_RETRY_S)
+        if time.monotonic() - start > _REMOVE_TIMEOUT_S:
+            msg = f"a container with the label {label} may still be running"
+            raise SandboxError(msg)
 
 
 def _docker(*args: str) -> subprocess.CompletedProcess[str]:

@@ -229,9 +229,12 @@ class Docker:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.there: list[str] = []
+        # How many times it is asked before a new container shows.
+        self.late = 0
         self.problems: dict[str, list[tuple[int, str]]] = {}
         monkeypatch.setattr(containers, "_docker", self)
-        monkeypatch.setattr(containers, "_RETRY_S", 0)
+        monkeypatch.setattr(containers, "_RETRY_S", 0.001)
+        monkeypatch.setattr(containers, "_LATE_S", 0.05)
 
     def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
         self.calls.append(args)
@@ -243,7 +246,8 @@ class Docker:
             out = "ours"
         elif args[0] == "ps":
             assert args[-1].startswith("label=syn-eval-trial=")
-            out = "\n".join(self.there)
+            out = "" if self.late else "\n".join(self.there)
+            self.late = max(0, self.late - 1)
         elif args[0] == "rm" and not code:
             self.there = []
         return subprocess.CompletedProcess(args, code, "" if code else out, said)
@@ -276,13 +280,42 @@ def test_removing_is_tried_again_until_docker_says_it_is_gone(
 def test_a_container_that_cannot_be_removed_is_an_error(
     docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0)
-    docker.problems = {"rm": [SLOW] * 99}
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.05)
+    docker.problems = {"rm": [SLOW] * 10_000}
     with (
         pytest.raises(SandboxError, match="may still be running"),
         Container(IMAGE, tmp_path).ready(["agent"]),
     ):
         pass
+    assert [call[0] for call in docker.calls].count("rm") > 1
+    assert docker.there == ["ours"]
+
+
+@pytest.mark.unit
+def test_a_container_that_docker_makes_too_late_is_removed_as_well(
+    docker: Docker, tmp_path: Path
+) -> None:
+    docker.problems = {"create": [SLOW]}
+    docker.late = 3
+    with (
+        pytest.raises(SandboxError, match="as asked for"),
+        Container(IMAGE, tmp_path).ready(["agent"]),
+    ):
+        pytest.fail("it was given out")
+    assert docker.there == []
+    assert [call[-1] for call in docker.calls if call[0] == "rm"] == ["ours"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("limit", ["memory_bytes", "cpus", "processes"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_a_limit_cannot_be_turned_off(
+    docker: Docker, tmp_path: Path, limit: str, value: int
+) -> None:
+    container = replace(Container(IMAGE, tmp_path), **{limit: value})
+    with pytest.raises(SandboxError, match="limit"), container.ready(["agent"]):
+        pass
+    assert docker.calls == []
 
 
 @pytest.mark.unit
