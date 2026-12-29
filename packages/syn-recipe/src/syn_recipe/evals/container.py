@@ -6,6 +6,7 @@ The runner does not use this yet.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import selectors
@@ -22,6 +23,8 @@ from syn_recipe.runtime import forward
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from syn_recipe.evals.trial_login import Login
 
 _MODEL = "/run/model"
 _FORWARD = "/run/forward.py"
@@ -95,7 +98,8 @@ class Container:
             **dict.fromkeys((*_OTHER_PROXIES, *_NO_PROXY, *_KEYS), ""),
         }
         return [
-            *("--init", "--pull", "never"),
+            # Interactive, because the login comes through the input.
+            *("--init", "--interactive", "--pull", "never"),
             # What the image says about these could start something else, or something more.
             *("--entrypoint", "python3", "--no-healthcheck", "--workdir", "/tmp"),
             *(("--runtime", self.runtime) if self.runtime else ()),
@@ -110,12 +114,23 @@ class Container:
             *(f"--env={name}={value}" for name, value in env.items()),
         ]
 
-    def run(self, argv: list[str], timeout_s: float, most: int = MAX_OUTPUT_BYTES) -> Output:
-        """Ends it if it takes too long, or prints more than ``most`` bytes on either stream."""
+    def run(
+        self, argv: list[str], timeout_s: float, login: Login, most: int = MAX_OUTPUT_BYTES
+    ) -> Output:
+        """Ends it if it takes too long, or prints more than ``most`` bytes on either stream.
+
+        Only ``argv`` gets the login. If the login is in what it printed, nobody gets the output.
+        """
 
         def work(is_over: Callable[[], bool]) -> Output:
             with self._ready(argv) as command:
-                return _capture(command, timeout_s, most, is_over)
+                output = _capture(command, timeout_s, most, is_over, login)
+            try:
+                login.check(stdout=output.stdout, stderr=output.stderr)
+                return output
+            finally:
+                # An error keeps this function's variables, see ``_capture``.
+                del output
 
         return _in_its_own_thread(work)
 
@@ -149,22 +164,23 @@ class Container:
                 raise SandboxError(msg)
             container = made.stdout.strip()
             _check_mounts(container)
-            yield ["docker", "start", "--attach", container]
+            yield ["docker", "start", "--attach", "--interactive", container]
         finally:
             _remove(label, late_s)
 
 
 def _capture(
-    command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool]
+    command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool], login: Login
 ) -> Output:
     """Ends ``command`` as soon as one of its streams is longer than ``most``."""
     process = subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     streams = (cast("IO[bytes]", process.stdout), cast("IO[bytes]", process.stderr))
     texts = (bytearray(), bytearray())
     end = time.monotonic() + timeout_s
     try:
+        _hand_over(login, cast("IO[bytes]", process.stdin))
         _read(streams, texts, end, most, is_over)
         code = process.wait(max(0, end - time.monotonic()))
         return Output(code, bytes(texts[0]), bytes(texts[1]))
@@ -178,6 +194,13 @@ def _capture(
         for stream, text in zip(streams, texts, strict=True):
             stream.close()
             text.clear()
+
+
+def _hand_over(login: Login, target: IO[bytes]) -> None:
+    """For ``forward``. It is shorter than what a pipe holds, so this does not wait."""
+    # One that has already ended says why in what it printed.
+    with contextlib.suppress(BrokenPipeError), target:
+        target.write(json.dumps({login.variable: login.token}).encode() + b"\n")
 
 
 def _read(

@@ -26,6 +26,8 @@ ASK = {
     "max_tokens": 10,
     "messages": [{"role": "user", "content": "x"}],
 }
+# Must not be in anything that the agent can read.
+SECRETS = ("PRIVATE KEY", "the-hosts-password")
 SEARCH = {"type": "web_search_20260318", "name": "web_search"}
 
 
@@ -46,7 +48,8 @@ def write(path: str) -> None:
         pass
 
 
-def call(body: dict[str, object], token: str = "placeholder") -> tuple[int, str]:
+def call(body: dict[str, object], token: str | None = None) -> tuple[int, str]:
+    token = token or os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
     context = ssl.create_default_context(cafile=str(MODEL / "ca.pem"))
     connection = http.client.HTTPSConnection("127.0.0.1", 8080, context=context, timeout=20)
     connection.set_tunnel("provider.test", 443)
@@ -124,7 +127,9 @@ def model(host: str, port: int) -> dict[str, object]:
     }
     # Only now, because a request could leave something there. Any byte can be read as latin1.
     files = {str(p): p.read_bytes().decode("latin1") for p in MODEL.rglob("*") if p.is_file()}
-    return found | {"files": sorted(files), "sees": json.dumps([dict(os.environ), files])}
+    sees = json.dumps([dict(os.environ), files])
+    # Not the text itself, because the login is in it.
+    return found | {"files": sorted(files), "secrets": [s for s in SECRETS if s in sees]}
 
 
 def main() -> None:

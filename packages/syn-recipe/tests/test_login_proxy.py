@@ -780,6 +780,7 @@ raise SystemExit(7)
             cwd=shown,
             # Without NO_PROXY and its relatives.
             env={"PATH": os.environ["PATH"]},
+            input="",
             capture_output=True,
             text=True,
             timeout=60,

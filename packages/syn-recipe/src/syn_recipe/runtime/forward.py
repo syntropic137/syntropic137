@@ -2,9 +2,14 @@
 
 For a container without a network, whose programs only know proxies with a port. It passes bytes
 and looks at none of them. It ends with the command and has its exit code.
+
+The first line of its input is a JSON object with more variables for the command. A login comes this
+way, because docker would show and keep one that is in its options.
 """
 
 import contextlib
+import json
+import os
 import socket
 import subprocess
 import sys
@@ -65,9 +70,11 @@ def main() -> int:
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     path, port, *command = sys.argv[1:]
+    more = json.loads(sys.stdin.buffer.readline() or b"{}")
     server = socket.create_server(("127.0.0.1", int(port)))
     threading.Thread(target=_accept, args=(server, path), daemon=True).start()
-    return subprocess.run(command, check=False).returncode
+    env = {**os.environ, **more}
+    return subprocess.run(command, env=env, stdin=subprocess.DEVNULL, check=False).returncode
 
 
 if __name__ == "__main__":
