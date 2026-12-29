@@ -192,14 +192,18 @@ def _read(
         for stream, text in zip(streams, texts, strict=True):
             selector.register(stream, selectors.EVENT_READ, text)
         while selector.get_map():
-            if time.monotonic() >= end:
-                raise SandboxError(_TOO_LONG)
-            if is_over():
-                msg = "the trial was interrupted"
-                raise SandboxError(msg)
+            _check_going(end, is_over)
             for key, _ in selector.select(min(_WATCH_S, max(0, end - time.monotonic()))):
                 if not _take(key.fd, key.data, most):
                     selector.unregister(key.fileobj)
+
+
+def _check_going(end: float, is_over: Callable[[], bool]) -> None:
+    if time.monotonic() >= end:
+        raise SandboxError(_TOO_LONG)
+    if is_over():
+        msg = "the trial was interrupted"
+        raise SandboxError(msg)
 
 
 def _take(stream: int, text: bytearray, most: int) -> bool:
