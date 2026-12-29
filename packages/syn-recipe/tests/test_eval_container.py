@@ -210,6 +210,18 @@ def test_the_model_is_all_an_agent_can_reach(
 
 
 @pytest.mark.integration
+def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> None:
+    (tmp_path / "Dockerfile").write_text(f"FROM {image}\nENTRYPOINT echo something else\n")
+    built = _docker("build", "--quiet", str(tmp_path))
+    options = Container(image, tmp_path)._options()
+    try:
+        said = _docker("run", "--rm", *options, built, "-c", "print('ours')")
+    finally:
+        _docker("rmi", "--force", built)
+    assert said == "ours"
+
+
+@pytest.mark.integration
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
     with Container(image, tmp_path).ready(["sleep", "600"]) as command:
         alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
@@ -239,23 +251,6 @@ def test_docker_shows_the_volume_of_an_image(image: str, tmp_path: Path) -> None
         _docker("rmi", "--force", built)
 
 
-@pytest.mark.integration
-def test_docker_finds_what_never_ran(image: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Labels of its own, so that a trial on the same machine is left alone.
-    monkeypatch.setattr(containers, "_TRIAL", "syn-eval-test")
-    options = ("--network", "none", "--label", "syn-eval-test=x")
-    old = _docker("create", *options, "--label", "syn-eval-made=1000000000", image, "true")
-    # Its label pretends to be the new one below, as far as a label can know its id.
-    sly = _docker("create", *options, "--label", "syn-eval-made=1\nx 1", image, "true")
-    new = _docker("create", *options, "--label", f"syn-eval-made={int(time.time())}", image, "true")
-    try:
-        containers._remove_stale()
-        left = _docker("ps", "--all", "--quiet", "--no-trunc", "--filter", "label=syn-eval-test")
-        assert sorted(left.split()) == sorted([new, sly])
-    finally:
-        subprocess.run(["docker", "rm", "--force", old, new, sly], capture_output=True, check=False)
-
-
 class Docker:
     """Stands in for the command. ``problems`` are the results of the next calls of a kind."""
 
@@ -266,7 +261,6 @@ class Docker:
         self.late = 0
         self.mounts = "bind bind "
         self.volumes = "null\n"
-        self.never_ran: dict[str, str] = {}
         self.problems: dict[str, list[tuple[int, str]]] = {}
         monkeypatch.setattr(containers, "_docker", self)
         monkeypatch.setattr(containers, "_RETRY_S", 0.001)
@@ -281,9 +275,6 @@ class Docker:
             out = self.volumes
         elif args[0] == "container":
             out = self.mounts
-        elif "status=created" in args:
-            pairs = self.never_ran.items()
-            out = "\n".join(f"{json.dumps(name)} {json.dumps(made)}" for name, made in pairs)
         elif args[0] == "create":
             self.there = ["ours"]
             out = "ours"
@@ -291,10 +282,8 @@ class Docker:
             assert args[-1].startswith("label=syn-eval-trial=")
             out = "" if self.late else "\n".join(self.there)
             self.late = max(0, self.late - 1)
-        elif args[0] == "rm" and "--force" in args and not code:
-            self.there = []
         elif args[0] == "rm" and not code:
-            del self.never_ran[args[-1]]
+            self.there = []
         return subprocess.CompletedProcess(args, code, "" if code else out, said)
 
     @property
@@ -349,22 +338,6 @@ def test_a_container_that_docker_makes_too_late_is_removed_as_well(
         pytest.fail("it was given out")
     assert docker.there == []
     assert [call[-1] for call in docker.calls if call[0] == "rm"] == ["ours"]
-
-
-@pytest.mark.unit
-def test_what_an_earlier_trial_left_unstarted_is_removed(docker: Docker, tmp_path: Path) -> None:
-    now = int(time.time())
-    old, new, odd, sly = (digit * 64 for digit in "abcd")
-    docker.never_ran = {
-        old: str(now - 7200),
-        new: str(now),
-        odd: "",
-        # A label that pretends to be another container.
-        sly: f'1"\n"{new}" "1',
-    }
-    with Container(IMAGE, tmp_path).ready(["agent"]):
-        pass
-    assert list(docker.never_ran) == [new, odd, sly]
 
 
 @pytest.mark.unit
@@ -458,3 +431,4 @@ def test_the_agents_arguments_are_not_options_of_docker(docker: Docker, tmp_path
     assert options[options.index("--network") + 1] == "none"
     assert options[options.index("--runtime") + 1] == "runsc"
     assert inside[-3:] == ("agent", "--network", "host")
+    assert options[options.index("--entrypoint") + 1] == "python3"

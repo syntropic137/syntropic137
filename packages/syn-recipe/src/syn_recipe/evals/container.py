@@ -29,11 +29,6 @@ _REMOVE_TIMEOUT_S = 300
 _RETRY_S = 1.0
 # How long docker may still finish a creation that was given up.
 _LATE_S = 60
-# A container that was not started by then belongs to no trial any more.
-_STALE_S = 3600
-_TRIAL = "syn-eval-trial"
-_MADE = "syn-eval-made"
-_STALE = re.compile(r'"(?P<id>[0-9a-f]{64})" "(?P<made>[0-9]{1,12})"')
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -74,6 +69,8 @@ class Container:
         }
         return [
             *("--init", "--interactive", "--pull", "never"),
+            # Not the one of the image, which could start something else.
+            *("--entrypoint", "python3"),
             *(("--runtime", self.runtime) if self.runtime else ()),
             *("--network", "none", "--user", _USER, "--cap-drop", "ALL"),
             *("--security-opt", "no-new-privileges", "--read-only"),
@@ -95,11 +92,10 @@ class Container:
         if not _IMAGE.fullmatch(self.image):
             msg = "the image needs a name and a digest"
             raise SandboxError(msg)
-        inside = ["python3", _FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
+        inside = [_FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
         # Of this one only, so that no other container is ever removed.
-        label = f"{_TRIAL}={uuid.uuid4().hex}"
-        options = [*self._options(), "--label", label, "--label", f"{_MADE}={int(time.time())}"]
-        _remove_stale()
+        label = f"syn-eval-trial={uuid.uuid4().hex}"
+        options = [*self._options(), "--label", label]
         _check_volumes(self.image)
         late_s = 0
         try:
@@ -137,27 +133,12 @@ def _check_mounts(container: str) -> None:
         raise SandboxError(msg)
 
 
-def _remove_stale() -> None:
-    """What docker made so late that its own trial no longer looked for it.
-
-    Only what never ran. If this fails, the next trial does it. After the very last trial one can
-    stay, which costs a little disk space and runs nothing.
-    """
-    # As JSON, because a label can hold a line break and so look like another container.
-    shown = f'{{{{json .ID}}}} {{{{json (.Label "{_MADE}")}}}}'
-    filters = ("--filter", "status=created", "--filter", f"label={_TRIAL}")
-    found = _docker("ps", "--all", "--no-trunc", *filters, "--format", shown)
-    for line in found.stdout.splitlines():
-        entry = _STALE.fullmatch(line)
-        if entry and time.time() - int(entry["made"]) > _STALE_S:
-            # Without force, so that it stays if it was started in the meantime.
-            _docker("rm", "--volumes", entry["id"])
-
-
 def _remove(label: str, late_s: float) -> None:
     """Ending ``docker start`` does not end the container, so this does.
 
-    For ``late_s`` it also waits for one that is not there yet.
+    For ``late_s`` it also waits for one that is not there yet. One that docker makes even later
+    stays behind. It never ran and costs a little disk space. Clearing such ones automatically
+    would mean to remove containers that this did not see being made.
     """
     start = time.monotonic()
     while True:
