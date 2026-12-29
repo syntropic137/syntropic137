@@ -111,7 +111,8 @@ class ServiceEntry:
 class PlanLogin:
     """The login of a coding plan, which only the provider's own CLI may send.
 
-    This service does not hold it, only its digest, to recognize it.
+    Kept as a digest, so that no log or header can get it from here by mistake. The login itself
+    is still in the environment of this service.
     """
 
     digest: bytes
@@ -704,6 +705,13 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
                 return
             logger.info("Passed with its own login: host=%s service=%s", host, entry.service_name)
             self._allow({})
+            return
+
+        if "authorization" in self.headers:
+            # A session that began with a plan login. Envoy would keep that header and add the
+            # key to it, and the plan's work would be billed to the key.
+            logger.warning("A login where only the API key is used: host=%s", host)
+            self._deny("This deployment uses an API key, not a login")
             return
 
         logger.info("Auth approved: host=%s service=%s", host, entry.service_name)

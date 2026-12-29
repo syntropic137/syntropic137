@@ -323,8 +323,9 @@ services:
   # =============================================================================
   # Implements Envoy's HTTP ext_authz protocol. Receives auth check requests from
   # Envoy, looks up credentials from env (Anthropic) or mounted secret files
-  # (external tools), and returns the real headers to inject. Credentials live
-  # ONLY here — not in agent containers or envoy-proxy.
+  # (external tools), and returns the headers to inject. A plan login is only
+  # compared, never injected. External tool secrets live ONLY here. An agent does
+  # hold its own Anthropic credential (ADR-024).
   token-injector:
     build:
       context: .

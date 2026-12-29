@@ -1,6 +1,6 @@
 # Shared Envoy Proxy for Secure Credential Injection (ISS-43, ADR-072, ADR-080)
 
-This directory contains the shared Envoy proxy configuration and startup renderer that inject credentials into outbound HTTP requests from workspace containers. Workspaces never hold external tool credentials or provider API keys in their environment or filesystem.
+This directory contains the shared Envoy proxy configuration and startup renderer that inject credentials into outbound HTTP requests from workspace containers. Workspaces never hold external tool credentials. They do hold the model credential they run with (ADR-024): a plan login passes this proxy unchanged, and is never injected.
 
 ## Architecture
 

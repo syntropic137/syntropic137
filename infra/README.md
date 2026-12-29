@@ -63,7 +63,7 @@ The selfhost stack runs as Docker Compose services on an internal bridge network
 
 1. **GitHub webhook** hits `gateway` at `/api/v1/webhooks/github` (auth-exempt, HMAC-verified).
 2. **gateway** proxies to **api**, which matches the event against trigger rules.
-3. **api** spawns a **workspace container** on the internal `agent-net` network via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. API credentials are injected by the shared **envoy-proxy** — agent containers have no API keys in their environment (ISS-43).
+3. **api** spawns a **workspace container** on the internal `agent-net` network via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. Claude Code holds the credential it runs with (ADR-024) and calls the model through the shared **envoy-proxy**, which checks a plan login or injects the API key.
 4. Agent JSONL stdout flows to the **collector**, which batches events and writes directly to **timescaledb** via `AgentEventStore` (COPY-based batch inserts).
 5. Domain events (workflow state, aggregates) flow through the **event-store** (Rust gRPC) to **timescaledb**.
 6. The **api** reads events back for the SPA frontend via REST and WebSocket/SSE connections.
@@ -251,7 +251,7 @@ All configuration lives in `infra/.env`. Copy from `infra/.env.example` to get s
 
 ### Agent Credentials
 
-These credentials are loaded by the shared Envoy proxy (`envoy-proxy` service) and injected into outbound API requests. Agent containers never see these values directly (ISS-43).
+The agent's container gets the one it runs with, so an agent can read it (ADR-024). The `token-injector` service gets them too: to check a plan login, or to inject the API key.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|

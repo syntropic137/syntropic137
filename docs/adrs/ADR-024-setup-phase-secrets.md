@@ -653,16 +653,18 @@ overwrote it on the way out. That had two problems:
 
 No part of the platform puts a plan login into a request.
 
-- With `CLAUDE_CODE_OAUTH_TOKEN` set, `token-injector` adds nothing. It keeps only a digest of the
-  login, lets a request with exactly this login pass, and refuses every other one.
+- With `CLAUDE_CODE_OAUTH_TOKEN` set, `token-injector` adds nothing. It lets a request with exactly
+  this login pass, and refuses every other one. It compares digests, but the login is in its
+  environment, so this service still has to be protected like before.
 - The plan login comes before the API key everywhere. If it cannot be used, that is an error, and
   the key does not take its place.
-- An API key alone is still injected as before. Terms for API keys do not restrict that.
+- An API key alone is still injected as before. Terms for API keys do not restrict that. A request
+  that has a login is refused then, because the key would be added to it.
 
 ### Consequences
 
-- After a login was changed, a run that started with the old one is refused by the proxy. Before,
-  the proxy would have replaced it. Let runs finish first.
+- After a login was changed, or replaced by an API key, a run that started with the old one is
+  refused by the proxy. Let runs finish first.
 - Codex is not affected. It holds its login in `~/.codex/auth.json` and does not use this proxy.
   OpenAI asks for one such file per serialized stream of runs, so a deployment with a ChatGPT login
   should set `SYN_EXECUTION_MAX_CONCURRENT=1`. The platform does not enforce that yet.

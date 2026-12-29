@@ -287,6 +287,15 @@ def test_any_other_login_is_refused_and_not_replaced(
     assert PLAN.encode() not in response.read()
 
 
+def test_the_key_is_not_added_to_a_login(server: tuple[tuple[str, int], str]) -> None:
+    """A session that still has a plan login after the deployment changed to an API key."""
+    addr, _ = server
+    login = {"Authorization": f"Bearer {PLAN}"}
+    response = _check(addr, "POST", "envoy-proxy:8081", extra_headers=login)
+    assert response.status == 403
+    assert response.getheader("x-api-key") is None
+
+
 def test_a_second_login_header_is_refused(plan_server: tuple[str, int]) -> None:
     with socket.create_connection(plan_server, timeout=5) as sock:
         sock.sendall(
@@ -303,7 +312,7 @@ def test_a_plan_login_that_cannot_be_used_does_not_fall_back_to_the_key(
     assert injector._build_registry(env) == {}
 
 
-def test_the_plan_login_is_not_kept(injector: ModuleType) -> None:
+def test_the_registry_has_only_a_digest_of_the_plan_login(injector: ModuleType) -> None:
     registry = injector._build_registry({"CLAUDE_CODE_OAUTH_TOKEN": PLAN})
     assert set(registry) == set(injector._ANTHROPIC_HOSTS)
     assert PLAN not in repr(registry)

@@ -564,6 +564,52 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
             _docker("network", "rm", net_name, check=False)
 
 
+_PLAN_LOGIN = "sk-ant-oat01-wire-plan-login"
+
+
+@pytest.fixture(params=["plan", "key"])
+def model_stack(
+    request: pytest.FixtureRequest, built_images: tuple[str, str], tmp_path: Path
+) -> Iterator[tuple[str, int, list[str]]]:
+    """Both real services, with the mock as the model provider. "plan" has a key as well."""
+    sidecar_img, injector_img = built_images
+    base = json.loads((_DOCKER_DIR / "sidecar-proxy/envoy.base.json").read_text(encoding="utf-8"))
+    cluster = next(c for c in base["static_resources"]["clusters"] if c["name"] == "anthropic_api")
+    del cluster["transport_socket"]
+    endpoint = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]
+    endpoint["address"]["socket_address"] = {"address": "provider", "port_value": 7878}
+    base_file = tmp_path / "envoy.base.json"
+    base_file.write_text(json.dumps(base), encoding="utf-8")
+    base_file.chmod(0o644)
+
+    env = ["-e", f"ANTHROPIC_API_KEY={_ANTHROPIC_SECRET}"]
+    if request.param == "plan":
+        env += ["-e", f"CLAUDE_CODE_OAUTH_TOKEN={_PLAN_LOGIN}"]
+    net = f"syn-model-{secrets.token_hex(4)}"
+    provider, injector, envoy = (f"{net}-{name}" for name in ("provider", "injector", "envoy"))
+    _docker("network", "create", net)
+    try:
+        run = ("run", "-d", "--network", net)
+        _docker(
+            *(*run, "--name", provider, "--network-alias", "provider"),
+            *("python:3.12-slim", "python", "-c", _MOCK_UPSTREAM_SCRIPT),
+        )
+        _docker(
+            *(*run, "--name", injector, "--network-alias", "token-injector"), *env, injector_img
+        )
+        _docker(
+            *(*run, "--name", envoy, "--network-alias", "envoy-proxy"),
+            *("-v", f"{base_file}:/etc/envoy/envoy.base.json:ro"),
+            *("-p", "127.0.0.1::8081", "-p", "127.0.0.1::9901", sidecar_img),
+        )
+        _wait_ready(envoy, _published_port(envoy, 9901))
+        yield request.param, _published_port(envoy, 8081), [injector, envoy]
+    finally:
+        for name in (envoy, injector, provider):
+            _docker("rm", "-f", name, check=False)
+        _docker("network", "rm", net, check=False)
+
+
 def _upstream_request_count(upstream_host_port: int) -> int:
     status, _, body = _raw_http(
         upstream_host_port,
@@ -791,6 +837,47 @@ def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str
     assert status_b == 403
     assert _TOOL_SECRET.encode() not in body_b
     assert _ANTHROPIC_SECRET.encode() not in body_b
+
+
+def test_the_provider_gets_a_plan_login_unchanged_and_never_with_the_key(
+    model_stack: tuple[str, int, list[str]],
+) -> None:
+    """ADR-024, 2026-12-28: nothing inserts a plan login, or adds the metered key to one."""
+    mode, port, services = model_stack
+
+    def ask(*headers: str) -> tuple[int, dict[str, list[str]]]:
+        lines = ["POST /v1/messages HTTP/1.1", "Host: envoy-proxy:8081", "Content-Length: 0"]
+        payload = "\r\n".join([*lines, *headers, "Connection: close", "", ""]).encode()
+        # The services may need a moment to find each other after the start.
+        for _ in range(20):
+            status, _, body = _raw_http(port, payload)
+            if status != 503:
+                break
+            time.sleep(0.25)
+        got = json.loads(body)["headers"] if status == 200 else {}
+        return status, {k: v for k, v in got.items() if k in ("authorization", "x-api-key")}
+
+    plan, other = f"Authorization: Bearer {_PLAN_LOGIN}", "Authorization: Bearer another"
+    refused: tuple[int, dict[str, list[str]]] = (403, {})
+    if mode == "plan":
+        assert ask(plan) == (200, {"authorization": [f"Bearer {_PLAN_LOGIN}"]})
+        assert ask() == refused
+        assert ask("x-api-key: another") == refused
+    else:
+        with_key = (200, {"x-api-key": [_ANTHROPIC_SECRET]})
+        assert ask() == with_key
+        assert ask("x-api-key: another") == with_key
+        # A session from before the deployment changed from the plan to the key.
+        assert ask(plan) == refused
+    assert ask(other) == refused
+    assert ask(plan, other) == refused
+    assert ask(other, plan) == refused
+    assert ask(plan, "x-api-key: another") == refused
+
+    for service in services:
+        logs = _docker("logs", service)
+        assert _PLAN_LOGIN not in logs.stdout + logs.stderr
+        assert _ANTHROPIC_SECRET not in logs.stdout + logs.stderr
 
 
 # ---------------------------------------------------------------------------
