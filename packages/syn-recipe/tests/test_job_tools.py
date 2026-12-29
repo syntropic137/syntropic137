@@ -236,6 +236,9 @@ def test_the_agent_can_read_why_there_is_no_verdict(setup: Setup) -> None:
     assert (data["outcome"], data["reason"]) == ("PASS", "no worker is free")
     (record,) = setup.calls()
     assert record["outcome"] == "no-verdict"
+    # Which files the build got, also if they change later.
+    sent = str(record["commit"])
+    assert git("show", f"{sent}:value.txt", cwd=setup.clone) == "good"
     # It proves nothing, but it was paid for.
     spent = (record["build_job"], record["build_secs"], record["crates_compiled"])
     assert spent == ("job-1", 1.5, 7)
@@ -261,6 +264,7 @@ def test_a_report_about_another_operation_is_no_verdict(setup: Setup, key: str) 
     data = _answer_with(setup, 0, **{key: "check"})
     (record,) = setup.calls()
     assert (record["outcome"], record["build_job"]) == ("no-verdict", "job-1")
+    assert record["commit"] == json.loads((setup.root / "out/job.json").read_text())["commit"]
     # Its PASS is about something else.
     assert data["outcome"] == ""
 
