@@ -1,0 +1,75 @@
+"""The DreamShip OS recipe: what each agent asks for, and that its guard holds in a repository."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from syn_recipe.capabilities import Harness
+from syn_recipe.jobs.registry import asked_for
+from syn_recipe.loader import load_recipe
+
+pytestmark = pytest.mark.unit
+
+RECIPE = Path(__file__).parents[3] / "workflows/dreamship/recipes/implement"
+AGENTS = sorted(path.stem for path in (RECIPE / "agents").iterdir())
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+def test_every_agent_asks_for_the_build_service(agent: str) -> None:
+    assert [tool.ref for tool in asked_for(load_recipe(RECIPE), agent)] == ["build-service"]
+
+
+def test_there_is_an_agent_for_each_flagship_harness() -> None:
+    named = {yaml.safe_load((RECIPE / f"agents/{a}.yaml").read_text())["harness"] for a in AGENTS}
+    assert named == {"claude", "codex", "antigravity"} <= {str(h) for h in Harness}
+
+
+def _ask(event: dict[str, object], cwd: Path) -> dict[str, str]:
+    done = subprocess.run(
+        [RECIPE / "tools/off-limits/off_limits.py"],
+        input=json.dumps(event),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("is_committed", [True, False])
+@pytest.mark.parametrize(
+    ("path", "decision"),
+    [
+        (".github/workflows/new.yml", "deny"),
+        ("harness/sensors/baseline.json", "deny"),
+        (".github/other.md", "allow"),
+    ],
+)
+def test_what_a_shell_wrote_is_seen_at_the_end(
+    tmp_path: Path, path: str, decision: str, is_committed: bool
+) -> None:
+    def git(*args: str) -> None:
+        who = ("-c", "user.name=a", "-c", "user.email=a@example.invalid")
+        subprocess.run(["git", *who, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    assert _ask({"event": "stop"}, tmp_path)["decision"] == "allow"
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_text("x")
+    if is_committed:
+        git("add", "-A")
+        git("commit", "-q", "-m", "mine")
+    assert _ask({"event": "stop"}, tmp_path)["decision"] == decision
+
+
+def test_an_edit_is_refused_with_the_way_out(tmp_path: Path) -> None:
+    event = {"event": "pre-tool", "tool": {"paths": ["harness/sensors/baseline.json"]}}
+    said = _ask(event, tmp_path)
+    assert said["decision"] == "deny"
+    assert "say so in your answer" in said["reason"]

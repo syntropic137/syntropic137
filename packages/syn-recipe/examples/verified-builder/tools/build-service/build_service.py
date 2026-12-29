@@ -178,6 +178,8 @@ def run(operation, target, package, *, list_tests):
             check_complete(result, *listed[1:])
     answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
     answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
+    # What the build cost. It shows whether the pool's cache helped.
+    answer |= {key: result.get(key) for key in ("build_secs", "crates_compiled")}
     if code == 1:
         answer["log_tail"] = done.stdout[-8000:]
     if listed:

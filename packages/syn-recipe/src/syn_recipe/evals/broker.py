@@ -14,11 +14,9 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler
-from importlib import resources
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.sockets import listen
+from syn_recipe.evals.sockets import answering, install_client
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -187,6 +185,10 @@ _SECRET_TEXT = re.compile(
 )
 
 
+def is_named_like_a_secret(variable: str) -> bool:
+    return _SECRET_NAME.search(variable) is not None
+
+
 def counts_in(data: JsonObject) -> dict[str, int]:
     """The counts that mean something here. A tool can add others, such as ``filtered_out``."""
     said = as_object(data.get("counts"))
@@ -320,7 +322,7 @@ def clean(text: str, secret_names: tuple[str, ...]) -> str:
     return _SECRET_TEXT.sub("[removed]", "".join(pieces))
 
 
-def _for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
+def for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     """What a build says about the agent's code. Anything else in the reply is the runner's."""
     counts, failed = data.get("counts"), data.get("failed")
     return {
@@ -346,49 +348,23 @@ def serve(
     On a socket beside the client, not a port: whoever sees that directory may build, and in
     the sandbox that is the agent of this trial alone.
     """
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            request = as_object(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            status, answer = _answer(builder, submission, request)
-            body = json.dumps(answer).encode()
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            # The agent may have been stopped while its build ran.
-            with contextlib.suppress(OSError):
-                self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            """The runner keeps its own record."""
-
-        # A client that connects and says nothing must not hold up the end of the trial.
-        timeout = 30
-
-    client = client_dir / "build"
-    client_dir.mkdir(parents=True, exist_ok=True)
-    source = resources.files("syn_recipe.runtime").joinpath("build_client.py").read_text()
-    client.write_text(f"#!{python}\n{source}")
-    client.chmod(0o755)
-    path = client_dir / "build.sock"
-    # server_close() waits for a build that is still running: it uses the checkout.
-    server = listen(path, Handler, mode=0o600)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield client
-    finally:
-        submission.is_over.set()
-        server.shutdown()
-        server.server_close()
-        path.unlink(missing_ok=True)
+    client = install_client(client_dir, "build", python)
+    # Its end waits for a build that is still running: it uses the checkout.
+    with answering(
+        client_dir / "build.sock", lambda request: _answer(builder, submission, request)
+    ):
+        try:
+            yield client
+        finally:
+            submission.is_over.set()
 
 
-def _answer(
-    builder: Builder, submission: Submission, request: JsonObject
-) -> tuple[int, JsonObject]:
-    operation = as_text(request.get("operation"))
-    if operation not in submission.operations:
-        return 400, {"error": f"use one of: {', '.join(submission.operations)}"}
+class RequestRefusedError(ValueError):
+    """Nothing was built. The message is for the agent."""
+
+
+def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
+    """Commit the agent's files as they are now, and build that commit."""
     try:
         commit = commit_tree(
             builder.checkout,
@@ -398,16 +374,31 @@ def _answer(
         )
         with builder.turn:
             if submission.is_over.is_set():
-                return 400, {"error": "the trial is over"}
-            result = builder.build(operation, submission.package, commit)
+                msg = "the trial is over"
+                raise RequestRefusedError(msg)
+            return builder.build(operation, submission.package, commit)
     except BadFilesError as err:
-        return 400, {"error": builder.clean(str(err))}
-    except InvalidCallError:
+        raise RequestRefusedError(builder.clean(str(err))) from err
+    except InvalidCallError as err:
         # The runner chose every input, so this is not the agent's loss.
         builder.refused += 1
-        return 400, {"error": "the build tool did not accept the runner's request"}
-    except GitError:
+        msg = "the build tool did not accept the runner's request"
+        raise RequestRefusedError(msg) from err
+    except GitError as err:
         # Git's words can name the runner's paths.
-        return 400, {"error": "these files cannot be submitted"}
+        msg = "these files cannot be submitted"
+        raise RequestRefusedError(msg) from err
+
+
+def _answer(
+    builder: Builder, submission: Submission, request: JsonObject
+) -> tuple[int, JsonObject]:
+    operation = as_text(request.get("operation"))
+    if operation not in submission.operations:
+        return 400, {"error": f"use one of: {', '.join(submission.operations)}"}
+    try:
+        result = build_workspace(builder, submission, operation)
+    except RequestRefusedError as err:
+        return 400, {"error": str(err)}
     answer: JsonObject = {"verdict": result.outcome, "detail": builder.clean(result.detail)}
-    return 200, answer | _for_the_agent(result.data, builder.clean)
+    return 200, answer | for_the_agent(result.data, builder.clean)

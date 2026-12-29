@@ -58,7 +58,7 @@ before each job. The phase is settled before anything is provisioned:
 |---|---|
 | Requested, registered, versions fit | The broker serves the registered tool |
 | Requested, not registered, or the wrong version | The phase is refused at dispatch |
-| The recipe's `tool.yaml` differs from the registered contract | The phase is refused at dispatch |
+| The recipe's contract differs from the registered one, except for the release of the program behind it | The phase is refused at dispatch |
 | Not requested | The broker answers `refused` |
 
 `required_capabilities` keeps its meaning from ADR-081: what the *harness* must be able to enforce.
@@ -107,9 +107,8 @@ one. The first real registration is AweHelm's build service, in AweHelm's deploy
 - **Long jobs.** A connector closes a request after at most 120 seconds. The coordinator's API is made
   of short calls, submit and then poll, so a long build is not a long request.
 - **Cache.** The workers' target slots and compile cache are reused without the agent doing anything.
-  The coordinator's results carry `build_secs` and `crates_compiled` for most jobs. Today's example
-  adapter drops both, so it has to pass them on before a run can show whether the cache helped. They
-  go to the call record. The agent does not need them.
+  The coordinator's results carry `build_secs` and `crates_compiled` for most jobs. The example
+  adapter passes both on, so a run can show whether the cache helped. They go to the call record. The agent does not need them.
 - **Cache control is not offered.** `bs cache trim` deletes work other jobs depend on. Trimming
   belongs to the pool's owner.
 - **Cache trust, a condition for use.** Workers run code an agent wrote, build scripts included. If
@@ -147,6 +146,11 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
   hosts are the target. Local development on a Mac needs the runner in a container too.
 
 ## Order of work
+
+Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
+before the start (2, without the connectors), and the call record (4, without the scorecard). It has
+one kind of binding, `workspace-commit`. The eval runner shares the socket, the commit and the check
+of a verdict, and still has its own protocol. Nothing in the platform starts a job this way yet.
 
 1. General broker over a Unix socket, with the eval runner as its first user. The rules for
    which verdict counts stay as they are. A verdict the broker rejects gets the retry advice of its new

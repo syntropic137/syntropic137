@@ -1,0 +1,43 @@
+"""tool NAME OPERATION [INPUT=VALUE ...]: use a tool that this job was given.
+
+Without arguments it lists the tools, their operations and what each one takes. A build tool
+sees the files of this workspace exactly as they are now, committed or not.
+Prints one JSON object. Exit code: 0 pass, 1 fail, 2 refused, 3 no verdict or no answer.
+"""
+
+import http.client
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+
+class Broker(http.client.HTTPConnection):
+    def connect(self) -> None:
+        # By its bare name, because the path of a socket has room for about 100 bytes.
+        os.chdir(Path(__file__).parent)
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect("tool.sock")
+
+
+def read(words: list[str]) -> dict[str, object]:
+    pairs = [word.partition("=") for word in words[2:]]
+    names = {name for name, _, _ in pairs}
+    if len(words) < 2 or len(names) != len(pairs) or not all(is_set for _, is_set, _ in pairs):
+        sys.exit(__doc__)
+    inputs = {name: value for name, _, value in pairs}
+    return {"tool": words[0], "operation": words[1], "inputs": inputs}
+
+
+request = read(sys.argv[1:]) if sys.argv[1:] else {}
+broker = Broker("broker")
+try:
+    broker.request("POST", "/", json.dumps(request))
+    answer = json.loads(broker.getresponse().read())
+except (OSError, ValueError, http.client.HTTPException) as err:
+    print(json.dumps({"error": f"no answer from the tool broker: {err}"}))
+    sys.exit(3)
+print(json.dumps(answer, indent=2))
+is_list = "tools" in answer
+sys.exit(0 if is_list else {"pass": 0, "fail": 1, "refused": 2}.get(answer.get("outcome"), 3))

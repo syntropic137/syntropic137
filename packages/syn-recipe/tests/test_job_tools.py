@@ -1,0 +1,315 @@
+"""The tools of a job: a real git repository and socket, a fake builder, a script as the agent."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+import yaml
+
+from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.trees import GitError, git
+from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
+from syn_recipe.jobs.run import Order, run
+from syn_recipe.loader import RecipeError, load_recipe
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.unit
+
+# Passes if value.txt holds "good". It counts its runs in a file that the test owns.
+BUILDER = """#!{python}
+import json, os, sys
+from pathlib import Path
+operation, target, package = sys.argv[1:]
+repo, _, sha = target.partition("@")
+turn = Path(os.environ["CONTROL"], "turn")
+turn.write_text(turn.read_text() + "x" if turn.exists() else "x")
+passed = "good" in Path("value.txt").read_text()
+print(json.dumps({{
+    "outcome": "PASS" if passed else "BUILD_FAIL", "repo": repo, "commit": sha,
+    "packages": [package], "job_id": f"job-{{len(turn.read_text())}}",
+    "build_secs": 1.5, "crates_compiled": 7, "log_tail": " ".join(sorted(os.environ)),
+}}))
+sys.exit(0 if passed else 1)
+"""
+INPUT = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["repo", "sha", "package"],
+    "properties": {
+        "repo": {"type": "string", "pattern": "[a-z]+/[a-z]+"},
+        "sha": {"type": "string", "pattern": "[0-9a-f]{40}"},
+        "package": {"type": "string", "pattern": "[a-z]+"},
+    },
+}
+CONTRACT: dict[str, object] = {
+    "id": "example.build",
+    "version": "1.0.0",
+    "implementation": {"version": "1.0.0"},
+    "timeout_s": 60,
+    "operations": [
+        {
+            "name": "test",
+            "argv": ["test", "{repo}@{sha}", "{package}"],
+            "effects": "remote-compute",
+            "input": INPUT,
+        }
+    ],
+    "exit_codes": [
+        {"code": 0, "class": "pass", "retry": "never"},
+        {"code": 1, "class": "fail", "retry": "after-change"},
+    ],
+}
+
+
+def tool_yaml(command: str, **contract: object) -> str:
+    about = {"name": "build", "command": command, "protocol": "subprocess"}
+    return yaml.safe_dump(about | {"contract": CONTRACT | contract})
+
+
+class Setup:
+    """A repository, a recipe that asks for a tool, and an operator who registered it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root, self.clone, self.recipe = root, root / "clone", root / "recipe"
+        self.installed, self.registry = root / "operator/build", root / "operator/registry.yaml"
+        self.clone.mkdir()
+        git("init", "-q", cwd=self.clone)
+        (self.clone / "value.txt").write_text("bad\n")
+        git("add", "-A", cwd=self.clone)
+        git("commit", "-q", "-m", "base", cwd=self.clone)
+        (self.recipe / "agents").mkdir(parents=True)
+        (self.recipe / "recipe.yaml").write_text("name: r\nversion: 1.0.0\n")
+        self.agent("tools: [Bash, builder]")
+        self.ask()
+        self.installed.mkdir(parents=True)
+        (self.installed / "tool.yaml").write_text(tool_yaml("./build.py"))
+        script = self.installed / "build.py"
+        script.write_text(BUILDER.format(python=sys.executable))
+        script.chmod(0o755)
+        self.register()
+
+    def agent(self, line: str) -> None:
+        (self.recipe / "agents/main.yaml").write_text(f"name: main\n{line}\n")
+
+    def ask(self, **contract: object) -> None:
+        (self.recipe / "tools/builder").mkdir(parents=True, exist_ok=True)
+        # The recipe's own command must never run, so there is none by this name.
+        text = tool_yaml("no-such-program", **contract)
+        (self.recipe / "tools/builder/tool.yaml").write_text(text)
+
+    def register(self, name: str = "example.build", **change: object) -> None:
+        entry: dict[str, object] = {
+            "directory": "build",
+            "digest": tree_digest(self.installed),
+            "binds": "workspace-commit",
+            "env": ["CONTROL"],
+        }
+        registry = {"schema": "syn137.tool-registry/v1", "tools": {name: entry | change}}
+        self.registry.write_text(yaml.safe_dump(registry))
+
+    def order(self, script: str, wall_limit_s: float = 60) -> Order:
+        return Order(
+            recipe=load_recipe(self.recipe),
+            agent="main",
+            registry=self.registry,
+            repo="octo/repo",
+            clone=self.clone,
+            base="HEAD",
+            out=self.root / "out",
+            command=("/bin/sh", "-c", script),
+            wall_limit_s=wall_limit_s,
+        )
+
+    def calls(self) -> list[dict[str, object]]:
+        return [json.loads(x) for x in (self.root / "out/calls.jsonl").read_text().splitlines()]
+
+    def said(self, name: str = "said") -> dict[str, object]:
+        """What the client printed, kept by the agent outside of its workspace."""
+        return json.loads((self.root / name).read_text())
+
+
+@pytest.fixture
+def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Setup:
+    (tmp_path / "control").mkdir()
+    monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
+    monkeypatch.setenv("PRIVATE_THING", "the operator's")
+    return Setup(tmp_path)
+
+
+def test_a_job_builds_its_uncommitted_files_and_says_what_passed(setup: Setup) -> None:
+    before = git("status", "--porcelain", "--branch", cwd=setup.clone)
+    script = f"""
+        tool builder test package=core > {setup.root}/first; test $? = 1 || exit 9
+        echo good > value.txt
+        tool builder test package=core > {setup.root}/second
+    """
+    done = run(setup.order(script))
+    assert (done["exit_code"], done["passed"]) == (0, ["builder test core"])
+    assert git("show", f"{done['commit']}:value.txt", cwd=setup.clone) == "good"
+    assert git("rev-parse", f"{done['commit']}^", cwd=setup.clone) == done["base"]
+    assert git("status", "--porcelain", "--branch", cwd=setup.clone) == before
+    first, second = setup.said("first"), setup.said("second")
+    assert (first["outcome"], second["outcome"]) == ("fail", "pass")
+    assert second["schema"] == "apss.tool-result/v1"
+    assert json.loads((setup.root / "out/job.json").read_text()) == done
+
+
+def test_every_call_is_one_record_with_its_cost(setup: Setup) -> None:
+    script = f"tool builder test package=core > {setup.root}/said; tool builder push x=1; true"
+    run(setup.order(script))
+    real, refused = setup.calls()
+    assert (real["operation"], real["inputs"]) == ("test", {"package": "core"})
+    assert (real["build_secs"], real["crates_compiled"]) == (1.5, 7)
+    assert (real["outcome"], real["build_job"]) == ("fail", "job-1")
+    # What it cost is not for the agent, and what the agent made up is not for the record.
+    assert "crates_compiled" not in json.dumps(setup.said())
+    assert refused["outcome"] == "refused"
+    assert "operation" not in refused
+
+
+def test_an_edit_after_the_last_build_is_not_proven(setup: Setup) -> None:
+    done = run(setup.order("echo good > value.txt; tool builder test package=core; echo x > a"))
+    assert (done["exit_code"], done["passed"]) == (0, [])
+
+
+@pytest.mark.parametrize(
+    ("asks", "says"),
+    [
+        ("other test package=core", "this job has these tools: builder"),
+        ("builder push package=core", "builder can: test"),
+        ("builder test", "takes exactly: package"),
+        ("builder test package=core repo=octo/other", "takes exactly: package"),
+        ("builder test package=core sha=" + "a" * 40, "takes exactly: package"),
+        ("builder test package=--force", "does not accept that package"),
+    ],
+)
+def test_the_agent_gets_nothing_beyond_the_contract(setup: Setup, asks: str, says: str) -> None:
+    done = run(setup.order(f"tool {asks} > {setup.root}/said; exit $?"))
+    assert done["exit_code"] == 2
+    assert says in str(setup.said()["detail"])
+    assert not (setup.root / "control/turn").exists()
+
+
+def test_without_arguments_the_client_lists_what_there_is(setup: Setup) -> None:
+    run(setup.order(f"tool > {setup.root}/said"))
+    about = {"takes": ["package"], "about": ""}
+    assert setup.said() == {"tools": {"builder": {"test": about}}}
+
+
+def test_the_tool_gets_only_the_registered_variables(setup: Setup) -> None:
+    run(setup.order(f"tool builder test package=core > {setup.root}/said"))
+    data = setup.said()["data"]
+    assert isinstance(data, dict)
+    names = set(str(data["log_tail"]).split())
+    assert {"PATH", "CONTROL"} <= names
+    assert "PRIVATE_THING" not in names
+
+
+@pytest.mark.parametrize(
+    ("break_it", "says"),
+    [
+        (lambda s: s.register("example.other"), "example.build is not registered here"),
+        (lambda s: s.ask(version="2.0.0"), "wants example.build 2.0.0, and 1.0.0 is registered"),
+        (lambda s: s.ask(timeout_s=9), "disagree on what example.build"),
+        (lambda s: (s.installed / "more").write_text("x"), "is not what was registered"),
+        (lambda s: s.register(programs={"git": "0" * 64}), "the program git is not"),
+        (lambda s: s.register(programs={"no-such": "0" * 64}), "the program no-such is not"),
+        (lambda s: s.agent("model: {}"), "has no list of tools"),
+        (lambda s: s.agent("tools: [Bash]"), "lists no tool with a contract"),
+    ],
+)
+def test_a_job_that_does_not_fit_the_registry_never_starts(
+    setup: Setup, break_it: Callable[[Setup], object], says: str
+) -> None:
+    break_it(setup)
+    with pytest.raises(NotSettledError, match=says):
+        run(setup.order("true"))
+    assert not (setup.root / "out").exists()
+
+
+def test_the_program_behind_a_contract_may_be_a_newer_one(setup: Setup) -> None:
+    setup.ask(implementation={"version": "0.9.0"})
+    setup.register(programs={"git": file_digest(Path(str(shutil.which("git"))))})
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry, os.environ["PATH"])
+    # The operator's program, whatever the recipe's own tool.yaml would run.
+    assert grants["builder"].tool.directory == setup.installed.resolve()
+
+
+def test_a_registered_tool_gets_no_credential(setup: Setup) -> None:
+    setup.register(env=["GH_TOKEN"])
+    with pytest.raises(RecipeError, match="GH_TOKEN is named like a credential"):
+        run(setup.order("true"))
+
+
+def test_a_tool_that_changes_during_the_job_ends_it(setup: Setup) -> None:
+    script = f"echo x > {setup.installed}/more; tool builder test package=core > {setup.root}/said"
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(script))
+    assert setup.said()["detail"] == "the broker failed"
+
+
+def test_a_command_that_takes_too_long_is_stopped_with_its_children(setup: Setup) -> None:
+    done = run(setup.order("(sleep 1; echo late > late) & sleep 30", wall_limit_s=0.3))
+    assert (done["exit_code"], done["detail"]) == (None, "stopped after 0.3 s")
+    assert git("ls-tree", "--name-only", str(done["commit"]), cwd=setup.clone) == "value.txt"
+
+
+def test_a_new_link_is_not_submitted(setup: Setup) -> None:
+    done = run(setup.order("ln -s /etc/passwd link"))
+    assert done["commit"] is None
+    assert "symlink" in str(done["detail"])
+
+
+def test_a_directory_in_use_is_left_alone(setup: Setup) -> None:
+    (setup.root / "out").mkdir()
+    with pytest.raises(FileExistsError):
+        run(setup.order("true"))
+
+
+def test_a_base_that_is_no_commit_is_refused(setup: Setup) -> None:
+    with pytest.raises(GitError):
+        run(replace(setup.order("true"), base="nowhere"))
+
+
+@pytest.mark.parametrize(
+    ("script", "code"),
+    [("echo good > value.txt; tool builder test package=core", 0), ("false", 1), ("true", 3)],
+)
+def test_the_command_line_says_how_it_ended(setup: Setup, script: str, code: int) -> None:
+    order = setup.order(script)
+    ran = subprocess.run(
+        [
+            *(sys.executable, "-m", "syn_recipe.jobs", "run", setup.recipe),
+            *("--registry", setup.registry, "--repo", "octo/repo", "--clone", setup.clone),
+            *("--base", "HEAD", "--out", order.out, "--", *order.command),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ran.returncode == code, ran.stderr
+
+
+def test_register_prints_a_registry_that_works(setup: Setup) -> None:
+    command = (sys.executable, "-m", "syn_recipe.jobs", "register", setup.installed)
+    ran = subprocess.run([*command, "--program", "git"], capture_output=True, text=True, check=True)
+    setup.registry.write_text(ran.stdout)
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry, os.environ["PATH"])
+    assert [*grants] == ["builder"]
+
+
+def test_the_platform_names_no_tool() -> None:
+    """ADR-082, D6: tools come from recipes and registries."""
+    sources = Path(__file__).parents[1] / "src/syn_recipe/jobs"
+    text = "".join(path.read_text() for path in sources.rglob("*.py")).lower()
+    assert not [name for name in ("build-service", "awehelm", "dream", '"bs"') if name in text]
