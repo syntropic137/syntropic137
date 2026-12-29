@@ -229,8 +229,11 @@ def test_docker_shows_the_volume_of_an_image(image: str, tmp_path: Path) -> None
     built = _docker("build", "--quiet", str(tmp_path))
     made = _docker("create", "--network", "none", built, "true")
     try:
-        with pytest.raises(SandboxError, match="volume"):
+        with pytest.raises(SandboxError, match="other mounts"):
             containers._check_mounts(made)
+        with pytest.raises(SandboxError, match="/data"):
+            containers._check_volumes(built)
+        containers._check_volumes(image)
     finally:
         _docker("rm", "--force", "--volumes", made)
         _docker("rmi", "--force", built)
@@ -242,13 +245,15 @@ def test_docker_finds_what_never_ran(image: str, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(containers, "_TRIAL", "syn-eval-test")
     options = ("--network", "none", "--label", "syn-eval-test=x")
     old = _docker("create", *options, "--label", "syn-eval-made=1000000000", image, "true")
+    # Its label pretends to be the new one below, as far as a label can know its id.
+    sly = _docker("create", *options, "--label", "syn-eval-made=1\nx 1", image, "true")
     new = _docker("create", *options, "--label", f"syn-eval-made={int(time.time())}", image, "true")
     try:
         containers._remove_stale()
         left = _docker("ps", "--all", "--quiet", "--no-trunc", "--filter", "label=syn-eval-test")
-        assert left.split() == [new]
+        assert sorted(left.split()) == sorted([new, sly])
     finally:
-        subprocess.run(["docker", "rm", "--force", old, new], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "--force", old, new, sly], capture_output=True, check=False)
 
 
 class Docker:
@@ -260,6 +265,7 @@ class Docker:
         # How many times it is asked before a new container shows.
         self.late = 0
         self.mounts = "bind bind "
+        self.volumes = "null\n"
         self.never_ran: dict[str, str] = {}
         self.problems: dict[str, list[tuple[int, str]]] = {}
         monkeypatch.setattr(containers, "_docker", self)
@@ -271,10 +277,13 @@ class Docker:
         problems = self.problems.get(args[0])
         code, said = problems.pop(0) if problems else (0, "")
         out = ""
-        if args[0] == "container":
+        if args[0] == "image":
+            out = self.volumes
+        elif args[0] == "container":
             out = self.mounts
         elif "status=created" in args:
-            out = "\n".join(f"{name} {made}" for name, made in self.never_ran.items())
+            pairs = self.never_ran.items()
+            out = "\n".join(f"{json.dumps(name)} {json.dumps(made)}" for name, made in pairs)
         elif args[0] == "create":
             self.there = ["ours"]
             out = "ours"
@@ -345,14 +354,32 @@ def test_a_container_that_docker_makes_too_late_is_removed_as_well(
 @pytest.mark.unit
 def test_what_an_earlier_trial_left_unstarted_is_removed(docker: Docker, tmp_path: Path) -> None:
     now = int(time.time())
-    docker.never_ran = {"old": str(now - 7200), "of-a-trial-that-starts": str(now), "odd": ""}
+    old, new, odd, sly = (digit * 64 for digit in "abcd")
+    docker.never_ran = {
+        old: str(now - 7200),
+        new: str(now),
+        odd: "",
+        # A label that pretends to be another container.
+        sly: f'1"\n"{new}" "1',
+    }
     with Container(IMAGE, tmp_path).ready(["agent"]):
         pass
-    assert list(docker.never_ran) == ["of-a-trial-that-starts", "odd"]
+    assert list(docker.never_ran) == [new, odd, sly]
 
 
 @pytest.mark.unit
 def test_an_image_with_a_volume_is_refused(docker: Docker, tmp_path: Path) -> None:
+    docker.volumes = '{"/data":{}}\n'
+    with (
+        pytest.raises(SandboxError, match="has volumes"),
+        Container(IMAGE, tmp_path).ready(["agent"]),
+    ):
+        pytest.fail("it was given out")
+    assert "create" not in [call[0] for call in docker.calls]
+
+
+@pytest.mark.unit
+def test_a_container_with_another_mount_is_never_started(docker: Docker, tmp_path: Path) -> None:
     docker.mounts = "bind bind volume "
     with (
         pytest.raises(SandboxError, match="other mounts"),

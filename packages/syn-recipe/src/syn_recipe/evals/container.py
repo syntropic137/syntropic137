@@ -33,6 +33,7 @@ _LATE_S = 60
 _STALE_S = 3600
 _TRIAL = "syn-eval-trial"
 _MADE = "syn-eval-made"
+_STALE = re.compile(r'"(?P<id>[0-9a-f]{64})" "(?P<made>[0-9]{1,12})"')
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -99,6 +100,7 @@ class Container:
         label = f"{_TRIAL}={uuid.uuid4().hex}"
         options = [*self._options(), "--label", label, "--label", f"{_MADE}={int(time.time())}"]
         _remove_stale()
+        _check_volumes(self.image)
         late_s = 0
         try:
             made = _docker("create", *options, self.image, *inside)
@@ -115,8 +117,19 @@ class Container:
             _remove(label, late_s)
 
 
+def _check_volumes(image: str) -> None:
+    """An image can declare volumes. They are writable, and no limit holds for them.
+
+    Asked before the container is created, because docker fills them then.
+    """
+    found = _docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image)
+    if found.returncode or found.stdout.strip() not in ("null", "{}"):
+        msg = f"the image is not there, or has volumes: {found.stdout.strip()[:200]}"
+        raise SandboxError(msg)
+
+
 def _check_mounts(container: str) -> None:
-    """An image can declare volumes. They are writable, and no limit holds for them."""
+    """The same for the container itself, however it got them."""
     kinds = "{{range .Mounts}}{{.Type}} {{end}}"
     found = _docker("container", "inspect", "--format", kinds, container)
     if found.returncode or found.stdout.split() != ["bind", "bind"]:
@@ -127,16 +140,18 @@ def _check_mounts(container: str) -> None:
 def _remove_stale() -> None:
     """What docker made so late that its own trial no longer looked for it.
 
-    Only what never ran. If this fails, the next trial does it.
+    Only what never ran. If this fails, the next trial does it. After the very last trial one can
+    stay, which costs a little disk space and runs nothing.
     """
-    shown = f'{{{{.ID}}}} {{{{.Label "{_MADE}"}}}}'
+    # As JSON, because a label can hold a line break and so look like another container.
+    shown = f'{{{{json .ID}}}} {{{{json (.Label "{_MADE}")}}}}'
     filters = ("--filter", "status=created", "--filter", f"label={_TRIAL}")
     found = _docker("ps", "--all", "--no-trunc", *filters, "--format", shown)
     for line in found.stdout.splitlines():
-        container, _, made = line.partition(" ")
-        if made.isdecimal() and time.time() - int(made) > _STALE_S:
+        entry = _STALE.fullmatch(line)
+        if entry and time.time() - int(entry["made"]) > _STALE_S:
             # Without force, so that it stays if it was started in the meantime.
-            _docker("rm", "--volumes", container)
+            _docker("rm", "--volumes", entry["id"])
 
 
 def _remove(label: str, late_s: float) -> None:
