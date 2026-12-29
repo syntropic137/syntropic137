@@ -1,8 +1,8 @@
-"""Let an agent without a network and without a login call its one model.
+"""Let an agent without a network call its one model, and nothing else.
 
-The agent's container holds a placeholder login. This proxy runs outside, on a Unix socket of one
-trial. It ends the client's TLS, checks the request, replaces the login and calls the provider.
-What is not allowed here explicitly is refused.
+The agent's own program holds the login of an account that is only for evals. This proxy runs
+outside, on a Unix socket of one trial. It ends the client's TLS, checks the request and passes it
+on with the same login. What is not allowed here explicitly is refused.
 """
 
 from __future__ import annotations
@@ -17,12 +17,13 @@ import ssl
 import stat
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, cast
 
 from syn_recipe.evals.gate import Call, Gate, Limits
 from syn_recipe.evals.model_calls import RefusedError, Spending, read_body
+from syn_recipe.evals.request_head import checked_head, digest
 from syn_recipe.evals.sockets import listen
 from syn_recipe.evals.trial_certificates import TrialCertificates
 
@@ -39,14 +40,6 @@ _CLIENT_TIMEOUT_S = 60
 _CONNECT_TIMEOUT_S = 15
 _ANSWER_TIMEOUT_S = 600
 _LINGER_S = 5
-# The login the client sent, and what is about one connection only.
-_NOT_FORWARDED = frozenset(
-    (
-        *("authorization", "cookie", "x-api-key", "x-goog-api-key", "forwarded", "via"),
-        *("connection", "keep-alive", "te", "trailer", "upgrade", "expect", "transfer-encoding"),
-        *("host", "content-length", "content-encoding", "accept-encoding"),
-    )
-)
 _NOT_RETURNED = frozenset(
     ("connection", "keep-alive", "transfer-encoding", "content-length", "set-cookie", "trailer")
 )
@@ -58,28 +51,27 @@ class Access:
 
     provider: Provider
     models: frozenset[str]
-    # Read for every request, because the host may renew it.
-    login: Callable[[], str] = field(repr=False)
+    # Only a digest: the proxy has to know the login when it sees it, and never to hold it.
+    login: bytes
     connect: Callable[[], http.client.HTTPConnection]
 
 
-def login_from(path: Path) -> Callable[[], str]:
-    """A login file that only its owner can read. Anything else is an error, not a warning."""
+def login_from(path: Path) -> str:
+    """A login file that only its owner can read. Anything else is an error, not a warning.
 
-    def read() -> str:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor) as file:
-            found = os.fstat(descriptor)
-            if not stat.S_ISREG(found.st_mode) or stat.S_IMODE(found.st_mode) & 0o077:
-                msg = "the login file has to be a regular file that only its owner can read"
-                raise PermissionError(msg)
-            token = file.read(16_384).strip()
-        if not re.fullmatch(r"[\x21-\x7e]+", token):
-            msg = "the login file does not hold one token"
-            raise ValueError(msg)
-        return token
-
-    return read
+    Read before a trial, and renewed before it if need be. Nothing renews a login during one.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor) as file:
+        found = os.fstat(descriptor)
+        if not stat.S_ISREG(found.st_mode) or stat.S_IMODE(found.st_mode) & 0o077:
+            msg = "the login file has to be a regular file that only its owner can read"
+            raise PermissionError(msg)
+        token = file.read(16_384).strip()
+    if not re.fullmatch(r"[\x21-\x7e]+", token):
+        msg = "the login file does not hold one token"
+        raise ValueError(msg)
+    return token
 
 
 def _to_provider(host: str) -> Callable[[], http.client.HTTPConnection]:
@@ -93,7 +85,7 @@ def _to_provider(host: str) -> Callable[[], http.client.HTTPConnection]:
 def _connected(upstream: http.client.HTTPConnection, gate: Gate) -> http.client.HTTPConnection:
     """Connects in a thread of its own, because nothing can interrupt a name lookup.
 
-    If the trial ends first, that thread may stay a little longer. It knows no login.
+    If the trial ends first, that thread may stay a little longer. It knows nothing of the call.
     """
     done, is_open, is_unwanted = threading.Event(), threading.Event(), threading.Event()
 
@@ -128,10 +120,13 @@ class _Quiet(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         """The gate keeps the record. The default one would print the request line."""
 
-    def refuse(self, why: str) -> None:
-        shown = "".join(c if c.isprintable() else "?" for c in self.path[:200])
-        self.gate.refused(Call(time.time(), f"{self.command} {shown}", 403, 0, why))
-        self.fail(403, "permission_error", why)
+    def refuse(self, why: RefusedError) -> None:
+        """The log gets no text that the agent chose, because that could be a secret."""
+        provider = self.access.provider
+        is_known = self.path in (*provider.targets, f"{provider.host}:443")
+        target = self.path if is_known else "<refused target>"
+        self.gate.refused(Call(time.time(), f"{self.command} {target}", 403, 0, why.why))
+        self.fail(403, "permission_error", f"{why.why}: {why.what!r}" if why.what else why.why)
 
     def fail(self, status: int, kind: str, why: str) -> None:
         body = json.dumps(
@@ -155,7 +150,7 @@ class _Quiet(BaseHTTPRequestHandler):
             pass
 
     def _no(self) -> None:
-        self.refuse("this method is not allowed")
+        self.refuse(RefusedError("this method is not allowed"))
 
     do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = _no
     do_POST = do_CONNECT = _no
@@ -177,55 +172,54 @@ class _Inside(_Quiet):
             raise RefusedError("a request needs exactly one Content-Length")
         if not re.fullmatch(r"[0-9]{1,9}", lengths[0]) or int(lengths[0]) > MAX_BODY_BYTES:
             raise RefusedError("the request is too large")
-        if self.headers.get("Content-Encoding", "identity").lower() != "identity":
-            raise RefusedError("turn compression of requests off: it cannot be checked")
         return int(lengths[0])
 
     def do_POST(self) -> None:
         try:
             size = self._size()
+            head = checked_head(self.headers, self.access.provider, self.access.login)
             with self.gate.room_for(size):
-                why = self._take(size)
+                why = self._take(size, head)
         except RefusedError as err:
-            why = str(err)
+            why = err.alone()
         # Only here, because it can take a while and nothing of the body is left by now.
         if why:
             self.refuse(why)
 
-    def _take(self, size: int) -> str:
-        """Returns why not. An exception would keep the body for as long as somebody has it."""
+    def _take(self, size: int, head: dict[str, str]) -> RefusedError | None:
+        """Returns why not. With its traceback, it would keep the body for as long as it lives."""
         raw = self.rfile.read(size)
         if len(raw) != size:
-            return "the request ended early"
+            return RefusedError("the request ended early")
         with self.gate.parsing:
             cost = self._cost(raw)
-        if isinstance(cost, str):
+        if isinstance(cost, RefusedError):
             return cost
         try:
             self.gate.reserve(cost.total)
         except RefusedError as err:
-            return str(err)
-        self._call(raw, cost)
-        return ""
+            return err.alone()
+        self._call(raw, head, cost)
+        return None
 
-    def _cost(self, raw: bytes) -> Cost | str:
+    def _cost(self, raw: bytes) -> Cost | RefusedError:
         try:
             return self.access.provider.check(
                 self.path, read_body(raw), len(raw), self.access.models
             )
         except RefusedError as err:
-            return str(err)
+            return err.alone()
         except RecursionError:
-            return "the request is nested too deeply"
+            return RefusedError("the request is nested too deeply")
 
-    def _call(self, raw: bytes, cost: Cost) -> None:
+    def _call(self, raw: bytes, head: dict[str, str], cost: Cost) -> None:
         """One line in the log for every call, whatever happens to it."""
         spending = Spending(cost)
         problem = ""
         try:
-            self._exchange(raw, spending)
+            self._exchange(raw, head, spending)
         except (OSError, ValueError, http.client.HTTPException, RefusedError):
-            # What went wrong can name the login file, so nobody is told the details.
+            # What went wrong can say something about the host, so nobody is told the details.
             problem = "cut off" if spending.status else "no answer from the provider"
         finally:
             tokens = spending.total()
@@ -236,19 +230,14 @@ class _Inside(_Quiet):
             if not spending.status:
                 self.fail(502, "api_error", problem)
 
-    def _exchange(self, raw: bytes, spending: Spending) -> None:
-        access = self.access
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in _NOT_FORWARDED}
-        with contextlib.closing(_connected(access.connect(), self.gate)) as upstream:
+    def _exchange(self, raw: bytes, head: dict[str, str], spending: Spending) -> None:
+        with contextlib.closing(_connected(self.access.connect(), self.gate)) as upstream:
             connection = cast("socket.socket", upstream.sock)
             connection.settimeout(_ANSWER_TIMEOUT_S)
             # Refused if the trial ended in the meantime, and nothing was sent then.
             with self.gate.holding(connection):
-                # Not earlier, so that an attempt that fails never holds the login.
-                headers |= access.provider.login_header(access.login())
-                headers["Accept-Encoding"] = "identity"
                 spending.starts()
-                upstream.request("POST", self.path, body=raw, headers=headers)
+                upstream.request("POST", self.path, body=raw, headers=head)
                 response = upstream.getresponse()
                 spending.answered(response.status)
                 self._return(response, spending)
@@ -287,7 +276,7 @@ def _outside(gate: Gate, access: Access, context: ssl.SSLContext) -> type[BaseHT
 
         def do_CONNECT(self) -> None:
             if self.path != f"{access.provider.host}:443":
-                self.refuse("this host is not allowed")
+                self.refuse(RefusedError("this host is not allowed"))
                 return
             self.close_connection = True
             self.send_response(200)
@@ -309,12 +298,14 @@ def serve(
     provider: Provider,
     models: frozenset[str],
     limits: Limits,
-    login: Callable[[], str],
+    login: str,
     place: Path,
     note: Callable[[Call], None],
     connect: Callable[[], http.client.HTTPConnection] | None = None,
 ) -> Iterator[Path]:
     """Yields the directory to mount into the container: the socket and the certificate to trust.
+
+    ``login`` is the one that the agent's program uses. A request with another one is refused.
 
     ``place`` must not exist yet. It is closed to other users of the host. The directory in it is
     not, because the container's user is another one. When this ends, no call is running any more.
@@ -328,7 +319,8 @@ def serve(
         (shown / "ca.pem").write_bytes(certificates.authority)
         (shown / "ca.pem").chmod(0o644)
         gate = Gate(limits, note)
-        access = Access(provider, models, login, connect or _to_provider(provider.host))
+        known = digest(provider.authorization(login))
+        access = Access(provider, models, known, connect or _to_provider(provider.host))
         path = shown / "model.sock"
         handler = _outside(gate, access, certificates.context)
         server = listen(path, handler, mode=0o666, most=MAX_CONNECTIONS)

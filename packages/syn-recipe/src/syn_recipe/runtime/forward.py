@@ -9,6 +9,10 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+
+# As many as the proxy takes. A client above that is closed at once and costs no thread.
+MAX_CONNECTIONS = 32
 
 
 def _copy(source: socket.socket, target: socket.socket) -> None:
@@ -28,10 +32,33 @@ def _join(client: socket.socket, path: str) -> None:
         back.join()
 
 
+def _serve(client: socket.socket, path: str, free: threading.BoundedSemaphore) -> None:
+    try:
+        # No thread for the way back: the command may have used up what the container allows.
+        with client, contextlib.suppress(RuntimeError):
+            _join(client, path)
+    finally:
+        free.release()
+
+
 def _accept(server: socket.socket, path: str) -> None:
+    """Nothing that the command does may end this, or it could not reach its model again."""
+    free = threading.BoundedSemaphore(MAX_CONNECTIONS)
     while True:
-        client, _ = server.accept()
-        threading.Thread(target=_join, args=(client, path), daemon=True).start()
+        try:
+            client, _ = server.accept()
+        except OSError:
+            # Too many open files. Trying again at once would only use up the processor.
+            time.sleep(0.1)
+            continue
+        if not free.acquire(blocking=False):
+            client.close()
+            continue
+        try:
+            threading.Thread(target=_serve, args=(client, path, free), daemon=True).start()
+        except RuntimeError:
+            free.release()
+            client.close()
 
 
 def main() -> int:

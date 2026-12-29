@@ -26,6 +26,7 @@ from syn_recipe.evals import login_proxy
 from syn_recipe.evals.gate import Call, Gate, Limits
 from syn_recipe.evals.login_proxy import login_from, serve
 from syn_recipe.evals.model_calls import CLAUDE, Cost, RefusedError, Spending, read_body
+from syn_recipe.evals.request_head import digest
 from syn_recipe.runtime import forward
 
 if TYPE_CHECKING:
@@ -39,7 +40,7 @@ pytestmark = pytest.mark.unit
 # Claude's rules at an address that can never exist, so no test can reach the real one.
 FAKE = replace(CLAUDE, host="provider.test")
 MODEL = "claude-opus-5-6"
-REAL = "the-real-login"
+EVAL = "the-login-for-evals"
 ASK: JsonObject = {
     "model": MODEL,
     "max_tokens": 1000,
@@ -94,7 +95,7 @@ class World:
             FAKE,
             frozenset({MODEL}),
             self.limits,
-            lambda: REAL,
+            EVAL,
             self.place,
             self.calls.append,
             connect=self.connect,
@@ -156,7 +157,7 @@ def ask(
 ) -> tuple[int, bytes]:
     connection = _secure(shown)
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-    sent = {"Authorization": "Bearer placeholder"}
+    sent = {"Authorization": f"Bearer {EVAL}"}
     sent |= {name.replace("_", "-"): value for name, value in headers.items()}
     connection.request(method, path, raw, sent)
     response = connection.getresponse()
@@ -164,9 +165,12 @@ def ask(
     return response.status, response.read()
 
 
-def test_the_provider_gets_the_real_login_and_the_client_never_does(world: World) -> None:
+BETAS = "oauth-2025-04-20, effort-2025-11-24"
+
+
+def test_a_request_is_passed_on_with_the_login_it_has(world: World) -> None:
     with world.open() as shown:
-        status, said = ask(shown, Cookie="a=b", X_Api_Key="placeholder", Anthropic_Beta="oauth")
+        status, said = ask(shown, Anthropic_Beta=BETAS, X_App="cli", X_Smuggled="secret")
         in_the_container = b"".join(p.read_bytes() for p in shown.iterdir() if p.is_file())
     ((path, headers, raw),) = world.received
     assert (status, said, path, json.loads(raw)) == (
@@ -175,14 +179,106 @@ def test_the_provider_gets_the_real_login_and_the_client_never_does(world: World
         "/v1/messages?beta=true",
         ASK,
     )
-    assert headers["authorization"] == f"Bearer {REAL}"
-    assert headers["anthropic-beta"] == "oauth"
-    assert not {"cookie", "x-api-key"} & set(headers)
-    assert "placeholder" not in str(headers)
-    assert REAL.encode() not in said + in_the_container
+    assert headers == {
+        "authorization": f"Bearer {EVAL}",
+        "anthropic-beta": BETAS,
+        "x-app": "cli",
+        "accept-encoding": "identity",
+        "host": headers["host"],
+        "content-length": str(len(raw)),
+    }
+    assert EVAL.encode() not in in_the_container
     assert b"PRIVATE KEY" not in in_the_container
     (call,) = world.calls
     assert (call.path, call.status, call.tokens, call.problem) == (path, 200, 22, "")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Authorization": "Bearer the-login-of-the-agent"},
+        {"Authorization": f"Bearer {EVAL}x"},
+        {"Authorization": EVAL},
+        {"Authorization": ""},
+        {"X_Api_Key": "sk-ant-api"},
+        {"Cookie": "session=x"},
+        {"X_Goog_Api_Key": "x"},
+        {"Proxy_Authorization": "Basic x"},
+        {"Anthropic_Beta": "oauth-2025-04-20,files-api-2025-04-14"},
+        {"Anthropic_Beta": "mcp-client-2025-11-20"},
+        {"Anthropic_Beta": "OAUTH-2025-04-20"},
+        {"X_App": "a\r\n b"},
+        {"User_Agent": "\xe9"},
+    ],
+)
+def test_another_login_or_an_unknown_beta_is_refused(world: World, headers: dict[str, str]) -> None:
+    with world.open() as shown:
+        assert ask(shown, **headers)[0] == 403
+    assert world.received == []
+
+
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [
+        ("Authorization", [f"Bearer {EVAL}", "Bearer another"]),
+        ("Anthropic-Beta", ["oauth-2025-04-20", "files-api-2025-04-14"]),
+        ("Content-Encoding", ["identity", "gzip"]),
+        ("Content-Encoding", ["identity", "identity"]),
+    ],
+)
+def test_a_header_that_is_there_twice_is_refused(
+    world: World, name: str, values: list[str]
+) -> None:
+    raw = json.dumps(ASK).encode()
+    with world.open() as shown:
+        connection = _secure(shown)
+        connection.putrequest("POST", "/v1/messages")
+        if name != "Authorization":
+            connection.putheader("Authorization", f"Bearer {EVAL}")
+        for value in values:
+            connection.putheader(name, value)
+        connection.putheader("Content-Length", str(len(raw)))
+        connection.endheaders(raw)
+        assert connection.getresponse().status == 403
+    assert world.received == []
+
+
+def test_a_request_without_a_login_is_refused(world: World) -> None:
+    with world.open() as shown:
+        connection = _secure(shown)
+        connection.request("POST", "/v1/messages", json.dumps(ASK))
+        assert connection.getresponse().status == 403
+    assert world.received == []
+
+
+def test_nothing_the_agent_wrote_gets_into_the_log(world: World) -> None:
+    """The log is on the host and is read there, so it could carry a secret out."""
+    secret = "s3cret"
+    tool, block = {"type": secret, "name": "x"}, {"type": secret}
+    with world.open() as shown:
+        told = [
+            ask(shown, _with(tools=[tool]))[1],
+            ask(shown, _with(messages=[{"role": "user", "content": [block]}]))[1],
+            ask(shown, _with(**{secret: 1}))[1],
+            ask(shown, Anthropic_Beta=secret)[1],
+        ]
+        ask(shown, path=f"/{secret}?tok={secret}")
+        ask(shown, path=f"/v1/messages?tok={secret}", method="GET")
+        ask(shown, Host=secret)
+        ask(shown, _with(model=secret))
+        ask(shown, Authorization=secret)
+        with _raw(shown, f"{secret}.test:443") as client:
+            assert b" 403 " in client.recv(4096)
+    assert len(world.calls) == 10
+    assert secret not in str(world.calls)
+    assert {call.path for call in world.calls} == {
+        "POST /v1/messages?beta=true",
+        "POST <refused target>",
+        "GET <refused target>",
+        "CONNECT <refused target>",
+    }
+    # The agent may know what was wrong. It wrote it.
+    assert all(secret.encode() in answer for answer in told)
 
 
 def _with(**more: object) -> JsonObject:
@@ -457,7 +553,7 @@ def test_the_end_of_a_trial_does_not_wait_for_a_connection(world: World, tmp_pat
             FAKE,
             models,
             limits,
-            lambda: REAL,
+            EVAL,
             tmp_path / "slow",
             calls.append,
             connect=lambda: Slow("127.0.0.1", port, timeout=10),
@@ -483,12 +579,13 @@ def test_nothing_of_a_refused_body_is_left_while_the_client_is_told(
     left: list[object] = []
 
     def read(raw: bytes) -> Body:
-        body = Body(json.loads(raw))
+        body = Body(read_body(raw))
         bodies.append(weakref.ref(body))
         return body
 
-    def refuse(handler: login_proxy._Quiet, why: str) -> None:
+    def refuse(handler: login_proxy._Quiet, why: RefusedError) -> None:
         left.extend(body() for body in bodies)
+        left.append(why.__context__ or why.__traceback__)
         left.append(handler.gate._held_bytes)
         told(handler, why)
 
@@ -497,14 +594,14 @@ def test_nothing_of_a_refused_body_is_left_while_the_client_is_told(
     monkeypatch.setattr(login_proxy._Quiet, "refuse", refuse)
     with world.open() as shown:
         assert ask(shown, _with(model="another"))[0] == 403
-    assert left == [None, 0]
+        assert ask(shown, b"no JSON")[0] == 403
+    assert left == [None, None, 0] * 2
 
 
 def test_nothing_of_a_call_is_left_when_there_is_no_connection(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spendings: list[weakref.ref[Spending]] = []
-    logins: list[str] = []
 
     def spending(cost: Cost) -> Spending:
         made = Spending(cost)
@@ -515,10 +612,6 @@ def test_nothing_of_a_call_is_left_when_there_is_no_connection(
         def connect(self) -> None:
             raise ConnectionRefusedError
 
-    def login() -> str:
-        logins.append(REAL)
-        return REAL
-
     monkeypatch.setattr(login_proxy, "Spending", spending)
     calls: list[Call] = []
     models, limits = frozenset({MODEL}), Limits(9, MOST)
@@ -527,13 +620,12 @@ def test_nothing_of_a_call_is_left_when_there_is_no_connection(
     gc.disable()
     try:
         with serve(
-            FAKE, models, limits, login, place, calls.append, connect=lambda: Broken("x.test")
+            FAKE, models, limits, EVAL, place, calls.append, connect=lambda: Broken("x.test")
         ) as shown:
             assert [ask(shown)[0] for _ in range(3)] == [502] * 3
         assert [made() for made in spendings] == [None] * 3
     finally:
         gc.enable()
-    assert logins == []
 
 
 def test_a_bug_does_not_fill_the_hosts_log(
@@ -604,46 +696,26 @@ def test_one_trial_does_not_trust_another(world: World, tmp_path: Path) -> None:
 
 def test_a_login_others_can_read_is_not_used(tmp_path: Path) -> None:
     path = tmp_path / "login"
-    path.write_text(f"{REAL}\n")
+    path.write_text(f"{EVAL}\n")
     path.chmod(0o600)
-    assert login_from(path)() == REAL
+    assert login_from(path) == EVAL
     link = tmp_path / "link"
     link.symlink_to(path)
     with pytest.raises(OSError, match="link"):
-        login_from(link)()
+        login_from(link)
     path.chmod(0o640)
     with pytest.raises(PermissionError):
-        login_from(path)()
+        login_from(path)
     path.chmod(0o600)
     path.write_text("two\r\nlines")
     with pytest.raises(ValueError, match="one token"):
-        login_from(path)()
+        login_from(path)
 
 
-def test_a_broken_login_says_nothing_about_the_host(world: World, tmp_path: Path) -> None:
-    calls: list[Call] = []
-    missing = login_from(tmp_path / "private-name")
-    errors: list[str] = []
-
-    def login() -> str:
-        try:
-            return missing()
-        except OSError as err:
-            errors.append(str(err))
-            raise
-
-    models, limits = frozenset({MODEL}), Limits(9, MOST)
-    with serve(
-        FAKE, models, limits, login, world.place, calls.append, connect=world.connect
-    ) as shown:
-        status, said = ask(shown)
-        assert (status, b"private-name" in said) == (502, False)
-        # Nothing was sent, so nothing is spent.
-        assert ask(shown)[0] == 502
-    assert [(call.status, call.tokens) for call in calls] == [(502, 0)] * 2
-    assert ["private-name" in error for error in errors] == [True, True]
-    assert "private-name" not in str(calls)
-    assert world.received == []
+def test_the_proxy_does_not_keep_the_login() -> None:
+    known = digest(CLAUDE.authorization(EVAL))
+    access = login_proxy.Access(CLAUDE, frozenset(), known, lambda: pytest.fail("no call"))
+    assert EVAL not in repr(access)
 
 
 def test_claude_is_called_at_its_real_address() -> None:
@@ -666,7 +738,7 @@ opener = urllib.request.build_opener(
     urllib.request.HTTPSHandler(context=context),
 )
 request = urllib.request.Request("https://provider.test/v1/messages", {json.dumps(ASK).encode()!r})
-request.add_header("Authorization", "Bearer placeholder")
+request.add_header("Authorization", "Bearer {EVAL}")
 print(opener.open(request, timeout=20).read().decode())
 raise SystemExit(7)
 """
@@ -685,4 +757,69 @@ raise SystemExit(7)
         )
     assert (ran.returncode, "message_stop" in ran.stdout) == (7, True), ran.stderr
     assert time.monotonic() - started < 30
-    assert world.received[0][1]["authorization"] == f"Bearer {REAL}"
+    assert world.received[0][1]["authorization"] == f"Bearer {EVAL}"
+
+
+class Clients:
+    """Stands in for the listening socket of the forwarder."""
+
+    def __init__(self, *found: socket.socket | OSError) -> None:
+        self.found = list(found)
+
+    def accept(self) -> tuple[socket.socket, None]:
+        if not self.found:
+            raise KeyboardInterrupt
+        client = self.found.pop(0)
+        if isinstance(client, OSError):
+            raise client
+        return client, None
+
+
+def _forward(clients: Clients, path: str) -> None:
+    with pytest.raises(KeyboardInterrupt):
+        forward._accept(clients, path)  # type: ignore[arg-type]
+
+
+def test_the_forwarder_turns_away_more_clients_than_the_proxy_takes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert forward.MAX_CONNECTIONS == login_proxy.MAX_CONNECTIONS
+    monkeypatch.setattr(forward, "MAX_CONNECTIONS", 2)
+    may_end = threading.Event()
+    monkeypatch.setattr(forward, "_join", lambda *_: may_end.wait(10))
+    pairs = [socket.socketpair() for _ in range(3)]
+    before = threading.active_count()
+    _forward(Clients(*(theirs for _, theirs in pairs)), "x")
+    try:
+        assert threading.active_count() - before == 2
+        ours = pairs[2][0]
+        ours.settimeout(5)
+        assert ours.recv(1) == b""
+    finally:
+        may_end.set()
+        for ours, _ in pairs:
+            ours.close()
+
+
+def test_the_forwarder_goes_on_when_there_are_no_threads_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent can use up its own container. It gets its place back afterwards."""
+    monkeypatch.setattr(forward, "MAX_CONNECTIONS", 1)
+    served = threading.Event()
+    monkeypatch.setattr(forward, "_join", lambda *_: served.set())
+    start, failures = threading.Thread.start, [1, 1]
+
+    def broken(thread: threading.Thread) -> None:
+        if failures:
+            failures.pop()
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", broken)
+    pairs = [socket.socketpair() for _ in range(3)]
+    first, second, third = (theirs for _, theirs in pairs)
+    _forward(Clients(first, OSError(24, "too many open files"), second, third), "x")
+    assert served.wait(5)
+    for ours, _ in pairs:
+        ours.close()

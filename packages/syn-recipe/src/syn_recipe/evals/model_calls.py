@@ -13,13 +13,25 @@ from typing import TYPE_CHECKING, Never
 from syn_recipe.runtime.hook_dispatch import as_object, as_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 
 class RefusedError(Exception):
-    """The text is for the agent, so it holds nothing of the host."""
+    """``why`` is for the agent and the log, so it holds nothing of the host or of the request.
+
+    ``what`` is for the agent only. It is the agent's own text, which could carry a secret out.
+    """
+
+    def __init__(self, why: str, what: str = "") -> None:
+        super().__init__(why)
+        self.why = why
+        self.what = what[:40]
+
+    def alone(self) -> RefusedError:
+        """Without the traceback and the first error, which both hold on to the request."""
+        return RefusedError(self.why, self.what)
 
 
 @dataclass(frozen=True)
@@ -41,7 +53,11 @@ class Provider:
     targets: frozenset[str]
     # Path, body, the body's size in bytes, and the models of the trial. Refuses or says the cost.
     check: Callable[[str, JsonObject, int, frozenset[str]], Cost]
-    login_header: Callable[[str], Mapping[str, str]]
+    # The whole value of the Authorization header.
+    authorization: Callable[[str], str]
+    # What may be passed on besides the login. Compared without regard to case.
+    headers: frozenset[str]
+    betas: frozenset[str]
 
 
 def _once(pairs: list[tuple[str, JsonValue]]) -> JsonObject:
@@ -107,7 +123,7 @@ def _check_blocks(content: JsonValue) -> int:
 def _check_block(block: JsonObject) -> int:
     kind = as_text(block.get("type"))
     if kind not in _CLAUDE_BLOCKS:
-        raise RefusedError(f"content of type {kind[:40]!r} is not allowed")
+        raise RefusedError("content of this type is not allowed", kind)
     attached = _ATTACHMENT_TOKENS.get(kind, 0)
     if "source" in block:
         source = as_object(block["source"])
@@ -126,7 +142,7 @@ def _check_tools(tools: JsonValue) -> None:
     for tool in map(as_object, tools):
         # Every tool with another type runs at the provider, or could.
         if tool.get("type", "custom") != "custom":
-            raise RefusedError(f"the tool type {as_text(tool.get('type'))[:40]!r} is not allowed")
+            raise RefusedError("a tool of this type is not allowed", as_text(tool.get("type")))
 
 
 def _check_context(settings: JsonValue) -> None:
@@ -139,7 +155,7 @@ def _check_context(settings: JsonValue) -> None:
 
 def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]) -> Cost:
     if unknown := sorted(set(body) - _CLAUDE_FIELDS):
-        raise RefusedError(f"the field {unknown[0][:40]!r} is not allowed")
+        raise RefusedError("a field is not allowed", unknown[0])
     if as_text(body.get("model")) not in models:
         raise RefusedError("this trial is for another model")
     _check_tools(body.get("tools", []))
@@ -157,6 +173,34 @@ def _check_claude(path: str, body: JsonObject, size: int, models: frozenset[str]
     return Cost(size + attached + _ADDED_TOKENS, most)
 
 
+# What Claude Code 2.1.351 sent for Opus 5.6, Sonnet 5.6 and Haiku 5.5, recorded without a network.
+# None of the betas lets the provider fetch or run something: that needs a tool, a field or a kind
+# of content, and each of those has its own list above. A newer version can need more of them.
+_CLAUDE_BETAS = frozenset(
+    (
+        *("claude-code-20250219", "oauth-2025-04-20", "effort-2025-11-24"),
+        *("interleaved-thinking-2025-05-14", "thinking-token-count-2026-05-13"),
+        *("thinking-binding-controls-2026-08-01", "per-turn-control-2026-07-01"),
+        *("context-management-2025-06-27", "cache-diagnosis-2026-04-07"),
+        *("extended-cache-ttl-2025-04-11", "prompt-caching-scope-2026-01-05"),
+        *("advanced-tool-use-2025-11-20", "tool-provenance-2026-10-26"),
+        "mid-conversation-tool-changes-2026-07-01",
+        "mid-conversation-system-clear-at-2026-08-21",
+    )
+)
+_CLAUDE_HEADERS = frozenset(
+    (
+        *("accept", "content-type", "user-agent", "anthropic-version", "anthropic-beta"),
+        *("anthropic-dangerous-direct-browser-access", "x-app", "x-client-request-id"),
+        *("x-claude-1p-request-class", "x-claude-code-request-class"),
+        *("x-claude-code-session-id", "x-claude-code-prompt-id"),
+        *("x-claude-code-prev-tool-durations", "x-claude-code-sandy-plover"),
+        *("x-stainless-arch", "x-stainless-lang", "x-stainless-os", "x-stainless-timeout"),
+        *("x-stainless-package-version", "x-stainless-retry-count"),
+        *("x-stainless-runtime", "x-stainless-runtime-version"),
+    )
+)
+
 CLAUDE = Provider(
     host="api.anthropic.com",
     targets=frozenset(
@@ -165,7 +209,9 @@ CLAUDE = Provider(
         for query in ("", "?beta=true")
     ),
     check=_check_claude,
-    login_header=lambda token: {"Authorization": f"Bearer {token}"},
+    authorization=lambda token: f"Bearer {token}",
+    headers=_CLAUDE_HEADERS,
+    betas=_CLAUDE_BETAS,
 )
 
 # The other two follow once their real requests were recorded with a placeholder.
