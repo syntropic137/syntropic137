@@ -118,8 +118,7 @@ class Builder:
         is_plain = bool(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job))
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
-            why: JsonObject = {key: as_text(result.data.get(key)) for key in ("outcome", "reason")}
-            checked = replace(result, data=why if self.says_why and any(why.values()) else {})
+            checked = replace(result, data=self._why(result))
         elif problem := self._problem(result, commit, package, job if is_plain else ""):
             checked = replace(
                 result,
@@ -143,6 +142,10 @@ class Builder:
             # If this job answers later after all, that is not a new build.
             self.mark_used(job)
         return checked
+
+    def _why(self, result: ToolResult) -> JsonObject:
+        why: JsonObject = {key: as_text(result.data.get(key)) for key in ("outcome", "reason")}
+        return why if self.says_why and any(why.values()) else {}
 
     def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
         data = result.data

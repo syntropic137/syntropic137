@@ -17,6 +17,8 @@ from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from email.message import Message
+    from io import BufferedIOBase
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -79,6 +81,31 @@ def install_client(directory: Path, name: str, python: str) -> Path:
     return client
 
 
+def _length_of(headers: Message) -> int:
+    if headers.defects:
+        msg = "the request has malformed headers"
+        raise HookFailure(msg)
+    # Exactly one header may say where the request ends.
+    lengths = headers.get_all("Content-Length", [])
+    is_clear = len(lengths) == 1 and "Transfer-Encoding" not in headers
+    length = lengths[0] if is_clear else ""
+    is_short = len(length) <= len(str(_LONGEST_REQUEST))
+    is_number = is_short and length.isascii() and length.isdigit()
+    if not (is_number and int(length) <= _LONGEST_REQUEST):
+        msg = "the request needs a length, and may not be long"
+        raise HookFailure(msg)
+    return int(length)
+
+
+def _read_request(headers: Message, body: BufferedIOBase) -> JsonObject:
+    length = _length_of(headers)
+    raw = body.read(length)
+    if len(raw) != length:
+        msg = "the request ended early"
+        raise HookFailure(msg)
+    return parse_object(raw, "the request")
+
+
 @contextlib.contextmanager
 def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
     """Answer JSON with JSON until the block ends, and then wait for what is still running.
@@ -87,28 +114,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
     """
 
     class Handler(BaseHTTPRequestHandler):
-        def _request(self) -> JsonObject:
-            if self.headers.defects:
-                msg = "the request has malformed headers"
-                raise HookFailure(msg)
-            # Exactly one header may say where the request ends.
-            lengths = self.headers.get_all("Content-Length", [])
-            is_clear = len(lengths) == 1 and "Transfer-Encoding" not in self.headers
-            length = lengths[0] if is_clear else ""
-            is_short = len(length) <= len(str(_LONGEST_REQUEST))
-            is_number = is_short and length.isascii() and length.isdigit()
-            if not (is_number and int(length) <= _LONGEST_REQUEST):
-                msg = "the request needs a length, and may not be long"
-                raise HookFailure(msg)
-            body = self.rfile.read(int(length))
-            if len(body) != int(length):
-                msg = "the request ended early"
-                raise HookFailure(msg)
-            return parse_object(body, "the request")
-
         def do_POST(self) -> None:
             try:
-                request: JsonObject = self._request()
+                request: JsonObject = _read_request(self.headers, self.rfile)
             except (HookFailure, OSError) as err:
                 request = {"unreadable": str(err)}
             self._say(request)
