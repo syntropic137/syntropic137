@@ -206,6 +206,7 @@ def _answer_with(setup: Setup, code: int, **data: object) -> dict[str, object]:
     """What the agent is told if the tool ends like this."""
     exits = [
         {"code": 0, "class": "pass", "retry": "never"},
+        {"code": 1, "class": "fail", "retry": "after-change"},
         {"code": 3, "class": "no-verdict", "retry": "inspect-first"},
     ]
     (setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", exit_codes=exits))
@@ -235,6 +236,14 @@ def test_the_agent_gets_the_tests_that_the_tool_lists(setup: Setup) -> None:
     counts = {"passed": 1, "failed": 0, "ignored": 0}
     data = _answer_with(setup, 0, tests={"a::b": "ok"}, unfinished_tests=["a::c"], counts=counts)
     assert (data["tests"], data["unfinished_tests"]) == ({"a::b": "ok"}, ["a::c"])
+
+
+def test_a_cleaned_name_hides_no_failure_and_an_empty_list_is_shown(setup: Setup) -> None:
+    counts = {"passed": 1, "failed": 1, "ignored": 0}
+    tests = {"x?token=a": "failed", "x?token=b": "ok"}
+    lists = {"tests": tests, "unfinished_tests": [], "counts": counts, "outcome": "TEST_FAIL"}
+    data = _answer_with(setup, 1, **lists)
+    assert (data["tests"], data["unfinished_tests"]) == ({"x?[removed]": "failed"}, [])
 
 
 def test_without_arguments_the_client_lists_what_there_is(setup: Setup) -> None:
@@ -357,6 +366,7 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
         r"b'GET / HTTP/1.0\r\n\r\n'",
         r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nContent-Length: 9\r\n\r\n{}'",
         r"b'POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}'",
+        r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nno header\r\nTransfer-Encoding: chunked\r\n\r\n{}'",
         # Silent, also in the middle of a header.
         "b''",
         r"b'POST / HTTP/1.0\r\nContent-'",

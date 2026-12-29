@@ -88,6 +88,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
 
     class Handler(BaseHTTPRequestHandler):
         def _request(self) -> JsonObject:
+            if self.headers.defects:
+                msg = "the request has malformed headers"
+                raise HookFailure(msg)
             # Exactly one header may say where the request ends.
             lengths = self.headers.get_all("Content-Length", [])
             is_clear = len(lengths) == 1 and "Transfer-Encoding" not in self.headers

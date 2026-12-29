@@ -29,15 +29,19 @@ if TYPE_CHECKING:
 _COST = ("build_secs", "crates_compiled")
 
 
+def _worst(how: JsonValue) -> int:
+    return {"ok": 0, "ignored": 1}.get(as_text(how), 2)
+
+
 def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     """How each test ended, if the operation lists that."""
     listed: JsonObject = {}
-    if tests := as_object(data.get("tests")):
-        ended: JsonObject = {clean(name): as_text(how) for name, how in tests.items()}
-        listed["tests"] = ended
-    if unfinished := as_texts(data.get("unfinished_tests")):
-        names: list[JsonValue] = [clean(name) for name in unfinished]
-        listed["unfinished_tests"] = names
+    if "tests" in data:
+        # Two names can be the same once they are clean. Then the worse result is shown.
+        ended = sorted(as_object(data["tests"]).items(), key=lambda test: _worst(test[1]))
+        listed["tests"] = {clean(name): as_text(how) for name, how in ended}
+    if "unfinished_tests" in data:
+        listed["unfinished_tests"] = [clean(name) for name in as_texts(data["unfinished_tests"])]
     return listed
 
 
