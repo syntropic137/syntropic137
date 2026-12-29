@@ -29,7 +29,6 @@ from syn_recipe.evals.sandbox import SandboxError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from concurrent.futures import Future
 
     from syn_recipe.evals.gate import Call
 
@@ -353,23 +352,81 @@ def test_an_interrupt_does_not_leave_a_late_container(
     assert docker.there == []
 
 
+def _interrupted(monkeypatch: pytest.MonkeyPatch, kind: type, name: str) -> list[BaseException]:
+    """The next two calls are interrupted."""
+    interrupts: list[BaseException] = [KeyboardInterrupt(), KeyboardInterrupt()]
+    real = getattr(kind, name)
+
+    def call(*args: object, **more: object) -> object:
+        if interrupts:
+            raise interrupts.pop()
+        return real(*args, **more)
+
+    monkeypatch.setattr(kind, name, call)
+    return interrupts
+
+
 @pytest.mark.unit
 def test_interrupts_do_not_stop_the_removal(
     docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     docker.problems = {"ps": [SLOW], "rm": [(1, "busy")]}
-    interrupts = [KeyboardInterrupt(), KeyboardInterrupt()]
-    waiting = containers.wait
-
-    def interrupted(futures: list[Future[None]]) -> None:
-        if interrupts:
-            raise interrupts.pop()
-        waiting(futures)
-
-    monkeypatch.setattr(containers, "wait", interrupted)
+    interrupts = _interrupted(monkeypatch, containers._Remover, "_join")
     with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path)._ready(["agent"]):
         pass
     assert (interrupts, docker.there) == ([], [])
+
+
+@pytest.mark.unit
+def test_a_trial_whose_thread_is_gone_is_removed(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As after an interrupt at a moment when nothing here can catch it."""
+    monkeypatch.setattr(containers, "_WATCH_S", 0.01)
+    # Kept, or python would end it properly.
+    trials = [Container(IMAGE, tmp_path)._ready(["agent"])]
+    thread = threading.Thread(target=trials[0].__enter__)
+    thread.start()
+    thread.join()
+    end = time.monotonic() + 10
+    while (docker.there or docker.calls[-1][0] != "ps") and time.monotonic() < end:
+        time.sleep(0.01)
+    assert docker.there == []
+    assert "rm" in [call[0] for call in docker.calls]
+
+
+@pytest.mark.unit
+def test_a_trial_can_end_while_python_does(tmp_path: Path) -> None:
+    program = f"""
+import subprocess, threading, time
+from pathlib import Path
+from syn_recipe.evals import container as c
+there = []
+def docker(*args):
+    if args[0] == "create": there.append("ours")
+    if args[0] == "rm": there.clear(); print("removed", flush=True)
+    out = {{"image": "null", "container": "bind:false bind:false", "create": "ours"}}
+    return subprocess.CompletedProcess(args, 0, out.get(args[0], "".join(there)), "")
+c._docker, c._RETRY_S = docker, 0.01
+def trial():
+    with c.Container({IMAGE!r}, Path({str(tmp_path)!r}))._ready(["agent"]):
+        time.sleep(1)
+threading.Thread(target=trial).start()
+"""
+    ran = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "removed\n", "")
+
+
+@pytest.mark.unit
+def test_an_interrupt_leaves_nothing_of_the_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = _started(monkeypatch)
+    interrupts = _interrupted(monkeypatch, subprocess.Popen, "wait")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        containers._capture(_python("print('s3' 'cret' * 1000)"), 30, 100_000)
+    assert interrupts == []
+    _nothing_is_left(caught.value, started[0])
 
 
 @pytest.mark.unit
@@ -438,32 +495,46 @@ def test_a_program_that_keeps_the_output_open_does_not_stop_the_host() -> None:
     assert time.monotonic() - started < 15
 
 
+def _started(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+    started: list[subprocess.Popen[bytes]] = []
+    start = subprocess.Popen.__init__
+
+    def init(process: subprocess.Popen[bytes], *args: object, **more: object) -> None:
+        start(process, *args, **more)  # type: ignore[arg-type]
+        started.append(process)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    return started
+
+
+def _nothing_is_left(error: BaseException, process: subprocess.Popen[bytes]) -> None:
+    assert process.stdout is not None
+    assert process.stderr is not None
+    assert (process.stdout.closed, process.stderr.closed) == (True, True)
+    assert process.returncode is not None
+    here = Path(containers.__file__).name
+    frames = [frame for frame, _ in traceback.walk_tb(error.__traceback__)]
+    known = [f.f_locals for f in frames if Path(f.f_code.co_filename).name == here]
+    assert known != []
+    # What the trial printed is not in any variable that the error keeps.
+    assert "s3cret" not in repr(known)
+
+
 @pytest.mark.unit
 def test_an_error_that_is_kept_holds_nothing_of_the_trial(monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[subprocess.Popen[bytes]] = []
-    popen = subprocess.Popen
-
-    def start(*args: object, **more: object) -> subprocess.Popen[bytes]:
-        started.append(popen(*args, **more))  # type: ignore[call-overload]
-        return started[-1]
-
-    monkeypatch.setattr(subprocess, "Popen", start)
+    started = _started(monkeypatch)
     before = threading.active_count()
     errors: list[SandboxError] = []
-    for program, timeout_s in (("while True: print('x' * 1000)", 30), ("time.sleep(60)", 0.5)):
+    printing = "print('s3cret' * 1000, flush=True)"
+    # The program itself is in the variables too, so it does not have the word as printed.
+    printing = printing.replace("s3cret", "s3' 'cret")
+    for program, timeout_s in ((f"while True: {printing}", 30), (f"{printing}; time.sleep(60)", 1)):
         with pytest.raises(SandboxError) as caught:
             containers._capture(_python(program), timeout_s, 100_000)
         errors.append(caught.value)
     assert threading.active_count() == before
     for error, process in zip(errors, started, strict=True):
-        assert process.stdout is not None
-        assert process.stderr is not None
-        assert (process.stdout.closed, process.stderr.closed) == (True, True)
-        assert process.returncode is not None
-        frames = [frame.f_locals for frame, _ in traceback.walk_tb(error.__traceback__)]
-        kept = [text for known in frames for text in known.get("texts", ())]
-        assert kept != []
-        assert not any(kept)
+        _nothing_is_left(error, process)
 
 
 @pytest.mark.unit

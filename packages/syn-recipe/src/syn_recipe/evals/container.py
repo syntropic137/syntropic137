@@ -10,11 +10,10 @@ import os
 import re
 import selectors
 import subprocess
+import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 
@@ -33,6 +32,8 @@ _REMOVE_TIMEOUT_S = 300
 _RETRY_S = 1.0
 # How long docker may still finish a creation that was given up.
 _LATE_S = 60
+# How often the remover looks whether the trial's thread is still there.
+_WATCH_S = 1.0
 # Nobody, so not the user that runs the proxy.
 _USER = "65534:65534"
 # With its digest, so that every trial gets the same one. And never an option of docker.
@@ -132,12 +133,12 @@ class Container:
         label = f"syn-eval-trial={uuid.uuid4().hex}"
         options = [*self._options(), "--label", label]
         _check_volumes(self.image)
-        # Until docker says that it is done. Not even an interrupt can skip that.
-        late_s = _LATE_S
+        remover = _Remover(label)
         try:
+            remover.start()
             made = _docker("create", *options, self.image, *inside)
             if not made.returncode:
-                late_s = 0
+                remover.late_s = 0
             # A warning means that docker left out a limit.
             if made.returncode or made.stderr.strip():
                 msg = f"no container as asked for: {made.stderr.strip()[:500]}"
@@ -146,7 +147,7 @@ class Container:
             _check_mounts(container)
             yield ["docker", "start", "--attach", container]
         finally:
-            _even_if_interrupted(partial(_remove, label, late_s))
+            remover.finish()
 
 
 def _capture(command: list[str], timeout_s: float, most: int) -> Output:
@@ -164,13 +165,15 @@ def _capture(command: list[str], timeout_s: float, most: int) -> Output:
     except subprocess.TimeoutExpired:
         raise SandboxError(_TOO_LONG) from None
     finally:
-        # The container itself goes with ``_ready``.
-        process.kill()
-        process.wait()
-        # An error keeps this function's variables for as long as somebody has the error.
-        for stream, text in zip(streams, texts, strict=True):
-            stream.close()
-            text.clear()
+        try:
+            # An error keeps this function's variables for as long as somebody has the error.
+            for stream, text in zip(streams, texts, strict=True):
+                text.clear()
+                stream.close()
+        finally:
+            # Only the client. The container itself goes with ``_ready``.
+            process.kill()
+            _patiently(process.wait)
 
 
 def _read(
@@ -184,30 +187,68 @@ def _read(
             if time.monotonic() >= end:
                 raise SandboxError(_TOO_LONG)
             for key, _ in selector.select(end - time.monotonic()):
-                # One byte more than allowed is enough to know.
-                part = os.read(key.fd, min(65_536, most + 1 - len(key.data)))
-                key.data.extend(part)
+                before = len(key.data)
+                # One byte more than allowed is enough to know. Not in a variable, see ``_capture``.
+                key.data.extend(os.read(key.fd, min(65_536, most + 1 - before)))
                 if len(key.data) > most:
                     msg = f"the trial printed more than {most} bytes"
                     raise SandboxError(msg)
-                if not part:
+                if len(key.data) == before:
                     selector.unregister(key.fileobj)
 
 
-def _even_if_interrupted(action: Callable[[], None]) -> None:
-    """In a thread of its own, because an interrupt only reaches the main one."""
+def _patiently(wait: Callable[[], object]) -> None:
+    """An interrupt has to wait as well, and comes afterwards."""
     interrupt: KeyboardInterrupt | None = None
-    with ThreadPoolExecutor(1) as pool:
-        done = pool.submit(action)
-        while not done.done():
-            try:
-                wait([done])
-            except KeyboardInterrupt as err:
-                interrupt = err
-    # First its own error, which says that a container may still be running.
-    done.result()
+    while True:
+        try:
+            wait()
+            break
+        except KeyboardInterrupt as err:
+            interrupt = err
     if interrupt:
         raise interrupt
+
+
+class _Remover:
+    """Removes the container of a trial. It is there before the container is.
+
+    So whatever happens to the thread of the trial, at whatever moment, nothing has to be started
+    any more. An interrupt only reaches the main thread, and python waits for this one at its end.
+    """
+
+    def __init__(self, label: str) -> None:
+        # Until docker says that it is done. Not even an interrupt can skip that.
+        self.late_s: float = _LATE_S
+        self._label = label
+        self._owner = threading.current_thread()
+        self._is_over = threading.Event()
+        self._problem: Exception | None = None
+        self._thread = threading.Thread(target=self._run)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._is_over.wait(_WATCH_S) and self._owner.is_alive():
+            pass
+        try:
+            _remove(self._label, self.late_s)
+        except Exception as err:
+            self._problem = err
+
+    def finish(self) -> None:
+        self._is_over.set()
+        try:
+            _patiently(self._join)
+        finally:
+            if self._problem:
+                raise self._problem
+
+    def _join(self) -> None:
+        # One that never started has nothing to remove.
+        if self._thread.is_alive():
+            self._thread.join()
 
 
 def _check_volumes(image: str) -> None:
