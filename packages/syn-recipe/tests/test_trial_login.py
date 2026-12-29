@@ -118,6 +118,18 @@ def test_a_list_of_bytes_is_found_whatever_comes_after_it(style: str, after: str
         Login("LOGIN", "abcdefghijklmnoPqrstuvwxyz").check(stdout=shown.encode())
 
 
+@pytest.mark.parametrize("prefix", ["0x", "0X", "\\x", ""])
+def test_16_digits_of_a_list_of_bytes_are_enough(prefix: str) -> None:
+    digits = b"abcdefghijklmnop".hex()
+    for start in range(len(digits) - 15):
+        shown = "".join(
+            (f", {prefix}" if i % 2 == 0 and i > start else "") + digits[i]
+            for i in range(start, start + 16)
+        )
+        with pytest.raises(LeakError):
+            Login("LOGIN", "abcdefghijklmnop").check(stdout=shown.encode())
+
+
 def test_an_escaped_beginning_is_found_too() -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=b"key=%73k-ant-xyz")

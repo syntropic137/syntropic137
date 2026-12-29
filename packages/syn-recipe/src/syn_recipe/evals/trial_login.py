@@ -23,8 +23,8 @@ _HEX = b"0123456789abcdefABCDEF"
 _NOT_HEX = bytes(set(range(256)) - set(_HEX))
 _ESCAPED = re.compile(rb"%([2-7][0-9a-fA-F])")
 _PLAIN = bytes(range(0x21, 0x7F))
-# As in a list of bytes.
-_PREFIXED = re.compile(rb"0[xX]([0-9a-fA-F]{2})")
+# As in a list of bytes, which may be cut off in the middle of one.
+_PREFIXED = re.compile(rb"0[xX]([0-9a-fA-F]{1,2})")
 # How the logins of the providers begin, for one that is not this trial's. The last one also begins
 # ordinary Base64, so it needs a beginning of its own and the length of a login.
 _PREFIXES = (b"sk-ant-", b"ya29.")
