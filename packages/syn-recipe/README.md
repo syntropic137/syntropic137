@@ -107,7 +107,8 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 What it does not do yet:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
-  and show the sandbox `NEW_DIRECTORY/workspace` and `NEW_DIRECTORY/bin`, nothing else in there.
+  and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in
+  there.
 - It does not apply the recipe's hooks, system prompt or model. `compile` prints what a harness needs
   for the hooks.
 - It does not repeat the recipe's stop checks after the agent has ended. Until it does, an agent that

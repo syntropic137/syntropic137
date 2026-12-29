@@ -580,6 +580,12 @@ def test_half_a_character_is_refused_whatever_the_pattern_says(setup: Setup) -> 
     assert [call["outcome"] for call in setup.calls()] == ["refused"]
 
 
+def test_something_in_the_place_of_the_socket_costs_no_result(setup: Setup) -> None:
+    script = "echo good > value.txt; tool builder test package=core; cd ../bin; rm tool.sock"
+    done = run(setup.order(f"{script}; mkdir tool.sock"))
+    assert (done["exit_code"], done["passed"]) == (0, ["builder test core"])
+
+
 def test_a_directory_that_is_gone_is_how_the_job_ended(setup: Setup) -> None:
     done = run(setup.order(f"rm -r {setup.root}/out/workspace"))
     assert (done["exit_code"], done["commit"], done["passed"]) == (0, None, [])

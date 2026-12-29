@@ -192,4 +192,6 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         # A process that outlived the job could go on sending forever.
         server.hang_up()
         server.server_close()
-        path.unlink(missing_ok=True)
+        # Whoever could write there may have put something else in its place. It is in nobody's way.
+        with contextlib.suppress(OSError):
+            path.unlink()
