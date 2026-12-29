@@ -411,6 +411,50 @@ def test_interrupts_end_a_trial_and_do_not_stop_its_removal(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
+def test_the_trial_of_a_daemon_thread_is_removed_when_python_ends(tmp_path: Path) -> None:
+    after = "threading.Thread(target=trial, daemon=True).start(); time.sleep(1)"
+    started = time.monotonic()
+    ran = subprocess.run(
+        [sys.executable, "-c", _trial(tmp_path, after)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (ran.returncode, ran.stdout) == (0, "started\nremoved\n"), ran.stderr
+    assert time.monotonic() - started < 25
+
+
+@pytest.mark.unit
+def test_an_interrupt_during_the_removal_keeps_no_output(tmp_path: Path) -> None:
+    after = """
+def quick(command, *more):
+    try: return c.Output(0, b"s3cret", b"s3cret")
+    finally: print("ended", flush=True)
+c._capture = quick
+try: trial()
+except KeyboardInterrupt as err:
+    frame, kept = err.__traceback__, []
+    while frame:
+        kept += [frame.tb_frame.f_locals[n] for n in ("outputs",) if n in frame.tb_frame.f_locals]
+        frame = frame.tb_next
+    print(kept != [], any(kept), flush=True)
+"""
+    argv = [sys.executable, "-c", _trial(tmp_path, after)]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as ran:
+        assert ran.stdout is not None
+        assert ran.stdout.readline() == "ended\n"
+        time.sleep(0.3)
+        ran.send_signal(signal.SIGINT)
+        said, problems = ran.communicate(timeout=30)
+    assert (ran.returncode, problems) == (0, "")
+    removed, kept = said.splitlines()
+    assert removed == "removed"
+    # The error does have the list for the output, and it is empty.
+    assert kept == "True False"
+
+
+@pytest.mark.unit
 def test_a_trial_that_nobody_waits_for_is_ended(tmp_path: Path) -> None:
     """As after an interrupt at a moment when nothing here can catch it."""
     after = (

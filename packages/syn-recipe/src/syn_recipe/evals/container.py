@@ -220,9 +220,17 @@ def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
     outputs: list[Output] = []
     problems: list[Exception] = []
 
+    def is_over() -> bool:
+        # When python ends, a daemon stops for good but still counts as alive.
+        is_ending = owner.daemon and not threading.main_thread().is_alive()
+        return is_interrupted.is_set() or is_ending or not owner.is_alive()
+
     def act() -> None:
         try:
-            outputs.append(work(lambda: is_interrupted.is_set() or not owner.is_alive()))
+            outputs.append(work(is_over))
+            # Nobody gets it, and the interrupt would keep it.
+            if is_over():
+                outputs.clear()
         except Exception as err:
             problems.append(err)
         finally:
@@ -230,18 +238,21 @@ def _in_its_own_thread(work: Callable[[Callable[[], bool]], Output]) -> Output:
 
     interrupt: KeyboardInterrupt | None = None
     try:
-        threading.Thread(target=act).start()
+        # Said explicitly, because the thread of a daemon is one too, and python drops those.
+        threading.Thread(target=act, daemon=False).start()
         while not is_done.is_set():
             try:
                 is_done.wait()
             except KeyboardInterrupt as err:
                 is_interrupted.set()
                 interrupt = err
-    except KeyboardInterrupt:
+    except BaseException:
         # Between two steps of this function. The trial ends without being waited for.
         is_interrupted.set()
+        outputs.clear()
         raise
     if interrupt:
+        outputs.clear()
         raise interrupt from (problems[0] if problems else None)
     if problems:
         raise problems[0]
