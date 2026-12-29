@@ -56,7 +56,7 @@ The selfhost stack runs as Docker Compose services on an internal bridge network
 | **redis** | Pub/sub + caching (AOF persistence) | `redis:7-alpine` | 6379 |
 | **minio** | S3-compatible object storage (artifacts, conversations) | `ghcr.io/syntropic137/minio` (mirror, see below) | 9000 |
 | **cloudflared** | Cloudflare Tunnel for external access (optional) | `cloudflare/cloudflared` | — |
-| **envoy-proxy** | Shared Envoy proxy — injects API credentials into agent requests (ISS-43) | Custom (Envoy + token injector) | 8081 |
+| **envoy-proxy** | Shared Envoy proxy: injects an API key into agent requests (ISS-43), passes a plan login unchanged (ADR-024) | Custom (Envoy + token injector) | 8081 |
 | **workspace-*** | Dynamically spawned agent containers (Claude CLI inside Docker, on `agent-net`) | `agentic-workspace-claude-cli` | — |
 
 ### Data Flow

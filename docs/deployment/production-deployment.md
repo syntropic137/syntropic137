@@ -86,7 +86,8 @@ SYN_WORKSPACE_CPU_LIMIT=2.0             # 2 CPUs per workspace
 # SecurityConfig.production(): all capabilities dropped, no-new-privileges,
 # read-only root with tmpfs for scratch, pids limit 256, and the seccomp/AppArmor
 # profiles. agent-net is NOT an internal network: model API calls route through
-# the Envoy proxy, which injects credentials, but other outbound traffic (git to
+# the Envoy proxy, which injects an API key or checks the plan login the agent
+# sends itself (ADR-024), but other outbound traffic (git to
 # github.com and anything else) leaves directly and is not allowlisted. The
 # former SYN_SECURITY_* variables were never applied and were removed (#1805).
 
