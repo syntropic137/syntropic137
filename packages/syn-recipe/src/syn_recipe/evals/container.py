@@ -69,8 +69,8 @@ class Container:
         }
         return [
             *("--init", "--interactive", "--pull", "never"),
-            # Not the one of the image, which could start something else.
-            *("--entrypoint", "python3"),
+            # What the image says about these could start something else, or something more.
+            *("--entrypoint", "python3", "--no-healthcheck", "--workdir", "/tmp"),
             *(("--runtime", self.runtime) if self.runtime else ()),
             *("--network", "none", "--user", _USER, "--cap-drop", "ALL"),
             *("--security-opt", "no-new-privileges", "--read-only"),
@@ -92,7 +92,8 @@ class Container:
         if not _IMAGE.fullmatch(self.image):
             msg = "the image needs a name and a digest"
             raise SandboxError(msg)
-        inside = [_FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
+        # Isolated, so that no variable of the image changes what python3 loads.
+        inside = ["-I", _FORWARD, f"{_MODEL}/model.sock", str(_PORT), *argv]
         # Of this one only, so that no other container is ever removed.
         label = f"syn-eval-trial={uuid.uuid4().hex}"
         options = [*self._options(), "--label", label]

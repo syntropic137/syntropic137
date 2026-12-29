@@ -211,14 +211,23 @@ def test_the_model_is_all_an_agent_can_reach(
 
 @pytest.mark.integration
 def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> None:
-    (tmp_path / "Dockerfile").write_text(f"FROM {image}\nENTRYPOINT echo something else\n")
+    (tmp_path / "Dockerfile").write_text(
+        f"FROM {image}\n"
+        "ENTRYPOINT echo something else\n"
+        "HEALTHCHECK --interval=1s CMD echo something more\n"
+        "WORKDIR /etc\n"
+    )
     built = _docker("build", "--quiet", str(tmp_path))
     options = Container(image, tmp_path)._options()
     try:
-        said = _docker("run", "--rm", *options, built, "-c", "print('ours')")
+        said = _docker("run", "--rm", *options, built, "-c", "import os; print(os.getcwd())")
+        made = _docker("create", *options, built)
+        checks = _docker("inspect", "--format", "{{json .Config.Healthcheck}}", made)
+        _docker("rm", "--force", made)
     finally:
         _docker("rmi", "--force", built)
-    assert said == "ours"
+    assert said == "/tmp"
+    assert json.loads(checks) == {"Test": ["NONE"]}
 
 
 @pytest.mark.integration
@@ -432,3 +441,5 @@ def test_the_agents_arguments_are_not_options_of_docker(docker: Docker, tmp_path
     assert options[options.index("--runtime") + 1] == "runsc"
     assert inside[-3:] == ("agent", "--network", "host")
     assert options[options.index("--entrypoint") + 1] == "python3"
+    assert "--no-healthcheck" in options
+    assert inside[1] == "-I"
