@@ -363,6 +363,9 @@ def test_a_command_that_takes_too_long_is_stopped_with_its_children(setup: Setup
     done = run(setup.order("(sleep 1; echo late > late) & sleep 30", wall_limit_s=0.3))
     assert (done["exit_code"], done["detail"]) == (None, "stopped after 0.3 s")
     assert git("ls-tree", "--name-only", str(done["commit"]), cwd=setup.clone) == "value.txt"
+    # Not only too late for the commit.
+    time.sleep(1.5)
+    assert not (setup.root / "out/workspace/late").exists()
 
 
 def test_a_new_link_is_not_submitted(setup: Setup) -> None:
@@ -395,6 +398,19 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
     run(setup.order(f"ln -s x made-up; tool builder test package=core > {setup.root}/said; true"))
     assert "made-up" in str(setup.said()["detail"])
     assert "made-up" not in json.dumps(setup.calls())
+
+
+def test_a_request_that_the_server_fails_on_is_recorded(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr("http.client.parse_headers", fail)
+    client = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('tool.sock'); "
+    client += "s.sendall(b'POST / HTTP/1.0'); s.shutdown(socket.SHUT_WR); s.recv(99)"
+    assert run(setup.order(f'cd ../bin && {sys.executable} -c "{client}"'))["exit_code"] == 0
+    assert [call["outcome"] for call in setup.calls()] == ["refused"]
 
 
 @pytest.mark.parametrize(

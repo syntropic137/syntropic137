@@ -134,12 +134,15 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
     """
 
     class Handler(BaseHTTPRequestHandler):
-        def parse_request(self) -> bool:
-            is_request = super().parse_request()
-            if not self.requestline.split():
-                # The one thing that the server drops without a word.
-                self._say({"unreadable": "the request has an empty first line"})
-            return is_request
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except Exception:
+                if self._is_answered:
+                    raise
+            # The server drops some requests without a word, and its parser can fail on others.
+            if self.raw_requestline and not self._is_answered:
+                self._say({"unreadable": "the request makes no sense"})
 
         def do_POST(self) -> None:
             try:
@@ -159,6 +162,7 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
             self._say({"unreadable": "the request did not come"})
 
         def _say(self, request: JsonObject) -> None:
+            self._is_answered = True
             status, said = answer(request)
             body = json.dumps(said).encode()
             # The agent may have been stopped while its request ran.
@@ -174,7 +178,8 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         # A client that connects and says nothing must not hold up the end of the job.
         timeout = _SILENCE_S
         # For an answer to a client that never got as far as saying it.
-        request_version, requestline = "HTTP/1.0", ""
+        request_version, requestline, raw_requestline = "HTTP/1.0", "", b""
+        _is_answered = False
 
     server = listen(path, Handler, mode=0o600)
     server.turned_away = lambda: answer({"unreadable": "there was no room or time for it"})
