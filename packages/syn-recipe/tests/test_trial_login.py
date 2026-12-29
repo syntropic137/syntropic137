@@ -130,19 +130,24 @@ def test_16_digits_of_a_list_of_bytes_are_enough(prefix: str) -> None:
             Login("LOGIN", "abcdefghijklmnop").check(stdout=shown.encode())
 
 
-def _dump(raw: bytes, width: int, cell: Callable[[bytes], str], text: bool) -> bytes:
+def _dump(
+    raw: bytes, width: int, cell: Callable[[bytes], str], *, text: bool, indent: str
+) -> bytes:
     lines = []
     for at in range(0, len(raw), width):
         row = raw[at : at + width]
         cells = " ".join(cell(row[i : i + 2]) for i in range(0, len(row), 2))
-        lines.append(f"{at:08x}: {cells}" + (f"  {row.decode()}" if text else ""))
+        lines.append(f"{indent}{at:08x}: {cells}" + (f"  {row.decode()}" if text else ""))
     return "\n".join(lines).encode()
 
 
+@pytest.mark.parametrize("indent", ["", "  ", "\t", "INFO: "])
 @pytest.mark.parametrize("before", range(5))
 @pytest.mark.parametrize("width", [2, 4, 6, 8, 16])
 @pytest.mark.parametrize("tool", ["xxd", "hexdump", "od -c"])
-def test_a_dump_shows_it_however_wide_its_lines_are(tool: str, width: int, before: int) -> None:
+def test_a_dump_shows_it_however_wide_its_lines_are(
+    tool: str, width: int, before: int, indent: str
+) -> None:
     """Written here, because not every machine has the tools."""
     cells: dict[str, Callable[[bytes], str]] = {
         "xxd": lambda pair: pair.hex(),
@@ -151,7 +156,18 @@ def test_a_dump_shows_it_however_wide_its_lines_are(tool: str, width: int, befor
     }
     raw = b"x" * before + TOKEN[:16].encode() + b"y" * (before % 2)
     with pytest.raises(LeakError):
-        Login("LOGIN", TOKEN[:16]).check(stdout=_dump(raw, width, cells[tool], tool == "xxd"))
+        Login("LOGIN", TOKEN[:16]).check(
+            stdout=_dump(raw, width, cells[tool], text=tool == "xxd", indent=indent)
+        )
+
+
+def test_a_login_across_two_rows_of_hexdump_is_found() -> None:
+    dump = (
+        b"00000000  68 65 61 64 65 72 20 74  65 78 74 3a 61 62 63 64  |header text:abcd|\n"
+        b"00000010  65 66 67 68                                       |efgh|\n"
+    )
+    with pytest.raises(LeakError):
+        Login("LOGIN", "abcdefghijklmnop").check(stdout=dump)
 
 
 def test_an_escaped_beginning_is_found_too() -> None:

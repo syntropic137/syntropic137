@@ -25,9 +25,10 @@ _ESCAPED = re.compile(rb"%([2-7][0-9a-fA-F])")
 _PLAIN = bytes(range(0x21, 0x7F))
 # As in a list of bytes, which may be cut off in the middle of one.
 _PREFIXED = re.compile(rb"0[xX]([0-9a-fA-F]{1,2})")
-# What xxd, hexdump and od write before each line, and the text that xxd writes after it.
-_OFFSETS = re.compile(rb"^[0-9a-fA-F]{6,16}:?[ \t]+", re.MULTILINE)
-_TEXT_COLUMN = re.compile(rb"  .*$", re.MULTILINE)
+# What xxd, hexdump and od write before each line, and whatever a log or an indent put before that.
+_OFFSETS = re.compile(rb"^.*?(?<![0-9a-fA-F])[0-9a-fA-F]{6,16}:?[ \t]+", re.MULTILINE)
+# The text that xxd and "hexdump -C" write after it. The second also has two blanks in the middle.
+_TEXT_COLUMNS = (re.compile(rb"  .*$", re.MULTILINE), re.compile(rb"  \|.*$", re.MULTILINE))
 # How the logins of the providers begin, for one that is not this trial's. The last one also begins
 # ordinary Base64, so it needs a beginning of its own and the length of a login.
 _PREFIXES = (b"sk-ant-", b"ya29.")
@@ -108,7 +109,7 @@ def _shows(text: bytes, parts: set[bytes], token: str) -> bool:
     # Both ways, because "0x" can also be a last digit and what comes after it.
     listed = (_PREFIXED.sub(rb"\1", form) for form in (text, joined))
     lines = _OFFSETS.sub(b"", text)
-    dumped = (text, *listed, lines, _TEXT_COLUMN.sub(b"", lines))
+    dumped = (text, *listed, lines, *(column.sub(b"", lines) for column in _TEXT_COLUMNS))
     forms = {form.translate(None, _NOT_HEX).lower() for form in dumped}
     # As od writes characters.
     forms.add(lines.translate(None, _BLANKS))
