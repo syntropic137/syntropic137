@@ -6,12 +6,15 @@ The runner does not use this yet.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import selectors
 import subprocess
-import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 
@@ -19,7 +22,7 @@ from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.runtime import forward
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 _MODEL = "/run/model"
 _FORWARD = "/run/forward.py"
@@ -46,8 +49,7 @@ _KEYS = (
 _RUNTIMES = ("runsc", "runc")
 # Of what a trial prints. The host keeps it in memory, where no limit of the container holds.
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
-# For the last bytes to arrive after the end of the command.
-_DRAIN_TIMEOUT_S = 10
+_TOO_LONG = "the trial took too long"
 
 
 @dataclass(frozen=True)
@@ -144,58 +146,68 @@ class Container:
             _check_mounts(container)
             yield ["docker", "start", "--attach", container]
         finally:
-            _remove(label, late_s)
+            _even_if_interrupted(partial(_remove, label, late_s))
 
 
 def _capture(command: list[str], timeout_s: float, most: int) -> Output:
     """Ends ``command`` as soon as one of its streams is longer than ``most``."""
     process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        # So that a read returns what is there, and never more than it asked for.
-        bufsize=0,
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
-    is_too_much = threading.Event()
-
-    def read(stream: IO[bytes], found: bytearray) -> None:
-        # One byte more than allowed is enough to know.
-        while part := stream.read(min(65_536, most + 1 - len(found))):
-            found += part
-            if len(found) > most:
-                is_too_much.set()
-                process.kill()
-                return
-
-    streams = [cast("IO[bytes]", process.stdout), cast("IO[bytes]", process.stderr)]
-    texts = [bytearray(), bytearray()]
-    readers = [
-        threading.Thread(target=read, args=pair, daemon=True)
-        for pair in zip(streams, texts, strict=True)
-    ]
+    streams = (cast("IO[bytes]", process.stdout), cast("IO[bytes]", process.stderr))
+    texts = (bytearray(), bytearray())
+    end = time.monotonic() + timeout_s
     try:
-        for reader in readers:
-            reader.start()
-        process.wait(timeout_s)
-        for reader in readers:
-            reader.join(_DRAIN_TIMEOUT_S)
+        _read(streams, texts, end, most)
+        code = process.wait(max(0, end - time.monotonic()))
+        return Output(code, bytes(texts[0]), bytes(texts[1]))
     except subprocess.TimeoutExpired:
-        msg = "the trial took too long"
-        raise SandboxError(msg) from None
+        raise SandboxError(_TOO_LONG) from None
     finally:
-        # Also after an interrupt. The container itself goes with ``_ready``.
+        # The container itself goes with ``_ready``.
         process.kill()
         process.wait()
-    if is_too_much.is_set():
-        msg = f"the trial printed more than {most} bytes"
-        raise SandboxError(msg)
-    if any(reader.is_alive() for reader in readers):
-        msg = "the output of the trial did not end"
-        raise SandboxError(msg)
-    for stream in streams:
-        stream.close()
-    return Output(process.returncode, *map(bytes, texts))
+        # An error keeps this function's variables for as long as somebody has the error.
+        for stream, text in zip(streams, texts, strict=True):
+            stream.close()
+            text.clear()
+
+
+def _read(
+    streams: tuple[IO[bytes], IO[bytes]], texts: tuple[bytearray, bytearray], end: float, most: int
+) -> None:
+    """Until both have ended. In one thread, so that nothing is left waiting for a stream."""
+    with selectors.DefaultSelector() as selector:
+        for stream, text in zip(streams, texts, strict=True):
+            selector.register(stream, selectors.EVENT_READ, text)
+        while selector.get_map():
+            if time.monotonic() >= end:
+                raise SandboxError(_TOO_LONG)
+            for key, _ in selector.select(end - time.monotonic()):
+                # One byte more than allowed is enough to know.
+                part = os.read(key.fd, min(65_536, most + 1 - len(key.data)))
+                key.data.extend(part)
+                if len(key.data) > most:
+                    msg = f"the trial printed more than {most} bytes"
+                    raise SandboxError(msg)
+                if not part:
+                    selector.unregister(key.fileobj)
+
+
+def _even_if_interrupted(action: Callable[[], None]) -> None:
+    """In a thread of its own, because an interrupt only reaches the main one."""
+    interrupt: KeyboardInterrupt | None = None
+    with ThreadPoolExecutor(1) as pool:
+        done = pool.submit(action)
+        while not done.done():
+            try:
+                wait([done])
+            except KeyboardInterrupt as err:
+                interrupt = err
+    # First its own error, which says that a container may still be running.
+    done.result()
+    if interrupt:
+        raise interrupt
 
 
 def _check_volumes(image: str) -> None:

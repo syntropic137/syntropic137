@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +29,7 @@ from syn_recipe.evals.sandbox import SandboxError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from concurrent.futures import Future
 
     from syn_recipe.evals.gate import Call
 
@@ -352,6 +354,25 @@ def test_an_interrupt_does_not_leave_a_late_container(
 
 
 @pytest.mark.unit
+def test_interrupts_do_not_stop_the_removal(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.problems = {"ps": [SLOW], "rm": [(1, "busy")]}
+    interrupts = [KeyboardInterrupt(), KeyboardInterrupt()]
+    waiting = containers.wait
+
+    def interrupted(futures: list[Future[None]]) -> None:
+        if interrupts:
+            raise interrupts.pop()
+        waiting(futures)
+
+    monkeypatch.setattr(containers, "wait", interrupted)
+    with pytest.raises(KeyboardInterrupt), Container(IMAGE, tmp_path)._ready(["agent"]):
+        pass
+    assert (interrupts, docker.there) == ([], [])
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("limit", ["memory_bytes", "cpus", "processes"])
 @pytest.mark.parametrize("value", [0, -1])
 def test_a_limit_cannot_be_turned_off(
@@ -409,15 +430,40 @@ def test_a_trial_that_takes_too_long_is_ended() -> None:
 
 
 @pytest.mark.unit
-def test_a_program_that_keeps_the_output_open_does_not_stop_the_host(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(containers, "_DRAIN_TIMEOUT_S", 0.2)
-    program = (
-        "import subprocess\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])"
-    )
-    with pytest.raises(SandboxError, match="did not end"):
-        containers._capture(_python(program), 30, 1000)
+def test_a_program_that_keeps_the_output_open_does_not_stop_the_host() -> None:
+    other = "[sys.executable, '-c', 'import time; time.sleep(20)']"
+    started = time.monotonic()
+    with pytest.raises(SandboxError, match="too long"):
+        containers._capture(_python(f"import subprocess\nsubprocess.Popen({other})"), 2, 1000)
+    assert time.monotonic() - started < 15
+
+
+@pytest.mark.unit
+def test_an_error_that_is_kept_holds_nothing_of_the_trial(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[subprocess.Popen[bytes]] = []
+    popen = subprocess.Popen
+
+    def start(*args: object, **more: object) -> subprocess.Popen[bytes]:
+        started.append(popen(*args, **more))  # type: ignore[call-overload]
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    before = threading.active_count()
+    errors: list[SandboxError] = []
+    for program, timeout_s in (("while True: print('x' * 1000)", 30), ("time.sleep(60)", 0.5)):
+        with pytest.raises(SandboxError) as caught:
+            containers._capture(_python(program), timeout_s, 100_000)
+        errors.append(caught.value)
+    assert threading.active_count() == before
+    for error, process in zip(errors, started, strict=True):
+        assert process.stdout is not None
+        assert process.stderr is not None
+        assert (process.stdout.closed, process.stderr.closed) == (True, True)
+        assert process.returncode is not None
+        frames = [frame.f_locals for frame, _ in traceback.walk_tb(error.__traceback__)]
+        kept = [text for known in frames for text in known.get("texts", ())]
+        assert kept != []
+        assert not any(kept)
 
 
 @pytest.mark.unit
