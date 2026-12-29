@@ -59,6 +59,8 @@ class Builder:
     refused: int = 0
     # When each build started and ended.
     times: list[tuple[float, float]] = field(default_factory=list)
+    # Whether a build without a verdict keeps the tool's word on why. It is no proof of anything.
+    says_why: bool = False
     # Held for one build at a time: they share the checkout.
     turn: threading.RLock = field(default_factory=threading.RLock)
 
@@ -116,7 +118,8 @@ class Builder:
         is_plain = bool(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job))
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
-            checked = replace(result, data={})
+            why: JsonObject = {key: as_text(result.data.get(key)) for key in ("outcome", "reason")}
+            checked = replace(result, data=why if self.says_why and any(why.values()) else {})
         elif problem := self._problem(result, commit, package, job if is_plain else ""):
             checked = replace(
                 result,

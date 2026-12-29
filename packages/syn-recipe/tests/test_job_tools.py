@@ -202,6 +202,41 @@ def test_the_agent_gets_nothing_beyond_the_contract(setup: Setup, asks: str, say
     assert not (setup.root / "control/turn").exists()
 
 
+def _answer_with(setup: Setup, code: int, **data: object) -> dict[str, object]:
+    """What the agent is told if the tool ends like this."""
+    exits = [
+        {"code": 0, "class": "pass", "retry": "never"},
+        {"code": 3, "class": "no-verdict", "retry": "inspect-first"},
+    ]
+    (setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", exit_codes=exits))
+    setup.ask(exit_codes=exits)
+    script = (setup.installed / "build.py").read_text()
+    script = script.replace('    "packages": [package],', f'    **{data!r}, "packages": [package],')
+    script = script.replace("sys.exit(0 if passed else 1)", f"sys.exit({code})")
+    (setup.installed / "build.py").write_text(script)
+    setup.register()
+    run(
+        setup.order(
+            f"echo good > value.txt; tool builder test package=core > {setup.root}/said; true"
+        )
+    )
+    said = setup.said()
+    assert isinstance(said["data"], dict)
+    return said["data"]
+
+
+def test_the_agent_can_read_why_there_is_no_verdict(setup: Setup) -> None:
+    data = _answer_with(setup, 3, reason="no worker is free")
+    assert (data["outcome"], data["reason"]) == ("PASS", "no worker is free")
+    assert setup.calls()[0]["outcome"] == "no-verdict"
+
+
+def test_the_agent_gets_the_tests_that_the_tool_lists(setup: Setup) -> None:
+    counts = {"passed": 1, "failed": 0, "ignored": 0}
+    data = _answer_with(setup, 0, tests={"a::b": "ok"}, unfinished_tests=["a::c"], counts=counts)
+    assert (data["tests"], data["unfinished_tests"]) == ({"a::b": "ok"}, ["a::c"])
+
+
 def test_without_arguments_the_client_lists_what_there_is(setup: Setup) -> None:
     run(setup.order(f"tool > {setup.root}/said"))
     about = {"takes": ["package"], "about": ""}
@@ -321,6 +356,7 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
         r"b'POST / HTTP/1.0\r\nContent-Length: ' + b'9' * 5000 + b'\r\n\r\n'",
         r"b'GET / HTTP/1.0\r\n\r\n'",
         r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nContent-Length: 9\r\n\r\n{}'",
+        r"b'POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}'",
         # Silent, also in the middle of a header.
         "b''",
         r"b'POST / HTTP/1.0\r\nContent-'",

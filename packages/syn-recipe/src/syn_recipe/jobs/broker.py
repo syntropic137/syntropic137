@@ -14,11 +14,11 @@ from syn_recipe.evals.broker import RequestRefusedError, build_workspace, for_th
 from syn_recipe.evals.sockets import answering, install_client
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry
-from syn_recipe.runtime.hook_dispatch import as_object, as_text
+from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import ToolResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
     from syn_recipe.evals.broker import Builder, Submission
@@ -27,6 +27,18 @@ if TYPE_CHECKING:
 
 # What a build says about its own cost. For the record, not for the agent.
 _COST = ("build_secs", "crates_compiled")
+
+
+def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
+    """How each test ended, if the operation lists that."""
+    listed: JsonObject = {}
+    if tests := as_object(data.get("tests")):
+        ended: JsonObject = {clean(name): as_text(how) for name, how in tests.items()}
+        listed["tests"] = ended
+    if unfinished := as_texts(data.get("unfinished_tests")):
+        names: list[JsonValue] = [clean(name) for name in unfinished]
+        listed["unfinished_tests"] = names
+    return listed
 
 
 @dataclass(frozen=True)
@@ -136,7 +148,7 @@ class Desk:
         if not result.data:
             return result.as_json()
         clean = self.builders[ref].clean
-        data = for_the_agent(result.data, clean)
+        data = for_the_agent(result.data, clean) | _tests_in(result.data, clean)
         return result.as_json() | {"detail": clean(result.detail), "data": data}
 
     def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> None:

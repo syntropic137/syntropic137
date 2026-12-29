@@ -88,9 +88,10 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
 
     class Handler(BaseHTTPRequestHandler):
         def _request(self) -> JsonObject:
-            # Two of them could disagree on where the request ends.
+            # Exactly one header may say where the request ends.
             lengths = self.headers.get_all("Content-Length", [])
-            length = lengths[0] if len(lengths) == 1 else ""
+            is_clear = len(lengths) == 1 and "Transfer-Encoding" not in self.headers
+            length = lengths[0] if is_clear else ""
             is_short = len(length) <= len(str(_LONGEST_REQUEST))
             is_number = is_short and length.isascii() and length.isdigit()
             if not (is_number and int(length) <= _LONGEST_REQUEST):
