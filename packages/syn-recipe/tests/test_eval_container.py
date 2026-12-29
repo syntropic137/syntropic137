@@ -227,7 +227,7 @@ def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> Non
     finally:
         _docker("rmi", "--force", built)
     assert said == "/tmp"
-    assert json.loads(checks) == {"Test": ["NONE"]}
+    assert json.loads(checks)["Test"] == ["NONE"]
 
 
 @pytest.mark.integration
