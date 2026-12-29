@@ -66,8 +66,7 @@ def test_any_16_characters_of_it_are_enough(way: str) -> None:
             LOGIN.check(stdout=b"?" * (start % 9) + WAYS[way](TOKEN[start : start + 16].encode()))
 
 
-# With something between the digits, 16 characters hold only a few of the login.
-@pytest.mark.parametrize("way", [w for w in WAYS if "lines" not in w and not w.startswith("hex ")])
+@pytest.mark.parametrize("way", ["base64", "base64 for addresses", "hex", "HEX"])
 @pytest.mark.parametrize("token", [TOKEN, TOKEN[:17], TOKEN[:16]], ids=["long", "17", "16"])
 def test_any_16_characters_of_its_other_forms_are_enough(way: str, token: str) -> None:
     form = WAYS[way](token.encode())
@@ -81,18 +80,26 @@ def test_fewer_are_not() -> None:
         LOGIN.check(stdout=b"?" * (start % 9) + TOKEN[start : start + 15].encode() + b"?")
 
 
-@pytest.mark.parametrize("prefix", ["sk-ant-", "ya29.", "eyJ"])
-def test_a_login_of_somebody_else_is_found_by_its_beginning(prefix: str) -> None:
+@pytest.mark.parametrize("other", ["sk-ant-abc", "ya29.abc", "eyJhbGciOiJSUzI1NiJ9.eyJ"])
+@pytest.mark.parametrize("before", ["", "key: ", '"'])
+def test_a_login_of_somebody_else_is_found_by_its_beginning(before: str, other: str) -> None:
     with pytest.raises(LeakError):
-        LOGIN.check(stdout=f"key={prefix}abc".encode())
+        LOGIN.check(stdout=f"{before}{other}".encode())
 
 
-@pytest.mark.parametrize("form", ["abcdef%7Eghijklmnopqrst", "abcdef~ghijklmnopqrst"])
-def test_tools_do_not_agree_on_what_to_escape(form: str) -> None:
-    login = Login("LOGIN", "abcdef~ghijklmnopqrst")
-    for start in range(len(form) - 15):
+@pytest.mark.parametrize("text", ["sha512-abceyJhbGciOiJSUzI1NiJ9xyz==", "eyJ", "eyJhIjoxfQ=="])
+def test_ordinary_base64_is_no_login(text: str) -> None:
+    LOGIN.check(stdout=text.encode())
+
+
+@pytest.mark.parametrize("escaped", ["", "~", "!", "~!/=", "abcdef~!/="])
+def test_it_does_not_matter_what_a_tool_escapes(escaped: str) -> None:
+    token = "abcdef~ghi!klm/nop=qrst"
+    for start in range(len(token) - 15):
+        part = token[start : start + 16]
+        shown = "".join(f"%{ord(c):02X}" if c in escaped else c for c in part)
         with pytest.raises(LeakError):
-            login.check(stdout=form[start : start + 16].encode())
+            Login("LOGIN", token).check(stdout=shown.encode())
 
 
 @pytest.mark.parametrize("around", [b"%b", b"0x%b", b"%bxyz", b"0%bx"])
@@ -101,6 +108,14 @@ def test_what_is_beside_hex_does_not_hide_it(around: bytes) -> None:
     for digits in (b"ijklmnoP".hex(), b"ijklmnoP".hex().upper()):
         with pytest.raises(LeakError):
             login.check(stdout=around % digits.encode())
+
+
+@pytest.mark.parametrize("style", ["0x%02x", "0X%02X", "0x%02X"])
+@pytest.mark.parametrize("after", ["", "xyz", "xab"])
+def test_a_list_of_bytes_is_found_whatever_comes_after_it(style: str, after: str) -> None:
+    shown = ", ".join(style % byte for byte in b"ijklmnoP") + after
+    with pytest.raises(LeakError):
+        Login("LOGIN", "abcdefghijklmnoPqrstuvwxyz").check(stdout=shown.encode())
 
 
 def test_an_escaped_beginning_is_found_too() -> None:

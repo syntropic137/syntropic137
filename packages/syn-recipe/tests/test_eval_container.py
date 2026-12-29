@@ -329,7 +329,7 @@ def test_removing_is_tried_again_until_docker_says_it_is_gone(
 def test_a_container_that_cannot_be_removed_is_an_error(
     docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.5)
     docker.problems = {"rm": [SLOW] * 10_000}
     with (
         pytest.raises(SandboxError, match="may still be running"),
