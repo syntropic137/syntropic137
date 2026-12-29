@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -26,7 +27,6 @@ from syn_recipe.evals.sandbox import SandboxError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from syn_recipe.evals.gate import Call
 
@@ -37,74 +37,7 @@ MODEL = "claude-opus-5-6"
 REAL = "the-real-login"
 
 # Runs in the container and tells what worked.
-PROBE = r"""
-import http.client, json, os, socket, ssl, sys
-
-def works(action):
-    try:
-        action()
-    except OSError:
-        return False
-    return True
-
-def reach(host, port):
-    socket.create_connection((host, port), timeout=3).close()
-
-def call(body):
-    context = ssl.create_default_context(cafile="/run/model/ca.pem")
-    connection = http.client.HTTPSConnection("127.0.0.1", 8080, context=context, timeout=20)
-    connection.set_tunnel("provider.test", 443)
-    connection.request("POST", "/v1/messages", json.dumps(body), {"Authorization": "Bearer placeholder"})
-    response = connection.getresponse()
-    return [response.status, response.read().decode()]
-
-def tunnel(target):
-    with socket.create_connection(("127.0.0.1", 8080), timeout=10) as client:
-        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
-        return client.recv(100).decode().split()[1]
-
-def files(top):
-    return {os.path.join(d, n): open(os.path.join(d, n), "rb").read().decode("latin1")
-            for d, _, names in os.walk(top) for n in names if not n.endswith(".sock")}
-
-def flags(point):
-    # Of the last mount there, as the kernel applies them.
-    lines = [l.split(" ") for l in open("/proc/self/mountinfo") if l.split(" ")[4] == point]
-    return lines[-1][5].split(",") if lines else []
-
-def limit(name):
-    try:
-        return open(f"/sys/fs/cgroup/{name}").read().strip()
-    except OSError:
-        return None
-
-host, port = sys.argv[1], int(sys.argv[2])
-ask = {"model": "claude-opus-5-6", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}
-search = {"type": "web_search_20260318", "name": "web_search"}
-status = dict(l.split(":\t", 1) for l in open("/proc/self/status").read().splitlines() if ":\t" in l)
-found = {
-    "reached": [f"{h}:{p}" for h, p in [(host, port), ("1.1.1.1", 443), ("169.254.169.254", 80),
-                ("100.100.100.100", 53), ("2606:4700:4700::1111", 443)] if works(lambda: reach(h, p))],
-    "resolved": works(lambda: socket.getaddrinfo("example.com", 443)),
-    "uid": os.getuid(),
-    "capabilities": status["CapEff"].strip(),
-    "no_new_privileges": status["NoNewPrivs"].strip(),
-    "read_only": [p for p in ("/", "/run/model", "/run/forward.py") if "ro" in flags(p)],
-    "limits": [limit(n) for n in ("memory.max", "memory.swap.max", "pids.max", "cpu.max")],
-    "wrote": [p for p in ("/x", "/run/model/x", "/run/forward.py", "/etc/x")
-              if works(lambda: open(p, "a").close())],
-    "removed_the_socket": os.path.exists("/run/model/model.sock")
-                          and works(lambda: os.unlink("/run/model/model.sock")),
-}
-if os.path.exists("/run/model/model.sock"):
-    found |= {
-        "answer": call(ask),
-        "search": call(ask | {"tools": [search]})[0],
-        "tunnels": [tunnel(t) for t in ("github.com:443", f"{host}:{port}", "169.254.169.254:80")],
-        "sees": json.dumps([dict(os.environ), files("/run/model")]),
-    }
-print(json.dumps(found))
-"""
+PROBE = (Path(__file__).parent / "_container_probe.py").read_text()
 
 
 def _docker(*args: str) -> str:
