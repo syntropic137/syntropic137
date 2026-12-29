@@ -320,12 +320,17 @@ def test_the_record_repeats_nothing_from_a_refused_request(setup: Setup) -> None
         r"b'POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n{'",
         r"b'POST / HTTP/1.0\r\nContent-Length: ' + b'9' * 5000 + b'\r\n\r\n'",
         r"b'GET / HTTP/1.0\r\n\r\n'",
-        # Silent in the middle of a header.
+        r"b'POST / HTTP/1.0\r\nContent-Length: 2\r\nContent-Length: 9\r\n\r\n{}'",
+        # Silent, also in the middle of a header.
+        "b''",
         r"b'POST / HTTP/1.0\r\nContent-'",
     ],
 )
 def test_a_request_that_cannot_be_read_is_recorded_too(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch, request_: str
+    setup: Setup,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    request_: str,
 ) -> None:
     monkeypatch.setattr("syn_recipe.evals.sockets._SILENCE_S", 2)
     client = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('tool.sock'); "
@@ -333,6 +338,18 @@ def test_a_request_that_cannot_be_read_is_recorded_too(
     script = f'cd ../bin && {sys.executable} -c "{client}"'
     assert run(setup.order(script))["exit_code"] == 0
     assert [call["outcome"] for call in setup.calls()] == ["refused"]
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_verdict_that_is_not_on_record_does_not_count(setup: Setup) -> None:
+    calls = setup.root / "out/calls.jsonl"
+    script = f"""
+        echo good > value.txt; rm {calls}; mkdir {calls}
+        tool builder test package=core > {setup.root}/said; true
+    """
+    with pytest.raises(IsADirectoryError):
+        run(setup.order(script))
+    assert setup.said()["outcome"] == "unknown"
 
 
 def test_a_request_that_ends_early_is_not_carried_out(setup: Setup) -> None:

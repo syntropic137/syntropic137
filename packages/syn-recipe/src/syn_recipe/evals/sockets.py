@@ -88,7 +88,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
 
     class Handler(BaseHTTPRequestHandler):
         def _request(self) -> JsonObject:
-            length = self.headers.get("Content-Length", "")
+            # Two of them could disagree on where the request ends.
+            lengths = self.headers.get_all("Content-Length", [])
+            length = lengths[0] if len(lengths) == 1 else ""
             is_short = len(length) <= len(str(_LONGEST_REQUEST))
             is_number = is_short and length.isascii() and length.isdigit()
             if not (is_number and int(length) <= _LONGEST_REQUEST):
@@ -133,7 +135,7 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         # A client that connects and says nothing must not hold up the end of the job.
         timeout = _SILENCE_S
         # For an answer to a client that never got as far as saying it.
-        request_version = "HTTP/1.0"
+        request_version, requestline = "HTTP/1.0", ""
 
     server = listen(path, Handler, mode=0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()

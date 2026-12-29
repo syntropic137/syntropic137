@@ -76,7 +76,15 @@ class Desk:
         else:
             result = self._build(ask)
             asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
-        self._write(asked, result, time.monotonic() - started)
+        try:
+            self._write(asked, result, time.monotonic() - started)
+        except OSError as err:
+            # A verdict that is not on record does not count.
+            self.broken = err
+            result = self._failed(ask)
+        if result.outcome is ExitClass.PASS:
+            about = f"{ask.ref} {ask.operation} {dict(ask.inputs)['package']}"
+            self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
         return 200, self._shown(ask.ref, result)
 
     def _menu(self) -> JsonObject:
@@ -110,25 +118,19 @@ class Desk:
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
     def _build(self, ask: Ask) -> ToolResult:
-        package = dict(ask.inputs)["package"]
-        submission = replace(self.submission, package=package)
+        submission = replace(self.submission, package=dict(ask.inputs)["package"])
         try:
-            result = build_workspace(self.builders[ask.ref], submission, ask.operation)
+            return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
             return self._refused(ask, str(err))
         except Exception as err:
-            # The operator's side failed. The job is stopped for it, and the agent told nothing.
             self.broken = err
-            retry = Retry.INSPECT_FIRST
-            return replace(
-                self._refused(ask, "the broker failed"),
-                outcome=ExitClass.UNKNOWN,
-                retry=retry,
-            )
-        if result.outcome is ExitClass.PASS:
-            about = f"{ask.ref} {ask.operation} {package}"
-            self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
-        return result
+            return self._failed(ask)
+
+    def _failed(self, ask: Ask) -> ToolResult:
+        """The operator's side failed. The job is stopped for it, and the agent told nothing."""
+        said = self._refused(ask, "the broker failed")
+        return replace(said, outcome=ExitClass.UNKNOWN, retry=Retry.INSPECT_FIRST)
 
     def _shown(self, ref: str, result: ToolResult) -> JsonObject:
         if not result.data:

@@ -14,7 +14,9 @@ or not, so there is nothing to push:
 - `pass`: this exact version of your files passed. Any later edit needs a new run.
 - `fail`: your change is wrong. `data.failed` and `data.log_tail` say where.
 - `refused`: the request was wrong. Correct it; do not repeat it.
-- `no-verdict` or `unknown`: nothing was decided about your change. Try once more, then say so.
+- `no-verdict`: nothing was decided about your change. Read `detail` and `data` first. If they blame
+  the service and not your files, try once more; otherwise, or if that fails too, say so at the end.
+- `unknown`: that build may still be running, so do not ask for it again. Say so at the end.
 
 Write the failing test first, run it to see it fail for the right reason, then make it pass.
 
