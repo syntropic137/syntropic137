@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,7 @@ import pytest
 import yaml
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.sockets import listen
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
@@ -430,6 +433,25 @@ def test_a_verdict_that_is_not_on_record_does_not_count(setup: Setup) -> None:
     with pytest.raises(IsADirectoryError):
         run(setup.order(script))
     assert setup.said()["outcome"] == "unknown"
+
+
+def test_requests_that_still_wait_at_the_end_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[object] = []
+
+    def answer(request: dict[str, object]) -> tuple[int, dict[str, object]]:
+        seen.append(request)
+        return 200, {}
+
+    # The full path would be too long for a socket.
+    monkeypatch.chdir(tmp_path)
+    server = listen(tmp_path / "s", BaseHTTPRequestHandler, mode=0o600)
+    with server, socket.socket(socket.AF_UNIX) as client:
+        server.turned_away = lambda: answer({"unreadable": "late"})
+        client.connect("s")
+        server.turn_away_who_waits()
+    assert seen == [{"unreadable": "late"}]
 
 
 def test_a_client_that_finds_no_room_is_recorded_too(setup: Setup) -> None:

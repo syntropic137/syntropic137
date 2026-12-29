@@ -51,6 +51,17 @@ class Server(ThreadingUnixStreamServer):
         self._open.add(request)
         super().process_request(request, client_address)
 
+    def turn_away_who_waits(self) -> None:
+        """After ``shutdown``. Not without end: someone may go on connecting."""
+        self.socket.setblocking(False)
+        for _ in range(self.request_queue_size):
+            try:
+                waiting, _ = self.socket.accept()
+            except OSError:
+                return
+            waiting.close()
+            self.turned_away()
+
     def hang_up(self) -> None:
         """After ``shutdown``: read no more from anyone. What is being answered still is."""
         for request in [*self._open]:
@@ -158,12 +169,13 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         request_version, requestline = "HTTP/1.0", ""
 
     server = listen(path, Handler, mode=0o600)
-    server.turned_away = lambda: answer({"unreadable": "too many requests at once"})
+    server.turned_away = lambda: answer({"unreadable": "there was no room or time for it"})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield
     finally:
         server.shutdown()
+        server.turn_away_who_waits()
         # A process that outlived the job could go on sending forever.
         server.hang_up()
         server.server_close()
