@@ -8,6 +8,7 @@ license = { text = "MIT" }
 authors = [{ name = "Syn137 Team" }]
 
 dependencies = [
+    "cryptography>=46",
     "pydantic>=2.12.5",
     "pyyaml>=6.0",
 ]

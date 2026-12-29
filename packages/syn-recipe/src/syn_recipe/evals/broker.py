@@ -11,16 +11,14 @@ import itertools
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler
 from importlib import resources
-from pathlib import Path
-from socketserver import ThreadingUnixStreamServer
 from typing import TYPE_CHECKING
 
+from syn_recipe.evals.sockets import listen
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -28,6 +26,7 @@ from syn_recipe.tools import InvalidCallError, ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
@@ -372,14 +371,8 @@ def serve(
     client.write_text(f"#!{python}\n{source}")
     client.chmod(0o755)
     path = client_dir / "build.sock"
-    # The path of a socket has room for about 100 bytes, so it is bound through a short link.
-    # Not in TMPDIR, which can be long as well.
-    with tempfile.TemporaryDirectory(dir="/tmp") as short:
-        link = Path(short) / "d"
-        link.symlink_to(client_dir.resolve(), target_is_directory=True)
-        # server_close() waits for a build that is still running: it uses the checkout.
-        server = ThreadingUnixStreamServer(str(link / path.name), Handler)
-    path.chmod(0o600)
+    # server_close() waits for a build that is still running: it uses the checkout.
+    server = listen(path, Handler, mode=0o600)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield client
