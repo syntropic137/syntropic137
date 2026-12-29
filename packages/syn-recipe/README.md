@@ -96,8 +96,8 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
 - **The agent picks only what the contract leaves open.** The broker commits the files as they are
   and fills in the repository and that commit.
-- **`calls.jsonl`** has one line for each request that reached the broker, also one it could not
-  read, with what the build cost. **`job.json`** has the
+- **`calls.jsonl`** has one line for each request to run something, also one that was refused or
+  could not be read, with what the build cost. **`job.json`** has the
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.

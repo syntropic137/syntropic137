@@ -320,13 +320,26 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
-def _add_all(source: Path, env: dict[str, str]) -> None:
+def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
+    """Git, on files that an agent made and may still be changing."""
     try:
-        git("add", "-A", ".", cwd=source, env=env, limit_s=_ADD_LIMIT_S)
+        return git(*args, cwd=source, env=env, limit_s=_ADD_LIMIT_S)
     except subprocess.TimeoutExpired as err:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
         raise BadFilesError(msg) from err
+
+
+def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:
+    """What a ``.gitignore`` kept out of ``commit``. Never through ``source``'s own repository."""
+    git_dir = git("rev-parse", "--absolute-git-dir", cwd=clone)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        git("read-tree", commit, cwd=clone, env=env)
+        env["GIT_WORK_TREE"] = str(source)
+        how = ("--others", "--ignored", "--exclude-standard", "--directory", "-z")
+        found = _read_files("ls-files", *how, source=source, env=env)
+    return [name for name in found.split("\0") if name]
 
 
 def commit_tree(
@@ -349,7 +362,7 @@ def commit_tree(
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
             env["GIT_WORK_TREE"] = str(source)
-            _add_all(source, env)
+            _read_files("add", "-A", ".", source=source, env=env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
         if source is not None:

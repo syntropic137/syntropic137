@@ -54,7 +54,8 @@ class Server(ThreadingUnixStreamServer):
     def turn_away_who_waits(self) -> None:
         """After ``shutdown``. Not without end: someone may go on connecting."""
         self.socket.setblocking(False)
-        for _ in range(self.request_queue_size):
+        # Linux lets one more wait than it is told.
+        for _ in range(self.request_queue_size + 1):
             try:
                 waiting, _ = self.socket.accept()
             except OSError:

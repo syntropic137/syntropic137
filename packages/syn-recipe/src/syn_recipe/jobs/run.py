@@ -22,6 +22,7 @@ from syn_recipe.evals.trees import (
     commit_tree,
     export_base,
     git,
+    ignored_files,
     printable,
     restore_git,
     write_whole,
@@ -109,14 +110,6 @@ def _builders(
     }
 
 
-def _left_out(workspace: Path) -> list[JsonValue]:
-    """Files that a ``.gitignore`` keeps out of the commit. No build saw them either."""
-    how = ("--others", "--ignored", "--exclude-standard", "--directory", "-z")
-    found = git("ls-files", *how, cwd=workspace).split("\0")
-    names: list[JsonValue] = [printable(name) for name in found if name]
-    return names[:_MOST_NAMED]
-
-
 def run(order: Order) -> JsonObject:
     """What the command left, as a commit on ``base``, and what passed for exactly that commit."""
     grants = settle(order.recipe, order.agent, order.registry)
@@ -157,7 +150,8 @@ def run(order: Order) -> JsonObject:
         commit = commit_tree(order.clone, base, workspace)
         # Named, or git would clean it up one day.
         git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
-        left_out = _left_out(workspace)
+        ignored = ignored_files(order.clone, commit, workspace)[:_MOST_NAMED]
+        left_out: list[JsonValue] = [printable(name) for name in ignored]
     except GitError as err:
         # The command ran, so this is how the job ended, and no refusal of it.
         done["detail"] = clean(f"its files cannot be committed: {err}", ())

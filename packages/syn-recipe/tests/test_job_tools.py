@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -18,7 +19,7 @@ import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.sockets import listen
-from syn_recipe.evals.trees import GitError, git
+from syn_recipe.evals.trees import GitError, git, restore_git
 from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
@@ -510,6 +511,21 @@ def test_a_pipe_that_git_waits_for_does_not_hold_the_job(
     monkeypatch.setattr("syn_recipe.evals.trees._ADD_LIMIT_S", 2)
     done = run(setup.order("mkfifo .gitattributes"))
     assert "could not read these files within 2 s" in str(done["detail"])
+
+
+def test_a_change_to_the_new_repository_does_not_hold_the_job(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def restore(clone: Path, base: str, workspace: Path) -> None:
+        restore_git(clone, base, workspace)
+        # As a process could that outlived the command.
+        (workspace / ".git/config").unlink()
+        os.mkfifo(workspace / ".git/config")
+
+    monkeypatch.setattr("syn_recipe.jobs.run.restore_git", restore)
+    monkeypatch.setattr("syn_recipe.evals.trees._ADD_LIMIT_S", 20)
+    done = run(setup.order("printf 'extra\\n' > .gitignore; echo x > extra"))
+    assert (done["left_out"], done["detail"]) == (["extra"], "")
 
 
 def test_what_the_commit_leaves_out_is_named(setup: Setup) -> None:
