@@ -62,7 +62,7 @@ def test_any_16_characters_of_it_are_enough(way: str) -> None:
             LOGIN.check(stdout=b"?" * (start % 9) + WAYS[way](TOKEN[start : start + 16].encode()))
 
 
-@pytest.mark.parametrize("way", ["base64", "base64 for addresses", "hex", "HEX"])
+@pytest.mark.parametrize("way", [way for way in WAYS if "lines" not in way and "groups" not in way])
 @pytest.mark.parametrize("token", [TOKEN, TOKEN[:17], TOKEN[:16]], ids=["long", "17", "16"])
 def test_any_16_characters_of_its_other_forms_are_enough(way: str, token: str) -> None:
     form = WAYS[way](token.encode())
@@ -80,6 +80,20 @@ def test_fewer_are_not() -> None:
 def test_a_login_of_somebody_else_is_found_by_its_beginning(prefix: str) -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=f"key={prefix}abc".encode())
+
+
+def test_an_escaped_beginning_is_found_too() -> None:
+    with pytest.raises(LeakError):
+        LOGIN.check(stdout=b"key=%73k-ant-xyz")
+
+
+def test_ordinary_words_are_no_beginning() -> None:
+    LOGIN.check(stdout=b"they Just work\nthey\nJoin 100% of it")
+
+
+def test_a_blank_before_it_does_not_hide_an_escaped_login() -> None:
+    with pytest.raises(LeakError):
+        Login("LOGIN", "Abcdefghijklmno+").check(stdout=b"% Abcdefghijklmno%2B")
 
 
 def test_the_error_tells_where_and_not_what() -> None:

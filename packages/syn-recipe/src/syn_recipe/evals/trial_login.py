@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import re
 from dataclasses import dataclass, field
-from urllib.parse import unquote_to_bytes
+from urllib.parse import quote, unquote_to_bytes
 
 # A part of the login this long counts as the login.
 _PART = 16
@@ -20,6 +20,8 @@ _PIECE = 8
 _STEP = _PART - _PIECE + 1
 _MOST = 16_384
 _BLANKS = b" \t\r\n\v\f"
+# What tools leave as it is in an address: nothing, a path, or a whole address.
+_UNESCAPED = ("", "/", ";/?:@&=+$,#")
 # How the logins of the providers begin, for one that is not this trial's.
 _PREFIXES = (b"sk-ant-", b"ya29.", b"eyJ")
 
@@ -47,7 +49,7 @@ class Login:
     def check(self, **left: bytes) -> None:
         """``left`` is what the trial left, by name. The error only tells the name."""
         shown = _shown(left, self.token)
-        # An error keeps this function's variables for as long as somebody has the error.
+        # An error keeps this function's variables, and tools print them. ``self`` hides its token.
         left.clear()
         if shown:
             msg = f"a login is in {' and '.join(shown)} of the trial: renew the login"
@@ -61,8 +63,10 @@ def _shown(left: dict[str, bytes], token: str) -> list[str]:
 
 
 def _forms(raw: bytes) -> set[bytes]:
-    digits = raw.hex()
-    return {raw, digits.encode(), digits.upper().encode(), *_in_base64(raw)}
+    digits, escaped = raw.hex(), "".join(f"%{byte:02x}" for byte in raw)
+    texts = [form for text in (digits, escaped) for form in (text, text.upper())]
+    texts += [quote(raw, safe=kept) for kept in _UNESCAPED]
+    return {raw, *(text.encode() for text in texts), *_in_base64(raw)}
 
 
 def _in_base64(raw: bytes) -> set[bytes]:
@@ -77,12 +81,16 @@ def _in_base64(raw: bytes) -> set[bytes]:
 
 
 def _shows(text: bytes, parts: set[bytes]) -> bool:
-    if any(prefix in text for prefix in _PREFIXES):
+    # Which characters are escaped in an address depends on the tool, so this undoes them all.
+    plain = unquote_to_bytes(text)
+    # Not without blanks, where "they Just" has one too.
+    if any(prefix in form for prefix in _PREFIXES for form in (text, plain)):
         return True
     # Tools for bytes print them in groups, and others break long lines.
     joined = text.translate(None, _BLANKS)
-    # Which characters are escaped in an address depends on the tool, so this undoes them all.
-    return any(_has_part(form, parts) for form in (text, joined, unquote_to_bytes(joined)))
+    # Each on its own, because leaving out blanks can make an escape that was not there.
+    forms = {text, plain, joined, unquote_to_bytes(joined), plain.translate(None, _BLANKS)}
+    return any(_has_part(form, parts) for form in forms)
 
 
 def _has_part(text: bytes, parts: set[bytes]) -> bool:

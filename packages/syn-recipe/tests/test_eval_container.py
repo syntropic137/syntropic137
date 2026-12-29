@@ -6,8 +6,10 @@ looks like one that passed. No real login and no real provider is involved.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -176,7 +178,10 @@ def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> Non
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
     with Container(image, tmp_path)._ready(["sleep", "600"]) as command:
         alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
-        with subprocess.Popen(command) as client:
+        with subprocess.Popen(command, stdin=subprocess.PIPE) as client:
+            assert client.stdin is not None
+            client.stdin.write(b"LOGIN=placeholder\n")
+            client.stdin.flush()
             end = time.monotonic() + 60
             while not _docker(*alive) and time.monotonic() < end:
                 time.sleep(0.2)
@@ -702,31 +707,24 @@ def test_a_container_that_stays_does_not_keep_the_output(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("is_over", [False, True])
-def test_a_docker_that_never_reads_does_not_stop_the_host(
-    monkeypatch: pytest.MonkeyPatch, is_over: bool
-) -> None:
-    """The login is longer than what the pipe holds."""
-    long = Login("LOGIN", "placeholder" * 1000)
-    monkeypatch.setattr(containers.select, "PIPE_BUF", 512)
-    real = containers.selectors.DefaultSelector.select
-    # As with a pipe that is full.
-    monkeypatch.setattr(
-        containers.selectors.DefaultSelector,
-        "select",
-        lambda self, timeout: [
-            found
-            for found in real(self, min(timeout, 0.01))
-            if found[1] != containers.selectors.EVENT_WRITE
-        ],
-    )
-    started = time.monotonic()
-    with pytest.raises(SandboxError, match="interrupted" if is_over else "too long") as caught:
-        containers._capture(_python("time.sleep(60)"), 1, 1000, lambda: is_over, long)
-    assert time.monotonic() - started < 20
+def test_a_docker_that_never_reads_does_not_stop_the_host(is_over: bool) -> None:
+    ours, theirs = os.pipe()
+    os.set_blocking(theirs, False)
+    for size in (4096, 1):
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(theirs, b"x" * size)
+    os.set_blocking(theirs, True)
+    # Only so that a write that waits for good fails this test instead of stopping it.
+    rescue = threading.Timer(10, os.close, [ours])
+    rescue.start()
+    problem = "interrupted" if is_over else "too long"
+    with pytest.raises(SandboxError, match=problem) as caught:
+        containers._hand_over(LOGIN, os.fdopen(theirs, "wb"), time.monotonic() + 1, lambda: is_over)
+    rescue.cancel()
+    os.close(ours)
     frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
-    assert "placeholder" not in repr(
-        [f.f_locals for f in frames if f.f_code.co_name == "_hand_over"]
-    )
+    assert TOKEN not in repr([f.f_locals for f in frames])
 
 
 @pytest.mark.unit
@@ -739,7 +737,9 @@ def test_a_long_login_arrives_whole(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("line", ["", "\n", "LOGIN=\n", "=x\n", "LOGIN=cut off"])
+@pytest.mark.parametrize(
+    "line", ["", "\n", "LOGIN=\n", "LOGIN=\r\n", "LOGIN= \n", "=x\n", "LOGIN=cut off"]
+)
 def test_nothing_starts_without_a_login(line: str) -> None:
     command = [sys.executable, containers.forward.__file__, "none", "0", *_python("print('ran')")]
     ran = subprocess.run(

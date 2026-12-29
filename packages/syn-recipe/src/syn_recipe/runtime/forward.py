@@ -9,6 +9,7 @@ docker would show and keep one that is in its options. Without it the command do
 
 import contextlib
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -66,12 +67,11 @@ def _accept(server: socket.socket, path: str) -> None:
 
 
 def _login() -> dict[str, str]:
-    line = sys.stdin.buffer.readline().decode("ascii")
-    name, _, login = line.removesuffix("\n").partition("=")
     # Without its end it may have been cut off.
-    if not (name and login and line.endswith("\n")):
+    found = re.fullmatch(rb"([A-Z_]+)=([\x21-\x7e]+)\n", sys.stdin.buffer.readline())
+    if not found:
         sys.exit("forward: no login came")
-    return {name: login}
+    return {found[1].decode(): found[2].decode()}
 
 
 def main() -> int:
