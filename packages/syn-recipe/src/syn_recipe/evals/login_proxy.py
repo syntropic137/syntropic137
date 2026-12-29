@@ -18,6 +18,7 @@ import stat
 import threading
 import time
 from dataclasses import dataclass
+from email.message import Message
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, cast
 
@@ -175,6 +176,13 @@ class _Inside(_Quiet):
         return int(lengths[0])
 
     def do_POST(self) -> None:
+        try:
+            self._post()
+        finally:
+            # The connection can stay open for long, and the login would stay with it.
+            self.headers = Message()
+
+    def _post(self) -> None:
         try:
             size = self._size()
             head = checked_head(self.headers, self.access.provider, self.access.login)

@@ -723,6 +723,31 @@ def test_the_proxy_does_not_keep_the_login(world: World) -> None:
         assert EVAL not in repr(known)
 
 
+@pytest.mark.parametrize(("model", "status"), [(MODEL, 200), ("another", 403)])
+def test_an_open_connection_does_not_keep_the_login(
+    world: World, monkeypatch: pytest.MonkeyPatch, model: str, status: int
+) -> None:
+    seen: list[tuple[bool, str]] = []
+    post = login_proxy._Inside.do_POST
+
+    def do_post(handler: login_proxy._Inside) -> None:
+        had_it = EVAL in str(handler.headers)
+        post(handler)
+        seen.append((had_it, str(handler.headers)))
+
+    monkeypatch.setattr(login_proxy._Inside, "do_POST", do_post)
+    with world.open() as shown:
+        connection = _secure(shown)
+        for _ in range(2 if status == 200 else 1):
+            login = {"Authorization": f"Bearer {EVAL}"}
+            connection.request("POST", "/v1/messages", json.dumps(_with(model=model)), login)
+            response = connection.getresponse()
+            assert (response.status, response.read() != b"") == (status, True)
+        connection.close()
+    assert [had_it for had_it, _ in seen] == [True] * len(seen) != []
+    assert all(left.strip() == "" for _, left in seen)
+
+
 def test_claude_is_called_at_its_real_address() -> None:
     assert CLAUDE.host == "api.anthropic.com"
 
