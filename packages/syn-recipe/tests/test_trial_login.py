@@ -6,6 +6,7 @@ import base64
 import random
 import string
 import time
+import traceback
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
@@ -39,6 +40,8 @@ WAYS: dict[str, Callable[[bytes], bytes]] = {
     "HEX": lambda raw: raw.hex().upper().encode(),
     "hex in groups": _grouped,
     "in an address": lambda raw: quote(raw, safe="").encode(),
+    "in a path": lambda raw: quote(raw).encode(),
+    "in a whole address": lambda raw: quote(raw, safe=";/?:@&=+$,#").encode(),
     "all escaped": lambda raw: "".join(f"%{b:02X}" for b in raw).encode(),
     "in lines of 10": lambda raw: b"\n".join(raw[i : i + 10] for i in range(0, len(raw), 10)),
 }
@@ -57,6 +60,15 @@ def test_any_16_characters_of_it_are_enough(way: str) -> None:
     for start in range(len(TOKEN) - 15):
         with pytest.raises(LeakError):
             LOGIN.check(stdout=b"?" * (start % 9) + WAYS[way](TOKEN[start : start + 16].encode()))
+
+
+@pytest.mark.parametrize("way", ["base64", "base64 for addresses", "hex", "HEX"])
+@pytest.mark.parametrize("token", [TOKEN, TOKEN[:17], TOKEN[:16]], ids=["long", "17", "16"])
+def test_any_16_characters_of_its_other_forms_are_enough(way: str, token: str) -> None:
+    form = WAYS[way](token.encode())
+    for start in range(len(form) - 15):
+        with pytest.raises(LeakError):
+            Login("LOGIN", token).check(stdout=form[start : start + 16])
 
 
 def test_fewer_are_not() -> None:
@@ -85,8 +97,28 @@ def test_what_is_no_login_is_refused_and_not_repeated(token: str) -> None:
     assert not token or token not in str(caught.value)
 
 
+@pytest.mark.parametrize("variable", ["", "A=B", "A\n", "a", "A" * 65])
+def test_only_a_plain_name_is_a_variable(variable: str) -> None:
+    with pytest.raises(ValueError, match="name of a variable"):
+        Login(variable, TOKEN)
+
+
 def test_a_login_does_not_show_itself() -> None:
     assert TOKEN not in repr(LOGIN)
+
+
+@pytest.mark.parametrize("token", [TOKEN, TOKEN[:16]], ids=["long", "short"])
+def test_an_error_that_is_kept_shows_no_part_of_the_login(token: str) -> None:
+    login = Login("LOGIN", token)
+    with pytest.raises(LeakError) as caught:
+        login.check(stdout=b"s3cret " + token.encode())
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    known = repr(
+        [f.f_locals for f in frames if f.f_code.co_filename.endswith("evals/trial_login.py")]
+    )
+    assert "shown" in known
+    assert "s3cret" not in known
+    assert not [i for i in range(len(token) - 7) if token[i : i + 8] in known]
 
 
 def test_as_much_as_a_trial_may_print_is_searched_in_time() -> None:

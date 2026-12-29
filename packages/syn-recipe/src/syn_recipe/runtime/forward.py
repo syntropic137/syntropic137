@@ -3,12 +3,11 @@
 For a container without a network, whose programs only know proxies with a port. It passes bytes
 and looks at none of them. It ends with the command and has its exit code.
 
-The first line of its input is a JSON object with more variables for the command. A login comes this
-way, because docker would show and keep one that is in its options.
+The first line of its input is ``NAME=LOGIN``, a variable for the command. It comes this way because
+docker would show and keep one that is in its options. Without it the command does not start.
 """
 
 import contextlib
-import json
 import os
 import socket
 import subprocess
@@ -66,14 +65,22 @@ def _accept(server: socket.socket, path: str) -> None:
             client.close()
 
 
+def _login() -> dict[str, str]:
+    line = sys.stdin.buffer.readline().decode("ascii")
+    name, _, login = line.removesuffix("\n").partition("=")
+    # Without its end it may have been cut off.
+    if not (name and login and line.endswith("\n")):
+        sys.exit("forward: no login came")
+    return {name: login}
+
+
 def main() -> int:
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     path, port, *command = sys.argv[1:]
-    more = json.loads(sys.stdin.buffer.readline() or b"{}")
+    env = {**os.environ, **_login()}
     server = socket.create_server(("127.0.0.1", int(port)))
     threading.Thread(target=_accept, args=(server, path), daemon=True).start()
-    env = {**os.environ, **more}
     return subprocess.run(command, env=env, stdin=subprocess.DEVNULL, check=False).returncode
 
 

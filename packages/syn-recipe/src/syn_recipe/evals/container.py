@@ -6,9 +6,9 @@ The runner does not use this yet.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
+import select
 import selectors
 import subprocess
 import threading
@@ -123,14 +123,9 @@ class Container:
         """
 
         def work(is_over: Callable[[], bool]) -> Output:
+            # Not in a variable, because removing the container can fail too. See ``_capture``.
             with self._ready(argv) as command:
-                output = _capture(command, timeout_s, most, is_over, login)
-            try:
-                login.check(stdout=output.stdout, stderr=output.stderr)
-                return output
-            finally:
-                # An error keeps this function's variables, see ``_capture``.
-                del output
+                return _checked(_capture(command, timeout_s, most, is_over, login), login)
 
         return _in_its_own_thread(work)
 
@@ -169,6 +164,14 @@ class Container:
             _remove(label, late_s)
 
 
+def _checked(output: Output, login: Login) -> Output:
+    try:
+        login.check(stdout=output.stdout, stderr=output.stderr)
+        return output
+    finally:
+        del output
+
+
 def _capture(
     command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool], login: Login
 ) -> Output:
@@ -180,7 +183,7 @@ def _capture(
     texts = (bytearray(), bytearray())
     end = time.monotonic() + timeout_s
     try:
-        _hand_over(login, cast("IO[bytes]", process.stdin))
+        _hand_over(login, cast("IO[bytes]", process.stdin), end, is_over)
         _read(streams, texts, end, most, is_over)
         code = process.wait(max(0, end - time.monotonic()))
         return Output(code, bytes(texts[0]), bytes(texts[1]))
@@ -196,11 +199,20 @@ def _capture(
             text.clear()
 
 
-def _hand_over(login: Login, target: IO[bytes]) -> None:
-    """For ``forward``. It is shorter than what a pipe holds, so this does not wait."""
-    # One that has already ended says why in what it printed.
-    with contextlib.suppress(BrokenPipeError), target:
-        target.write(json.dumps({login.variable: login.token}).encode() + b"\n")
+def _hand_over(login: Login, target: IO[bytes], end: float, is_over: Callable[[], bool]) -> None:
+    """For ``forward``, which starts nothing without it. Docker may never read it."""
+    line = bytearray(f"{login.variable}={login.token}\n".encode())
+    try:
+        # One that has already ended says why in what it printed.
+        with contextlib.suppress(BrokenPipeError), target, selectors.DefaultSelector() as selector:
+            selector.register(target, selectors.EVENT_WRITE)
+            while line:
+                _check_going(end, is_over)
+                if selector.select(_WATCH_S):
+                    # A pipe that is ready takes this much without waiting.
+                    del line[: os.write(target.fileno(), line[: select.PIPE_BUF])]
+    finally:
+        line.clear()
 
 
 def _read(

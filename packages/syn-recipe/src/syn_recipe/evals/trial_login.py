@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import re
 from dataclasses import dataclass, field
-from urllib.parse import quote
+from urllib.parse import unquote_to_bytes
 
 # A part of the login this long counts as the login.
 _PART = 16
@@ -37,42 +37,42 @@ class Login:
     token: str = field(repr=False)
 
     def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Z_]{1,64}", self.variable):
+            msg = "this is not the name of a variable for a login"
+            raise ValueError(msg)
         if not re.fullmatch(rf"[\x21-\x7e]{{{_PART},{_MOST}}}", self.token):
             msg = f"a login is one word of {_PART} to {_MOST} plain characters"
             raise ValueError(msg)
 
     def check(self, **left: bytes) -> None:
         """``left`` is what the trial left, by name. The error only tells the name."""
-        parts = {form[i : i + _PART] for form in _forms(self.token) for i in _starts(form)}
-        shown = [name for name, text in left.items() if _shows(text, parts)]
-        # Its caller would keep it for as long as somebody has the error.
+        shown = _shown(left, self.token)
+        # An error keeps this function's variables for as long as somebody has the error.
         left.clear()
         if shown:
             msg = f"a login is in {' and '.join(shown)} of the trial: renew the login"
             raise LeakError(msg)
 
 
-def _starts(form: bytes) -> range:
-    return range(len(form) - _PART + 1)
+def _shown(left: dict[str, bytes], token: str) -> list[str]:
+    forms = _forms(token.encode())
+    parts = {form[i : i + _PART] for form in forms for i in range(len(form) - _PART + 1)}
+    return [name for name, text in left.items() if _shows(text, parts)]
 
 
-def _forms(token: str) -> set[bytes]:
-    raw = token.encode()
+def _forms(raw: bytes) -> set[bytes]:
     digits = raw.hex()
-    escaped = "".join(f"%{byte:02x}" for byte in raw)
-    texts = (digits, digits.upper(), escaped, escaped.upper(), quote(token, safe=""))
-    return {raw, *(text.encode() for text in texts), *_in_base64(raw)}
+    return {raw, digits.encode(), digits.upper().encode(), *_in_base64(raw)}
 
 
 def _in_base64(raw: bytes) -> set[bytes]:
     """It looks different depending on how many bytes are before it."""
     found: set[bytes] = set()
     for before in range(3):
-        padded = bytes(before) + raw
-        # Without the characters that also depend on what is around it.
-        whole = padded[: len(padded) // 3 * 3]
+        # The first characters also depend on what is before it.
         first = -(-before * 8 // 6)
-        found |= {encode(whole)[first:] for encode in (base64.b64encode, base64.urlsafe_b64encode)}
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            found.add(encode(bytes(before) + raw)[first:])
     return found
 
 
@@ -80,7 +80,9 @@ def _shows(text: bytes, parts: set[bytes]) -> bool:
     if any(prefix in text for prefix in _PREFIXES):
         return True
     # Tools for bytes print them in groups, and others break long lines.
-    return _has_part(text, parts) or _has_part(text.translate(None, _BLANKS), parts)
+    joined = text.translate(None, _BLANKS)
+    # Which characters are escaped in an address depends on the tool, so this undoes them all.
+    return any(_has_part(form, parts) for form in (text, joined, unquote_to_bytes(joined)))
 
 
 def _has_part(text: bytes, parts: set[bytes]) -> bool:

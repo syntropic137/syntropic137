@@ -686,6 +686,69 @@ def test_nobody_gets_the_output_of_a_trial_that_shows_its_login(
 
 
 @pytest.mark.unit
+def test_a_container_that_stays_does_not_keep_the_output(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.05)
+    docker.problems = {"rm": [SLOW] * 10_000}
+    _forwarded(monkeypatch, "print('s3' + 'cret')")
+    with pytest.raises(SandboxError, match="may still be running") as caught:
+        Container(IMAGE, tmp_path).run(["agent"], 30, LOGIN)
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    values = [v for frame in frames for v in frame.f_locals.values()]
+    assert [v for v in values if isinstance(v, Output)] == []
+    assert "s3cret" not in repr(values)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_over", [False, True])
+def test_a_docker_that_never_reads_does_not_stop_the_host(
+    monkeypatch: pytest.MonkeyPatch, is_over: bool
+) -> None:
+    """The login is longer than what the pipe holds."""
+    long = Login("LOGIN", "placeholder" * 1000)
+    monkeypatch.setattr(containers.select, "PIPE_BUF", 512)
+    real = containers.selectors.DefaultSelector.select
+    # As with a pipe that is full.
+    monkeypatch.setattr(
+        containers.selectors.DefaultSelector,
+        "select",
+        lambda self, timeout: [
+            found
+            for found in real(self, min(timeout, 0.01))
+            if found[1] != containers.selectors.EVENT_WRITE
+        ],
+    )
+    started = time.monotonic()
+    with pytest.raises(SandboxError, match="interrupted" if is_over else "too long") as caught:
+        containers._capture(_python("time.sleep(60)"), 1, 1000, lambda: is_over, long)
+    assert time.monotonic() - started < 20
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    assert "placeholder" not in repr(
+        [f.f_locals for f in frames if f.f_code.co_name == "_hand_over"]
+    )
+
+
+@pytest.mark.unit
+def test_a_long_login_arrives_whole(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forwarded(monkeypatch, "import os; print(len(os.environ['LOGIN']))")
+    ran = Container(IMAGE, tmp_path).run(["agent"], 30, Login("LOGIN", "x" * 16_384))
+    assert ran == Output(0, b"16384\n", b"")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("line", ["", "\n", "LOGIN=\n", "=x\n", "LOGIN=cut off"])
+def test_nothing_starts_without_a_login(line: str) -> None:
+    command = [sys.executable, containers.forward.__file__, "none", "0", *_python("print('ran')")]
+    ran = subprocess.run(
+        command, input=line, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert (ran.returncode, ran.stdout, ran.stderr) == (1, "", "forward: no login came\n")
+
+
+@pytest.mark.unit
 def test_a_program_that_does_not_take_the_login_ends_as_usual() -> None:
     assert _captured(_python("sys.exit(4)"), 30, 1000).returncode == 4
 
