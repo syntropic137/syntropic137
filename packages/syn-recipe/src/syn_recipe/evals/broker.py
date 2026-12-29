@@ -59,7 +59,8 @@ class Builder:
     refused: int = 0
     # When each build started and ended.
     times: list[tuple[float, float]] = field(default_factory=list)
-    # Whether a build without a verdict keeps the tool's word on why. It is no proof of anything.
+    # Whether a build without a verdict keeps the tool's word on why, and on what it cost. It is
+    # no proof of anything.
     says_why: bool = False
     # Held for one build at a time: they share the checkout.
     turn: threading.RLock = field(default_factory=threading.RLock)
@@ -118,14 +119,14 @@ class Builder:
         is_plain = bool(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job))
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
-            checked = replace(result, data=self._why(result))
+            checked = replace(result, data=self._kept(result, "outcome", "reason", *_SPENT))
         elif problem := self._problem(result, commit, package, job if is_plain else ""):
             checked = replace(
                 result,
                 outcome=ExitClass.NO_VERDICT,
                 retry=Retry.INSPECT_FIRST,
                 detail=problem,
-                data={},
+                data=self._kept(result, *_SPENT),
             )
         else:
             try:
@@ -143,9 +144,8 @@ class Builder:
             self.mark_used(job)
         return checked
 
-    def _why(self, result: ToolResult) -> JsonObject:
-        why: JsonObject = {key: as_text(result.data.get(key)) for key in ("outcome", "reason")}
-        return why if self.says_why and any(why.values()) else {}
+    def _kept(self, result: ToolResult, *keys: str) -> JsonObject:
+        return {k: result.data[k] for k in keys if k in result.data} if self.says_why else {}
 
     def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
         data = result.data
@@ -179,6 +179,7 @@ class Submission:
 
 
 _LOG_TAIL = 8000
+_SPENT = ("job_id", "build_secs", "crates_compiled")
 # What a report may say for each exit class. Anything else contradicts itself.
 _REPORTED = {
     ExitClass.PASS: ("PASS",),

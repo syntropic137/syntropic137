@@ -234,7 +234,12 @@ def _answer_with(setup: Setup, code: int, **data: object) -> dict[str, object]:
 def test_the_agent_can_read_why_there_is_no_verdict(setup: Setup) -> None:
     data = _answer_with(setup, 3, reason="no worker is free")
     assert (data["outcome"], data["reason"]) == ("PASS", "no worker is free")
-    assert setup.calls()[0]["outcome"] == "no-verdict"
+    (record,) = setup.calls()
+    assert record["outcome"] == "no-verdict"
+    # It proves nothing, but it was paid for.
+    spent = (record["build_job"], record["build_secs"], record["crates_compiled"])
+    assert spent == ("job-1", 1.5, 7)
+    assert "crates_compiled" not in data
 
 
 def test_the_agent_gets_the_tests_that_the_tool_lists(setup: Setup) -> None:
@@ -253,8 +258,11 @@ def test_a_pass_with_an_unfinished_test_is_no_verdict(setup: Setup) -> None:
 
 @pytest.mark.parametrize("key", ["op", "operation"])
 def test_a_report_about_another_operation_is_no_verdict(setup: Setup, key: str) -> None:
-    _answer_with(setup, 0, **{key: "check"})
-    assert setup.calls()[0]["outcome"] == "no-verdict"
+    data = _answer_with(setup, 0, **{key: "check"})
+    (record,) = setup.calls()
+    assert (record["outcome"], record["build_job"]) == ("no-verdict", "job-1")
+    # Its PASS is about something else.
+    assert data["outcome"] == ""
 
 
 def test_a_cleaned_name_hides_no_failure_and_an_empty_list_is_shown(setup: Setup) -> None:
