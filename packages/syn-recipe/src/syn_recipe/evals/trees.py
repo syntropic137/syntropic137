@@ -100,6 +100,13 @@ def check_path() -> None:
 def git(
     *args: str, cwd: Path, env: dict[str, str] | None = None, limit_s: float | None = None
 ) -> str:
+    return _git(*args, cwd=cwd, env=env, limit_s=limit_s)[0]
+
+
+def _git(
+    *args: str, cwd: Path, env: dict[str, str] | None, limit_s: float | None
+) -> tuple[str, str]:
+    """What git said, and what it complained about although it succeeded."""
     check_path()
     # Without the caller's GIT_*: one can name another repository, index or template.
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -117,7 +124,7 @@ def git(
     if done.returncode != 0:
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
-    return said.removesuffix("\n")
+    return said.removesuffix("\n"), problem
 
 
 def check_clone(clone: Path) -> None:
@@ -323,7 +330,9 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
 def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
     """Git, on files that an agent made and may still be changing."""
     try:
-        return git(*args, cwd=source, env=env, limit_s=_ADD_LIMIT_S)
+        # In English, because the next lines look for some words of it.
+        plain = env | {"LC_ALL": "C"}
+        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S)
     except subprocess.TimeoutExpired as err:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
@@ -334,6 +343,11 @@ def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
             raise
         msg = "the directory of these files is gone or closed"
         raise BadFilesError(msg) from err
+    if "could not open directory" in problem:
+        # To git that is only a warning, and it goes on without the files in there.
+        msg = "git cannot look into every directory of these files"
+        raise BadFilesError(msg)
+    return said
 
 
 def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:

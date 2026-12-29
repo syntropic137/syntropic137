@@ -143,6 +143,18 @@ def test_a_build_result_does_not_answer_for_the_tests(
         assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
 
 
+def test_a_report_that_proves_nothing_still_says_what_it_cost(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = '"counts": {"passed": 1, "failed": 0, "ignored": 0}'
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", f'{{{counts}, "build_secs": 1.5, "crates_compiled": 7}}')
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is ExitClass.NO_VERDICT
+    spent = {key: result.data[key] for key in ("job_id", "build_secs", "crates_compiled")}
+    assert spent == {"job_id": "job-1", "build_secs": 1.5, "crates_compiled": 7}
+
+
 def test_a_test_report_does_not_answer_for_anything_else(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

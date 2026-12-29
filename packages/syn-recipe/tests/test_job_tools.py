@@ -562,10 +562,10 @@ def test_a_directory_that_opens_again_is_still_the_agents_doing(
 
         return git_
 
-    monkeypatch.setattr(trees, "git", fails(tmp_path))
+    monkeypatch.setattr(trees, "_git", fails(tmp_path))
     with pytest.raises(trees.BadFilesError, match="gone or closed"):
         trees._read_files("add", source=tmp_path, env={})
-    monkeypatch.setattr(trees, "git", fails("git"))
+    monkeypatch.setattr(trees, "_git", fails("git"))
     with pytest.raises(PermissionError):
         trees._read_files("add", source=tmp_path, env={})
 
@@ -586,6 +586,15 @@ def test_half_a_character_is_refused_whatever_the_pattern_says(setup: Setup) -> 
     )
     assert run(setup.order(f"cd ../bin && {sys.executable} {client}"))["exit_code"] == 0
     assert [call["outcome"] for call in setup.calls()] == ["refused"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+def test_a_file_in_a_closed_directory_keeps_no_pass(setup: Setup) -> None:
+    script = "echo good > value.txt; tool builder test package=core; mkdir shut; echo x > shut/new"
+    done = run(setup.order(f"{script}; chmod 0 shut"))
+    (setup.root / "out/workspace/shut").chmod(0o755)
+    assert (done["exit_code"], done["commit"], done["passed"]) == (0, None, [])
+    assert "cannot look into every directory" in str(done["detail"])
 
 
 def test_something_in_the_place_of_the_socket_costs_no_result(setup: Setup) -> None:

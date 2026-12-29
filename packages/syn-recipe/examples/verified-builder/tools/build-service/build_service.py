@@ -170,6 +170,11 @@ def run_bs(operation, target, package, store):
     return done, read_object(found[0].read_text()) if found else {}
 
 
+def spent(result):
+    """The job, and what it cost. That shows whether the pool's cache helped."""
+    return {key: result.get(key) for key in ("job_id", "build_secs", "crates_compiled")}
+
+
 def run(operation, target, package, *, list_tests):
     repo, _, sha = target.rpartition("@")
     # `bs` stages a commit nobody has pushed only when it is asked for HEAD, and may wrap it
@@ -177,24 +182,26 @@ def run(operation, target, package, *, list_tests):
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
         done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
-        code = done.returncode
+        code, listed = done.returncode, None
         # Only for a verdict: a damaged list must not hide how anything else ended.
-        listed = named_tests(store) if list_tests and code in VERDICTS else None
-    if code in VERDICTS:
-        check_subject(result, repo, sha, package, tree, operation)
-        check_operation(result, operation)
-        check_verdict(result, code, operation)
-        if listed:
-            check_complete(result, *listed[1:])
+        if code in VERDICTS:
+            try:
+                check_subject(result, repo, sha, package, tree, operation)
+                check_operation(result, operation)
+                check_verdict(result, code, operation)
+                if list_tests:
+                    listed = named_tests(store)
+                    check_complete(result, *listed[1:])
+            except Exception as err:
+                # It proves nothing, but it was paid for.
+                return NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"} | spent(result)
     answer = {key: result.get(key) for key in ("outcome", "repo", "counts", "failed")}
     answer |= {
         "packages": [package],
         "commit": sha,
         "reason": result.get("reason"),
-        "job_id": result.get("job_id"),
     }
-    # What the build cost. It shows whether the pool's cache helped.
-    answer |= {key: result.get(key) for key in ("build_secs", "crates_compiled")}
+    answer |= spent(result)
     if code == 1:
         answer["log_tail"] = done.stdout[-8000:]
     if listed:

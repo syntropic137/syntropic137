@@ -126,6 +126,55 @@ def _read_request(headers: Message, body: BufferedIOBase) -> JsonObject:
     return parse_object(raw, "the request")
 
 
+class _Handler(BaseHTTPRequestHandler):
+    """Hands every request to ``answer``, also one that cannot be read."""
+
+    answer: Callable[[JsonObject], tuple[int, JsonObject]]
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except Exception:
+            if self._is_answered:
+                raise
+        # The server drops some requests without a word, and its parser can fail on others.
+        if self.raw_requestline and not self._is_answered:
+            self._say({"unreadable": "the request makes no sense"})
+
+    def do_POST(self) -> None:
+        try:
+            request: JsonObject = _read_request(self.headers, self.rfile)
+        except (HookFailure, OSError) as err:
+            request = {"unreadable": str(err)}
+        self._say(request)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """What the server itself turns away, such as another method."""
+        self._say({"unreadable": message or explain or str(code)})
+
+    def log_error(self, format: str, *args: object) -> None:  # noqa: ARG002
+        """Called when a client went silent before its request was complete."""
+        self._say({"unreadable": "the request did not come"})
+
+    def _say(self, request: JsonObject) -> None:
+        self._is_answered = True
+        status, said = self.answer(request)
+        body = json.dumps(said).encode()
+        # The agent may have been stopped while its request ran.
+        with contextlib.suppress(OSError):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """The runner keeps its own record."""
+
+    # For an answer to a client that never got as far as saying it.
+    request_version, requestline, raw_requestline = "HTTP/1.0", "", b""
+    _is_answered = False
+
+
 @contextlib.contextmanager
 def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
     """Answer JSON with JSON until the block ends, and then wait for what is still running.
@@ -133,55 +182,9 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
     ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
     """
 
-    class Handler(BaseHTTPRequestHandler):
-        def handle_one_request(self) -> None:
-            try:
-                super().handle_one_request()
-            except Exception:
-                if self._is_answered:
-                    raise
-            # The server drops some requests without a word, and its parser can fail on others.
-            if self.raw_requestline and not self._is_answered:
-                self._say({"unreadable": "the request makes no sense"})
-
-        def do_POST(self) -> None:
-            try:
-                request: JsonObject = _read_request(self.headers, self.rfile)
-            except (HookFailure, OSError) as err:
-                request = {"unreadable": str(err)}
-            self._say(request)
-
-        def send_error(
-            self, code: int, message: str | None = None, explain: str | None = None
-        ) -> None:
-            """What the server itself turns away, such as another method."""
-            self._say({"unreadable": message or explain or str(code)})
-
-        def log_error(self, format: str, *args: object) -> None:  # noqa: ARG002
-            """Called when a client went silent before its request was complete."""
-            self._say({"unreadable": "the request did not come"})
-
-        def _say(self, request: JsonObject) -> None:
-            self._is_answered = True
-            status, said = answer(request)
-            body = json.dumps(said).encode()
-            # The agent may have been stopped while its request ran.
-            with contextlib.suppress(OSError):
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            """The runner keeps its own record."""
-
-        # A client that connects and says nothing must not hold up the end of the job.
-        timeout = _SILENCE_S
-        # For an answer to a client that never got as far as saying it.
-        request_version, requestline, raw_requestline = "HTTP/1.0", "", b""
-        _is_answered = False
-
-    server = listen(path, Handler, mode=0o600)
+    # A client that connects and says nothing must not hold up the end of the job.
+    ours = {"answer": staticmethod(answer), "timeout": _SILENCE_S}
+    server = listen(path, type("Handler", (_Handler,), ours), mode=0o600)
     server.turned_away = lambda: answer({"unreadable": "there was no room or time for it"})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
