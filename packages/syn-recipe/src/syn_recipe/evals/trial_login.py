@@ -113,7 +113,8 @@ def _shows(text: bytes, parts: set[bytes]) -> bool:
     # Each on its own, because leaving out blanks can make an escape that was not there.
     forms = {text, plain, joined, unquote_to_bytes(joined), plain.translate(None, _BLANKS)}
     # Whatever is between the digits. What is left of ordinary text is never the login by chance.
-    forms.add(text.replace(b"0x", b"").translate(None, _NOT_HEX).lower())
+    # Both ways, because "0x" can also be a last digit and what comes after it.
+    forms |= {t.translate(None, _NOT_HEX).lower() for t in (text, text.replace(b"0x", b""))}
     return any(_has_part(form, parts) for form in forms)
 
 

@@ -63,7 +63,8 @@ def login_from(path: Path) -> str:
     Read before a trial, and renewed before it if need be. Nothing renews a login during one.
     """
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor) as file:
+    # Any byte can be read as latin-1. An error about one that cannot would show the whole file.
+    with os.fdopen(descriptor, encoding="latin-1") as file:
         found = os.fstat(descriptor)
         if not stat.S_ISREG(found.st_mode) or stat.S_IMODE(found.st_mode) & 0o077:
             msg = "the login file has to be a regular file that only its owner can read"

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -694,6 +695,19 @@ def test_one_trial_does_not_trust_another(world: World, tmp_path: Path) -> None:
             _secure(shown)
     other.provider.shutdown()
     other.provider.server_close()
+
+
+@pytest.mark.parametrize("end", [b"\xff", b" more"])
+def test_a_login_file_that_is_refused_is_not_printed(tmp_path: Path, end: bytes) -> None:
+    path = tmp_path / "login"
+    path.write_bytes(b"placeholder-of-a-login" + end)
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="one token") as caught:
+        login_proxy.login_from(path)
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    known = [f.f_locals for f in frames if f.f_code.co_name == "login_from"]
+    assert known != []
+    assert "placeholder" not in repr(known) + repr(caught.value)
 
 
 def test_a_login_others_can_read_is_not_used(tmp_path: Path) -> None:

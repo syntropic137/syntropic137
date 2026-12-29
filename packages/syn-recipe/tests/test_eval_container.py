@@ -185,7 +185,11 @@ def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> 
             assert client.stdout is not None
             client.stdin.write(b"LOGIN=placeholder\n")
             client.stdin.flush()
+            # If it never starts, this ends the wait and the test fails.
+            limit = threading.Timer(60, client.kill)
+            limit.start()
             assert client.stdout.readline() == b"started\n"
+            limit.cancel()
             client.kill()
         # This is why it has to be removed.
         assert _docker(*alive)

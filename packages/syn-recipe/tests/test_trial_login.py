@@ -95,6 +95,14 @@ def test_tools_do_not_agree_on_what_to_escape(form: str) -> None:
             login.check(stdout=form[start : start + 16].encode())
 
 
+@pytest.mark.parametrize("around", [b"%b", b"0x%b", b"%bxyz", b"0%bx"])
+def test_what_is_beside_hex_does_not_hide_it(around: bytes) -> None:
+    login = Login("LOGIN", "abcdefghijklmnoPqrstuvwxyz")
+    for digits in (b"ijklmnoP".hex(), b"ijklmnoP".hex().upper()):
+        with pytest.raises(LeakError):
+            login.check(stdout=around % digits.encode())
+
+
 def test_an_escaped_beginning_is_found_too() -> None:
     with pytest.raises(LeakError):
         LOGIN.check(stdout=b"key=%73k-ant-xyz")
