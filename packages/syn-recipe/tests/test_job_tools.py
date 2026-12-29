@@ -246,6 +246,11 @@ def test_a_pass_with_an_unfinished_test_is_no_verdict(setup: Setup) -> None:
     assert json.loads((setup.root / "out/job.json").read_text())["passed"] == []
 
 
+def test_a_report_about_another_operation_is_no_verdict(setup: Setup) -> None:
+    _answer_with(setup, 0, operation="check")
+    assert setup.calls()[0]["outcome"] == "no-verdict"
+
+
 def test_a_cleaned_name_hides_no_failure_and_an_empty_list_is_shown(setup: Setup) -> None:
     counts = {"passed": 1, "failed": 1, "ignored": 0}
     tests = {"x?token=a": "failed", "x?token=b": "ok"}

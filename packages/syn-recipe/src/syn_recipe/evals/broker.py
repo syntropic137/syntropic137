@@ -152,6 +152,8 @@ class Builder:
         subject = (data.get("repo"), data.get("commit"), data.get("packages"))
         if subject != (self.repo, commit, [package]):
             return "the report does not name the commit it was asked for"
+        if data.get("operation", result.operation) != result.operation:
+            return "the report is about another operation"
         if not job:
             return "the report has no plain job id"
         if data.get("outcome") not in _REPORTED[result.outcome]:

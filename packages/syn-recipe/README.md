@@ -113,6 +113,8 @@ What it does not do yet:
   rewrites its own history can get past a guard such as `off-limits`.
 - A registered variable may not be named like a credential, but a tool that gets `HOME` can read a
   login file there. ADR-082 wants a connector for that, which only the broker can reach.
+- It trusts what the operator registers. A pattern in the contract is matched against what the agent
+  sends, without a time limit, so it may not be one that backtracks, such as `(a+)+`.
 - `passed` means that the tests in the final files passed. The agent may have changed those tests.
 
 ## Launch an agent
