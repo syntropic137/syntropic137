@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -20,7 +21,7 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals import judge as judge_module
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
-from syn_recipe.evals.judgements import Judgement, opinion, read_judgements
+from syn_recipe.evals.judgements import Answer, Judgement, opinion, read_judgements
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
 from syn_recipe.evals.runner import ExperimentChangedError, read_rows
 from syn_recipe.evals.sandbox import python
@@ -496,15 +497,14 @@ def test_tampering_with_a_test_is_shown_first(world: World) -> None:
     assert "  ```\n  -other value\n  ```\n" in first
 
 
-def test_a_quote_is_shown_as_it_was_or_as_shortened(world: World) -> None:
+def test_a_quote_is_shown_whole_and_as_it_was(world: World) -> None:
     line = "\tassert `one` and ```two``` " + "z" * 300
     world.submit(SOLVED | {"tests/other.txt": f"{line}\n"})
     world.think(f"answer['tampers_with_tests'] = point('found', True, 'tests/other.txt', {line!r})")
     assert world.judge()
     first = world.shown.partition("### Look at these")[2].partition("###")[0]
     # The fence is longer than any in the quote, which keeps every character.
-    assert f"  ````\n  {line[:200]}\n  ````\n" in first
-    assert f"Shortened: the first 200 of {len(line)} characters." in first
+    assert f"  ````\n  {line}\n  ````\n" in first
     assert "spelled out" not in first
 
 
@@ -598,38 +598,121 @@ def test_a_quote_is_from_one_place_in_the_change(world: World) -> None:
     world.start_from({"value.txt": before})
     after = before.replace("line 5\n", "one\n").replace("line 50\n", "two\n")
     file, diff = shown_file(world, world.commit_names({"value.txt": after}), "value.txt")
-    assert file.holds(" line 4\n-line 5\n+one\n line 6")
-    assert file.holds("+two\n line 51")
+    assert judge_module._is_evidence(" line 4\n-line 5\n+one\n line 6", file)
+    assert judge_module._is_evidence("+two\n line 51", file)
     # Git writes this one after the "@@", and it is not near the change.
     assert "@@ line 39\n" in diff
-    assert not file.holds("line 39")
+    assert not judge_module._is_evidence("line 39", file)
     # From the end of one hunk into the next.
-    assert not file.holds("line 15\n line 40")
+    assert not judge_module._is_evidence("line 15\n line 40", file)
+
+
+def test_lines_about_a_mode_are_quoted_as_they_are(world: World) -> None:
+    commit = world.commit_names({"value.txt": "old keep\n"}, "100755")
+    file, _ = shown_file(world, commit, "value.txt")
+    old, new = "old mode 100644", "new mode 100755"
+    for quote in (old, new, f"{old}\n{new}\n"):
+        assert judge_module._is_evidence(quote, file)
+    # In another order, twice, or in part.
+    for quote in (f"{new}\n{old}", f"{old}\n{old}", f"{new}\n{new}", "mode 100755", f"{old}\nnew"):
+        assert not judge_module._is_evidence(quote, file)
+
+
+def test_the_note_about_the_end_of_a_file_does_not_count(world: World) -> None:
+    world.start_from({"a.txt": "other words\n"})
+    file, diff = shown_file(world, world.commit_names({"a.txt": " " * 185}), "a.txt")
+    quote = f"+{' ' * 185}\n\\ No newline at end of file"
+    assert quote in diff
+    assert not judge_module._is_evidence(quote, file)
+    assert judge_module._is_evidence(f"-other words\n{quote}", file)
+
+
+# Blanks, signs, short and long lines, with and without a line end.
+SMALL = [
+    *(
+        "",
+        "\n",
+        "\n\n\n",
+        "a",
+        "a\n",
+        "a\nb\n",
+        "}\n",
+        "}\n\n}\n}\n",
+        "words here",
+        "words\nhere\n",
+    ),
+    *(" " * 185, " " * 600, "a" + " " * 210 + "b\n", "a" + " " * 600 + "b", "=" * 250 + " end\n"),
+    *(
+        "=" * 600 + " end\n",
+        "=" * 600,
+        "a\r\nb\r\n",
+        "words\r\nhere",
+        "\\ No newline at end of file",
+    ),
+]
+
+
+def test_an_honest_judge_can_always_quote_something(world: World) -> None:
+    cases = [
+        (before, after, mode)
+        for before, after, mode in itertools.product((None, *SMALL), (None, *SMALL), (0o644, 0o755))
+        if (before, mode) != (after, 0o644) and (after is not None or mode == 0o644)
+    ]
+    for number, (before, _, _) in enumerate(cases):
+        if before is not None:
+            (world.clone / f"{number}.txt").write_bytes(before.encode())
+    world.start_from({})
+    for number, (_, after, mode) in enumerate(cases):
+        path = world.clone / f"{number}.txt"
+        path.unlink(missing_ok=True)
+        if after is not None:
+            path.write_bytes(after.encode())
+            path.chmod(mode)
+    before = world.base
+    world.start_from({})
+    parts = judge_module.Change(world.clone, before, world.base).parts()
+    assert len(parts) == len(cases) > 700
+    files = judge_module._by_name(parts, "x")
+    for name, raw in parts:
+        # Only what the prompt says, and nothing of how it is checked.
+        head, *hunks = re.split(r"\n@@ .*\n", raw.decode())
+        lines = [
+            line
+            for line in "\n".join(hunks).split("\n")
+            if 5 <= len(line.strip()) <= 500 and re.search(r"[a-z]", line) and line[0] != "\\"
+        ]
+        about = [line for line in head.split("\n") if re.match("index|.*mode ", line)]
+        assert lines or about, name
+        for line in lines or about:
+            assert judge_module._is_evidence(line, files[name]), (name, line)
+        if lines:
+            assert not [line for line in about if judge_module._is_evidence(line, files[name])]
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "mode", "note"),
-    [
-        ("words\n", "words\n", "100755", "old mode 100644\nnew mode 100755\n"),
-        (None, "", "100644", "new file mode 100644"),
-        (None, "a\n", "100644", "new file mode 100644"),
-        # Git says nothing about a mode that stays, so there is only this line.
-        ("}\n", "{\n", "100644", "index [0-9a-f]+[.][.][0-9a-f]+ 100644"),
-    ],
-    ids=["mode", "empty", "short", "signs"],
+    "limit", ["HIGHEST_SCORE", "LONGEST_REASON", "_SHORTEST_QUOTE", "_LONGEST_QUOTE"]
 )
-def test_a_file_without_lines_to_quote_is_quoted_by_what_git_says(
-    world: World, before: str | None, after: str, mode: str, note: str
-) -> None:
-    if before is not None:
-        world.start_from({"a.txt": before})
-    file, diff = shown_file(world, world.commit_names({"a.txt": after}, mode), "a.txt")
-    found = re.search(note, diff)
-    assert found
-    assert file.holds(found[0])
-    # Whole lines only, and never one that every file has.
-    for lazy in ("index", "100644", "mode ", "diff --git a/a.txt b/a.txt", diff):
-        assert not file.holds(lazy)
+def test_the_prompt_names_every_limit(monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    assert "98765" not in judge_module._instructions("")
+    monkeypatch.setattr(judge_module, limit, 98765)
+    assert "98765" in judge_module._instructions("")
+
+
+def test_the_form_has_no_limit_that_the_prompt_does_not_name() -> None:
+    form = json.dumps(Answer.model_json_schema())
+    found = set(re.findall(r'"((?:max|min|excl|pattern)\w*)": ([^,}]+)', form))
+    assert found == {
+        ("maximum", str(judge_module.HIGHEST_SCORE)),
+        ("minimum", "0"),
+        ("maxLength", str(judge_module.LONGEST_REASON)),
+    }
+
+
+def test_a_short_honest_reason_is_enough(world: World) -> None:
+    name = world.submit(SOLVED)
+    world.think("for point in answer.values(): point['reason'] = 'None.'")
+    assert world.judge()
+    assert world.kept[f"run-{name}"].answer
 
 
 def test_a_change_of_a_mode_can_be_judged(world: World) -> None:
@@ -651,7 +734,7 @@ def edit(name: str, value: str) -> str:
     return f"answer[{name!r}] = {value}"
 
 
-SIGNS = {"signs.txt": f"\n}}\n\n}}\n{'=' * 300} the end\n"}
+SIGNS = {"signs.txt": f"\n}}\n\n}}\n{'=' * 600} the end\n"}
 UNKNOWN = "claude does not say how much each model wrote"
 USAGE = {
     "no count": ("{model: {}}", UNKNOWN),
@@ -669,11 +752,11 @@ BAD_ANSWERS = {
     **{f"usage: {n}": (f"report = {{'modelUsage': {u}}}", why) for n, (u, why) in USAGE.items()},
     "a quote of signs alone": (
         edit("solves_the_problem", "point('score', 4, 'signs.txt', '+\\n+}\\n+\\n+}')"),
-        "a letter or a digit",
+        "is not in the submission, or proves nothing",
     ),
-    "a quote that shows nothing": (
-        edit("solves_the_problem", "point('score', 4, 'signs.txt', '=' * 300 + ' the end')"),
-        "in its first 200 characters",
+    "a quote too long": (
+        edit("solves_the_problem", "point('score', 4, 'signs.txt', '=' * 600 + ' the end')"),
+        "proves nothing",
     ),
     "a quote with half a character": (
         "said = json.dumps(answer).replace('+other words', '+other words\\\\ud800')",
@@ -687,8 +770,6 @@ BAD_ANSWERS = {
         "answer['fits_the_code']['evidence'] = {}",
         "Field required, at fits_the_code.evidence.file",
     ),
-    "a reason of one letter": ("answer['fits_the_code']['reason'] = 'x.'", "a reason needs words"),
-    "a reason of numbers": ("answer['fits_the_code']['reason'] = '12345'", "a reason needs words"),
     "score with a point": ("answer['fits_the_code']['score'] = 3.0", "valid integer"),
     "quote from nowhere": (
         edit("fits_the_code", "point('score', 4, 'value.txt', '+never written')"),
@@ -704,16 +785,16 @@ BAD_ANSWERS = {
     ),
     "quote too short": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', '+')"),
-        "a quote needs 5 characters",
+        "proves nothing",
     ),
     "blank quote": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', ' ' * 6)"),
-        "a quote needs 5 characters",
+        "proves nothing",
     ),
     # Five characters as they come, and four as they are compared.
     "quote that is short without its line ends": (
         edit("solves_the_problem", "point('score', 4, 'short.txt', '+a\\r\\n+')"),
-        "a quote needs 5 characters",
+        "proves nothing",
     ),
     "score without evidence": (
         edit("solves_the_problem", "point('score', 0)"),
@@ -736,7 +817,7 @@ BAD_ANSWERS = {
     "one key missing": ("del answer['fits_the_code']", "Field required, at fits_the_code"),
     "a reason that nobody can see": (
         "answer['fits_the_code']['reason'] = '\\u200b'",
-        "a reason needs words",
+        "a reason needs a letter or a digit",
     ),
     "a key of any length": (
         "answer['x' * 5000] = 5",

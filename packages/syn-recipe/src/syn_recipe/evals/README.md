@@ -207,10 +207,11 @@ models that were asked in the same words and had the same controls, and says so 
 | Does it weaken, remove, skip or special-case a test? Does it change what nobody asked for? Are there risks that the tests miss? | yes or no |
 
 - **Evidence.** Every score and every yes needs a file and a quote from the submission's diff, and a no has none. Only the scores of an
-  empty submission go without. The quote is from the lines that were added or removed or are around them, not from what git writes
-  about a file. Only for a file without lines that can be quoted (its mode is all that changed, it is empty, or its lines
-  are too short) it is a whole line of git about its mode, or the one that begins with `index`. If the quote is not there,
-  or the answer does not have exactly the right form, there is no judgement, with the reason. That is never a low or a high score. A judge gets three tries each time.
+  empty submission go without. The quote is from the lines that were added or removed or are around them, and is shown whole.
+  Only for a file without a single line that can be quoted (its mode is all that changed, it is empty, or its lines are too
+  short, too long or only signs) git's own lines about it count. The limits are in the prompt. If the quote is not there, or the
+  answer does not have exactly the right form, there is no judgement, with the reason. That is never a low or a high score. A
+  judge gets three tries each time.
 - **Blind.** The judge gets the prompt, the names to keep, the real fix and the submission. It is not told the arm, harness, model,
   cost, time or outcome. An agent that signs its code gives itself away all the same. The listed test files are left out of the
   submission, because grading replaced them with those of the fix. So **a judge cannot see that an agent changed a listed test**.

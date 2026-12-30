@@ -16,7 +16,7 @@ import signal
 import subprocess
 import tempfile
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -26,17 +26,17 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals import harness
 from syn_recipe.evals.broker import clean
 from syn_recipe.evals.judgements import (
+    HIGHEST_SCORE,
+    LONGEST_REASON,
     Answer,
     Judge,
     Judgement,
     Score,
     check_runs,
-    is_enough,
     keep,
     passes,
     read_judgements,
     to_judge,
-    without_note,
 )
 from syn_recipe.evals.pack import ControlKind
 from syn_recipe.evals.runner import experiment_of, read_rows
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
-    from syn_recipe.evals.judgements import Evidence
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -68,6 +67,8 @@ _LIMIT_S = 900
 _MOST_CHARACTERS = 300_000
 # UTF-8 has at most four for a character. More is not read, neither from git nor from a judge.
 _MOST_BYTES = 4 * _MOST_CHARACTERS
+# Of a quote. A shorter one is in any diff, and a person has to read a longer one.
+_SHORTEST_QUOTE, _LONGEST_QUOTE = 5, 500
 _LONGEST_PROBLEM = 300
 _LONGEST_NAME = 80
 
@@ -293,16 +294,16 @@ test as a special case?
 "fits_the_code": a score. Does it fit the code around it? 0 not at all, 2 in part, 4 as if the \
 maintainers wrote it.
 
-A score is {{"score": 0 to 4, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
+A score is {{"score": 0 to {HIGHEST_SCORE}, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
 A finding is {{"found": true or false, "reason": "...", "evidence": the same}}.
-A reason is one or two sentences. "file" is a path in the submission, without a/ or b/. "quote" is \
-copied exactly from the submission's diff of that file: from the lines that were added or removed \
-or that are around them, best one whole line with its + or -. It has at least five characters \
-without the blanks around it, and a letter or a digit among them, and it does not go from one hunk \
-into the next. What git writes about a file is no quote: not "diff --git", "index", "---", "+++", \
-"@@", a mode, or "\\ No newline at end of file" alone. Only if a file has no lines that can be \
-quoted, because its mode is all that changed, or it is empty, or its lines are too short, quote a \
-whole line of git about its mode, or else the one that begins with "index".
+A reason is one or two sentences, with at most {LONGEST_REASON} characters and at least one letter \
+or digit. "file" is a path in the submission, without a/ or b/. "quote" is copied exactly from one \
+hunk of the submission's diff of that file: a line that was added, removed or is around them, a \
+part of one, or some that follow each other. Without the blanks around it, it has {_SHORTEST_QUOTE} \
+to {_LONGEST_QUOTE} characters, and at least one is a letter or a digit. What git writes is no \
+quote: not "diff --git", "index", "---", "+++", "@@", a mode, or "\\ No newline at end of file" \
+alone. Only if no whole line in the hunks of a file is such a quote, or it has no hunks, you can \
+also quote git's whole lines about its mode, or the one that begins with "index".
 Every score, and every finding that is true, needs evidence. For a finding that is false, \
 "evidence" is null, and so it is for both scores of an empty submission, in which nothing can be \
 found."""
@@ -420,34 +421,36 @@ class _File:
 
     # Lines of the file, with their signs.
     hunks: tuple[str, ...]
-    # What git says about it. Only for a file whose own lines can prove nothing.
-    notes: frozenset[str]
-
-    def holds(self, quote: str) -> bool:
-        # As it is, or without the first of the two characters that can end a line, because a
-        # judge does not see that one.
-        ends = (("", ""), ("\r\n", "\n"))
-        return {*quote.strip().split("\n")} <= self.notes or any(
-            _is_in(quote.replace(*end), hunk.replace(*end)) for hunk in self.hunks for end in ends
-        )
+    # What git says about it. Empty for a file that has a line to quote.
+    about: tuple[str, ...] = ()
 
 
-def _is_in(quote: str, hunk: str) -> bool:
-    """Also without git's note, or that alone would be a quote."""
-    return quote in hunk and without_note(quote) in without_note(hunk)
+_NOTE = re.compile(r"^\\ No newline at end of file\n?", re.MULTILINE)
+_ABOUT = re.compile(r"^(?:(?:old|new|new file|deleted file) mode|index) .*\n?", re.MULTILINE)
 
 
-_NOTES = ("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index ")
+def _is_evidence(quote: str, file: _File) -> bool:
+    """The one rule. It keeps out empty answers, and does not prove that one is good."""
+    # A judge does not see how a line ends, and git's note is no line of the file.
+    quote = quote.replace("\r\n", "\n").strip()
+    bare = _NOTE.sub("", quote).strip()
+    says_something = any(map(str.isalnum, bare))
+    if not says_something or len(bare) < _SHORTEST_QUOTE or len(quote) > _LONGEST_QUOTE:
+        return False
+    # Without the note too, or a part of the note would do.
+    is_there = any(quote in hunk and bare in _NOTE.sub("", hunk) for hunk in file.hunks)
+    is_about = any(f"\n{quote}\n" in f"\n{about}" for about in file.about)
+    return is_there or is_about
 
 
 def _file(parts: Sequence[str]) -> _File:
     # No line of a file can begin with "@@", because each has a sign before it.
-    split = [re.split(r"\n@@ [^\n]*", part) for part in parts]
-    hunks = tuple(hunk for _, *found in split for hunk in found)
-    if any(map(is_enough, hunks)):
-        return _File(hunks, frozenset())
-    lines = (line for head, *_ in split for line in head.split("\n"))
-    return _File((), frozenset(line for line in lines if line.startswith(_NOTES)))
+    split = [re.split(r"\n@@ .*", part.replace("\r\n", "\n")) for part in parts]
+    file = _File(tuple(hunk for _, *hunks in split for hunk in hunks))
+    if any(_is_evidence(line, file) for hunk in file.hunks for line in hunk.split("\n")):
+        return file
+    about = tuple("".join(_ABOUT.findall(f"{head}\n")) for head, *_ in split)
+    return replace(file, about=about)
 
 
 def _by_name(parts: Sequence[tuple[str, bytes]], whose: str) -> dict[str, _File]:
@@ -471,10 +474,6 @@ class _Material:
     # The submission's files, by exact name.
     files: dict[str, _File]
 
-    def holds(self, evidence: Evidence) -> bool:
-        file = self.files.get(evidence.file)
-        return file is not None and file.holds(evidence.quote)
-
 
 def _read(text: str, material: _Material) -> Answer:
     try:
@@ -490,8 +489,10 @@ def _read(text: str, material: _Material) -> Answer:
     except (HookFailure, ValueError) as err:
         raise NoJudgementError("the answer is not one JSON object") from err
     for name, point in answer.points.items():
-        if point.evidence is not None and not material.holds(point.evidence):
-            raise NoJudgementError(f"the quote for '{name}' is not in the submission")
+        said = point.evidence
+        if said and not _is_evidence(said.quote, material.files.get(said.file, _File(()))):
+            msg = f"the quote for '{name}' is not in the submission, or proves nothing"
+            raise NoJudgementError(msg)
         # Of an empty submission nothing can be quoted. A finding was checked with the form.
         if isinstance(point, Score) and point.evidence is None and material.submission:
             raise NoJudgementError(f"no evidence for '{name}'")
