@@ -116,9 +116,11 @@ def check_subject(result, repo, sha, package, tree, operation):
     same_code = source.get("tree") == tree if tree else source.get("commit") == sha
     if not same_code:
         raise NoVerdict(f"the result is about commit {source.get('commit')}")
-    # `bs` names the package for tests only. For the rest nothing in the result shows it: what
-    # ties it to the package is that this call named it, and that the store held nothing else.
-    is_unnamed = "packages" not in result and operation != "test"
+    # `bs` names the package only once the tests have run, so not for code that does not compile.
+    # For the rest nothing in the result shows it: what ties it to the package is that this call
+    # named it, and that the store held nothing else.
+    ran_tests = operation == "test" and result.get("outcome") != "BUILD_FAIL"
+    is_unnamed = "packages" not in result and not ran_tests
     packages = [package] if is_unnamed else result.get("packages")
     if result.get("repo") != repo or packages != [package]:
         raise NoVerdict(f"the result is about {result.get('repo')} {packages}")
