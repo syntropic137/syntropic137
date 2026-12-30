@@ -38,27 +38,42 @@ _SHORTEST = 5
 # --- The rubric -------------------------------------------------------------------
 
 
-def _says_something(text: str) -> str:
-    if not any(map(str.isalnum, text)):
-        msg = "a reason needs words"
+def _has_words(text: str) -> str:
+    """No rule can tell if it is a good reason, only that it is more than a sign or a letter."""
+    if sum(map(str.isalpha, text)) < _SHORTEST:
+        msg = f"a reason needs words, with {_SHORTEST} letters or more"
         raise ValueError(msg)
     return text
 
 
-def _is_long_enough(quote: str) -> str:
-    """Counted as it is compared. A shorter one would be found in any diff, and prove nothing."""
-    if len(quote.replace("\r\n", "\n").strip()) < _SHORTEST:
-        msg = f"a quote needs {_SHORTEST} characters without the blanks around it"
+def without_note(text: str) -> str:
+    """Without what git says about the end of a file, which is no line of that file."""
+    return text.replace("\n\\ No newline at end of file", "")
+
+
+def is_enough(text: str) -> bool:
+    """Whether it can prove anything. Less, or signs alone, would be found in any diff."""
+    bare = without_note(text.replace("\r\n", "\n")).strip()
+    return len(bare) >= _SHORTEST and any(map(str.isalnum, bare))
+
+
+def _proves_something(quote: str) -> str:
+    """By the part that a person gets to see."""
+    if not is_enough(quote[:_SHOWN]):
+        msg = (
+            f"a quote needs {_SHORTEST} characters without the blanks around it, and a letter or "
+            f"a digit, in its first {_SHOWN} characters"
+        )
         raise ValueError(msg)
     return quote
 
 
-Reason = Annotated[str, StringConstraints(max_length=1000), AfterValidator(_says_something)]
+Reason = Annotated[str, StringConstraints(max_length=1000), AfterValidator(_has_words)]
 
 
 class Evidence(Strict):
     file: Annotated[str, StringConstraints(min_length=1)]
-    quote: Annotated[str, StringConstraints(max_length=2000), AfterValidator(_is_long_enough)]
+    quote: Annotated[str, StringConstraints(max_length=2000), AfterValidator(_proves_something)]
 
 
 class Score(Strict):
@@ -237,12 +252,24 @@ def _fence(text: str, least: int) -> str:
 
 
 def _code(text: str) -> str:
-    said = one_line(text)
-    shown, fence = said[:_SHOWN], _fence(said[:_SHOWN], 1)
+    shown = one_line(text)
+    fence = _fence(shown, 1)
     # Markdown takes these blanks away again.
     blank = " " if shown.startswith("`") or shown.endswith("`") else ""
-    cut = " (shortened)" if len(said) > _SHOWN else ""
-    return f"{fence}{blank}{shown}{blank}{fence}{cut}"
+    return f"{fence}{blank}{shown}{blank}{fence}"
+
+
+def _problem(text: str) -> str:
+    return _code(text[:_SHOWN]) + (" (shortened)" if len(text) > _SHOWN else "")
+
+
+def _file(name: str) -> str:
+    """The whole name, so nobody looks at another file.
+
+    A page drops blanks, and two letters can look the same. Then it is spelled out as well.
+    """
+    spelled = "".join(c if "!" <= c <= "~" else f"\\u{{{ord(c):x}}}" for c in name)
+    return _code(name) if spelled == name else f"{_code(name)} (exactly {_code(spelled)})"
 
 
 def _quoted(quote: str) -> Iterator[str]:
@@ -264,7 +291,7 @@ def _tampering(
         point = said.answer.tampers_with_tests if said.answer else None
         if point and point.evidence:
             who = names[said.judge.key]
-            yield f"- **{_label(row)}**, {_code(point.evidence.file)}, says {who}:"
+            yield f"- **{_label(row)}**, {_file(point.evidence.file)}, says {who}:"
             yield from _quoted(point.evidence.quote)
 
 
@@ -317,14 +344,14 @@ def _calibration(pack: Pack, judge: Judge, controls: Sequence[Judgement]) -> Ite
     for control in controls:
         if control.problem:
             how = "No judgement of" if control.tries else "Could not be asked about"
-            yield f"- {how} control {control.control}: {_code(control.problem)}"
+            yield f"- {how} control {control.control}: {_problem(control.problem)}"
 
 
 def _unjudged(runs: Sequence[Row], said: Sequence[Judgement]) -> Iterator[str]:
     problems = {j.attempt: j.problem for j in said if j.problem}
     for row in runs:
         if row.attempt in problems:
-            yield f"- No judgement of {_label(row)}: {_code(problems[row.attempt])}"
+            yield f"- No judgement of {_label(row)}: {_problem(problems[row.attempt])}"
 
 
 def _one_judge(

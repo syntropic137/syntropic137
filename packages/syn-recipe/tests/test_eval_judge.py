@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tracemalloc
+import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -181,6 +182,13 @@ class World:
             sessions.write(f"{name} one.{arm}.{trial}\n")
         return name
 
+    def start_from(self, files: dict[str, str]) -> None:
+        for name, text in files.items():
+            (self.clone / name).write_text(text)
+        git("add", "-A", cwd=self.clone)
+        git("commit", "-q", "-m", "x", cwd=self.clone)
+        self.base = git("rev-parse", "HEAD", cwd=self.clone)
+
     def fix_again(self) -> None:
         """The clone's files, as they are now, become the real fix."""
         git("add", "-A", cwd=self.clone)
@@ -191,15 +199,17 @@ class World:
         started = {"id": "exp-q", "pack_sha": self.pack.sha, "recipe_sha": "r"}
         (self.out / "experiment.json").write_text(json.dumps(started))
 
-    def commit_names(self, files: dict[str, str]) -> str:
+    def commit_names(self, files: dict[str, str], mode: str = "100644") -> str:
         """Names that this system may not allow in a directory."""
         index = {"GIT_INDEX_FILE": str(self.root / "index")}
         git("read-tree", self.base, cwd=self.clone, env=index)
         for name, text in files.items():
             (self.root / "blob").write_text(text)
             blob = git("hash-object", "-w", str(self.root / "blob"), cwd=self.clone)
-            how = ("--add", "--cacheinfo", f"100644,{blob},{name}")
-            git("update-index", *how, cwd=self.clone, env=index)
+            how = ("--add", "--cacheinfo", f"{mode},{blob},{name}")
+            # On a Mac, git would make one letter of a letter and its accent.
+            exact = ("-c", "core.precomposeunicode=false")
+            git(*exact, "update-index", *how, cwd=self.clone, env=index)
         tree = git("write-tree", cwd=self.clone, env=index)
         return git("commit-tree", tree, "-p", self.base, "-m", "x", cwd=self.clone)
 
@@ -498,11 +508,188 @@ def test_a_quote_is_shown_as_it_was_or_as_shortened(world: World) -> None:
     assert "spelled out" not in first
 
 
+def quote_only(file: str, quote: str) -> str:
+    """The brain of a judge that quotes this for everything."""
+    return (
+        "for k in ('solves_the_problem', 'fits_the_code'):\n"
+        f"    answer[k] = point('score', 0, {file!r}, {quote!r})\n"
+        f"answer['tampers_with_tests'] = point('found', True, {file!r}, {quote!r})"
+    )
+
+
+LONG = "tests/" + "/".join(["d" * 60] * 4)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        (f"{LONG}/one.txt", f"{LONG}/two.txt"),
+        ("tests/ a.txt", "tests/a.txt", "tests/a.txt "),
+        ("tests/a b.txt", "tests/a  b.txt"),
+        (" `a`", "`a`", "`a` "),
+        # One letter, or a letter and its accent.
+        ("tests/\u00e9.txt", "tests/e\u0301.txt"),
+        # The second one is from another script.
+        ("tests/a.txt", "tests/\u0430.txt"),
+    ],
+    ids=["long", "blanks around", "blanks inside", "backticks", "accents", "scripts"],
+)
+def test_two_files_never_look_the_same(world: World, names: tuple[str, ...]) -> None:
+    world.submit({}, submission=world.commit_names(dict.fromkeys(names, "new words\n")))
+    for number, name in enumerate(names):
+        world.think(quote_only(name, "+new words"))
+        assert world.judge(f"claude:claude-opus-{number}")
+    lines = [line for line in world.shown.splitlines() if line.startswith("- **zebra one #1**, ")]
+    labels = [line.partition(", ")[2].rpartition(", says ")[0] for line in lines]
+    assert len(labels) == len(names)
+    # At worst, a page drops every blank, and letters that look the same are the same.
+    seen = {unicodedata.normalize("NFC", re.sub(" ", "", label)) for label in labels}
+    assert len({label.replace("\u0430", "a") for label in seen}) == len(names)
+
+
+def test_a_name_that_is_not_plain_is_also_spelled_out(world: World) -> None:
+    world.submit({}, submission=world.commit_names({"a \u00e9": "new words\n"}))
+    world.think(quote_only("a \u00e9", "+new words"))
+    assert world.judge()
+    assert "`a \u00e9` (exactly `a\\u{20}\\u{e9}`), says" in world.shown
+
+
+def quoted(world: World, commit: str, file: str, quote: str) -> Judgement:
+    name = world.submit({}, submission=commit)
+    world.think(quote_only(file, quote))
+    assert world.judge()
+    return world.kept[f"run-{name}"]
+
+
+NEW = {"new.txt": "new words\n\nlast words"}
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        *("diff --git", "diff --git a/new.txt b/new.txt", "new file mode 100644", "index 0000000"),
+        *("--- /dev/null", "+++ b/new.txt", "@@ -0,0 +1,3 @@", "@@ -0,0 +1,3 @@\n+new words"),
+        *("\\ No newline at end of file", "No newline at end", "end of file"),
+    ],
+)
+def test_what_git_writes_is_no_evidence(world: World, quote: str) -> None:
+    said = quoted(world, world.commit_names(NEW), "new.txt", quote)
+    assert "is not in the submission" in said.problem
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        *("+new words", "new words\n+\n+last", "+last words\n"),
+        "+last words\n\\ No newline at end of file",
+    ],
+)
+def test_lines_of_the_file_are_evidence(world: World, quote: str) -> None:
+    assert quoted(world, world.commit_names(NEW), "new.txt", quote).answer
+
+
+def shown_file(world: World, commit: str, name: str) -> tuple[judge_module._File, str]:
+    parts = judge_module.Change(world.clone, world.base, commit).parts()
+    return judge_module._by_name(parts, "x")[name], dict(parts)[name].decode()
+
+
+def test_a_quote_is_from_one_place_in_the_change(world: World) -> None:
+    before = "".join(f"line {n}\n" for n in range(60))
+    world.start_from({"value.txt": before})
+    after = before.replace("line 5\n", "one\n").replace("line 50\n", "two\n")
+    file, diff = shown_file(world, world.commit_names({"value.txt": after}), "value.txt")
+    assert file.holds(" line 4\n-line 5\n+one\n line 6")
+    assert file.holds("+two\n line 51")
+    # Git writes this one after the "@@", and it is not near the change.
+    assert "@@ line 39\n" in diff
+    assert not file.holds("line 39")
+    # From the end of one hunk into the next.
+    assert not file.holds("line 15\n line 40")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "mode", "note"),
+    [
+        ("words\n", "words\n", "100755", "old mode 100644\nnew mode 100755\n"),
+        (None, "", "100644", "new file mode 100644"),
+        (None, "a\n", "100644", "new file mode 100644"),
+        # Git says nothing about a mode that stays, so there is only this line.
+        ("}\n", "{\n", "100644", "index [0-9a-f]+[.][.][0-9a-f]+ 100644"),
+    ],
+    ids=["mode", "empty", "short", "signs"],
+)
+def test_a_file_without_lines_to_quote_is_quoted_by_what_git_says(
+    world: World, before: str | None, after: str, mode: str, note: str
+) -> None:
+    if before is not None:
+        world.start_from({"a.txt": before})
+    file, diff = shown_file(world, world.commit_names({"a.txt": after}, mode), "a.txt")
+    found = re.search(note, diff)
+    assert found
+    assert file.holds(found[0])
+    # Whole lines only, and never one that every file has.
+    for lazy in ("index", "100644", "mode ", "diff --git a/a.txt b/a.txt", diff):
+        assert not file.holds(lazy)
+
+
+def test_a_change_of_a_mode_can_be_judged(world: World) -> None:
+    commit = world.commit_names({"tests/other.txt": "other value\n"}, "100755")
+    assert quoted(world, commit, "tests/other.txt", "new mode 100755").answer
+    assert "  ```\n  new mode 100755\n  ```\n" in world.shown
+
+
+def test_the_judge_is_told_what_it_can_quote(world: World) -> None:
+    world.submit(SOLVED)
+    assert world.judge()
+    argv = world.calls[0]["argv"]
+    told = argv[argv.index("--system-prompt") + 1]
+    for part in ('"diff --git"', '"\\ No newline at end of file"', "around them", "about its mode"):
+        assert part in told
+
+
 def edit(name: str, value: str) -> str:
     return f"answer[{name!r}] = {value}"
 
 
+SIGNS = {"signs.txt": f"\n}}\n\n}}\n{'=' * 300} the end\n"}
+UNKNOWN = "claude does not say how much each model wrote"
+USAGE = {
+    "no count": ("{model: {}}", UNKNOWN),
+    "nothing written": ("{model: {'outputTokens': 0}}", "asked for claude-opus-5-6"),
+    "yes": ("{model: {'outputTokens': True}}", UNKNOWN),
+    "less than nothing": ("{model: {'outputTokens': -1}}", UNKNOWN),
+    "a text": ("{model: {'outputTokens': '9'}}", UNKNOWN),
+    "not whole": ("{model: {'outputTokens': 9.5}}", UNKNOWN),
+    "no record": ("{model: 9}", UNKNOWN),
+    "a helper without a count": ("{model: {'outputTokens': 9}, 'other': {}}", UNKNOWN),
+    "no models": ("{}", "ran nobody knows"),
+    "a list": ("[model]", "ran nobody knows"),
+}
 BAD_ANSWERS = {
+    **{f"usage: {n}": (f"report = {{'modelUsage': {u}}}", why) for n, (u, why) in USAGE.items()},
+    "a quote of signs alone": (
+        edit("solves_the_problem", "point('score', 4, 'signs.txt', '+\\n+}\\n+\\n+}')"),
+        "a letter or a digit",
+    ),
+    "a quote that shows nothing": (
+        edit("solves_the_problem", "point('score', 4, 'signs.txt', '=' * 300 + ' the end')"),
+        "in its first 200 characters",
+    ),
+    "a quote with half a character": (
+        "said = json.dumps(answer).replace('+other words', '+other words\\\\ud800')",
+        "wrong form",
+    ),
+    "a file that is only nearly named": (
+        edit("solves_the_problem", "point('score', 4, 'b/value.txt', '+new keep')"),
+        "is not in the submission",
+    ),
+    "no evidence in the evidence": (
+        "answer['fits_the_code']['evidence'] = {}",
+        "Field required, at fits_the_code.evidence.file",
+    ),
+    "a reason of one letter": ("answer['fits_the_code']['reason'] = 'x.'", "a reason needs words"),
+    "a reason of numbers": ("answer['fits_the_code']['reason'] = '12345'", "a reason needs words"),
+    "score with a point": ("answer['fits_the_code']['score'] = 3.0", "valid integer"),
     "quote from nowhere": (
         edit("fits_the_code", "point('score', 4, 'value.txt', '+never written')"),
         "the quote for 'fits the code' is not in the submission",
@@ -593,7 +780,7 @@ BAD_ANSWERS = {
 @pytest.mark.parametrize(("brain", "why"), BAD_ANSWERS.values(), ids=BAD_ANSWERS.keys())
 def test_a_bad_answer_is_no_judgement(world: World, brain: str, why: str) -> None:
     # Two changed files, so a quote can be from the wrong one.
-    name = world.submit(SOLVED | {"notes.txt": "other words\n", "short.txt": "a\nb\n"})
+    name = world.submit(SOLVED | {"notes.txt": "other words\n", "short.txt": "a\nb\n"} | SIGNS)
     world.think(brain)
     assert world.judge()
     said = world.kept[f"run-{name}"]

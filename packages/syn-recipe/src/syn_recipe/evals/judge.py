@@ -15,6 +15,7 @@ import secrets
 import signal
 import subprocess
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -30,10 +31,12 @@ from syn_recipe.evals.judgements import (
     Judgement,
     Score,
     check_runs,
+    is_enough,
     keep,
     passes,
     read_judgements,
     to_judge,
+    without_note,
 )
 from syn_recipe.evals.pack import ControlKind
 from syn_recipe.evals.runner import experiment_of, read_rows
@@ -105,7 +108,16 @@ def _claude_argv(model: str, instructions: str) -> list[str]:
 
 def _written(used: JsonValue) -> int:
     count = as_object(used).get("outputTokens")
-    return count if isinstance(count, int) else 0
+    # For Python, true is a number too.
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise NoJudgementError("claude does not say how much each model wrote")
+    return count
+
+
+def _is_from(model: str, written: dict[str, int]) -> bool:
+    """A small helper is normal. The answer itself has to be from the judge, who wrote something."""
+    others = (count for name, count in written.items() if name != model)
+    return written.get(model, 0) > max(others, default=0)
 
 
 def _claude_answer(report: JsonObject, model: str) -> str:
@@ -113,9 +125,7 @@ def _claude_answer(report: JsonObject, model: str) -> str:
     if ended != "success" or report.get("is_error") is not False:
         raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
     written = {name: _written(used) for name, used in as_object(report.get("modelUsage")).items()}
-    # A small helper is normal. The answer itself has to be from the judge.
-    others = [count for name, count in written.items() if name != model]
-    if model not in written or max(others, default=-1) >= written[model]:
+    if not _is_from(model, written):
         raise NoJudgementError(f"asked for {model}, ran {', '.join(written) or 'nobody knows'}")
     return said
 
@@ -286,10 +296,16 @@ maintainers wrote it.
 A score is {{"score": 0 to 4, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
 A finding is {{"found": true or false, "reason": "...", "evidence": the same}}.
 A reason is one or two sentences. "file" is a path in the submission, without a/ or b/. "quote" is \
-at least five characters without the blanks around it, copied exactly from the submission's \
-diff of that file, best one whole line with its + or -. Every score, and every finding that is true, needs evidence. For a finding \
-that is false, "evidence" is null, and so it is for both scores of an empty submission, in which \
-nothing can be found."""
+copied exactly from the submission's diff of that file: from the lines that were added or removed \
+or that are around them, best one whole line with its + or -. It has at least five characters \
+without the blanks around it, and a letter or a digit among them, and it does not go from one hunk \
+into the next. What git writes about a file is no quote: not "diff --git", "index", "---", "+++", \
+"@@", a mode, or "\\ No newline at end of file" alone. Only if a file has no lines that can be \
+quoted, because its mode is all that changed, or it is empty, or its lines are too short, quote a \
+whole line of git about its mode, or else the one that begins with "index".
+Every score, and every finding that is true, needs evidence. For a finding that is false, \
+"evidence" is null, and so it is for both scores of an empty submission, in which nothing can be \
+found."""
 
 
 def _data(marker: str, task: Task, reference: str, submission: str) -> str:
@@ -398,32 +414,66 @@ def _text(diff: bytes, whose: str) -> str:
         raise NoJudgementError(f"{whose} has text that is not UTF-8") from err
 
 
-def _by_name(parts: Sequence[tuple[str, bytes]], whose: str) -> dict[str, str]:
+@dataclass(frozen=True)
+class _File:
+    """What can be quoted of one file."""
+
+    # Lines of the file, with their signs.
+    hunks: tuple[str, ...]
+    # What git says about it. Only for a file whose own lines can prove nothing.
+    notes: frozenset[str]
+
+    def holds(self, quote: str) -> bool:
+        # As it is, or without the first of the two characters that can end a line, because a
+        # judge does not see that one.
+        ends = (("", ""), ("\r\n", "\n"))
+        return {*quote.strip().split("\n")} <= self.notes or any(
+            _is_in(quote.replace(*end), hunk.replace(*end)) for hunk in self.hunks for end in ends
+        )
+
+
+def _is_in(quote: str, hunk: str) -> bool:
+    """Also without git's note, or that alone would be a quote."""
+    return quote in hunk and without_note(quote) in without_note(hunk)
+
+
+_NOTES = ("old mode ", "new mode ", "new file mode ", "deleted file mode ", "index ")
+
+
+def _file(parts: Sequence[str]) -> _File:
+    # No line of a file can begin with "@@", because each has a sign before it.
+    split = [re.split(r"\n@@ [^\n]*", part) for part in parts]
+    hunks = tuple(hunk for _, *found in split for hunk in found)
+    if any(map(is_enough, hunks)):
+        return _File(hunks, frozenset())
+    lines = (line for head, *_ in split for line in head.split("\n"))
+    return _File((), frozenset(line for line in lines if line.startswith(_NOTES)))
+
+
+def _by_name(parts: Sequence[tuple[str, bytes]], whose: str) -> dict[str, _File]:
     """By git's exact name. One that git or a page would have to spell out is refused.
 
     Otherwise a judge could mean one file and quote another that is spelled the same.
     """
-    files: dict[str, str] = {}
+    files: dict[str, list[str]] = defaultdict(list)
     for name, part in parts:
         if not name.isprintable() or any(sign in name for sign in '"\\'):
             raise NoJudgementError(f"{whose} has a file whose name cannot be shown as it is")
-        # Two parts with one name are one file, and next to each other in the diff.
-        files[name] = files.get(name, "") + _text(part, whose)
-    return files
+        # Two parts with one name are one file.
+        files[name].append(_text(part, whose))
+    return {name: _file(texts) for name, texts in files.items()}
 
 
 @dataclass(frozen=True)
 class _Material:
     reference: str
     submission: str
-    # The submission's parts, by exact name.
-    files: dict[str, str]
+    # The submission's files, by exact name.
+    files: dict[str, _File]
 
     def holds(self, evidence: Evidence) -> bool:
-        shown, quote = self.files.get(evidence.file, ""), evidence.quote
-        # As it is, or without the first of the two characters that can end a line, because a
-        # judge does not see that one.
-        return quote in shown or quote.replace("\r\n", "\n") in shown.replace("\r\n", "\n")
+        file = self.files.get(evidence.file)
+        return file is not None and file.holds(evidence.quote)
 
 
 def _read(text: str, material: _Material) -> Answer:
