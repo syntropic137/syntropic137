@@ -1,15 +1,15 @@
-"""Repoint a deployed compose file at the syn-api/syn-gateway a pit stop shipped.
+"""Repoint a deployed compose file at the images a pit stop shipped.
 
 Called by scripts/pit_stop.sh at `stage`:
 
-    python3 scripts/pit_stop_repoint.py <tag> <deployed-compose> <staged-compose> [--service gateway]
+    python3 scripts/pit_stop_repoint.py <tag> <deployed-compose> <staged-compose> [--service all|all-with-executor|api|gateway]
     python3 scripts/pit_stop_repoint.py --on-tag <tag> <compose> <service>
     python3 scripts/pit_stop_repoint.py --drift <published-compose> <deployed-compose>
     python3 scripts/pit_stop_repoint.py --add-null-keys <published-compose> <deployed-compose> <out>
     python3 scripts/pit_stop_repoint.py --collector <release-compose> <deployed-compose> <release-tag>
 
-The second form prints 1 when the compose service <service> (`api` or
-`gateway`) has one image line and it names exactly the ref `ship` loaded, else 0. It is the count
+The second form prints 1 when the compose service <service> (`api`, `gateway`,
+`collector` or `executor`) has one image line and it names exactly the ref `ship` loaded, else 0. It is the count
 the stage and --swap-only prechecks trust, so it reads the image lines the same
 way the repoint writes them: a commented-out line, a longer tag that merely
 starts with <tag> (`beta.1` vs `beta.10`) or a suffixed one is not on the tag.
@@ -35,15 +35,17 @@ writes nothing: that still goes to the owner.
 
 The fifth form reports, never refuses (#2144): it prints one line when the
 deployed collector is not the one the newest stable release pins, and nothing
-when it is, and exits 0 either way. A pit stop never moves the collector, so a
-host left on an old one keeps it until a release upgrade does. Only a digest
+when it is, and exits 0 either way. pit_stop.sh asks only when it leaves the
+collector as deployed (`--service api` or `gateway`); `all` ships it from the
+same ref as the API (#2412), so there is nothing to compare. Only a digest
 matches: a release pins by digest, so a collector pinned by tag (a hotfixed
 host) cannot be shown to be the release's and is reported.
 
 The first form writes the staged compose and prints, on stdout, the name to back the
 deployed file up under (empty when every pin is already the shipped ref, so
-there is nothing to stage). `--service gateway` repoints the syn-gateway pin
-alone and leaves syn-api's exactly as deployed (#1310). Anything it cannot
+there is nothing to stage). `--service all` (the default) repoints syn-api,
+syn-gateway and syn-collector (#2412); `--service gateway` repoints the
+syn-gateway pin alone and leaves every other pin exactly as deployed (#1310). Anything it cannot
 repoint safely exits 1 with the reason on stderr, and nothing is written.
 
 WHY THIS IS NOT A sed. A host installed from a release pins every image BY
@@ -71,14 +73,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 #: The compose services a pit stop recreates, to the image `ship` loads for each.
-IMAGES = {"api": "syn-api", "gateway": "syn-gateway", "executor": "syn-api"}
+IMAGES = {
+    "api": "syn-api",
+    "gateway": "syn-gateway",
+    "collector": "syn-collector",
+    "executor": "syn-api",
+}
 #: `--service` as pit_stop.sh spells it, to the compose services it recreates.
 #: `executor` only with `all-with-executor`, which pit_stop.sh picks when the host
 #: has one: a pin moved under a container not recreated would claim a build it
 #: is not running.
 SHIPPED = {
-    "all": ("api", "gateway"),
-    "all-with-executor": ("api", "gateway", "executor"),
+    # `all` ships the collector from the same ref (#2412).
+    "all": ("api", "gateway", "collector"),
+    "all-with-executor": ("api", "gateway", "collector", "executor"),
     "api": ("api",),
     "gateway": ("gateway",),
 }

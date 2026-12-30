@@ -6,3 +6,6 @@ services:
   gateway:
     container_name: syn137-gateway
     image: "ghcr.io/syntropic137/syn-gateway:v0.30.0-beta.7"
+  collector:
+    container_name: syn137-collector
+    image: ghcr.io/syntropic137/syn-collector:v0.30.0-beta.7
