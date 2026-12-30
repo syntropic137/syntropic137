@@ -565,11 +565,18 @@ def test_names_of_objects_count_in_every_encoding(platform: Platform, encoding: 
         platform.commit()
 
 
-@pytest.mark.parametrize("name", ["IBM037", "UTF-7", "ebcdic-us"])
+@pytest.mark.parametrize("name", ["IBM037", "UTF-7", "ebcdic-us", "CP930", "cp1250x"])
 def test_an_encoding_that_we_cannot_count_in_is_refused(platform: Platform, name: str) -> None:
     (platform.project / ".gitattributes").write_text(f"*.x ident working-tree-encoding={name}\n")
     with pytest.raises(BadFilesError, match="working-tree-encoding"):
         platform.commit()
+
+
+def test_an_encoding_that_is_known_or_only_in_a_comment_is_fine(platform: Platform) -> None:
+    rules = " # once working-tree-encoding=UTF-7\n*.a working-tree-encoding=Shift_JIS\n"
+    (platform.project / ".gitattributes").write_text(rules)
+    (platform.project / "new.a").write_bytes("\u3042".encode("shift_jis"))
+    assert platform.in_commit(platform.commit())["new.a"] == "\u3042"
 
 
 def test_a_job_that_could_not_store_its_end_is_not_possible() -> None:

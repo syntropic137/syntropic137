@@ -43,10 +43,12 @@ _WIDEST, _LONGEST_ID = 4, 71
 # As plain text, and in the encodings that have empty bytes between the letters.
 _ID = re.compile(rb"\$\0{0,3}I\0{0,3}d")
 _ENCODING = re.compile(rb"working-tree-encoding=(\S+)", re.IGNORECASE)
-# Every other one of these writes plain letters as ASCII does, so _ID finds them.
+# All others here write plain letters as ASCII does, so _ID finds them. Named one by one, because
+# the number next to one of these can be an EBCDIC.
 _KNOWN_ENCODINGS = re.compile(
-    rb"UTF-?(8|16|32)[\w-]*|(ISO-?8859|WINDOWS|CP-?125|CP-?93|LATIN|KOI8|EUC|GB|BIG-?5)[\w-]*"
-    rb"|(SHIFT[_-]?|S)JIS|US-ASCII|ASCII",
+    rb"UTF-?8|UTF-?(16|32)([BL]E)?(-BOM)?|(US-)?ASCII|ISO-?8859-\d{1,2}|LATIN-?1"
+    rb"|(WINDOWS-|CP)125\d|CP(932|936|949|950)|SHIFT[_-]JIS|SJIS|EUC-(JP|KR|CN|TW)"
+    rb"|GBK|GB2312|GB18030|BIG5(-HKSCS)?|KOI8-[RU]",
     re.IGNORECASE,
 )
 # These say something about our own machine, not about the agent's files.
@@ -363,7 +365,10 @@ class Copy:
     @staticmethod
     def _check_encodings(rules: bytes) -> None:
         """In one that we do not know, nobody could say how long a checkout gets."""
-        if not all(_KNOWN_ENCODINGS.fullmatch(name) for name in _ENCODING.findall(rules)):
+        # Git skips a line that begins with #, also after blanks.
+        lines = [line for line in rules.split(b"\n") if not line.lstrip().startswith(b"#")]
+        named = [name for line in lines for name in _ENCODING.findall(line)]
+        if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
             msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
             raise BadFilesError(msg)
 
