@@ -109,7 +109,7 @@ def opened(live: Live) -> Iterator[Open]:
                 raise RequestRefusedError(msg)
             # With room for this copy and for the one at the end.
             limits = live.files.limits
-            if _stored(live.clone) - before > limits.job_bytes - 2 * limits.total_bytes:
+            if _stored(live.clone) - before > limits.job_bytes - 2 * limits.most_stored:
                 msg = f"this job may not store more than {limits.job_bytes} bytes for its builds"
                 raise BadFilesError(msg)
             with live.files.copied(live.clone, base, live.out) as copy:
@@ -154,7 +154,9 @@ def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
         # To compare with a commit of the same files that somebody else made.
         "tree": None,
         "passed": [],
+        # The first of them, and how many there are.
         "left_out": [],
+        "left_out_in_all": 0,
         "detail": "",
     }
     try:
@@ -163,10 +165,11 @@ def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
             left_out: list[JsonValue] = [printable(n) for n in copy.left_out[:MOST_NAMED]]
         git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
         tree = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)
+        done |= {"left_out": left_out, "left_out_in_all": len(copy.left_out)}
     except (GitError, OSError) as err:
         done["detail"] = clean(f"its files cannot be committed: {err}", ())
     else:
         passed = [] if desk.broken else desk.passed.get(commit, [])
-        done |= {"commit": commit, "tree": tree, "passed": [*passed], "left_out": left_out}
+        done |= {"commit": commit, "tree": tree, "passed": [*passed]}
     write_whole(live.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done

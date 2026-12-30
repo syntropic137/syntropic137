@@ -186,11 +186,14 @@ def test_who_waits_when_the_job_ends_is_not_copied_for(
 
 
 def test_there_is_an_end_to_what_a_job_stores(platform: Platform) -> None:
-    limits = Limits(total_bytes=100_000, job_bytes=350_000)
+    limits = Limits(entries=100, name_bytes=9_000, total_bytes=100_000, job_bytes=1_500_000)
     platform.files = replace(platform.files, limits=limits)
     before = live._stored(platform.clone)
     with opened(platform.live()) as job:
-        for _ in range(9):
+        for _ in range(3):
+            # Git needs a whole block for each of the small ones.
+            for n in range(80):
+                (platform.project / f"small-{n}").write_bytes(os.urandom(4))
             (platform.project / "big").write_bytes(os.urandom(90_000))
             code, said = _tool(job.client, "builder", "test", "package=core")
         assert code == 2
@@ -421,6 +424,64 @@ def test_attributes_that_are_ignored_still_count(platform: Platform) -> None:
     assert git("cat-file", "-s", f"{sha}:new.txt", cwd=platform.clone) == "4"
 
 
+def test_attributes_that_git_cannot_convert_harm_nobody_if_they_are_ignored(
+    platform: Platform,
+) -> None:
+    (platform.project / ".gitignore").write_text(".gitattributes\n")
+    (platform.project / ".gitattributes").write_text(
+        ".gitattributes working-tree-encoding=UTF-16\n"
+    )
+    (platform.project / "new").write_text("x")
+    assert set(platform.in_commit(platform.commit())) == {".gitignore", "value.txt", "new"}
+
+
+def test_a_new_rule_changes_only_the_files_that_the_agent_changed(platform: Platform) -> None:
+    for name in ("old.txt", "edited.txt"):
+        (platform.project / name).write_bytes(b"a\r\n")
+        # Git reads a file again that is as new as its index, and would then convert it.
+        os.utime(platform.project / name, (1_600_000_000, 1_600_000_000))
+    git("add", "-A", cwd=platform.project)
+    git("commit", "-q", "-m", "lines", cwd=platform.project)
+    platform.clone = platform.ours / "clone-2"
+    platform.base = copy_history(platform.project, URL, platform.clone)
+    (platform.project / ".gitattributes").write_text("*.txt text eol=lf\n")
+    (platform.project / "edited.txt").write_bytes(b"ab\r\n")
+    sha = platform.commit()
+    sizes = [
+        git("cat-file", "-s", f"{sha}:{name}", cwd=platform.clone)
+        for name in ("old.txt", "edited.txt")
+    ]
+    assert sizes == ["3", "3"]
+    assert git("cat-file", "-s", f"{platform.base}:edited.txt", cwd=platform.clone) == "3"
+    git("add", "-A", cwd=platform.project)
+    mine = git("write-tree", cwd=platform.project)
+    assert git("rev-parse", f"{sha}^{{tree}}", cwd=platform.clone) == mine
+
+
+def test_what_became_something_else_is_committed_so(platform: Platform) -> None:
+    for name in ("file", "gone", "tool"):
+        (platform.project / name).write_text("x")
+    (platform.project / "place").mkdir()
+    (platform.project / "place/inside").write_text("x")
+    git("add", "-A", cwd=platform.project)
+    git("commit", "-q", "-m", "more", cwd=platform.project)
+    platform.clone = platform.ours / "clone-2"
+    platform.base = copy_history(platform.project, URL, platform.clone)
+    (platform.project / "gone").unlink()
+    (platform.project / "tool").chmod(0o755)
+    (platform.project / "file").unlink()
+    (platform.project / "file").mkdir()
+    (platform.project / "file/inside").write_text("y")
+    (platform.project / "place/inside").unlink()
+    (platform.project / "place").rmdir()
+    (platform.project / "place").write_text("z")
+    sha = platform.commit()
+    git("add", "-A", cwd=platform.project)
+    mine = git("write-tree", cwd=platform.project)
+    assert git("rev-parse", f"{sha}^{{tree}}", cwd=platform.clone) == mine
+    assert {"file/inside", "place", "tool"} < set(platform.in_commit(sha))
+
+
 def test_a_submodule_stays_at_the_commit_of_the_base(platform: Platform) -> None:
     lib = platform.operator.clone.parent / "lib"
     lib.mkdir()
@@ -442,9 +503,11 @@ def test_a_submodule_stays_at_the_commit_of_the_base(platform: Platform) -> None
     platform.clone = platform.ours / "clone-2"
     platform.base = copy_history(platform.project, URL, platform.clone)
     (platform.project / "vendor/lib/file").write_text("changed")
+    (platform.project / "a.log").write_text("x")
     with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
         sha = commit_tree(platform.clone, platform.base, copy.files)
-        assert copy.left_out == ["vendor/lib"]
+        # First, although the other one was found sooner.
+        assert copy.left_out == ["vendor/lib", "a.log"]
     trees = [git("rev-parse", f"{c}^{{tree}}", cwd=platform.clone) for c in (sha, platform.base)]
     assert trees[0] == trees[1]
 

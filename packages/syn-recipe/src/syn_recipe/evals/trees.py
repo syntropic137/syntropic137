@@ -342,12 +342,12 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
-def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
+def _read_files(*args: str, source: Path, env: dict[str, str], told: str = "") -> str:
     """Git, on files that an agent made and may still be changing."""
     try:
         # In English, because the next lines look for some words of it.
         plain = env | {"LC_ALL": "C"}
-        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S)
+        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S, told=told)
     except subprocess.TimeoutExpired as err:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
@@ -379,21 +379,28 @@ def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:
 
 @dataclass(frozen=True)
 class Exact:
-    """Files that are committed as they are, so no ``.gitignore`` is asked about them again."""
+    """What differs from the base, already decided. Git is not asked what to commit.
+
+    It still reads the ``.gitattributes`` in ``tree``, whether or not they are committed.
+    """
 
     tree: Path
-    # Files that git reads its rules from, and that are not committed.
-    unwanted: tuple[str, ...] = ()
+    changed: tuple[str, ...]
+    gone: tuple[str, ...]
 
 
 def _add(source: Path | Exact, env: dict[str, str]) -> None:
     if not isinstance(source, Exact):
         _read_files("add", "-A", ".", source=source, env=env)
         return
-    _read_files("add", "-A", "-f", ".", source=source.tree, env=env)
-    if source.unwanted:
-        how = ("--force-remove", "-z", "--stdin")
-        git("update-index", *how, cwd=source.tree, env=env, told="\0".join(source.unwanted))
+    # First what is gone: a directory may be where a file was.
+    for how, paths in (
+        (("--force-remove",), source.gone),
+        (("--add", "--replace"), source.changed),
+    ):
+        if paths:
+            how = ("update-index", *how, "-z", "--stdin")
+            _read_files(*how, source=source.tree, env=env, told="\0".join(paths))
 
 
 def commit_tree(

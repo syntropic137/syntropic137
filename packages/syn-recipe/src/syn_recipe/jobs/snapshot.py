@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import os
 import stat
 import subprocess
@@ -33,6 +34,8 @@ _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _CHUNK = 1024 * 1024
 # Git keeps every line of these in memory, at many times its length.
 _RULES = (".gitignore", ".gitattributes")
+# What the smallest object of git takes on a disk, with its header.
+_OBJECT = 4096 + 64
 # These say something about our own machine, not about the agent's files.
 _OURS = (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM)
 
@@ -49,8 +52,14 @@ class Limits:
     depth: int = 100
     # For git to apply all .gitignore files. A pattern can be written to take forever.
     rules_s: float = 120
-    # What the builds of one job may add to our clone, all together. About, as git counts blocks.
+    # What the builds of one job may add to our clone, all together. A build needs room for the
+    # most that it and the end of the job can store.
     job_bytes: int = 10 * 1024**3
+
+    @property
+    def most_stored(self) -> int:
+        """For one copy. Git may store a file in another encoding, which can be half as long again."""
+        return self.total_bytes * 3 // 2 + self.entries * _OBJECT + self.name_bytes
 
 
 @dataclass(frozen=True)
@@ -125,8 +134,13 @@ class Copy:
     # What no commit has, for people to read: what a .gitignore names, and the files of a
     # submodule. A whole directory is one entry.
     left_out: list[str] = field(default_factory=list)
-    # Ignored themselves, and still what git goes by.
-    _unwanted: list[str] = field(default_factory=list)
+    # What the base has at each path: its mode and its object.
+    _base: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The files and links to commit. True if the base has exactly the same.
+    _taken: dict[str, bool] = field(default_factory=dict)
+    _copied: dict[str, bool] = field(default_factory=dict)
+    # Submodules that are still directories.
+    _kept: set[str] = field(default_factory=set)
     _entries: int = 0
     _name_bytes: int = 0
     _bytes: int = 0
@@ -150,7 +164,10 @@ class Copy:
             # Git stores only the name of a submodule's commit. An empty directory keeps that of
             # the base, and the agent's own repository in there is never asked.
             level = [path for path in directories if path not in submodules]
-            self.left_out += [p for p in directories if p in submodules and self._has_files(top, p)]
+            kept = [path for path in directories if path in submodules]
+            self._kept.update(kept)
+            # Before all others, because a long list is not shown to its end.
+            self.left_out[:0] = [path for path in kept if self._has_files(top, path)]
             if not level:
                 return
         msg = f"directories more than {self.limits.depth} deep cannot be submitted"
@@ -158,7 +175,10 @@ class Copy:
 
     @property
     def files(self) -> Exact:
-        return Exact(self.tree, tuple(self._unwanted))
+        """What nobody changed keeps the base's version, also where a .gitattributes asks for
+        another one. A plain ``git add`` does so too, as long as it believes its index."""
+        changed = tuple(path for path, is_same in self._taken.items() if not is_same)
+        return Exact(self.tree, changed, tuple(self._base.keys() - self._taken.keys() - self._kept))
 
     def _tracked(self, env: dict[str, str]) -> tuple[dict[_Kind, set[str]], set[str]]:
         """What the project already has of each kind, and which of its directories are submodules."""
@@ -166,7 +186,9 @@ class Copy:
         for entry in git("ls-files", "--stage", "-z", cwd=self.tree, env=env).split("\0"):
             about, _, name = entry.partition("\t")
             if name:
-                (submodules if about.startswith("160000 ") else files).add(name)
+                mode, blob, _ = about.split()
+                self._base[name] = (mode, blob)
+                (submodules if mode == "160000" else files).add(name)
         above = {str(place) for name in files | submodules for place in Path(name).parents}
         directories = files | submodules | above
         return {_Kind.FILE: files, _Kind.LINK: files, _Kind.DIRECTORY: directories}, submodules
@@ -180,17 +202,18 @@ class Copy:
         self.left_out.append(path)
         if kind is _Kind.DIRECTORY:
             (self.tree / path).rmdir()
-        elif kind is _Kind.FILE and Path(path).name in _RULES:
-            # What git goes by for other files, whether or not it is a part of the project.
-            if Path(path).name != ".gitignore":
-                self._copy_file(top, path)
-            self._unwanted.append(path)
+        elif kind is _Kind.FILE and Path(path).name == ".gitattributes":
+            # Git goes by it for other files, whether or not it is a part of the project.
+            self._copy_file(top, path)
 
     def _take(self, top: int, path: str, kind: _Kind) -> None:
         if kind is _Kind.LINK:
             self._copy_link(top, path)
-        elif kind is _Kind.FILE and Path(path).name != ".gitignore":
-            self._copy_file(top, path)
+        elif kind is _Kind.FILE:
+            if Path(path).name != ".gitignore":
+                self._copy_file(top, path)
+            if path in self._copied:
+                self._taken[path] = self._copied[path]
 
     def _list(self, top: int, place: str) -> list[tuple[str, _Kind]]:
         """What is in ``place``. Git needs its directories and its rules in the copy to judge it."""
@@ -257,6 +280,7 @@ class Copy:
             target = os.readlink(name, dir_fd=here)
             self._count_bytes(len(os.fsencode(target)), is_rule=False)
             (self.tree / path).symlink_to(target)
+            self._taken[path] = False
 
     def _copy_file(self, top: int, path: str) -> None:
         place, _, name = path.rpartition("/")
@@ -267,16 +291,24 @@ class Copy:
                 # Removed in the meantime.
                 return
             with open(source, "rb") as file:  # noqa: PTH123
-                mode = os.fstat(source).st_mode
-                if not stat.S_ISREG(mode):
+                about = os.fstat(source)
+                if not stat.S_ISREG(about.st_mode):
                     msg = "a file changed into something else while it was read"
                     raise BadFilesError(msg)
+                is_program = bool(about.st_mode & stat.S_IXUSR)
+                before = self._base.get(path, ("", ""))
+                # The name that git gives to these bytes if nothing converts them.
+                kind = "sha256" if len(before[1]) == 64 else "sha1"
+                blob = hashlib.new(kind, b"blob %d\0" % about.st_size, usedforsecurity=False)
                 target = os.open(self.tree / path, _NEW_FILE, 0o600)
                 with open(target, "wb") as copy:  # noqa: PTH123
                     while chunk := file.read(_CHUNK):
                         self._count_bytes(len(chunk), is_rule=name in _RULES)
                         copy.write(chunk)
-                    os.fchmod(target, 0o755 if mode & stat.S_IXUSR else 0o644)
+                        blob.update(chunk)
+                    os.fchmod(target, 0o755 if is_program else 0o644)
+                now = ("100755" if is_program else "100644", blob.hexdigest())
+                self._copied[path] = now == before
 
     def _count_bytes(self, more: int, *, is_rule: bool) -> None:
         self._bytes += more

@@ -115,8 +115,11 @@ So **nothing of ours reads those files where they are**. Each build and the end 
 copy first (`jobs/snapshot.py`): every directory and file is opened from the one above it, never
 through a link, and git works only on the copy. What a `.gitignore` names is not copied, a repository
 inside the project is refused, and so is more than `Limits` allows: 200,000 files, 2 GiB, 100 levels,
-and 10 GiB for all builds of a job together. A copy of 16,000 files and 360 MB takes about 4 s, and
-its commit 3 s.
+and 10 GiB for all builds of a job together. A copy of 16,000 files and 360 MB takes about 4 s.
+
+The agent's own repository is never asked, not even for its index. So an ignored file is left out
+also if the agent added it with `git add -f`, and a submodule stays at the commit of the base.
+`left_out` in `job.json` names both.
 
 `run` does not do this. Its command already runs as you.
 
