@@ -1,4 +1,4 @@
-"""``python -m syn_recipe.evals``: check a pack's tasks, run trials, print the scorecard."""
+"""``python -m syn_recipe.evals``: check a pack's tasks, run and judge trials, print a scorecard."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
+from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
+from syn_recipe.evals.judgements import opinion, read_judgements
 from syn_recipe.evals.pack import Arm, Pack, Task, load_pack
 from syn_recipe.evals.runner import (
     ExperimentChangedError,
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
 _STOPS = (
     KeptReportError,
     *(RecipeError, BadRowsError, UnusableTaskError, NoVerdictError),
-    *(ExperimentChangedError, SandboxError, GitError),
+    *(ExperimentChangedError, SandboxError, GitError, JudgeRefusedError),
 )
 
 
@@ -43,7 +45,7 @@ def _positive(text: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m syn_recipe.evals", description=__doc__)
-    parser.add_argument("action", choices=["check", "run", "score"])
+    parser.add_argument("action", choices=["check", "run", "judge", "score"])
     parser.add_argument("pack", type=Path)
     parser.add_argument("--out", type=Path, required=True, help="where rows and trials are kept")
     parser.add_argument("--recipe", type=Path, help="for check and run")
@@ -70,6 +72,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--expose", type=Path, action="append", default=[], help="path the agent can read"
     )
+    parser.add_argument(
+        "--judge", action="append", default=[], help="for judge: HARNESS:MODEL (repeatable)"
+    )
+    parser.add_argument(
+        "--scan", type=Path, help="for judge: program that ends with 1 if stdin holds a login"
+    )
     return parser
 
 
@@ -81,13 +89,19 @@ def _unknown(asked: list[str] | None, known: Sequence[Task | Arm]) -> list[str]:
 def _run(args: argparse.Namespace) -> int:
     pack = load_pack(args.pack)
     if args.action == "score":
-        print(render(pack, read_rows(args.out)))
+        rows = read_rows(args.out)
+        print(render(pack, rows))
+        if said := opinion(pack, rows, read_judgements(args.out, pack)):
+            print(said)
         if lost := unfinished(args.out):
             print(f"{lost} sessions were interrupted. What they cost is not known.")
         return 0
-    runner = _runner(args, pack)
+    _refuse_unknown(args, pack)
     tasks = [t for t in pack.tasks if not args.task or t.id in args.task]
     arms = [a for a in pack.arms if not args.arm or a.id in args.arm]
+    if args.action == "judge":
+        return _judge(args, pack, tasks, arms)
+    runner = _runner(args, pack)
     limit = pack.protocol.trials_per_arm
     with exclusive(args.out):
         if args.action == "check":
@@ -96,11 +110,24 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
+def _judge(args: argparse.Namespace, pack: Pack, tasks: list[Task], arms: list[Arm]) -> int:
+    if not (args.clone and (args.out / "experiment.json").exists()):
+        msg = "judge needs --clone, and an --out with runs in it"
+        raise JudgeRefusedError(msg)
+    scan = scan_with(args.scan) if args.scan else None
+    with exclusive(args.out):
+        ok = judge_runs(pack, args.clone, args.out, args.judge, scan=scan, arms=arms, tasks=tasks)
+    return 0 if ok else 1
+
+
+def _refuse_unknown(args: argparse.Namespace, pack: Pack) -> None:
     unknown = _unknown(args.task, pack.tasks) + _unknown(args.arm, pack.arms)
     if unknown:
         msg = f"not in {pack.name}: {', '.join(unknown)}"
         raise RecipeError(msg)
+
+
+def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
     if not (args.recipe and args.clone):
         msg = f"{args.action} needs --recipe and --clone"
         raise RecipeError(msg)

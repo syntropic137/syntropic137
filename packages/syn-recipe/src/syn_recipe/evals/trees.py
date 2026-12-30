@@ -393,3 +393,18 @@ def commit_tree(
             _take(path, str(take_from), clone, base, env)
         tree = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
+
+
+def commit_patch(clone: Path, base: str, patch: str) -> str:
+    """Commit ``base`` with a patch from the pack, without touching any file of ``clone``."""
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp, "patch")
+        file.write_text(patch)
+        env = {
+            "GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=clone),
+            "GIT_INDEX_FILE": str(Path(tmp, "index")),
+        }
+        git("read-tree", base, cwd=clone, env=env)
+        git("apply", "--cached", str(file), cwd=clone, env=env)
+        tree = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", tree, "-p", base, "-m", "eval control", cwd=clone)
