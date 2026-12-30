@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from syn_recipe.evals.trees import Exact
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.jobs.snapshot import Shared
     from syn_recipe.loader import RecipeExtensions
@@ -77,6 +78,8 @@ def copy_history(checkout: Path, url: str, clone: Path) -> str:
     ours = "refs/heads/base"
     wanted = (f"HEAD:{ours}", "refs/remotes/origin/*:refs/remotes/origin/*")
     how = ("-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules")
+    # A checkout may have only a part of the history, and then so does the clone.
+    how += ("--update-shallow",)
     git("fetch", *how, str(checkout.resolve()), *wanted, cwd=clone)
     git("remote", "add", "origin", url, cwd=clone)
     base = git("rev-parse", ours, cwd=clone)
@@ -97,18 +100,20 @@ def opened(live: Live) -> Iterator[Open]:
     turn, is_over, before = threading.Lock(), threading.Event(), _stored(live.clone)
 
     @contextlib.contextmanager
-    def copied() -> Iterator[Path]:
+    def copied() -> Iterator[Exact]:
         # One at a time: each needs room for the whole project.
         with turn:
             if is_over.is_set():
                 # The end of the job waits for everyone who is in this line.
                 msg = "the job is over"
                 raise RequestRefusedError(msg)
-            if _stored(live.clone) - before > live.files.limits.job_bytes:
-                msg = f"this job has already built more than {live.files.limits.job_bytes} bytes"
+            # With room for this copy and for the one at the end.
+            limits = live.files.limits
+            if _stored(live.clone) - before > limits.job_bytes - 2 * limits.total_bytes:
+                msg = f"this job may not store more than {limits.job_bytes} bytes for its builds"
                 raise BadFilesError(msg)
             with live.files.copied(live.clone, base, live.out) as copy:
-                yield copy.tree
+                yield copy.files
 
     with checked_out(live.clone, live.out) as checkout:
         submission = Submission(checkout, base, (), "", (), is_over=is_over, copied=copied)
@@ -146,19 +151,22 @@ def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
         "repo": live.repo,
         "base": base,
         "commit": None,
+        # To compare with a commit of the same files that somebody else made.
+        "tree": None,
         "passed": [],
         "left_out": [],
         "detail": "",
     }
     try:
         with live.files.copied(live.clone, base, live.out) as copy:
-            commit = commit_tree(live.clone, base, copy.tree, is_exact=True)
+            commit = commit_tree(live.clone, base, copy.files)
             left_out: list[JsonValue] = [printable(n) for n in copy.left_out[:MOST_NAMED]]
         git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
+        tree = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)
     except (GitError, OSError) as err:
         done["detail"] = clean(f"its files cannot be committed: {err}", ())
     else:
         passed = [] if desk.broken else desk.passed.get(commit, [])
-        done |= {"commit": commit, "passed": [*passed], "left_out": left_out}
+        done |= {"commit": commit, "tree": tree, "passed": [*passed], "left_out": left_out}
     write_whole(live.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done

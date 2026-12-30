@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
+    from syn_recipe.evals.trees import Exact
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -182,9 +183,9 @@ class Submission:
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
     # Where to read exactly the files to commit, if not in the workspace itself.
-    copied: Callable[[], AbstractContextManager[Path]] | None = None
+    copied: Callable[[], AbstractContextManager[Exact]] | None = None
 
-    def files(self) -> AbstractContextManager[Path]:
+    def files(self) -> AbstractContextManager[Path | Exact]:
         return self.copied() if self.copied else contextlib.nullcontext(self.workspace)
 
 
@@ -395,7 +396,6 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
                 builder.checkout,
                 submission.base,
                 source,
-                is_exact=submission.copied is not None,
                 leave_out=submission.leave_out,
             )
         with builder.turn:

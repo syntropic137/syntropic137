@@ -20,7 +20,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.trees import BadFilesError, git
+from syn_recipe.evals.trees import BadFilesError, Exact, git
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -49,7 +49,7 @@ class Limits:
     depth: int = 100
     # For git to apply all .gitignore files. A pattern can be written to take forever.
     rules_s: float = 120
-    # What the builds of one job may add to our clone, all together.
+    # What the builds of one job may add to our clone, all together. About, as git counts blocks.
     job_bytes: int = 10 * 1024**3
 
 
@@ -122,8 +122,11 @@ class Copy:
 
     tree: Path
     limits: Limits
-    # What a .gitignore kept out, for people to read. A whole directory is one entry.
+    # What no commit has, for people to read: what a .gitignore names, and the files of a
+    # submodule. A whole directory is one entry.
     left_out: list[str] = field(default_factory=list)
+    # Ignored themselves, and still what git goes by.
+    _unwanted: list[str] = field(default_factory=list)
     _entries: int = 0
     _name_bytes: int = 0
     _bytes: int = 0
@@ -132,41 +135,56 @@ class Copy:
 
     def fill(self, top: int, env: dict[str, str]) -> None:
         """One level of directories after the other, so that nothing in an ignored one is read."""
-        tracked = self._tracked(env)
-        level, unwanted_rules = [""], list[str]()
+        tracked, submodules = self._tracked(env)
+        level = [""]
         for _ in range(self.limits.depth + 1):
             found = [item for place in level for item in self._list(top, place)]
             # A .gitignore says nothing about what the project already has.
             ignored = self._ignored([p for p, kind in found if p not in tracked[kind]], env)
-            unwanted_rules += [path for path in ignored if self._is_rules(path)]
             for path, kind in found:
                 if path in ignored:
-                    self._leave_out(path, kind)
+                    self._leave_out(top, path, kind)
                 else:
                     self._take(top, path, kind)
-            level = [p for p, kind in found if kind is _Kind.DIRECTORY and p not in ignored]
+            directories = [p for p, kind in found if kind is _Kind.DIRECTORY and p not in ignored]
+            # Git stores only the name of a submodule's commit. An empty directory keeps that of
+            # the base, and the agent's own repository in there is never asked.
+            level = [path for path in directories if path not in submodules]
+            self.left_out += [p for p in directories if p in submodules and self._has_files(top, p)]
             if not level:
-                break
-        else:
-            msg = f"directories more than {self.limits.depth} deep cannot be submitted"
-            raise BadFilesError(msg)
-        # Not sooner: they also say what is ignored further down.
-        for path in unwanted_rules:
-            (self.tree / path).unlink()
+                return
+        msg = f"directories more than {self.limits.depth} deep cannot be submitted"
+        raise BadFilesError(msg)
 
-    def _tracked(self, env: dict[str, str]) -> dict[_Kind, set[str]]:
-        files = {n for n in git("ls-files", "-z", cwd=self.tree, env=env).split("\0") if n}
-        above = {str(place) for name in files for place in Path(name).parents}
-        return {_Kind.FILE: files, _Kind.LINK: files, _Kind.DIRECTORY: files | above}
+    @property
+    def files(self) -> Exact:
+        return Exact(self.tree, tuple(self._unwanted))
 
-    def _is_rules(self, path: str) -> bool:
-        """Whether it is a file that was copied before git was asked about it."""
-        return Path(path).name == ".gitignore" and (self.tree / path).is_file()
+    def _tracked(self, env: dict[str, str]) -> tuple[dict[_Kind, set[str]], set[str]]:
+        """What the project already has of each kind, and which of its directories are submodules."""
+        files, submodules = set[str](), set[str]()
+        for entry in git("ls-files", "--stage", "-z", cwd=self.tree, env=env).split("\0"):
+            about, _, name = entry.partition("\t")
+            if name:
+                (submodules if about.startswith("160000 ") else files).add(name)
+        above = {str(place) for name in files | submodules for place in Path(name).parents}
+        directories = files | submodules | above
+        return {_Kind.FILE: files, _Kind.LINK: files, _Kind.DIRECTORY: directories}, submodules
 
-    def _leave_out(self, path: str, kind: _Kind) -> None:
+    @staticmethod
+    def _has_files(top: int, place: str) -> bool:
+        with _reading(top, place) as here, os.scandir(here) as entries:
+            return next(entries, None) is not None
+
+    def _leave_out(self, top: int, path: str, kind: _Kind) -> None:
         self.left_out.append(path)
         if kind is _Kind.DIRECTORY:
             (self.tree / path).rmdir()
+        elif kind is _Kind.FILE and Path(path).name in _RULES:
+            # What git goes by for other files, whether or not it is a part of the project.
+            if Path(path).name != ".gitignore":
+                self._copy_file(top, path)
+            self._unwanted.append(path)
 
     def _take(self, top: int, path: str, kind: _Kind) -> None:
         if kind is _Kind.LINK:
@@ -236,7 +254,9 @@ class Copy:
     def _copy_link(self, top: int, path: str) -> None:
         place, _, name = path.rpartition("/")
         with _reading(top, place) as here, contextlib.suppress(FileNotFoundError):
-            (self.tree / path).symlink_to(os.readlink(name, dir_fd=here))
+            target = os.readlink(name, dir_fd=here)
+            self._count_bytes(len(os.fsencode(target)), is_rule=False)
+            (self.tree / path).symlink_to(target)
 
     def _copy_file(self, top: int, path: str) -> None:
         place, _, name = path.rpartition("/")

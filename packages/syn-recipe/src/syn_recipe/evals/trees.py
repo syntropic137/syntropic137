@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -376,12 +377,30 @@ def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:
     return [name for name in found.split("\0") if name]
 
 
+@dataclass(frozen=True)
+class Exact:
+    """Files that are committed as they are, so no ``.gitignore`` is asked about them again."""
+
+    tree: Path
+    # Files that git reads its rules from, and that are not committed.
+    unwanted: tuple[str, ...] = ()
+
+
+def _add(source: Path | Exact, env: dict[str, str]) -> None:
+    if not isinstance(source, Exact):
+        _read_files("add", "-A", ".", source=source, env=env)
+        return
+    _read_files("add", "-A", "-f", ".", source=source.tree, env=env)
+    if source.unwanted:
+        how = ("--force-remove", "-z", "--stdin")
+        git("update-index", *how, cwd=source.tree, env=env, told="\0".join(source.unwanted))
+
+
 def commit_tree(
     clone: Path,
     base: str,
-    source: Path | None = None,
+    source: Path | Exact | None = None,
     *,
-    is_exact: bool = False,
     leave_out: tuple[str, ...] = (),
     take_from: str | None = None,
     take: tuple[str, ...] = (),
@@ -389,24 +408,22 @@ def commit_tree(
     """Commit a tree on top of ``base`` in ``clone`` and return its sha.
 
     The tree is ``source``'s files (or ``base`` itself), without ``leave_out``, and with
-    every path in ``take`` replaced by its version at ``take_from``. If ``source`` ``is_exact``,
-    its ``.gitignore`` files keep nothing out.
+    every path in ``take`` replaced by its version at ``take_from``.
     """
     git_dir = git("rev-parse", "--absolute-git-dir", cwd=clone)
     with tempfile.TemporaryDirectory() as tmp:
         env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
-            env["GIT_WORK_TREE"] = str(source)
-            how = ("-A", "-f") if is_exact else ("-A",)
-            _read_files("add", *how, ".", source=source, env=env)
+            tree = source.tree if isinstance(source, Exact) else source
+            env["GIT_WORK_TREE"] = str(tree)
+            _add(source, env)
+            _refuse_repositories(tree, clone, env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
-        if source is not None:
-            _refuse_repositories(source, clone, env)
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             _take(path, str(take_from), clone, base, env)
-        tree = git("write-tree", cwd=clone, env=env)
-    return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
+        written = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", written, "-p", base, "-m", "eval submission", cwd=clone)

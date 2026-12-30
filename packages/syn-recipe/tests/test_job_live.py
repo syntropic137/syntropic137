@@ -16,7 +16,7 @@ from test_job_tools import Setup
 
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git
-from syn_recipe.jobs import snapshot
+from syn_recipe.jobs import live, snapshot
 from syn_recipe.jobs.live import Live, copy_history, opened
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.snapshot import Copy, Limits, Shared
@@ -68,7 +68,7 @@ class Platform:
 
     def commit(self) -> str:
         with self.files.copied(self.clone, self.base, self.ours) as copy:
-            return commit_tree(self.clone, self.base, copy.tree, is_exact=True)
+            return commit_tree(self.clone, self.base, copy.files)
 
     def in_commit(self, sha: str) -> dict[str, str]:
         names = git("ls-tree", "-r", "-z", "--name-only", sha, cwd=self.clone).split("\0")
@@ -186,12 +186,17 @@ def test_who_waits_when_the_job_ends_is_not_copied_for(
 
 
 def test_there_is_an_end_to_what_a_job_stores(platform: Platform) -> None:
-    platform.files = replace(platform.files, limits=Limits(job_bytes=8 * 1024))
+    limits = Limits(total_bytes=100_000, job_bytes=350_000)
+    platform.files = replace(platform.files, limits=limits)
+    before = live._stored(platform.clone)
     with opened(platform.live()) as job:
-        (platform.project / "big").write_bytes(os.urandom(64 * 1024))
-        assert _tool(job.client, "builder", "test", "package=core")[0] == 1
-        _, said = _tool(job.client, "builder", "test", "package=core")
-    assert "already built more than" in str(said["detail"])
+        for _ in range(9):
+            (platform.project / "big").write_bytes(os.urandom(90_000))
+            code, said = _tool(job.client, "builder", "test", "package=core")
+        assert code == 2
+        assert "may not store more than" in str(said["detail"])
+        (platform.project / "big").write_bytes(os.urandom(90_000))
+    assert live._stored(platform.clone) - before <= limits.job_bytes
     # The last files are still recorded.
     names = git("ls-tree", "-r", "--name-only", str(job.done["commit"]), cwd=platform.clone)
     assert "big" in names.splitlines()
@@ -210,7 +215,7 @@ def test_the_copy_is_what_a_commit_would_hold(platform: Platform) -> None:
     (project / "new/trace.log").write_text("x")
     (project / "value.txt").unlink()
     with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
-        sha = commit_tree(platform.clone, platform.base, copy.tree, is_exact=True)
+        sha = commit_tree(platform.clone, platform.base, copy.files)
         assert copy.left_out == ["target", "new/trace.log"]
         assert not (copy.tree / "target").exists()
     assert set(platform.in_commit(sha)) == {".gitignore", "new/deep/run.sh"}
@@ -362,6 +367,7 @@ def test_what_cannot_be_read_is_not_left_out_in_silence(platform: Platform, name
         (Limits(total_bytes=3), "more than 3 bytes"),
         (Limits(depth=2), "more than 2 deep"),
         (Limits(name_bytes=20), "names of more than 20 bytes"),
+        (Limits(total_bytes=30), "more than 30 bytes"),
         (Limits(rule_bytes=3), "files of more than 3 bytes"),
         (Limits(rules_s=0), "in reasonable time"),
     ],
@@ -371,6 +377,7 @@ def test_there_is_an_end_to_how_much_is_copied(
 ) -> None:
     (platform.project / "a/b/c").mkdir(parents=True)
     (platform.project / "a/b/c/d").write_text("x")
+    (platform.project / "a/link").symlink_to("x" * 40)
     platform.files = replace(platform.files, limits=limits)
     with pytest.raises(BadFilesError, match=says):
         platform.commit()
@@ -395,13 +402,51 @@ def test_rules_that_are_ignored_themselves_still_count(platform: Platform) -> No
     for name in ("a.tmp", "keep.log", "more/b.tmp", "more/keep.log", "more/main"):
         (src / name).write_text("x")
     with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
-        sha = commit_tree(platform.clone, platform.base, copy.tree, is_exact=True)
+        sha = commit_tree(platform.clone, platform.base, copy.files)
         assert copy.left_out == [
             *("cache/.gitignore", "cache/v", "src/.gitignore", "src/a.tmp"),
             "src/more/b.tmp",
         ]
     new = {n for n in platform.in_commit(sha) if n.startswith(("cache", "src"))}
     assert new == {"src/keep.log", "src/more/keep.log", "src/more/main"}
+
+
+def test_attributes_that_are_ignored_still_count(platform: Platform) -> None:
+    (platform.project / ".gitignore").write_text(".gitattributes\n")
+    (platform.project / ".gitattributes").write_text("*.txt text eol=lf\n")
+    (platform.project / "new.txt").write_bytes(b"a\r\nb\r\n")
+    sha = platform.commit()
+    assert set(platform.in_commit(sha)) == {".gitignore", "value.txt", "new.txt"}
+    # "a", "b" and two line ends, as a plain `git add` would store it.
+    assert git("cat-file", "-s", f"{sha}:new.txt", cwd=platform.clone) == "4"
+
+
+def test_a_submodule_stays_at_the_commit_of_the_base(platform: Platform) -> None:
+    lib = platform.operator.clone.parent / "lib"
+    lib.mkdir()
+    git("init", "-q", cwd=lib)
+    (lib / "file").write_text("x")
+    git("add", "-A", cwd=lib)
+    git("commit", "-q", "-m", "lib", cwd=lib)
+    how = (
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        str(lib),
+        "vendor/lib",
+    )
+    git(*how, cwd=platform.project)
+    git("commit", "-q", "-m", "submodule", cwd=platform.project)
+    platform.clone = platform.ours / "clone-2"
+    platform.base = copy_history(platform.project, URL, platform.clone)
+    (platform.project / "vendor/lib/file").write_text("changed")
+    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+        sha = commit_tree(platform.clone, platform.base, copy.files)
+        assert copy.left_out == ["vendor/lib"]
+    trees = [git("rev-parse", f"{c}^{{tree}}", cwd=platform.clone) for c in (sha, platform.base)]
+    assert trees[0] == trees[1]
 
 
 def test_a_strange_name_is_only_a_name(platform: Platform) -> None:
@@ -451,6 +496,20 @@ def test_a_full_disk_is_not_the_agents_fault(
 
 
 # --- our own clone --------------------------------------------------------------
+
+
+def test_a_checkout_with_a_part_of_the_history_is_enough(platform: Platform) -> None:
+    source = f"file://{platform.operator.clone}"
+    part = platform.shared / "repos/part"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", source, part], check=True)
+    platform.clone = platform.ours / "clone-2"
+    platform.base = copy_history(part, URL, platform.clone)
+    platform.files = Shared(platform.shared, "repos/part")
+    assert git("rev-list", "--count", platform.base, cwd=platform.clone) == "1"
+    with opened(platform.live()) as job:
+        (part / "value.txt").write_text("good\n")
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 0
+    assert job.done["tree"]
 
 
 def test_our_clone_has_the_history_and_the_projects_name(platform: Platform) -> None:
