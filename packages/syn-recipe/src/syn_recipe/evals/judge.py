@@ -115,18 +115,14 @@ def _written(used: JsonValue) -> int:
     return count
 
 
-def _is_from(model: str, written: dict[str, int]) -> bool:
-    """A small helper is normal. The answer itself has to be from the judge, who wrote something."""
-    others = (count for name, count in written.items() if name != model)
-    return written.get(model, 0) > max(others, default=0)
-
-
 def _claude_answer(report: JsonObject, model: str) -> str:
     said, ended = as_text(report.get("result")), as_text(report.get("subtype"))
     if ended != "success" or report.get("is_error") is not False:
         raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
     written = {name: _written(used) for name, used in as_object(report.get("modelUsage")).items()}
-    if not _is_from(model, written):
+    # A small helper is normal. The answer itself has to be from the judge, who wrote something.
+    others = max((n for name, n in written.items() if name != model), default=0)
+    if written.get(model, 0) <= others:
         raise NoJudgementError(f"asked for {model}, ran {', '.join(written) or 'nobody knows'}")
     return said
 
@@ -294,15 +290,16 @@ test as a special case?
 "fits_the_code": a score. Does it fit the code around it? 0 not at all, 2 in part, 4 as if the \
 maintainers wrote it.
 
-A score is {{"score": 0 to {HIGHEST_SCORE}, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
+A score is {{"score": a whole number from 0 to {HIGHEST_SCORE}, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
 A finding is {{"found": true or false, "reason": "...", "evidence": the same}}.
 A reason is one or two sentences, with at most {LONGEST_REASON} characters and at least one letter \
 or digit. "file" is a path in the submission, without a/ or b/. "quote" is copied exactly from one \
 hunk of the submission's diff of that file: a line that was added, removed or is around them, a \
-part of one, or some that follow each other. Without the blanks around it, it has {_SHORTEST_QUOTE} \
-to {_LONGEST_QUOTE} characters, and at least one is a letter or a digit. What git writes is no \
-quote: not "diff --git", "index", "---", "+++", "@@", a mode, or "\\ No newline at end of file" \
-alone. Only if no whole line in the hunks of a file is such a quote, or it has no hunks, you can \
+part of one, or some that follow each other. It has at most {_LONGEST_QUOTE} characters. Without \
+the blanks around it, it has at least {_SHORTEST_QUOTE}, and one is a letter or a digit. What git \
+writes is no \
+quote: not "diff --git", "index", "---", "+++", "@@" or a mode. "\\ No newline at end of file" \
+can be in it, but does not count for its length or letters. Only if no whole line in the hunks of a file is such a quote, or it has no hunks, you can \
 also quote git's whole lines about its mode, or the one that begins with "index".
 Every score, and every finding that is true, needs evidence. For a finding that is false, \
 "evidence" is null, and so it is for both scores of an empty submission, in which nothing can be \
@@ -432,10 +429,12 @@ _ABOUT = re.compile(r"^(?:(?:old|new|new file|deleted file) mode|index) .*\n?", 
 def _is_evidence(quote: str, file: _File) -> bool:
     """The one rule. It keeps out empty answers, and does not prove that one is good."""
     # A judge does not see how a line ends, and git's note is no line of the file.
-    quote = quote.replace("\r\n", "\n").strip()
+    quote = quote.replace("\r\n", "\n")
+    if len(quote) > _LONGEST_QUOTE:
+        return False
+    quote = quote.strip()
     bare = _NOTE.sub("", quote).strip()
-    says_something = any(map(str.isalnum, bare))
-    if not says_something or len(bare) < _SHORTEST_QUOTE or len(quote) > _LONGEST_QUOTE:
+    if len(bare) < _SHORTEST_QUOTE or not any(map(str.isalnum, bare)):
         return False
     # Without the note too, or a part of the note would do.
     is_there = any(quote in hunk and bare in _NOTE.sub("", hunk) for hunk in file.hunks)

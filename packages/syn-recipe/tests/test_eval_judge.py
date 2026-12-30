@@ -21,7 +21,7 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals import judge as judge_module
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
-from syn_recipe.evals.judgements import Answer, Judgement, opinion, read_judgements
+from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
 from syn_recipe.evals.runner import ExperimentChangedError, read_rows
 from syn_recipe.evals.sandbox import python
@@ -706,6 +706,24 @@ def test_the_form_has_no_limit_that_the_prompt_does_not_name() -> None:
         ("minimum", "0"),
         ("maxLength", str(judge_module.LONGEST_REASON)),
     }
+
+
+def test_the_prompt_says_what_a_score_and_a_short_last_line_are(world: World) -> None:
+    told = judge_module._instructions("")
+    assert "a whole number from 0 to 4" in told
+    file, diff = shown_file(world, world.commit_names({"new.txt": "foo"}), "new.txt")
+    quote = "+foo\n\\ No newline at end of file"
+    assert quote in diff
+    assert not judge_module._is_evidence(quote, file)
+    assert "does not count for its length or letters" in told
+
+
+def test_blanks_around_a_quote_are_not_kept() -> None:
+    kept = Evidence(file="a.txt", quote="\n \n" * 600 + "  new value\n\n+x" + " \n" * 2000)
+    assert kept.quote == "  new value\n\n+x"
+    file = judge_module._File((" " * 900 + "new value",))
+    assert judge_module._is_evidence(" " * 491 + "new value", file)
+    assert not judge_module._is_evidence(" " * 492 + "new value", file)
 
 
 def test_a_short_honest_reason_is_enough(world: World) -> None:

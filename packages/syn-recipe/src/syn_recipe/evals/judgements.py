@@ -51,11 +51,16 @@ Reason = Annotated[
 ]
 
 
+def _without_blank_lines_around(quote: str) -> str:
+    """There could be a page of them. How the first line is indented stays."""
+    return re.sub(r"\A\s*\n", "", quote).rstrip()
+
+
 class Evidence(Strict):
     """Only its form. Whether it is evidence is up to the file that it names."""
 
     file: str
-    quote: str
+    quote: Annotated[str, AfterValidator(_without_blank_lines_around)]
 
 
 class Score(Strict):
