@@ -1,0 +1,200 @@
+"""Listen on a Unix socket, wherever its directory is, and answer a sandbox through it."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import socket
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler
+from importlib import resources
+from pathlib import Path
+from socketserver import ThreadingUnixStreamServer
+from typing import TYPE_CHECKING
+
+from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from email.message import Message
+    from io import BufferedIOBase
+
+    from syn_recipe.runtime.hook_dispatch import JsonObject
+
+# A request names an operation and a few short inputs.
+_LONGEST_REQUEST = 64 * 1024
+_SILENCE_S = 30
+
+
+class Server(ThreadingUnixStreamServer):
+    """``server_close`` waits for every handler. At most ``most`` clients at once."""
+
+    # The system refuses who comes while this many wait, and then nobody here knows of it.
+    request_queue_size = 128
+
+    def __init__(self, path: str, handler: type[BaseHTTPRequestHandler], most: int) -> None:
+        self._free = threading.BoundedSemaphore(most)
+        self._open: set[socket.socket] = set()
+        # Told of each client beyond ``most``, whose request is never read.
+        self.turned_away: Callable[[], object] = lambda: None
+        super().__init__(path, handler)
+
+    def verify_request(self, request: object, client_address: object) -> bool:  # noqa: ARG002
+        # A client that is turned away is closed at once, so it costs no thread.
+        if self._free.acquire(blocking=False):
+            return True
+        self.turned_away()
+        return False
+
+    def process_request(self, request: socket.socket, client_address: object) -> None:  # type: ignore[override]
+        self._open.add(request)
+        super().process_request(request, client_address)
+
+    def turn_away_who_waits(self) -> None:
+        """After ``shutdown``. Not without end: someone may go on connecting."""
+        self.socket.setblocking(False)
+        # Linux lets one more wait than it is told.
+        for _ in range(self.request_queue_size + 1):
+            try:
+                waiting, _ = self.socket.accept()
+            except OSError:
+                return
+            waiting.close()
+            self.turned_away()
+
+    def hang_up(self) -> None:
+        """After ``shutdown``: read no more from anyone. What is being answered still is."""
+        for request in [*self._open]:
+            with contextlib.suppress(OSError):
+                request.shutdown(socket.SHUT_RD)
+
+    def process_request_thread(self, request: socket.socket, client_address: object) -> None:  # type: ignore[override]
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._open.discard(request)
+            self._free.release()
+
+
+def listen(
+    path: Path, handler: type[BaseHTTPRequestHandler], *, mode: int, most: int = 32
+) -> Server:
+    # The path of a socket has room for about 100 bytes, so it is bound through a short link.
+    # Not in TMPDIR, which can be long as well.
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:
+        link = Path(short) / "d"
+        link.symlink_to(path.parent.resolve(), target_is_directory=True)
+        server = Server(str(link / path.name), handler, most)
+    path.chmod(mode)
+    return server
+
+
+def install_client(directory: Path, name: str, python: str) -> Path:
+    """The program an agent runs to reach the socket beside it. A file of its own, so it needs
+    nothing of this package in the sandbox."""
+    directory.mkdir(parents=True, exist_ok=True)
+    source = resources.files("syn_recipe.runtime").joinpath(f"{name}_client.py").read_text()
+    client = directory / name
+    client.write_text(f"#!{python}\n{source}")
+    client.chmod(0o755)
+    return client
+
+
+def _length_of(headers: Message) -> int:
+    if headers.defects:
+        msg = "the request has malformed headers"
+        raise HookFailure(msg)
+    # Exactly one header may say where the request ends.
+    lengths = headers.get_all("Content-Length", [])
+    is_clear = len(lengths) == 1 and "Transfer-Encoding" not in headers
+    length = lengths[0] if is_clear else ""
+    is_short = len(length) <= len(str(_LONGEST_REQUEST))
+    is_number = is_short and length.isascii() and length.isdigit()
+    if not (is_number and int(length) <= _LONGEST_REQUEST):
+        msg = "the request needs a length, and may not be long"
+        raise HookFailure(msg)
+    return int(length)
+
+
+def _read_request(headers: Message, body: BufferedIOBase) -> JsonObject:
+    length = _length_of(headers)
+    raw = body.read(length)
+    if len(raw) != length:
+        msg = "the request ended early"
+        raise HookFailure(msg)
+    return parse_object(raw, "the request")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """Hands every request to ``answer``, also one that cannot be read."""
+
+    answer: Callable[[JsonObject], tuple[int, JsonObject]]
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except Exception:
+            if self._is_answered:
+                raise
+        # The server drops some requests without a word, and its parser can fail on others.
+        if self.raw_requestline and not self._is_answered:
+            self._say({"unreadable": "the request makes no sense"})
+
+    def do_POST(self) -> None:
+        try:
+            request: JsonObject = _read_request(self.headers, self.rfile)
+        except (HookFailure, OSError) as err:
+            request = {"unreadable": str(err)}
+        self._say(request)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """What the server itself turns away, such as another method."""
+        self._say({"unreadable": message or explain or str(code)})
+
+    def log_error(self, format: str, *args: object) -> None:  # noqa: ARG002
+        """Called when a client went silent before its request was complete."""
+        self._say({"unreadable": "the request did not come"})
+
+    def _say(self, request: JsonObject) -> None:
+        self._is_answered = True
+        status, said = self.answer(request)
+        body = json.dumps(said).encode()
+        # The agent may have been stopped while its request ran.
+        with contextlib.suppress(OSError):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """The runner keeps its own record."""
+
+    # For an answer to a client that never got as far as saying it.
+    request_version, requestline, raw_requestline = "HTTP/1.0", "", b""
+    _is_answered = False
+
+
+@contextlib.contextmanager
+def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
+    """Answer JSON with JSON until the block ends, and then wait for what is still running.
+
+    ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
+    """
+
+    # A client that connects and says nothing must not hold up the end of the job.
+    ours = {"answer": staticmethod(answer), "timeout": _SILENCE_S}
+    server = listen(path, type("Handler", (_Handler,), ours), mode=0o600)
+    server.turned_away = lambda: answer({"unreadable": "there was no room or time for it"})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.turn_away_who_waits()
+        # A process that outlived the job could go on sending forever.
+        server.hang_up()
+        server.server_close()
+        # Whoever could write there may have put something else in its place. It is in nobody's way.
+        with contextlib.suppress(OSError):
+            path.unlink()

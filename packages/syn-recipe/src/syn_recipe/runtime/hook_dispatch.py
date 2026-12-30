@@ -145,11 +145,23 @@ _KINDS = {
         "Glob": "read",
         "Write": "write",
         "Edit": "edit",
+        "MultiEdit": "edit",
         "NotebookEdit": "edit",
     },
-    "codex": {"Bash": "shell", "apply_patch": "edit"},
+    "codex": {
+        "Bash": "shell",
+        "apply_patch": "edit",
+        # What codex calls them for the model. Its hooks say "Bash".
+        "shell": "shell",
+        "shell_command": "shell",
+        "exec_command": "shell",
+        # Types into a command that runs.
+        "write_stdin": "shell",
+        "view_image": "read",
+    },
     "antigravity": {
         "run_command": "shell",
+        "send_command_input": "shell",
         "read_file": "read",
         "write_file": "write",
         "edit_file": "edit",
@@ -178,8 +190,10 @@ _NO_GUARD_NEEDED = {
     "claude": {
         "Agent",
         "AskUserQuestion",
+        "BashOutput",
         "EnterPlanMode",
         "ExitPlanMode",
+        "KillShell",
         "Skill",
         "Task",
         "TaskCreate",
@@ -194,7 +208,14 @@ _NO_GUARD_NEEDED = {
         "WebSearch",
     },
     "codex": {"update_plan", "web_search"},
-    "antigravity": {"ask_question", "finish", "read_url_content", "search_web", "wait"},
+    "antigravity": {
+        "ask_question",
+        "command_status",
+        "finish",
+        "read_url_content",
+        "search_web",
+        "wait",
+    },
     "pi": set[str](),
 }
 _COMMAND_KEYS = ("command", "CommandLine")

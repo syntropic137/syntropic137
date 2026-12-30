@@ -1,0 +1,163 @@
+"""What the operator lets run outside the sandbox, and which of it a recipe's agent asks for.
+
+A recipe only asks. The program, its arguments and the contract that is enforced come from the
+operator's registry (ADR-082, D2), and all of it is settled before a job starts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.broker import is_named_like_a_secret
+from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
+from syn_recipe.manifest import Strict
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from syn_recipe.loader import RecipeExtensions
+    from syn_recipe.manifest import ToolContract
+
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")]
+
+# What the broker fills in, and what is left for the agent (D3).
+BOUND = frozenset({"repo", "sha"})
+FREE = frozenset({"package"})
+
+
+class NotSettledError(RecipeError):
+    """The job may not start: a tool is not registered, or is not what was registered."""
+
+
+class Registration(Strict):
+    """One installed tool."""
+
+    # Of the folder with its tool.yaml, relative to the registry file.
+    directory: Annotated[str, StringConstraints(min_length=1)]
+    # Of that folder: names, contents and permissions.
+    digest: Sha256
+    # Programs on PATH that it starts, and the digest of each file.
+    programs: dict[Name, Sha256] = Field(default_factory=dict)
+    # The only kind so far: the broker commits the workspace, and binds repo and sha to that.
+    binds: Literal["workspace-commit"]
+    # Names of variables of the operator that the tool gets, besides PATH.
+    env: tuple[Name, ...] = ()
+
+    @model_validator(mode="after")
+    def _holds_no_credential(self) -> Self:
+        # D4: a tool's credential is added by a connector, so no process here ever has it.
+        if secret := [name for name in self.env if is_named_like_a_secret(name)]:
+            msg = f"{secret[0]} is named like a credential, which a registered tool may not get"
+            raise ValueError(msg)
+        return self
+
+
+class Registry(Strict):
+    schema_: Literal["syn137.tool-registry/v1"] = Field(alias="schema")
+    # By the id of the contract.
+    tools: dict[str, Registration]
+
+
+@dataclass(frozen=True)
+class Grant:
+    """A tool this job may use: the operator's, under the name the recipe has for it."""
+
+    ref: str
+    tool: Tool
+    contract: ToolContract
+    registration: Registration
+
+    def env(self) -> dict[str, str]:
+        names = ("PATH", *self.registration.env)
+        return {name: os.environ[name] for name in names if name in os.environ}
+
+    def check(self) -> None:
+        """Raises unless every file is still the registered one."""
+        if tree_digest(self.tool.directory) != self.registration.digest:
+            msg = f"{self.contract.id}: {self.tool.directory} is not what was registered"
+            raise NotSettledError(msg)
+        for name, digest in self.registration.programs.items():
+            found = shutil.which(name)
+            if found is None or file_digest(Path(found)) != digest:
+                msg = f"{self.contract.id}: the program {name} is not the registered one"
+                raise NotSettledError(msg)
+
+
+class _AgentTools(BaseModel):
+    # Everything else in the file is for the standard's own validator to judge.
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    tools: tuple[str, ...] | None = None
+
+
+def file_digest(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
+    """The tools with a contract that this agent lists."""
+    path = recipe.root / "agents" / f"{agent}.yaml"
+    listed = read_yaml(path, _AgentTools).tools
+    if listed is None:
+        # Not "everything": outside the sandbox nothing is given that nobody asked for. An agent
+        # with `from:` would inherit its list, which only the standard's own loader works out.
+        msg = f"{path} has no list of tools; a job is given only what its agent lists"
+        raise NotSettledError(msg)
+    own = {tool.ref: tool for tool in recipe.tools}
+    return tuple(own[ref] for ref in listed if ref in own and own[ref].manifest.contract)
+
+
+def settle(recipe: RecipeExtensions, agent: str, registry: Path) -> dict[str, Grant]:
+    """Every tool the agent asks for, as the operator registered it, or a refusal."""
+    known = read_yaml(registry, Registry).tools
+    grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked_for(recipe, agent)}
+    if not grants:
+        msg = f"the agent {agent} lists no tool with a contract, so there is nothing to broker"
+        raise NotSettledError(msg)
+    for grant in grants.values():
+        grant.check()
+    return grants
+
+
+def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant:
+    wanted = asked.manifest.contract
+    assert wanted is not None  # asked_for leaves out the others
+    registration = known.get(wanted.id)
+    if registration is None:
+        msg = f"{wanted.id} is not registered here"
+        raise NotSettledError(msg)
+    tool = load_tool((place / registration.directory).resolve())
+    contract = tool.manifest.contract
+    if contract is None or contract.id != wanted.id:
+        msg = f"{tool.directory} is not {wanted.id}"
+        raise NotSettledError(msg)
+    # Which release of the program stands behind a contract is the operator's business.
+    if contract != wanted.model_copy(update={"implementation": contract.implementation}):
+        msg = (
+            f"the recipe wants {wanted.id} {wanted.version}, and {contract.version} is registered"
+            if contract.version != wanted.version
+            else f"the recipe and the registry disagree on what {wanted.id} {wanted.version} is"
+        )
+        raise NotSettledError(msg)
+    _check_runnable(tool, contract)
+    return Grant(asked.ref, tool, contract, registration)
+
+
+def _check_runnable(tool: Tool, contract: ToolContract) -> None:
+    if not tool.manifest.command.startswith("./"):
+        # It runs among the agent's files, and an interpreter could load a module from there.
+        msg = f"{contract.id}: the command of a registered tool has to be a file in its folder"
+        raise NotSettledError(msg)
+    for operation in contract.operations:
+        if set(operation.input.properties) != BOUND | FREE:
+            msg = f"{contract.id} {operation.name}: has to take exactly repo, sha and package"
+            raise NotSettledError(msg)

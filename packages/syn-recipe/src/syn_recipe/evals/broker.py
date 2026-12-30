@@ -11,16 +11,12 @@ import itertools
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler
-from importlib import resources
-from pathlib import Path
-from socketserver import ThreadingUnixStreamServer
 from typing import TYPE_CHECKING
 
+from syn_recipe.evals.sockets import answering, install_client
 from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -28,6 +24,7 @@ from syn_recipe.tools import InvalidCallError, ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
@@ -62,6 +59,9 @@ class Builder:
     refused: int = 0
     # When each build started and ended.
     times: list[tuple[float, float]] = field(default_factory=list)
+    # Whether a build without a verdict keeps the commit that was sent, and the tool's word on why
+    # and on what it cost. It is no proof of anything.
+    says_why: bool = False
     # Held for one build at a time: they share the checkout.
     turn: threading.RLock = field(default_factory=threading.RLock)
 
@@ -77,6 +77,8 @@ class Builder:
             started = time.monotonic()
             git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
             inputs = {"repo": self.repo, "sha": commit, "package": package}
+            # Right before it runs, and again before its verdict counts.
+            self.unchanged()
             result = call(self.tool, operation, inputs, cwd=self.checkout, env=self.env)
             self.times.append((started, time.monotonic()))
             self.unchanged()
@@ -117,14 +119,14 @@ class Builder:
         is_plain = bool(re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job))
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
-            checked = replace(result, data={})
+            checked = replace(result, data=self._kept(result, commit, "outcome", "reason", *_SPENT))
         elif problem := self._problem(result, commit, package, job if is_plain else ""):
             checked = replace(
                 result,
                 outcome=ExitClass.NO_VERDICT,
                 retry=Retry.INSPECT_FIRST,
                 detail=problem,
-                data={},
+                data=self._kept(result, commit, *_SPENT),
             )
         else:
             try:
@@ -142,11 +144,21 @@ class Builder:
             self.mark_used(job)
         return checked
 
+    def _kept(self, result: ToolResult, commit: str, *keys: str) -> JsonObject:
+        if not self.says_why:
+            return {}
+        # What was sent, whatever the tool says it got.
+        sent: JsonObject = {"commit": commit}
+        return sent | {key: result.data[key] for key in keys if key in result.data}
+
     def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
         data = result.data
         subject = (data.get("repo"), data.get("commit"), data.get("packages"))
         if subject != (self.repo, commit, [package]):
             return "the report does not name the commit it was asked for"
+        # Both spellings are in use, and a tool may pass on what its service says.
+        if any(data.get(key, result.operation) != result.operation for key in ("operation", "op")):
+            return "the report is about another operation"
         if not job:
             return "the report has no plain job id"
         if data.get("outcome") not in _REPORTED[result.outcome]:
@@ -171,6 +183,7 @@ class Submission:
 
 
 _LOG_TAIL = 8000
+_SPENT = ("job_id", "build_secs", "crates_compiled")
 # What a report may say for each exit class. Anything else contradicts itself.
 _REPORTED = {
     ExitClass.PASS: ("PASS",),
@@ -186,6 +199,10 @@ _SECRET_TEXT = re.compile(
     | \b [a-z0-9_]* (?:_token|_secret|_password|_key) =\S+
     | (?<=[?&]) [^=&\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
 )
+
+
+def is_named_like_a_secret(variable: str) -> bool:
+    return _SECRET_NAME.search(variable) is not None
 
 
 def counts_in(data: JsonObject) -> dict[str, int]:
@@ -225,7 +242,9 @@ def _contradicts_itself(data: JsonObject) -> bool:
     names, ended = set(as_texts(data.get("failed"))), list(tests.values())
     # The list may be cut short, or use other names. But a test on it did not pass.
     is_denied = any(tests.get(name, "failed") != "failed" for name in names)
-    if is_denied or not _fits_its_outcome(data, numbers, ended):
+    # Only a crash leaves tests without an end.
+    is_cut_short = bool(data.get("unfinished_tests")) and how != "CRASH"
+    if is_denied or is_cut_short or not _fits_its_outcome(data, numbers, ended):
         return True
     # A failed test is one, also when nobody lists it.
     failures = max(len(names), how == "TEST_FAIL")
@@ -321,7 +340,7 @@ def clean(text: str, secret_names: tuple[str, ...]) -> str:
     return _SECRET_TEXT.sub("[removed]", "".join(pieces))
 
 
-def _for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
+def for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     """What a build says about the agent's code. Anything else in the reply is the runner's."""
     counts, failed = data.get("counts"), data.get("failed")
     return {
@@ -347,55 +366,23 @@ def serve(
     On a socket beside the client, not a port: whoever sees that directory may build, and in
     the sandbox that is the agent of this trial alone.
     """
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            request = as_object(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            status, answer = _answer(builder, submission, request)
-            body = json.dumps(answer).encode()
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            # The agent may have been stopped while its build ran.
-            with contextlib.suppress(OSError):
-                self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            """The runner keeps its own record."""
-
-        # A client that connects and says nothing must not hold up the end of the trial.
-        timeout = 30
-
-    client = client_dir / "build"
-    client_dir.mkdir(parents=True, exist_ok=True)
-    source = resources.files("syn_recipe.runtime").joinpath("build_client.py").read_text()
-    client.write_text(f"#!{python}\n{source}")
-    client.chmod(0o755)
-    path = client_dir / "build.sock"
-    # The path of a socket has room for about 100 bytes, so it is bound through a short link.
-    # Not in TMPDIR, which can be long as well.
-    with tempfile.TemporaryDirectory(dir="/tmp") as short:
-        link = Path(short) / "d"
-        link.symlink_to(client_dir.resolve(), target_is_directory=True)
-        # server_close() waits for a build that is still running: it uses the checkout.
-        server = ThreadingUnixStreamServer(str(link / path.name), Handler)
-    path.chmod(0o600)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield client
-    finally:
-        submission.is_over.set()
-        server.shutdown()
-        server.server_close()
-        path.unlink(missing_ok=True)
+    client = install_client(client_dir, "build", python)
+    # Its end waits for a build that is still running: it uses the checkout.
+    with answering(
+        client_dir / "build.sock", lambda request: _answer(builder, submission, request)
+    ):
+        try:
+            yield client
+        finally:
+            submission.is_over.set()
 
 
-def _answer(
-    builder: Builder, submission: Submission, request: JsonObject
-) -> tuple[int, JsonObject]:
-    operation = as_text(request.get("operation"))
-    if operation not in submission.operations:
-        return 400, {"error": f"use one of: {', '.join(submission.operations)}"}
+class RequestRefusedError(ValueError):
+    """Nothing was built. The message is for the agent."""
+
+
+def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
+    """Commit the agent's files as they are now, and build that commit."""
     try:
         commit = commit_tree(
             builder.checkout,
@@ -405,16 +392,31 @@ def _answer(
         )
         with builder.turn:
             if submission.is_over.is_set():
-                return 400, {"error": "the trial is over"}
-            result = builder.build(operation, submission.package, commit)
+                msg = "the trial is over"
+                raise RequestRefusedError(msg)
+            return builder.build(operation, submission.package, commit)
     except BadFilesError as err:
-        return 400, {"error": builder.clean(str(err))}
-    except InvalidCallError:
+        raise RequestRefusedError(builder.clean(str(err))) from err
+    except InvalidCallError as err:
         # The runner chose every input, so this is not the agent's loss.
         builder.refused += 1
-        return 400, {"error": "the build tool did not accept the runner's request"}
-    except GitError:
+        msg = "the build tool did not accept the runner's request"
+        raise RequestRefusedError(msg) from err
+    except GitError as err:
         # Git's words can name the runner's paths.
-        return 400, {"error": "these files cannot be submitted"}
+        msg = "these files cannot be submitted"
+        raise RequestRefusedError(msg) from err
+
+
+def _answer(
+    builder: Builder, submission: Submission, request: JsonObject
+) -> tuple[int, JsonObject]:
+    operation = as_text(request.get("operation"))
+    if operation not in submission.operations:
+        return 400, {"error": f"use one of: {', '.join(submission.operations)}"}
+    try:
+        result = build_workspace(builder, submission, operation)
+    except RequestRefusedError as err:
+        return 400, {"error": str(err)}
     answer: JsonObject = {"verdict": result.outcome, "detail": builder.clean(result.detail)}
-    return 200, answer | _for_the_agent(result.data, builder.clean)
+    return 200, answer | for_the_agent(result.data, builder.clean)

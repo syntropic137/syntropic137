@@ -57,6 +57,8 @@ _OUR_SETTINGS = (
 )
 
 
+# For all files of a project. Minutes on a large one, on a busy machine.
+_ADD_LIMIT_S = 900
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
 # What a plain `git clone` sets, and settings about talking to a server. Any other could run a
@@ -95,16 +97,24 @@ def check_path() -> None:
         raise GitError(msg)
 
 
-def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
+def git(
+    *args: str, cwd: Path, env: dict[str, str] | None = None, limit_s: float | None = None
+) -> str:
+    return _git(*args, cwd=cwd, env=env, limit_s=limit_s)[0]
+
+
+def _git(
+    *args: str, cwd: Path, env: dict[str, str] | None, limit_s: float | None
+) -> tuple[str, str]:
+    """What git said, and what it complained about although it succeeded."""
     check_path()
-    # Without the caller's GIT_*: one can name another repository, index or template.
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
-        env={**inherited, **_ENV, **(env or {})},
+        env=_environment(env),
         capture_output=True,
         check=False,
+        timeout=limit_s,
     )
     # The name of a file need not be UTF-8, and can hold any line break. So no text mode, which
     # would change one, and no strip().
@@ -112,7 +122,37 @@ def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
     if done.returncode != 0:
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
-    return said.removesuffix("\n")
+    return said.removesuffix("\n"), problem
+
+
+def _environment(more: dict[str, str] | None) -> dict[str, str]:
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**inherited, **_ENV, **(more or {})}
+
+
+def git_at_most(
+    limit: int, *args: str, cwd: Path, env: dict[str, str] | None = None
+) -> bytes | None:
+    """What git said, or None if that is more than ``limit`` bytes. The rest is never read."""
+    check_path()
+    command = ["git", *_OUR_SETTINGS, *args]
+    with (
+        tempfile.TemporaryFile() as problem,
+        subprocess.Popen(
+            command, cwd=cwd, env=_environment(env), stdout=subprocess.PIPE, stderr=problem
+        ) as process,
+    ):
+        said = process.stdout.read(limit + 1) if process.stdout else b""
+        if len(said) > limit:
+            process.kill()
+            return None
+        if process.wait() != 0:
+            problem.seek(0)
+            why = problem.read().decode("utf-8", "surrogateescape").strip()
+            msg = printable(f"git {' '.join(args)}: {why}")
+            raise GitError(msg)
+    return said
 
 
 def check_clone(clone: Path) -> None:
@@ -188,6 +228,26 @@ def _refuse_new_links(clone: Path, base: str, env: dict[str, str]) -> None:
         if about.split()[1] == "120000":
             msg = f"{path} is a new or changed symlink, which a submission may not have"
             raise NewLinkError(msg)
+
+
+def _has_files(directory: Path) -> bool:
+    try:
+        return any(directory.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # Nobody can say what is in there.
+        return True
+
+
+def _refuse_repositories(source: Path, clone: Path, env: dict[str, str]) -> None:
+    """Of a repository inside the project, git submits a commit's name and none of the files."""
+    for entry in git("ls-files", "--stage", "-z", cwd=clone, env=env).split("\0"):
+        about, _, path = entry.partition("\t")
+        # The project's own submodules are empty directories here.
+        if about.startswith("160000 ") and _has_files(source / path):
+            msg = f"{path} is a repository of its own, whose files would not be submitted"
+            raise BadFilesError(msg)
 
 
 def _refuse_long_paths(clone: Path, base: str, env: dict[str, str]) -> None:
@@ -295,6 +355,41 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
+def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
+    """Git, on files that an agent made and may still be changing."""
+    try:
+        # In English, because the next lines look for some words of it.
+        plain = env | {"LC_ALL": "C"}
+        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S)
+    except subprocess.TimeoutExpired as err:
+        # Git waits forever for a pipe that has the name of one of its own files.
+        msg = f"git could not read these files within {_ADD_LIMIT_S} s"
+        raise BadFilesError(msg) from err
+    except OSError as err:
+        # The error names what could not be used. Looking now could show another state.
+        if str(err.filename) != str(source):
+            raise
+        msg = "the directory of these files is gone or closed"
+        raise BadFilesError(msg) from err
+    if "could not open directory" in problem:
+        # To git that is only a warning, and it goes on without the files in there.
+        msg = "git cannot look into every directory of these files"
+        raise BadFilesError(msg)
+    return said
+
+
+def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:
+    """What a ``.gitignore`` kept out of ``commit``. Never through ``source``'s own repository."""
+    git_dir = git("rev-parse", "--absolute-git-dir", cwd=clone)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        git("read-tree", commit, cwd=clone, env=env)
+        env["GIT_WORK_TREE"] = str(source)
+        how = ("--others", "--ignored", "--exclude-standard", "--directory", "-z")
+        found = _read_files("ls-files", *how, source=source, env=env)
+    return [name for name in found.split("\0") if name]
+
+
 def commit_tree(
     clone: Path,
     base: str,
@@ -315,12 +410,29 @@ def commit_tree(
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
             env["GIT_WORK_TREE"] = str(source)
-            git("add", "-A", ".", cwd=source, env=env)
+            _read_files("add", "-A", ".", source=source, env=env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
+        if source is not None:
+            _refuse_repositories(source, clone, env)
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             _take(path, str(take_from), clone, base, env)
         tree = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
+
+
+def commit_patch(clone: Path, base: str, patch: str) -> str:
+    """Commit ``base`` with a patch from the pack, without touching any file of ``clone``."""
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp, "patch")
+        file.write_text(patch)
+        env = {
+            "GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=clone),
+            "GIT_INDEX_FILE": str(Path(tmp, "index")),
+        }
+        git("read-tree", base, cwd=clone, env=env)
+        git("apply", "--cached", str(file), cwd=clone, env=env)
+        tree = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", tree, "-p", base, "-m", "eval control", cwd=clone)

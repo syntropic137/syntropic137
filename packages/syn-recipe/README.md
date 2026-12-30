@@ -73,6 +73,53 @@ uv run syn-recipe call examples/verified-builder build-service test \
 The outcome is `pass`, `fail`, `refused`, `no-verdict` or `unknown`, with retry advice. The exit
 code is 0, 1 and 2 for the first three, and 3 when there is no answer.
 
+## Give a job its tools
+
+An agent often needs a tool that may not run in its sandbox, because it needs a network or a
+credential. The recipe's agent lists such a tool, the operator registers it, and a broker outside
+the sandbox runs it ([ADR-082](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md)).
+
+```bash
+uv run python -m syn_recipe.jobs register DIRECTORY --program NAME --env HOME > registry.yaml
+uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yaml \
+  --repo OWNER/NAME --clone CLONE --base SHA --out NEW_DIRECTORY -- COMMAND
+```
+
+`COMMAND` runs in a copy of the repository, without its history, and finds a client on its `PATH`:
+
+```bash
+tool                                    # what this job may use
+tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3 no verdict
+```
+
+- **Refused before anything starts:** a tool that is not registered, another contract than the
+  recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
+- **The agent picks only what the contract leaves open.** The broker commits the files as they are
+  and fills in the repository and that commit.
+- **`calls.jsonl`** has one line for each request to run something, also one that was refused or
+  could not be read, with what the build cost. **`job.json`** has the
+  final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
+  what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
+  keeps out of the commit; no build saw those files either.
+- **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
+  did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+
+What it does not do yet:
+
+- **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
+  and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in
+  there. The client starts with your own Python by its full path; `--client-python` names another one
+  if the sandbox does not have it.
+- It does not apply the recipe's hooks, system prompt or model. `compile` prints what a harness needs
+  for the hooks.
+- It does not repeat the recipe's stop checks after the agent has ended. Until it does, an agent that
+  rewrites its own history can get past a guard such as `off-limits`.
+- A registered variable may not be named like a credential, but a tool that gets `HOME` can read a
+  login file there. ADR-082 wants a connector for that, which only the broker can reach.
+- It trusts what the operator registers. A pattern in the contract is matched against what the agent
+  sends, without a time limit, so it may not be one that backtracks, such as `(a+)+`.
+- `passed` means that the tests in the final files passed. The agent may have changed those tests.
+
 ## Launch an agent
 
 The workspace needs `/bin/sh`, `sleep` and Python 3.11 or newer. With an older `python3` every
