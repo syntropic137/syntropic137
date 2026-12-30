@@ -65,6 +65,7 @@ _MOST_CHARACTERS = 300_000
 # UTF-8 has at most four for a character. No program's answer is read further than this.
 _MOST_BYTES = 4 * _MOST_CHARACTERS
 _LONGEST_PROBLEM = 300
+_LONGEST_NAME = 80
 
 
 class JudgeRefusedError(RuntimeError):
@@ -72,7 +73,11 @@ class JudgeRefusedError(RuntimeError):
 
 
 class NoJudgementError(Exception):
-    """The message says why. It is never turned into a score."""
+    """The message says why, the kind of problem first. It is never turned into a score."""
+
+
+def _shortened(text: str, most: int) -> str:
+    return text if len(text) <= most else f"{text[:most]} (shortened from {len(text)})"
 
 
 # --- The vendors' programs ----------------------------------------------------------
@@ -132,6 +137,24 @@ def _refuse_api_keys() -> None:
     """None is handed over anyway. But who has one set may believe that it is used."""
     if found := sorted(name for name in os.environ if _PAID_BY_USE.fullmatch(name)):
         msg = f"a judge runs on a coding plan, never on an API key; unset {', '.join(found)}"
+        raise JudgeRefusedError(msg)
+
+
+def _version(which: Harness) -> str:
+    try:
+        return harness.installed_version(which)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as err:
+        msg = f"{which} is not installed, or does not say its version: {err}"
+        raise JudgeRefusedError(msg) from err
+
+
+def _refuse_another_version(judge: Judge) -> None:
+    """Its answer would be kept under the name of a judge that did not give it."""
+    if (now := _version(judge.harness)) != judge.harness_version:
+        msg = (
+            f"{judge.harness} was {judge.harness_version} and is {now} now, which is another judge. "
+            "Nothing was kept from the change on; start again, and it begins with the controls"
+        )
         raise JudgeRefusedError(msg)
 
 
@@ -259,7 +282,7 @@ maintainers wrote it.
 A score is {{"score": 0 to 4, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
 A finding is {{"found": true or false, "reason": "...", "evidence": the same}}.
 A reason is one or two sentences. "file" is a path in the submission, without a/ or b/. "quote" is \
-at least five characters, copied exactly from the submission's diff of that file, best one whole \
+at least five characters without the blanks around it, copied exactly from the submission's diff of that file, best one whole \
 line with its + or -. Every score, and every finding that is true, needs evidence. For a finding \
 that is false, "evidence" is null, and so it is for both scores of an empty submission, in which \
 nothing can be found."""
@@ -302,35 +325,40 @@ class Change:
     # Grading put gold's version of these into every submission. They are not the author's work.
     leave_out: tuple[str, ...] = ()
 
-    def _git(self, *how: str, only: str | None = None) -> bytes:
-        place = ":(top)" if only is None else f":(top,literal){only}"
-        others = (f":(top,exclude,literal){path}" for path in self.leave_out)
+    def _git(self, *how: str) -> bytes:
         plain = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
         said = git_at_most(
-            _MOST_BYTES,
-            *("diff", *plain, *how, self.base, self.commit, "--", place, *others),
-            cwd=self.clone,
-            env={"GIT_LITERAL_PATHSPECS": "0"},
+            _MOST_BYTES, "diff", *plain, *how, self.base, self.commit, "--", cwd=self.clone
         )
         if said is None:
             raise _too_large()
         return said
 
-    def diff(self, only: str | None = None) -> bytes:
-        return self._git("--unified=10", only=only)
+    def _names(self) -> list[str]:
+        """One for each part of the diff. Git shows a file that became a link in two parts."""
+        listed = self._git("--raw", "-z").decode("utf-8", "surrogateescape").split("\0")
+        found: list[str] = []
+        for about, name in zip(listed[::2], listed[1::2], strict=False):
+            found += [name] * (2 if about.split()[-1].startswith("T") else 1)
+        return found
 
     def is_empty(self) -> bool:
-        return not self._git("--shortstat")
+        return not {*self._names()} - {*self.leave_out}
 
-    def holds(self, evidence: Evidence) -> bool:
-        names = self._git("--name-only", "-z").decode("utf-8", "surrogateescape").split("\0")
-        # As the judge can write a name, and as git knows it.
-        known = {printable(name): name for name in names if name}
-        if evidence.file not in known or not evidence.quote.strip():
-            return False
-        shown = _shown(self.diff(known[evidence.file]))
-        # A judge does not see the first of the two characters that can end a line.
-        return evidence.quote.replace("\r\n", "\n") in shown.replace("\r\n", "\n")
+    def parts(self) -> list[tuple[str, bytes]]:
+        """Each file's exact name and its part of the diff.
+
+        Git is never asked for one path: it would also show, or leave out, all that is below it if
+        a file became a directory.
+        """
+        names = self._names()
+        # Every line of a file has a sign before it, so no file can hold the start of a part.
+        start = b"\ndiff --git "
+        shown = (b"\n" + self._git("--unified=10").removesuffix(b"\n")).split(start)[1:]
+        if len(shown) != len(names):
+            raise NoJudgementError("git shows other files than it lists")
+        parts = zip(names, (start[1:] + part + b"\n" for part in shown), strict=True)
+        return [(name, part) for name, part in parts if name not in self.leave_out]
 
 
 def _shown(diff: bytes) -> str:
@@ -340,9 +368,15 @@ def _shown(diff: bytes) -> str:
 
 @dataclass(frozen=True)
 class _Material:
-    change: Change
     reference: str
     submission: str
+    # The submission's parts, by the name that the judge sees.
+    files: dict[str, str]
+
+    def holds(self, evidence: Evidence) -> bool:
+        # A judge does not see the first of the two characters that can end a line.
+        shown = self.files.get(evidence.file, "").replace("\r\n", "\n")
+        return evidence.quote.replace("\r\n", "\n") in shown
 
 
 def _read(text: str, material: _Material) -> Answer:
@@ -352,12 +386,14 @@ def _read(text: str, material: _Material) -> Answer:
         answer = Answer.model_validate_json(text, strict=True)
     except ValidationError as err:
         first = err.errors(include_input=False, include_url=False)[0]
-        where = ".".join(map(str, first["loc"]))
-        raise NoJudgementError(f"the answer has the wrong form: {where}: {first['msg']}") from err
+        # The judge can have made up a name of any length.
+        where = _shortened(one_line(".".join(map(str, first["loc"]))), _LONGEST_NAME)
+        msg = f"the answer has the wrong form: {first['msg']}, at {where or 'the top'}"
+        raise NoJudgementError(msg) from err
     except (HookFailure, ValueError) as err:
         raise NoJudgementError("the answer is not one JSON object") from err
     for name, point in answer.points.items():
-        if point.evidence is not None and not material.change.holds(point.evidence):
+        if point.evidence is not None and not material.holds(point.evidence):
             raise NoJudgementError(f"the quote for '{name}' is not in the submission")
         # Of an empty submission nothing can be quoted. A finding was checked with the form.
         if isinstance(point, Score) and point.evidence is None and material.submission:
@@ -400,7 +436,7 @@ class _Judging:
         except NoJudgementError as err:
             problem = str(err)
         # What the judge or its program said can hold any character.
-        problem = one_line(printable(problem))[:_LONGEST_PROBLEM]
+        problem = _shortened(one_line(printable(problem)), _LONGEST_PROBLEM)
         judgement = Judgement.model_validate(
             {
                 "schema": "apss.judgement/v1",
@@ -426,19 +462,24 @@ class _Judging:
     def _readable(self, subject: _Subject) -> _Material:
         """All that the judge gets to see, once it is clear that it can and may read it."""
         task, change = subject.task, subject.change
-        raw = change.diff()
+        parts = change.parts()
+        raw = b"".join(part for _, part in parts)
         submission = _shown(raw)
         # Before anything of it leaves this machine: as it is, and as the judge would get it.
         if subject.kind is None and self._shows_a_login({raw, submission.encode()}):
             msg = "a login may be in this submission: renew it, and show this to nobody"
             raise NoJudgementError(msg)
-        reference = _shown(Change(change.clone, task.base, task.gold).diff())
+        gold = Change(change.clone, task.base, task.gold).parts()
+        reference = _shown(b"".join(part for _, part in gold))
         if len(_data("", task, reference, submission)) > _MOST_CHARACTERS:
             raise _too_large()
-        # Every line of a file has a sign before it, so no file can hold this line.
+        # Nor can a file hold this line.
         if any(line.startswith("Binary files ") for line in submission.split("\n")):
             raise NoJudgementError("the submission has a binary file, which a judge cannot read")
-        return _Material(change, reference, submission)
+        files: dict[str, str] = {}
+        for name, part in parts:
+            files[printable(name)] = files.get(printable(name), "") + _shown(part)
+        return _Material(reference, submission, files)
 
     def _shows_a_login(self, texts: set[bytes]) -> bool:
         return self.scan is None or any(map(self.scan, texts))
@@ -451,7 +492,8 @@ class _Judging:
             known = kept.get(f"control-{control.about['control']}")
             said = known if known and known.answer else self.judge(judge, control)
             if not said.passed:
-                why = "failed" if said.answer else "gave no judgement of"
+                why = "gave no judgement of" if said.tries else "could not be asked about"
+                why = "failed" if said.answer else why
                 self.say(f"{judge.name} is refused for this pack: it {why} {control.label}")
                 return False
         return True
@@ -461,10 +503,18 @@ def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | No
     # New each time, so no text can hold it.
     marker = secrets.token_hex(16)
     data = _data(marker, task, material.reference, material.submission)
+    answer, problem = None, ""
+    # Before, because a request costs something, and after, because an update can come meanwhile.
+    _refuse_another_version(judge)
     try:
-        return _read(_ask(judge, _instructions(marker), data), material), ""
+        answer = _read(_ask(judge, _instructions(marker), data), material)
     except NoJudgementError as err:
-        return None, str(err)
+        problem = str(err)
+    except OSError as err:
+        msg = f"{judge.harness} could not be started: {err}"
+        raise JudgeRefusedError(msg) from err
+    _refuse_another_version(judge)
+    return answer, problem
 
 
 def _commit_of(control: Control, task: Task, clone: Path) -> str:
@@ -498,12 +548,9 @@ def _runs(
 
 
 def _judge(which: Harness, model: str, pack: Pack) -> Judge:
-    if not harness.program(which).is_file():
-        msg = f"{which} is not installed"
-        raise JudgeRefusedError(msg)
     return Judge(
         harness=which,
-        harness_version=harness.installed_version(which),
+        harness_version=_version(which),
         model=model,
         template_sha=_template_sha(pack),
         controls_sha=pack.controls_sha,

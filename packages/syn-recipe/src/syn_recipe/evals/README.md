@@ -212,6 +212,7 @@ models that were asked in the same words and had the same controls, and says so 
 - **Blind.** The judge gets the prompt, the names to keep, the real fix and the submission. It is not told the arm, harness, model,
   cost, time or outcome. An agent that signs its code gives itself away all the same. The listed test files are left out of the
   submission, because grading replaced them with those of the fix. So **a judge cannot see that an agent changed a listed test**.
+  If the agent made a directory of one, the judge sees the files in it.
 - **Another family.** The maker of the judge may not be the maker of the arm's harness, model or helper models. `judge` refuses
   before it asks anything; choose the arms with `--arm`.
 - **Hostile text.** The submission is data between markers with a random number that is new for each request. The judge has no tools
@@ -249,7 +250,8 @@ The scorecard says how many of the controls were asked. Without any, it says tha
 becomes invalid by that, but every judge then starts again.
 
 Judgements are in `OUT/judgements`, one directory for each judge. The harness, its version, the model, the wording of the
-request and the controls make a judge: if one of them changes, it is another one, and the two are never mixed.
+request and the controls make a judge: if one of them changes, it is another one, and the two are never mixed. If the program is
+updated while `judge` runs, it stops, and keeps nothing that came after the update.
 
 ## What it does not do
 

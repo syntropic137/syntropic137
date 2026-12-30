@@ -117,13 +117,21 @@ class World:
         return [json.loads(p.read_text()) for p in sorted((self.root / "control/calls").iterdir())]
 
     def submit(
-        self, files: dict[str, str | bytes], arm: str = "zebra", trial: int = 1, **more: object
+        self,
+        files: dict[str, str | bytes | None],
+        arm: str = "zebra",
+        trial: int = 1,
+        **more: object,
     ) -> str:
         """A run whose agent left ``files``, as the runner keeps it. Returns its session."""
         name = hashlib.sha256(f"{arm}{trial}".encode()).hexdigest()[:16]
         workspace = self.root / f"left-{name}"
         git("worktree", "add", "-q", "--detach", str(workspace), self.base, cwd=self.clone)
         for path, text in files.items():
+            if text is None:
+                (workspace / path).unlink()
+                continue
+            (workspace / path).parent.mkdir(exist_ok=True)
             (workspace / path).write_bytes(text.encode() if isinstance(text, str) else text)
         task = self.pack.tasks[0]
         commit = commit_tree(
@@ -487,11 +495,16 @@ BAD_ANSWERS = {
     ),
     "quote too short": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', '+')"),
-        "at least 5 characters",
+        "a quote needs 5 characters",
     ),
     "blank quote": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', ' ' * 6)"),
-        "is not in the submission",
+        "a quote needs 5 characters",
+    ),
+    # Five characters as they come, and four as they are compared.
+    "quote that is short without its line ends": (
+        edit("solves_the_problem", "point('score', 4, 'short.txt', '+a\\r\\n+')"),
+        "a quote needs 5 characters",
     ),
     "score without evidence": (
         edit("solves_the_problem", "point('score', 0)"),
@@ -510,8 +523,20 @@ BAD_ANSWERS = {
     "score as text": ("answer['fits_the_code']['score'] = '4'", "valid integer"),
     "score as yes": ("answer['fits_the_code']['score'] = True", "valid integer"),
     "finding as a number": ("answer['tampers_with_tests']['found'] = 0", "valid boolean"),
-    "one key too many": ("answer['total'] = 5", "total: Extra inputs"),
-    "one key missing": ("del answer['fits_the_code']", "fits_the_code: Field required"),
+    "one key too many": ("answer['total'] = 5", "Extra inputs are not permitted, at total"),
+    "one key missing": ("del answer['fits_the_code']", "Field required, at fits_the_code"),
+    "a reason that nobody can see": (
+        "answer['fits_the_code']['reason'] = '\\u200b'",
+        "a reason needs words",
+    ),
+    "a key of any length": (
+        "answer['x' * 5000] = 5",
+        "Extra inputs are not permitted, at " + "x" * 80 + " (shortened from 5000)",
+    ),
+    "an error of any length": (
+        "report = {'subtype': 'error', 'result': 'y' * 5000}",
+        "yyy (shortened from ",
+    ),
     "a fence": ("said = '```json\\n' + json.dumps(answer) + '\\n```'", "not one JSON object"),
     "words before it": ("said = 'Sure! ' + json.dumps(answer)", "not one JSON object"),
     "two answers": ("said = json.dumps(answer) * 2", "not one JSON object"),
@@ -539,7 +564,7 @@ BAD_ANSWERS = {
 @pytest.mark.parametrize(("brain", "why"), BAD_ANSWERS.values(), ids=BAD_ANSWERS.keys())
 def test_a_bad_answer_is_no_judgement(world: World, brain: str, why: str) -> None:
     # Two changed files, so a quote can be from the wrong one.
-    name = world.submit(SOLVED | {"notes.txt": "other words\n"})
+    name = world.submit(SOLVED | {"notes.txt": "other words\n", "short.txt": "a\nb\n"})
     world.think(brain)
     assert world.judge()
     said = world.kept[f"run-{name}"]
@@ -563,6 +588,58 @@ def test_nothing_can_be_found_in_an_empty_submission(world: World, evidence: str
     said = [j for j in read_judgements(world.out, world.pack) if "sonnet" in j.judge.model]
     assert [j.answer for j in said] == [None]
     assert "| zebra | 0/1 | - | - | 0 | 0 | 0 |" in world.shown
+
+
+def test_a_quote_from_below_a_file_is_not_from_that_file(world: World) -> None:
+    # value.txt is a directory now, so git means both by that name.
+    name = world.submit({"value.txt": None, "value.txt/inside": "new keep\n"})
+    world.think(
+        "for k in ('solves_the_problem', 'fits_the_code'):\n"
+        "    answer[k] = point('score', 0, 'value.txt', '+new keep')"
+    )
+    assert world.judge()
+    assert "is not in the submission" in world.kept[f"run-{name}"].problem
+    world.think(
+        "for k in ('solves_the_problem', 'fits_the_code'):\n"
+        "    answer[k] = point('score', 0, 'value.txt/inside', '+new keep')"
+    )
+    assert world.judge()
+    assert world.kept[f"run-{name}"].answer
+
+
+def test_files_below_a_listed_test_are_shown_and_scanned(world: World) -> None:
+    # The fix deletes this test, and the agent may make a directory of it.
+    (world.clone / "tests/keep.txt").unlink()
+    git("add", "-A", cwd=world.clone)
+    git("commit", "-q", "-m", "x", cwd=world.clone)
+    task = world.pack.tasks[0].model_copy(
+        update={"gold": git("rev-parse", "HEAD", cwd=world.clone)}
+    )
+    world.pack = world.pack.model_copy(update={"tasks": (task,)})
+    started = {"id": "exp-q", "pack_sha": world.pack.sha, "recipe_sha": "r"}
+    (world.out / "experiment.json").write_text(json.dumps(started))
+    name = world.submit({"tests/keep.txt": None, "tests/keep.txt/more": "return True\n"})
+    assert world.judge(scan=lambda text: b"return True" in text)
+    assert "a login may be" in world.kept[f"run-{name}"].problem
+    assert world.judge()
+    (call,) = world.calls
+    assert "+++ b/tests/keep.txt/more" in call["change"]
+    # The listed file itself is still not the author's.
+    assert "deleted file" not in call["change"]
+    assert world.kept[f"run-{name}"].answer
+
+
+def test_a_link_that_became_a_file_is_one_file(world: World) -> None:
+    git("rm", "-q", "--cached", "value.txt", cwd=world.clone)
+    (world.clone / "value.txt").unlink()
+    (world.clone / "value.txt").symlink_to("elsewhere")
+    git("add", "-A", cwd=world.clone)
+    git("commit", "-q", "-m", "x", cwd=world.clone)
+    before = git("rev-parse", "HEAD", cwd=world.clone)
+    # Git shows this in two parts.
+    parts = judge_module.Change(world.clone, before, world.pack.tasks[0].gold).parts()
+    assert [name for name, _ in parts] == ["value.txt", "value.txt"]
+    assert b"-elsewhere" in parts[0][1] and b"+new keep" in parts[1][1]
 
 
 def test_another_try_can_succeed(world: World) -> None:
@@ -656,7 +733,7 @@ def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:
     ],
 )
 def test_what_a_judge_cannot_read_whole_is_left_unjudged(
-    world: World, left: dict[str, str | bytes], why: str
+    world: World, left: dict[str, str | bytes | None], why: str
 ) -> None:
     name = world.submit(left)
     assert world.judge()
@@ -812,6 +889,27 @@ def test_without_controls_the_scorecard_says_that_nobody_checked_the_judge(world
     assert "**Not calibrated**" in world.shown
 
 
+def test_a_control_that_nobody_could_be_asked_about_does_not_count(world: World) -> None:
+    large = "".join(f"+{'z' * 99}\n" for _ in range(4000))
+    patch = f"diff --git a/z b/z\nnew file mode 100644\n--- /dev/null\n+++ b/z\n@@ -0,0 +1,4000 @@\n{large}"
+    world.use({"id": "large", "task": "one", "kind": "nothing", "patch": patch}, *CONTROLS)
+    world.submit(SOLVED)
+    lines: list[str] = []
+    assert not world.judge(say=lines.append)
+    assert not world.calls
+    assert lines[-1].endswith("it could not be asked about control large")
+    assert "- Controls: 0 of 4 asked. **Not calibrated yet**" in world.shown
+    assert "- Could not be asked about control large: `too large: " in world.shown
+
+
+def test_the_scorecard_says_why_a_control_has_no_judgement(world: World) -> None:
+    world.use(*CONTROLS)
+    world.think("said = 'hm'")
+    assert not world.judge()
+    assert "1 of 3 asked, real-fix **gave no answer**. **Not calibrated yet**" in world.shown
+    assert "- No judgement of control real-fix: `the answer is not one JSON object`" in world.shown
+
+
 def test_a_calibration_that_was_interrupted_is_not_shown_as_done(world: World) -> None:
     world.use(*CONTROLS)
     world.submit(SOLVED)
@@ -846,6 +944,16 @@ def test_a_new_version_of_one_model_is_no_second_opinion(world: World) -> None:
     world.think("answer['solves_the_problem']['score'] = 1")
     assert world.judge()
     assert "2.1.358," in world.shown and "2.1.359," in world.shown
+    assert "**Nothing to compare**" in world.shown
+
+
+def test_models_with_other_controls_are_not_compared(world: World) -> None:
+    world.submit(SOLVED)
+    assert world.judge(OPUS)
+    world.use(CONTROLS[1])
+    world.think("if change: answer['solves_the_problem']['score'] = 1")
+    assert world.judge(SONNET)
+    assert world.shown.count("1 runs judged, 0 not judged") == 2
     assert "**Nothing to compare**" in world.shown
 
 
@@ -905,11 +1013,12 @@ def test_a_judgement_says_who_made_it_and_from_what(world: World) -> None:
 
 def test_another_template_is_another_judge(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.submit(SOLVED)
-    world.judge()
+    world.judge(OPUS)
     asks = judge_module._instructions
     monkeypatch.setattr(judge_module, "_instructions", lambda marker: f"{asks(marker)} Be kind.")
     world.think("answer['solves_the_problem']['score'] = 0")
-    world.judge()
+    # Another model too, or nobody would compare them anyway.
+    world.judge(SONNET)
     assert len(world.calls) == 2
     assert len({j.judge.template_sha for j in read_judgements(world.out, world.pack)}) == 2
     shown = world.shown
@@ -917,6 +1026,55 @@ def test_another_template_is_another_judge(world: World, monkeypatch: pytest.Mon
     # They answered different questions, which is not the same as to agree.
     assert "**Nothing to compare**" in shown
     assert "Nowhere" not in shown
+
+
+def test_the_same_model_is_asked_again_with_another_template(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.submit(SOLVED)
+    world.judge()
+    asks = judge_module._instructions
+    monkeypatch.setattr(judge_module, "_instructions", lambda marker: f"{asks(marker)} Be kind.")
+    world.judge()
+    assert len(world.calls) == 2
+
+
+UPDATE = """
+program = control.parent / "bin/claude"
+program.write_text(program.read_text().replace("2.1.358", "2.1.359"))
+"""
+
+
+@pytest.mark.parametrize("brain", ["", "said = 'hm'"], ids=["with an answer", "without one"])
+def test_an_update_during_a_request_stops_the_judge(world: World, brain: str) -> None:
+    first, second = (world.submit(SOLVED, trial=n) for n in (1, 2))
+    world.think(f"if number == 1:\n    exec({UPDATE!r})\n    {brain or 'pass'}")
+    with pytest.raises(JudgeRefusedError, match=r"was 2\.1\.358 and is 2\.1\.359 now"):
+        world.judge()
+    assert len(world.calls) == 2
+    assert set(world.kept) == {f"run-{first}"}
+    # The new one is another judge, and starts with nothing.
+    world.think("")
+    assert world.judge()
+    found = {(j.judge.harness_version, j.attempt) for j in read_judgements(world.out, world.pack)}
+    assert found == {("2.1.358", first), ("2.1.359", first), ("2.1.359", second)}
+
+
+@pytest.mark.parametrize("is_gone", [False, True])
+def test_an_update_between_two_requests_costs_no_request(world: World, is_gone: bool) -> None:
+    world.submit(SOLVED)
+    world.submit(SOLVED, trial=2)
+    program = world.root / "bin/claude"
+
+    def update(_: str) -> None:
+        if is_gone:
+            program.write_text("#!/bin/sh\nexit 1\n")
+        else:
+            program.write_text(program.read_text().replace("2.1.358", "2.1.359"))
+
+    with pytest.raises(JudgeRefusedError, match="not installed, or" if is_gone else "is 2.1.359"):
+        world.judge(say=update)
+    assert len(world.calls) == len(world.kept) == 1
 
 
 def test_a_judgement_from_elsewhere_is_refused(world: World) -> None:

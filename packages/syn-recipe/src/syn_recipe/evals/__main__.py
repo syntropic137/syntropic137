@@ -86,19 +86,17 @@ def _unknown(asked: list[str] | None, known: Sequence[Task | Arm]) -> list[str]:
     return [name for name in asked or () if name not in names]
 
 
+def _chosen[T: (Task, Arm)](asked: list[str] | None, known: Sequence[T]) -> list[T]:
+    """All of them, unless some were asked for."""
+    return [item for item in known if not asked or item.id in asked]
+
+
 def _run(args: argparse.Namespace) -> int:
     pack = load_pack(args.pack)
     if args.action == "score":
-        rows = read_rows(args.out)
-        print(render(pack, rows))
-        if said := opinion(pack, rows, read_judgements(args.out, pack)):
-            print(said)
-        if lost := unfinished(args.out):
-            print(f"{lost} sessions were interrupted. What they cost is not known.")
-        return 0
+        return _score(args, pack)
     _refuse_unknown(args, pack)
-    tasks = [t for t in pack.tasks if not args.task or t.id in args.task]
-    arms = [a for a in pack.arms if not args.arm or a.id in args.arm]
+    tasks, arms = _chosen(args.task, pack.tasks), _chosen(args.arm, pack.arms)
     if args.action == "judge":
         return _judge(args, pack, tasks, arms)
     runner = _runner(args, pack)
@@ -107,6 +105,16 @@ def _run(args: argparse.Namespace) -> int:
         if args.action == "check":
             return _check(runner, tasks)
         _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
+    return 0
+
+
+def _score(args: argparse.Namespace, pack: Pack) -> int:
+    rows = read_rows(args.out)
+    print(render(pack, rows))
+    if said := opinion(pack, rows, read_judgements(args.out, pack)):
+        print(said)
+    if lost := unfinished(args.out):
+        print(f"{lost} sessions were interrupted. What they cost is not known.")
     return 0
 
 
