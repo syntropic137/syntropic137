@@ -94,6 +94,9 @@ _APPLIED: dict[str, tuple[str, str]] = {
     # `run_phase_agent` when the primary's provider is at capacity past its
     # retries or out of quota (PC-83).
     "fallback_agent": ("ExecutablePhase", "fallback_agent"),
+    # Read by `serve_recipe` as the phase is provisioned, which serves the recipe's tools
+    # and puts its instructions before the prompt (ADR-082).
+    "recipe": ("ExecutablePhase", "recipe"),
 }
 
 #: Fields refused at authoring time, with WHY. Each must have a validator in

@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
+from syn_shared.through_cancellation import see_through
 
 pytestmark = pytest.mark.unit
 

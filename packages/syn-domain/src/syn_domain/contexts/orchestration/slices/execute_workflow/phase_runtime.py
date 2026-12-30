@@ -38,7 +38,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from syn_domain.contexts.artifacts import AgentIdentity
-from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     PhaseUsage,
@@ -65,6 +64,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.unpushed_work_gua
     rehearse_quarantine_credential,
     save_unpushed_work,
 )
+from syn_shared.through_cancellation import see_through
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

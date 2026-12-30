@@ -22,13 +22,13 @@ from syn_domain.contexts.agent_sessions import (
     ObservationType,
     import_phase_delegates,
 )
-from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_capture import (
     capture_phase_session,
 )
 from syn_shared.events import SESSION_SUMMARY
 from syn_shared.observed_model import REQUESTED_MODEL_KEY
 from syn_shared.pricing import cost_json_number, price_tokens
+from syn_shared.through_cancellation import see_through
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

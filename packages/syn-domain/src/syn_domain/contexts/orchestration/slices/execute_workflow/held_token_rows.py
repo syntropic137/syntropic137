@@ -13,7 +13,7 @@ import asyncio
 import logging
 from typing import Protocol
 
-from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
+from syn_shared.through_cancellation import see_through
 
 logger = logging.getLogger(__name__)
 

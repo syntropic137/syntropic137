@@ -54,6 +54,10 @@ from syn_domain.contexts.orchestration._shared.file_transfer import (
     FilesRefusedError,
 )
 from syn_domain.contexts.orchestration._shared.repository_baseline import BaselineRequest
+from syn_domain.contexts.orchestration._shared.required_recipes import (
+    require_recipe,
+    require_recipes,
+)
 from syn_domain.contexts.orchestration._shared.resolved_claude_plugin import (
     ResolvedClaudePlugin,
 )
@@ -706,6 +710,8 @@ __all__ = [
     "require_memory_within_cap",
     "require_phases_within_cap",
     "require_pids_within_cap",
+    "require_recipe",
+    "require_recipes",
     "require_servable_recipe",
     "require_supported_execution_type",
     "roster_of",

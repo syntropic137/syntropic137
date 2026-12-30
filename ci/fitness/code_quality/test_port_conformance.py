@@ -72,6 +72,11 @@ _UNIMPLEMENTED: dict[str, str] = {
         "packages/syn-domain/tests/contexts/agent_sessions/"
         "test_replica_body_evidence_port.py."
     ),
+    "RecipeToolsPort": (
+        "Implemented in the API (syn_api.services.recipe_tools.RecipeTools, ADR-082), which "
+        "the manifest's package may not import. pyright checks the pairing in syn_api._wiring, "
+        "where a RecipeTools is handed to a parameter of this port's type."
+    ),
     "RemoteTreePort": (
         "The forge adapter lands in PR 6 of "
         "docs/plans/20261015_platform-dispatched-evidence.md (A.15). Until then "

@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
 from syn_domain.contexts.orchestration._shared.skill_errors import SkillInstallFailed
-from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     ExecutablePhase,
     SourceCommit,
@@ -73,6 +72,7 @@ from syn_shared.env_constants import (
     ENV_SYN_PHASE_DEADLINE,
 )
 from syn_shared.process_exit import describe_process_failure
+from syn_shared.through_cancellation import see_through
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
