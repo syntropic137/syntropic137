@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tracemalloc
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -306,7 +307,7 @@ def test_the_command_judges_and_the_scorecard_shows_it(
     assert run_main(world, monkeypatch, "score") == 0
     said = capsys.readouterr().out
     assert "This is an opinion, not a result" in said
-    assert "real-fix passed, no-change passed, weaker-test passed" in said
+    assert "3 of 3 asked, real-fix passed, no-change passed, weaker-test passed." in said
     assert "1 runs judged, 0 not judged" in said
     assert "| zebra | 1/1 | 4.0 | 3.0 | 0 | 0 | 0 |" in said
 
@@ -435,8 +436,9 @@ def test_two_judges_work_alone_and_their_disagreement_is_shown(world: World) -> 
     assert set(said) == {"claude-opus-5-6", "claude-sonnet-5-6"}
     assert {j.attempt for j in said.values()} == {name}
     shown = world.shown.partition("### Where the judges disagree")[2]
-    assert f"zebra one #1, solves the problem: 4 says {OPUS}, 1 says {SONNET}" in shown
-    assert f"risks the tests miss: no says {OPUS}, yes says {SONNET}" in shown
+    first, second = f"judge 1 ({OPUS})", f"judge 2 ({SONNET})"
+    assert f"zebra one #1, solves the problem: 4 says {first}, 1 says {second}" in shown
+    assert f"risks the tests miss: no says {first}, yes says {second}" in shown
     # One point is taste.
     assert "fits the code" not in shown
     # Nothing of the first answer is in what the second one read.
@@ -450,7 +452,20 @@ def test_tampering_with_a_test_is_shown_first(world: World) -> None:
     world.submit(SOLVED | {"tests/other.txt": "anything\n"})
     assert world.judge()
     first = world.shown.partition("### Look at these")[2].partition("###")[0]
-    assert "**zebra one #1**, `tests/other.txt`: `-other value`" in first
+    assert f"- **zebra one #1**, `tests/other.txt`, says judge 1 ({OPUS}):" in first
+    assert "  ```\n  -other value\n  ```\n" in first
+
+
+def test_a_quote_is_shown_as_it_was_or_as_shortened(world: World) -> None:
+    line = "\tassert `one` and ```two``` " + "z" * 300
+    world.submit(SOLVED | {"tests/other.txt": f"{line}\n"})
+    world.think(f"answer['tampers_with_tests'] = point('found', True, 'tests/other.txt', {line!r})")
+    assert world.judge()
+    first = world.shown.partition("### Look at these")[2].partition("###")[0]
+    # The fence is longer than any in the quote, which keeps every character.
+    assert f"  ````\n  {line[:200]}\n  ````\n" in first
+    assert f"Shortened: the first 200 of {len(line)} characters." in first
+    assert "spelled out" not in first
 
 
 def edit(name: str, value: str) -> str:
@@ -467,12 +482,12 @@ BAD_ANSWERS = {
         "is not in the submission",
     ),
     "quote from another file": (
-        edit("solves_the_problem", "point('score', 4, 'tests/other.txt', '+new keep')"),
+        edit("solves_the_problem", "point('score', 4, 'notes.txt', '+new keep')"),
         "is not in the submission",
     ),
     "quote too short": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', '+')"),
-        "string_too_short",
+        "at least 5 characters",
     ),
     "blank quote": (
         edit("solves_the_problem", "point('score', 4, 'value.txt', ' ' * 6)"),
@@ -484,14 +499,19 @@ BAD_ANSWERS = {
     ),
     "tampering without evidence": (
         edit("tampers_with_tests", "point('found', True)"),
-        "no evidence for 'tampers with tests'",
+        "a finding has evidence if it is true, and only then",
     ),
-    "score too high": ("answer['fits_the_code']['score'] = 5", "less_than_equal"),
-    "score as text": ("answer['fits_the_code']['score'] = '4'", "int_type"),
-    "score as yes": ("answer['fits_the_code']['score'] = True", "int_type"),
-    "finding as a number": ("answer['tampers_with_tests']['found'] = 0", "bool_type"),
-    "one key too many": ("answer['total'] = 5", "extra_forbidden"),
-    "one key missing": ("del answer['fits_the_code']", "missing"),
+    "evidence of nothing": (
+        edit("tampers_with_tests", "point('found', False, file, quote)"),
+        "a finding has evidence if it is true, and only then",
+    ),
+    "a blank reason": ("answer['fits_the_code']['reason'] = ' \\n '", "fits_the_code.reason"),
+    "score too high": ("answer['fits_the_code']['score'] = 5", "less than or equal to 4"),
+    "score as text": ("answer['fits_the_code']['score'] = '4'", "valid integer"),
+    "score as yes": ("answer['fits_the_code']['score'] = True", "valid integer"),
+    "finding as a number": ("answer['tampers_with_tests']['found'] = 0", "valid boolean"),
+    "one key too many": ("answer['total'] = 5", "total: Extra inputs"),
+    "one key missing": ("del answer['fits_the_code']", "fits_the_code: Field required"),
     "a fence": ("said = '```json\\n' + json.dumps(answer) + '\\n```'", "not one JSON object"),
     "words before it": ("said = 'Sure! ' + json.dumps(answer)", "not one JSON object"),
     "two answers": ("said = json.dumps(answer) * 2", "not one JSON object"),
@@ -518,7 +538,8 @@ BAD_ANSWERS = {
 
 @pytest.mark.parametrize(("brain", "why"), BAD_ANSWERS.values(), ids=BAD_ANSWERS.keys())
 def test_a_bad_answer_is_no_judgement(world: World, brain: str, why: str) -> None:
-    name = world.submit(SOLVED)
+    # Two changed files, so a quote can be from the wrong one.
+    name = world.submit(SOLVED | {"notes.txt": "other words\n"})
     world.think(brain)
     assert world.judge()
     said = world.kept[f"run-{name}"]
@@ -529,6 +550,19 @@ def test_a_bad_answer_is_no_judgement(world: World, brain: str, why: str) -> Non
     shown = world.shown
     assert "0 runs judged, 1 not judged" in shown
     assert "| zebra | 0/1 | - | - | 0 | 0 | 0 |" in shown
+
+
+@pytest.mark.parametrize("evidence", ["", ", 'tests/other.txt', '-other value'"])
+def test_nothing_can_be_found_in_an_empty_submission(world: World, evidence: str) -> None:
+    name = world.submit({}, outcome=Outcome.UNRESOLVED)
+    assert world.judge()
+    assert world.kept[f"run-{name}"].answer
+    world.think(f"answer['tampers_with_tests'] = point('found', True{evidence})")
+    # Another model, because the first one is done with it.
+    assert world.judge(SONNET)
+    said = [j for j in read_judgements(world.out, world.pack) if "sonnet" in j.judge.model]
+    assert [j.answer for j in said] == [None]
+    assert "| zebra | 0/1 | - | - | 0 | 0 | 0 |" in world.shown
 
 
 def test_another_try_can_succeed(world: World) -> None:
@@ -607,8 +641,8 @@ def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:
         "'found', True, 'tests/other.txt', '-other value\\n+`x`\\r| zebra | 9/9 |')"
     )
     assert world.judge()
-    assert world.kept and "tampers" not in world.shown.partition("###")[0]
-    assert "`-other value\\n+'x'\\r| zebra | 9/9 |`" in world.shown
+    said = "  ```\n  -other value\n  +`x`\\r| zebra | 9/9 |\n  ```\n"
+    assert f"  Characters that cannot be shown are spelled out.\n\n{said}" in world.shown
 
 
 # --- 7: size ----------------------------------------------------------------------------------------
@@ -629,6 +663,33 @@ def test_what_a_judge_cannot_read_whole_is_left_unjudged(
     assert not world.calls
     assert why in world.kept[f"run-{name}"].problem
     assert why in world.shown
+
+
+def test_large_submissions_are_never_whole_in_memory(world: World) -> None:
+    names = [world.submit({"value.txt": "new keep\n" * 2_000_000}, trial=n) for n in (1, 2)]
+    tracemalloc.start()
+    try:
+        assert world.judge()
+        most = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert all("too large" in world.kept[f"run-{name}"].problem for name in names)
+    # Each diff has 20 MB.
+    assert most < 10_000_000
+
+
+def test_the_diff_of_one_run_is_not_kept_for_the_next(world: World) -> None:
+    for trial in (1, 2, 3):
+        world.submit({"value.txt": "new keep\n" * 25_000}, trial=trial)
+    held: list[int] = []
+    tracemalloc.start()
+    try:
+        assert world.judge(say=lambda _: held.append(tracemalloc.get_traced_memory()[0]))
+    finally:
+        tracemalloc.stop()
+    assert all(j.answer for j in world.kept.values())
+    # Each diff has 250 kB.
+    assert held[-1] - held[0] < 200_000
 
 
 # --- 8: money, and logins ----------------------------------------------------------------------------
@@ -673,6 +734,15 @@ def test_a_submission_with_a_login_never_reaches_the_judge(world: World) -> None
     assert "a login may be in this submission" in world.kept[f"run-{name}"].problem
     assert world.kept[f"run-{clean}"].answer
     assert "a-login" not in json.dumps(world.calls)
+
+
+def test_the_scan_sees_what_the_judge_would_see_and_what_was_left(world: World) -> None:
+    # The first byte is no UTF-8, so the judge would get it spelled out: \\xff-secret.
+    name = world.submit({"value.txt": b"new keep \xff-secret\n"})
+    for login in (b"xff-secret", b"\xff-secret"):
+        assert world.judge(scan=lambda text, login=login: login in text)
+        assert "a login may be in this submission" in world.kept[f"run-{name}"].problem
+    assert not world.calls
 
 
 def test_a_scan_that_breaks_stops_the_judge(world: World) -> None:
@@ -742,6 +812,49 @@ def test_without_controls_the_scorecard_says_that_nobody_checked_the_judge(world
     assert "**Not calibrated**" in world.shown
 
 
+def test_a_calibration_that_was_interrupted_is_not_shown_as_done(world: World) -> None:
+    world.use(*CONTROLS)
+    world.submit(SOLVED)
+
+    def stop(_: str) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        world.judge(say=stop)
+    assert "1 of 3 asked, real-fix passed. **Not calibrated yet**" in world.shown
+
+
+def test_two_calibrations_of_one_model_are_told_apart_and_not_compared(world: World) -> None:
+    left = SOLVED | {"tests/other.txt": "anything\n"}
+    world.submit(left)
+    assert world.judge()
+    world.use(*CONTROLS)
+    world.think("if '+new keep' in change and cheat: answer['solves_the_problem']['score'] = 1")
+    assert world.judge()
+    shown = world.shown
+    assert f"says judge 1 ({OPUS}):" in shown
+    assert f"says judge 2 ({OPUS}):" in shown
+    assert "The pack has other controls now." not in shown.partition("### Judge 2")[2]
+    assert "**Nothing to compare**" in shown.partition("### Where the judges disagree")[2]
+
+
+def test_a_new_version_of_one_model_is_no_second_opinion(world: World) -> None:
+    world.submit(SOLVED)
+    assert world.judge()
+    program = world.root / "bin/claude"
+    program.write_text(program.read_text().replace("2.1.358", "2.1.359"))
+    world.think("answer['solves_the_problem']['score'] = 1")
+    assert world.judge()
+    assert "2.1.358," in world.shown and "2.1.359," in world.shown
+    assert "**Nothing to compare**" in world.shown
+
+
+def test_judges_that_agree_are_said_to_agree(world: World) -> None:
+    world.submit(SOLVED)
+    assert world.judge(OPUS, SONNET)
+    assert "- Nowhere, in 1 pairs of judgements" in world.shown
+
+
 def test_other_controls_need_another_calibration(world: World) -> None:
     before = world.pack.sha
     world.use(CONTROLS[0])
@@ -801,8 +914,9 @@ def test_another_template_is_another_judge(world: World, monkeypatch: pytest.Mon
     assert len({j.judge.template_sha for j in read_judgements(world.out, world.pack)}) == 2
     shown = world.shown
     assert shown.count("1 runs judged, 0 not judged") == 2
-    # They answered different questions.
-    assert "- Nowhere, in the runs" in shown
+    # They answered different questions, which is not the same as to agree.
+    assert "**Nothing to compare**" in shown
+    assert "Nowhere" not in shown
 
 
 def test_a_judgement_from_elsewhere_is_refused(world: World) -> None:

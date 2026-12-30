@@ -108,12 +108,10 @@ def _git(
 ) -> tuple[str, str]:
     """What git said, and what it complained about although it succeeded."""
     check_path()
-    # Without the caller's GIT_*: one can name another repository, index or template.
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
-        env={**inherited, **_ENV, **(env or {})},
+        env=_environment(env),
         capture_output=True,
         check=False,
         timeout=limit_s,
@@ -125,6 +123,36 @@ def _git(
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
     return said.removesuffix("\n"), problem
+
+
+def _environment(more: dict[str, str] | None) -> dict[str, str]:
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**inherited, **_ENV, **(more or {})}
+
+
+def git_at_most(
+    limit: int, *args: str, cwd: Path, env: dict[str, str] | None = None
+) -> bytes | None:
+    """What git said, or None if that is more than ``limit`` bytes. The rest is never read."""
+    check_path()
+    command = ["git", *_OUR_SETTINGS, *args]
+    with (
+        tempfile.TemporaryFile() as problem,
+        subprocess.Popen(
+            command, cwd=cwd, env=_environment(env), stdout=subprocess.PIPE, stderr=problem
+        ) as process,
+    ):
+        said = process.stdout.read(limit + 1) if process.stdout else b""
+        if len(said) > limit:
+            process.kill()
+            return None
+        if process.wait() != 0:
+            problem.seek(0)
+            why = problem.read().decode("utf-8", "surrogateescape").strip()
+            msg = printable(f"git {' '.join(args)}: {why}")
+            raise GitError(msg)
+    return said
 
 
 def check_clone(clone: Path) -> None:

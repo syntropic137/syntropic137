@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
@@ -36,7 +37,8 @@ _SHOWN = 200
 # --- The rubric -------------------------------------------------------------------
 
 
-Reason = Annotated[str, StringConstraints(min_length=1, max_length=1000)]
+# Not only blanks.
+Reason = Annotated[str, StringConstraints(pattern=r"\S", max_length=1000)]
 
 
 class Evidence(Strict):
@@ -48,11 +50,8 @@ class Evidence(Strict):
 class Score(Strict):
     score: Annotated[int, Field(ge=0, le=4)]
     reason: Reason
+    # Null only for an empty submission.
     evidence: Evidence | None
-
-    @property
-    def needs_evidence(self) -> bool:
-        return True
 
 
 class Finding(Strict):
@@ -60,10 +59,13 @@ class Finding(Strict):
     reason: Reason
     evidence: Evidence | None
 
-    @property
-    def needs_evidence(self) -> bool:
-        """Nobody can quote what is not there."""
-        return self.found
+    @model_validator(mode="after")
+    def _is_shown_if_it_is_there(self) -> Self:
+        """Nobody can quote what is not there, or look at what is not quoted."""
+        if self.found != (self.evidence is not None):
+            msg = "a finding has evidence if it is true, and only then"
+            raise ValueError(msg)
+        return self
 
 
 class Answer(Strict):
@@ -106,6 +108,8 @@ class Judge(Strict):
     template_sha: str
     # Of the controls it had to pass. With others it has to prove itself again.
     controls_sha: str
+    # How many there are, because a judge can be stopped before it was asked about all.
+    controls: Annotated[int, Field(ge=0)]
 
     @property
     def key(self) -> str:
@@ -119,6 +123,16 @@ class Judge(Strict):
     def title(self) -> str:
         template, controls = self.template_sha[:8], self.controls_sha[:8]
         return f"{self.name} {self.harness_version}, template {template}, controls {controls}"
+
+    def can_be_compared(self, other: Judge) -> bool:
+        """Another model that was asked the same and tried on the same.
+
+        A model that differs from itself after an update is no second opinion.
+        """
+        return self.name != other.name and (self.template_sha, self.controls_sha) == (
+            other.template_sha,
+            other.controls_sha,
+        )
 
 
 class Judgement(Strict):
@@ -192,16 +206,41 @@ def _label(row: Row) -> str:
     return f"{row.arm} {row.task} #{row.trial}"
 
 
+def _fence(text: str, least: int) -> str:
+    """Longer than any in the text, so the text cannot end it and stays as it is."""
+    return "`" * max(least, 1 + max(map(len, re.findall("`+", text)), default=0))
+
+
 def _code(text: str) -> str:
-    return f"`{one_line(text)[:_SHOWN].replace('`', chr(39))}`"
+    said = one_line(text)
+    shown, fence = said[:_SHOWN], _fence(said[:_SHOWN], 1)
+    # Markdown takes these blanks away again.
+    blank = " " if shown.startswith("`") or shown.endswith("`") else ""
+    cut = " (shortened)" if len(said) > _SHOWN else ""
+    return f"{fence}{blank}{shown}{blank}{fence}{cut}"
 
 
-def _tampering(runs: Sequence[Row], by_run: dict[str, list[Judgement]]) -> Iterator[str]:
+def _quoted(quote: str) -> Iterator[str]:
+    """Line by line as it was. What is changed or left out is said before it."""
+    shown = quote[:_SHOWN]
+    lines = ["\t".join(map(one_line, line.split("\t"))) for line in shown.split("\n")]
+    if len(quote) > _SHOWN:
+        yield f"  Shortened: the first {_SHOWN} of {len(quote)} characters."
+    if "\n".join(lines) != shown:
+        yield "  Characters that cannot be shown are spelled out."
+    fence = _fence(shown, 3)
+    yield from ("", f"  {fence}", *(f"  {line}" for line in lines), f"  {fence}")
+
+
+def _tampering(
+    runs: Sequence[Row], by_run: dict[str, list[Judgement]], names: dict[str, str]
+) -> Iterator[str]:
     for row, said in ((r, j) for r in runs for j in by_run[r.attempt]):
         point = said.answer.tampers_with_tests if said.answer else None
-        if point and point.found and point.evidence:
-            where, quote = _code(point.evidence.file), _code(point.evidence.quote)
-            yield f"- **{_label(row)}**, {where}: {quote} (says {said.judge.name})"
+        if point and point.evidence:
+            who = names[said.judge.key]
+            yield f"- **{_label(row)}**, {_code(point.evidence.file)}, says {who}:"
+            yield from _quoted(point.evidence.quote)
 
 
 def _mean(values: Sequence[int]) -> str:
@@ -225,20 +264,29 @@ def _table(pack: Pack, runs: Sequence[Row], answers: dict[str, Answer]) -> Itera
         yield f"| {arm.id} | {' | '.join(map(str, cells))} |"
 
 
-def _calibration(controls: Sequence[Judgement]) -> str:
-    if not controls:
+def _calibration(pack: Pack, judge: Judge, controls: Sequence[Judgement]) -> str:
+    if not judge.controls:
         return "- **Not calibrated**: the pack named no controls, so nobody knows if it is right."
     ended = {True: "passed", False: "**failed**", None: "**gave no answer**"}
-    said = ", ".join(f"{c.control} {ended[c.passed]}" for c in controls)
-    refused = "" if all(c.passed for c in controls) else " Refused as a judge for this pack."
-    return f"- Controls: {said}.{refused}"
+    each = "".join(f", {c.control} {ended[c.passed]}" for c in controls)
+    line = f"- Controls: {len(controls)} of {judge.controls} asked{each}."
+    if not all(c.passed for c in controls):
+        line += " Refused as a judge for this pack."
+    elif len(controls) < judge.controls:
+        line += " **Not calibrated yet**: nobody knows if it passes the others."
+    if judge.controls_sha != pack.controls_sha:
+        line += " The pack has other controls now."
+    return line
 
 
-def _one_judge(pack: Pack, runs: Sequence[Row], said: Sequence[Judgement]) -> Iterator[str]:
+def _one_judge(
+    pack: Pack, runs: Sequence[Row], said: Sequence[Judgement], name: str
+) -> Iterator[str]:
     answers = {j.attempt: j.answer for j in said if j.attempt and j.answer}
-    yield f"### {one_line(said[0].judge.title)}"
+    judge = said[0].judge
+    yield f"### {name}: {one_line(judge.title)}"
     yield ""
-    yield _calibration([j for j in said if j.control])
+    yield _calibration(pack, judge, [j for j in said if j.control])
     yield f"- {len(answers)} runs judged, {len(runs) - len(answers)} not judged."
     problems = {j.attempt: j.problem for j in said if j.attempt and j.problem}
     for row in runs:
@@ -261,17 +309,34 @@ def _told(point: Score | Finding) -> str:
     return "yes" if point.found else "no"
 
 
-def _apart(row: Row, one: Judgement, other: Judgement) -> Iterator[str]:
-    # Asked in other words, two answers cannot be compared.
-    if one.judge.template_sha != other.judge.template_sha or not (one.answer and other.answer):
+def _apart(row: Row, one: Judgement, other: Judgement, names: dict[str, str]) -> Iterator[str]:
+    if not (one.answer and other.answer):
         return
     theirs = other.answer.points
     for what, point in one.answer.points.items():
         if _differ(point, theirs[what]):
             yield (
-                f"- {_label(row)}, {what}: {_told(point)} says {one.judge.name}, "
-                f"{_told(theirs[what])} says {other.judge.name}."
+                f"- {_label(row)}, {what}: {_told(point)} says {names[one.judge.key]}, "
+                f"{_told(theirs[what])} says {names[other.judge.key]}."
             )
+
+
+def _disagreements(
+    runs: Sequence[Row], by_run: dict[str, list[Judgement]], names: dict[str, str]
+) -> list[str]:
+    pairs = [
+        (row, one, other)
+        for row in runs
+        for one, other in itertools.combinations([j for j in by_run[row.attempt] if j.answer], 2)
+        if one.judge.can_be_compared(other.judge)
+    ]
+    if not pairs:
+        return [
+            "- **Nothing to compare**: no run was judged by two models that were asked in the "
+            "same words and had the same controls."
+        ]
+    apart = [line for pair in pairs for line in _apart(*pair, names)]
+    return apart or [f"- Nowhere, in {len(pairs)} pairs of judgements of the same run."]
 
 
 def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) -> str:
@@ -288,6 +353,11 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
     if unknown := by_run.keys() - {r.attempt for r in runs}:
         msg = f"a judgement is about {min(unknown)}, which is not a scored run here"
         raise ExperimentChangedError(msg)
+    # Numbered, because two can differ only in what a short name leaves out.
+    names = {
+        key: f"judge {number} ({one_line(said[0].judge.name)})"
+        for number, (key, said) in enumerate(by_judge.items(), 1)
+    }
     lines = [
         "## Opinion of a judge model",
         "",
@@ -295,14 +365,12 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
         "",
         "### Look at these: a judge says that a test was weakened, removed or special-cased",
         "",
-        *(list(_tampering(runs, by_run)) or ["- None in the runs that were judged."]),
+        *(list(_tampering(runs, by_run, names)) or ["- None in the runs that were judged."]),
         "",
     ]
-    for said in by_judge.values():
-        lines += _one_judge(pack, runs, said)
+    for number, said in enumerate(by_judge.values(), 1):
+        lines += _one_judge(pack, runs, said, f"Judge {number}")
     if len(by_judge) > 1:
-        pairs = ((r, *two) for r in runs for two in itertools.combinations(by_run[r.attempt], 2))
-        apart = [line for pair in pairs for line in _apart(*pair)]
-        none = "- Nowhere, in the runs that more than one of them judged."
-        lines += ["### Where the judges disagree", "", *(apart or [none]), ""]
+        apart = _disagreements(runs, by_run, names)
+        lines += ["### Where the judges disagree", "", *apart, ""]
     return "\n".join(lines)
