@@ -428,6 +428,13 @@ def _refuse_encodings(tree: Path, env: dict[str, str], paths: tuple[str, ...], *
             raise BadFilesError(msg)
 
 
+def _refuse_encodings_in_a_checkout(source: Path | Exact | None, env: dict[str, str]) -> None:
+    """That goes by the rules in the commit, and not all of the agent's are in there."""
+    if isinstance(source, Exact):
+        paths = tuple(git("ls-files", "-z", cwd=source.tree, env=env).split("\0"))
+        _refuse_encodings(source.tree, env, paths, "--cached")
+
+
 def check_out(commit: str, checkout: Path) -> None:
     """Every file as a new checkout of ``commit`` has it. Git leaves one alone that has the same
     content in both commits, also if a .gitattributes now asks for another form of it."""
@@ -470,9 +477,6 @@ def commit_tree(
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             _take(path, str(take_from), clone, base, env)
-        if isinstance(source, Exact):
-            # A checkout goes by the rules in the commit, and not all of the agent's are in there.
-            paths = tuple(git("ls-files", "-z", cwd=clone, env=env).split("\0"))
-            _refuse_encodings(source.tree, env, paths, "--cached")
+        _refuse_encodings_in_a_checkout(source, env)
         written = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", written, "-p", base, "-m", "eval submission", cwd=clone)
