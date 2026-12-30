@@ -1,0 +1,350 @@
+"""The tools of a job whose agent somebody else runs, and the copy of its files."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import pytest
+from test_job_tools import Setup
+
+from syn_recipe.evals.sandbox import python
+from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git
+from syn_recipe.jobs import snapshot
+from syn_recipe.jobs.live import Live, copy_history, opened
+from syn_recipe.jobs.registry import NotSettledError
+from syn_recipe.jobs.snapshot import Copy, Limits, Shared
+from syn_recipe.loader import load_recipe
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+URL = "https://github.com/octo/repo"
+SECRET = "only the platform may read this"
+
+
+class Platform:
+    """A project checked out in a directory that an agent shares, and our own places."""
+
+    def __init__(self, root: Path) -> None:
+        self.operator = Setup(root)
+        self.shared, self.ours = root / "shared", root / "ours"
+        self.project = self.shared / "repos/repo"
+        self.project.parent.mkdir(parents=True)
+        self.ours.mkdir()
+        origin = self.operator.clone
+        (origin / ".gitignore").write_text("target/\n*.log\n")
+        git("add", "-A", cwd=origin)
+        git("commit", "-q", "-m", "rules", cwd=origin)
+        subprocess.run(["git", "clone", "-q", origin, self.project], check=True)
+        (self.ours / "secret").write_text(SECRET)
+        self.clone = self.ours / "clone"
+        self.base = copy_history(self.project, URL, self.clone)
+        self.files = Shared(self.shared, "repos/repo")
+
+    def live(self) -> Live:
+        return Live(
+            recipe=load_recipe(self.operator.recipe),
+            agent="main",
+            registry=self.operator.registry,
+            job="exec-1-build",
+            repo="octo/repo",
+            clone=self.clone,
+            base=self.base,
+            files=self.files,
+            client=self.shared / ".tools",
+            client_python=python(),
+            out=self.ours / "job",
+        )
+
+    def commit(self) -> str:
+        with self.files.copied(self.clone, self.base, self.ours) as copy:
+            return commit_tree(self.clone, self.base, copy.tree)
+
+    def in_commit(self, sha: str) -> dict[str, str]:
+        names = git("ls-tree", "-r", "-z", "--name-only", sha, cwd=self.clone).split("\0")
+        return {n: git("show", f"{sha}:{n}", cwd=self.clone) for n in names if n}
+
+
+@pytest.fixture
+def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Platform:
+    (tmp_path / "control").mkdir()
+    monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
+    return Platform(tmp_path)
+
+
+def _tool(client: Path, *asks: str) -> tuple[int, dict[str, object]]:
+    done = subprocess.run([client, *asks], capture_output=True, text=True, check=False)
+    return done.returncode, json.loads(done.stdout)
+
+
+def test_the_agent_builds_what_it_has_not_committed(platform: Platform) -> None:
+    with opened(platform.live()) as job:
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 1
+        (platform.project / "value.txt").write_text("good\n")
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 0
+    assert job.done["passed"] == ["builder test core"]
+    assert platform.in_commit(str(job.done["commit"]))["value.txt"] == "good"
+    assert json.loads((platform.ours / "job/job.json").read_text()) == job.done
+    calls = (platform.ours / "job/calls.jsonl").read_text().splitlines()
+    assert [json.loads(line)["outcome"] for line in calls] == ["fail", "pass"]
+    # Nothing of the project is kept twice, and its own repository is as it was.
+    assert not [p for p in (platform.ours / "job").iterdir() if p.name.startswith("files-")]
+    assert git("rev-parse", "HEAD", cwd=platform.project) == platform.base
+
+
+def test_a_commit_of_the_agent_changes_nothing_about_the_base(platform: Platform) -> None:
+    (platform.project / "value.txt").write_text("good\n")
+    git("commit", "-q", "-a", "-m", "mine", cwd=platform.project)
+    with opened(platform.live()) as job:
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 0
+    parent = git("rev-parse", f"{job.done['commit']}^", cwd=platform.clone)
+    assert (parent, job.done["base"]) == (platform.base, platform.base)
+
+
+def test_a_later_edit_is_not_proven(platform: Platform) -> None:
+    (platform.project / "value.txt").write_text("good\n")
+    with opened(platform.live()) as job:
+        _tool(job.client, "builder", "test", "package=core")
+        (platform.project / "more").write_text("x")
+    assert job.done["passed"] == []
+
+
+def test_a_job_that_does_not_fit_the_registry_is_not_opened(platform: Platform) -> None:
+    platform.operator.register("example.other")
+    with pytest.raises(NotSettledError), opened(platform.live()):
+        pass
+    assert not (platform.shared / ".tools").exists()
+
+
+def test_a_client_directory_that_the_project_made_is_refused(platform: Platform) -> None:
+    (platform.shared / ".tools").symlink_to(platform.ours)
+    with pytest.raises(FileExistsError), opened(platform.live()):
+        pass
+    assert not (platform.ours / "tool").exists()
+
+
+def test_the_end_of_a_job_removes_no_socket_of_another(platform: Platform) -> None:
+    other = platform.ours / "other"
+    other.mkdir()
+    (other / "tool.sock").write_text("another job's")
+    with opened(platform.live()):
+        (platform.shared / ".tools").rename(platform.shared / "moved")
+        (platform.shared / ".tools").symlink_to(other)
+    assert (other / "tool.sock").exists()
+
+
+# --- the copy -----------------------------------------------------------------
+
+
+def test_the_copy_is_what_a_commit_would_hold(platform: Platform) -> None:
+    project = platform.project
+    (project / "new/deep").mkdir(parents=True)
+    (project / "new/deep/run.sh").write_text("run")
+    (project / "new/deep/run.sh").chmod(0o755)
+    (project / "target/debug").mkdir(parents=True)
+    (project / "target/debug/big").write_text("x")
+    (project / "new/trace.log").write_text("x")
+    (project / "value.txt").unlink()
+    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+        sha = commit_tree(platform.clone, platform.base, copy.tree)
+        assert copy.left_out == ["target", "new/trace.log"]
+        assert not (copy.tree / "target").exists()
+    assert set(platform.in_commit(sha)) == {".gitignore", "new/deep/run.sh"}
+    assert git("ls-tree", sha, "new/deep/run.sh", cwd=platform.clone).startswith("100755")
+
+
+def test_nothing_changed_is_the_same_tree(platform: Platform) -> None:
+    same = git("rev-parse", f"{platform.commit()}^{{tree}}", cwd=platform.clone)
+    assert same == git("rev-parse", f"{platform.base}^{{tree}}", cwd=platform.clone)
+
+
+def test_an_ignored_file_that_the_project_has_is_copied(platform: Platform) -> None:
+    origin = platform.operator.clone
+    (origin / "target").mkdir()
+    (origin / "target/kept").write_text("old")
+    git("add", "-f", "target/kept", cwd=origin)
+    git("commit", "-q", "-m", "kept", cwd=origin)
+    git("pull", "-q", cwd=platform.project)
+    platform.clone = platform.ours / "clone-2"
+    platform.base = copy_history(platform.project, URL, platform.clone)
+    (platform.project / "target/kept").write_text("new")
+    (platform.project / "target/other").write_text("x")
+    files = platform.in_commit(platform.commit())
+    assert files["target/kept"] == "new"
+    assert "target/other" not in files
+
+
+def test_a_link_is_a_link_and_never_what_it_leads_to(platform: Platform) -> None:
+    (platform.project / "leak").symlink_to(platform.ours / "secret")
+    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+        assert (copy.tree / "leak").is_symlink()
+    with pytest.raises(BadFilesError, match="symlink"):
+        platform.commit()
+
+
+@pytest.mark.parametrize("inside", ["repos", "repos/repo"])
+def test_a_link_above_the_files_is_not_followed(platform: Platform, inside: str) -> None:
+    where = platform.shared / inside
+    where.rename(platform.shared / "moved")
+    where.symlink_to(platform.ours)
+    with pytest.raises(BadFilesError, match="gone or closed"):
+        platform.commit()
+
+
+def _swap(monkeypatch: pytest.MonkeyPatch, method: str, act: Callable[[], None]) -> None:
+    """Do ``act`` just before the copy goes on with ``method``, as an agent could."""
+    real = getattr(Copy, method)
+    todo = [act]
+
+    def swapped(self: Copy, *args: object) -> object:
+        if todo:
+            todo.pop()()
+        return real(self, *args)
+
+    monkeypatch.setattr(Copy, method, swapped)
+
+
+@pytest.mark.parametrize("method", ["_ignored", "_copy_file"])
+def test_a_directory_that_becomes_a_link_shows_nothing(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    place = platform.project / "docs"
+    place.mkdir()
+    (place / "secret").write_text("harmless")
+
+    def act() -> None:
+        place.rename(platform.shared / "moved")
+        place.symlink_to(platform.ours)
+
+    _swap(monkeypatch, method, act)
+    with pytest.raises(BadFilesError, match="changed into something else"):
+        platform.commit()
+
+
+def test_a_file_that_becomes_a_link_shows_nothing(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = platform.project / "value.txt"
+
+    def act() -> None:
+        file.unlink()
+        file.symlink_to(platform.ours / "secret")
+
+    _swap(monkeypatch, "_ignored", act)
+    with pytest.raises(BadFilesError, match="changed into something else"):
+        platform.commit()
+
+
+def test_a_pipe_holds_nobody_up(platform: Platform, monkeypatch: pytest.MonkeyPatch) -> None:
+    os.mkfifo(platform.project / "pipe")
+    assert "pipe" not in platform.in_commit(platform.commit())
+    file = platform.project / "value.txt"
+
+    def act() -> None:
+        file.unlink()
+        os.mkfifo(file)
+
+    _swap(monkeypatch, "_ignored", act)
+    with pytest.raises(BadFilesError, match="something else"):
+        platform.commit()
+
+
+def test_a_file_that_goes_away_meanwhile_is_deleted(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _swap(monkeypatch, "_ignored", (platform.project / "value.txt").unlink)
+    assert set(platform.in_commit(platform.commit())) == {".gitignore"}
+
+
+def test_the_settings_of_the_agents_repository_run_nothing(platform: Platform) -> None:
+    ran = platform.shared / "ran"
+    git("config", "filter.x.clean", f"touch {ran}; cat", cwd=platform.project)
+    git("config", "core.fsmonitor", f"touch {ran}", cwd=platform.project)
+    (platform.project / ".gitattributes").write_text("* filter=x\n")
+    (platform.project / "value.txt").write_text("good\n")
+    assert platform.in_commit(platform.commit())["value.txt"] == "good"
+    assert not ran.exists()
+
+
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_a_repository_inside_is_refused(platform: Platform, kind: str) -> None:
+    inner = platform.project / "inner"
+    inner.mkdir()
+    if kind == "directory":
+        git("init", "-q", cwd=inner)
+    else:
+        (inner / ".git").write_text(f"gitdir: {platform.ours}")
+    with pytest.raises(BadFilesError, match="repository of its own"):
+        platform.commit()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+@pytest.mark.parametrize("name", ["closed", "value.txt"])
+def test_what_cannot_be_read_is_not_left_out_in_silence(platform: Platform, name: str) -> None:
+    path = platform.project / name
+    path.mkdir(exist_ok=True) if name == "closed" else None
+    path.chmod(0)
+    try:
+        with pytest.raises(BadFilesError, match="cannot be read"):
+            platform.commit()
+    finally:
+        path.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("limits", "says"),
+    [
+        (Limits(entries=3), "more than 3 files"),
+        (Limits(total_bytes=3), "more than 3 bytes"),
+        (Limits(depth=2), "more than 2 deep"),
+    ],
+)
+def test_there_is_an_end_to_how_much_is_copied(
+    platform: Platform, limits: Limits, says: str
+) -> None:
+    (platform.project / "a/b/c").mkdir(parents=True)
+    (platform.project / "a/b/c/d").write_text("x")
+    platform.files = replace(platform.files, limits=limits)
+    with pytest.raises(BadFilesError, match=says):
+        platform.commit()
+
+
+def test_what_is_ignored_does_not_count(platform: Platform) -> None:
+    (platform.project / "target").mkdir()
+    for n in range(50):
+        (platform.project / f"target/{n}").write_text("x")
+    platform.files = replace(platform.files, limits=Limits(entries=10))
+    platform.commit()
+
+
+def test_a_full_disk_is_not_the_agents_fault(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(self: Copy, top: int, path: str) -> None:
+        with snapshot._reading(top, ""):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Copy, "_copy_file", full)
+    with pytest.raises(OSError, match="No space left") as caught:
+        platform.commit()
+    assert not isinstance(caught.value, GitError)
+
+
+# --- our own clone --------------------------------------------------------------
+
+
+def test_our_clone_has_the_history_and_the_projects_name(platform: Platform) -> None:
+    clone = platform.clone
+    assert git("remote", "get-url", "origin", cwd=clone) == URL
+    remote = git("rev-parse", "refs/remotes/origin/HEAD", cwd=platform.project)
+    assert git("rev-list", "--count", remote, cwd=clone) == "2"
+    assert git("for-each-ref", "--format=%(refname)", "refs/remotes", cwd=clone)
+    # On its own: the agent can remove what it likes.
+    assert "alternate" not in git("count-objects", "-v", cwd=clone)

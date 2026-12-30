@@ -174,10 +174,10 @@ class Desk:
             record.write(json.dumps(line) + "\n")
 
     @contextlib.contextmanager
-    def open(self, place: Path, python: str) -> Iterator[Path]:
+    def open(self, place: Path, python: str, *, leave: bool = False) -> Iterator[Path]:
         """Answer until the block ends. Yields the client that the agent runs."""
         client = install_client(place, "tool", python)
-        with answering(place / "tool.sock", self.answer):
+        with answering(place / "tool.sock", self.answer, leave=leave):
             try:
                 yield client
             finally:

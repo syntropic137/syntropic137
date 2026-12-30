@@ -24,6 +24,7 @@ from syn_recipe.tools import InvalidCallError, ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from syn_recipe.loader import Tool
@@ -180,6 +181,11 @@ class Submission:
     package: str
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
+    # Where to read the files, if not in the workspace itself.
+    copied: Callable[[], AbstractContextManager[Path]] | None = None
+
+    def files(self) -> AbstractContextManager[Path]:
+        return self.copied() if self.copied else contextlib.nullcontext(self.workspace)
 
 
 _LOG_TAIL = 8000
@@ -384,12 +390,10 @@ class RequestRefusedError(ValueError):
 def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
     """Commit the agent's files as they are now, and build that commit."""
     try:
-        commit = commit_tree(
-            builder.checkout,
-            submission.base,
-            submission.workspace,
-            leave_out=submission.leave_out,
-        )
+        with submission.files() as source:
+            commit = commit_tree(
+                builder.checkout, submission.base, source, leave_out=submission.leave_out
+            )
         with builder.turn:
             if submission.is_over.is_set():
                 msg = "the trial is over"

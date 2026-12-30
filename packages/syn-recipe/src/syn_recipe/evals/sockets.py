@@ -176,8 +176,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
+def answering(
+    path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]], *, leave: bool = False
+) -> Iterator[None]:
     """Answer JSON with JSON until the block ends, and then wait for what is still running.
+
+    ``leave`` the socket where it is if others can write to a directory above it. They could make
+    that a link by then, and another job's socket would be removed instead.
 
     ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
     """
@@ -196,5 +201,6 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         server.hang_up()
         server.server_close()
         # Whoever could write there may have put something else in its place. It is in nobody's way.
-        with contextlib.suppress(OSError):
-            path.unlink()
+        if not leave:
+            with contextlib.suppress(OSError):
+                path.unlink()

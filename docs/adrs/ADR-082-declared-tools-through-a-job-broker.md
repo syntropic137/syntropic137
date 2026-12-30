@@ -70,6 +70,10 @@ A registration can bind inputs. For a build tool the repository and commit are b
 commits the workspace on the job's own base, so an agent can neither build another repository nor
 claim a verdict for files it did not write. The client shows only the unbound inputs.
 
+Where the broker sees more than the agent, as in the platform's own container, it never reads the
+workspace in place. The agent could put a link where a directory was, and get the broker's files
+built and shown. The broker takes a copy that follows no link, and commits the copy.
+
 ### D4. Credentials stay where ADR-080 puts them
 
 A tool with a credential reaches its service through a connector, and the injector adds the
@@ -150,7 +154,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
 before the start (2, without the connectors), and the call record (4, without the scorecard). It has
 one kind of binding, `workspace-commit`. The eval runner shares the socket, the commit and the check
-of a verdict, and still has its own protocol. Nothing in the platform starts a job this way yet.
+of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
+in a container of the platform. Nothing in the platform starts a job this way yet.
 
 1. General broker over a Unix socket, with the eval runner as its first user. The rules for
    which verdict counts stay as they are. A verdict the broker rejects gets the retry advice of its new
