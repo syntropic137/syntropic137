@@ -117,8 +117,8 @@ from syn_api._wiring_import_ledger import get_import_ledger
 from syn_api._wiring_launch import _build_resume_handler, get_execute_workflow_handler
 from syn_api._wiring_signal import _NullSignalQueueAdapter
 from syn_api._wiring_workspace_memory import get_workspace_memory_ledger, ledger_applies
-from syn_api.services.recipe_tools import require_servable_recipes, usable_recipe_tools
-from syn_api.services.skill_preflight import require_resolvable_skills
+from syn_api.services.recipe_tools import usable_recipe_tools
+from syn_api.services.start_preflight import require_startable
 from syn_domain.contexts.artifacts import ArtifactQueryService
 from syn_domain.contexts.orchestration import WorkflowExecutionProcessor
 from syn_shared import settings as shared_settings
@@ -703,18 +703,6 @@ def get_controller() -> ExecutionController:
 
 
 logger = logging.getLogger(__name__)
-
-
-async def require_startable(workflow_id: str) -> None:
-    """Every skill and recipe that a stored workflow names can be had, or raise.
-
-    A missing workflow is not this check's business: `handle()` raises
-    `WorkflowNotFoundError` for it.
-    """
-    workflow = await get_workflow_repository().get_by_id(workflow_id)
-    if workflow is not None:
-        await require_resolvable_skills(workflow)
-        await require_servable_recipes(workflow)
 
 
 async def get_workflow_dispatcher() -> BackgroundWorkflowDispatcher:

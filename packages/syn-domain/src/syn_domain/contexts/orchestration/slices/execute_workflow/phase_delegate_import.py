@@ -570,33 +570,46 @@ async def close_phase_workspaces(
     ran an agent, and a failed run is the one whose transcript is most worth
     having - so the probe and the import both happen here too, in the same
     order and before the container goes away.
+
+    A cancellation meanwhile is raised once every workspace is closed: the caller
+    forgets them all, so one that is left open here stays open (ADR-082).
     """
+    cancelled: asyncio.CancelledError | None = None
     for phase_id, workspace_cm in list(workspace_cms.items()):
-        await capture_and_import_phase(
-            capture_port,
-            workspaces.get(phase_id),
-            session_store=session_store,
-            transcript_reader=transcript_reader,
-            writer=writer,
-            leader_native_ids=leader_native_ids,
-            session_id=session_ids.get(phase_id, ""),
-            phase_id=phase_id,
-            ledger=ledger,
-        )
+        workspace, session_id = workspaces.get(phase_id), session_ids.get(phase_id, "")
         try:
-            await workspace_cm.__aexit__(None, None, None)
-        except Exception:
-            logger.exception("Error cleaning up workspace during %s", context)
-        await record_workspace_usage(
-            writer,
-            workspaces.get(phase_id),
-            session_id=session_ids.get(phase_id, ""),
-            phase_id=phase_id,
-        )
+            try:
+                await capture_and_import_phase(
+                    capture_port,
+                    workspace,
+                    session_store=session_store,
+                    transcript_reader=transcript_reader,
+                    writer=writer,
+                    leader_native_ids=leader_native_ids,
+                    session_id=session_id,
+                    phase_id=phase_id,
+                    ledger=ledger,
+                )
+            finally:
+                await _close(workspace_cm, context)
+            await record_workspace_usage(
+                writer, workspace, session_id=session_id, phase_id=phase_id
+            )
+        except asyncio.CancelledError as err:
+            cancelled = err
 
     workspace_cms.clear()
     session_ids.clear()
     leader_native_ids.clear()
+    if cancelled is not None:
+        raise cancelled
+
+
+async def _close(workspace_cm: AbstractAsyncContextManager[object], context: str) -> None:
+    try:
+        await workspace_cm.__aexit__(None, None, None)
+    except Exception:
+        logger.exception("Error cleaning up workspace during %s", context)
 
 
 def leader_recorder(

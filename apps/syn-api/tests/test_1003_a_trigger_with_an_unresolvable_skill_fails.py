@@ -50,6 +50,7 @@ class _Phase:
     def __init__(self, phase_id: str, skill_name: str, recipe: str | None) -> None:
         self.phase_id = phase_id
         self.recipe = recipe
+        self.provider = None
         self.skills = (_Ref(skill_name),)
 
 

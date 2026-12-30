@@ -45,7 +45,7 @@ REQUEST = RecipeRequest(
 
 @dataclass(frozen=True)
 class _Isolation:
-    host_workspace_path: str
+    host_workspace_path: str | None
 
 
 @dataclass(frozen=True)
@@ -205,7 +205,7 @@ async def test_a_workspace_that_cannot_reach_the_socket_gets_no_agent(
 
 
 async def test_a_workspace_elsewhere_is_refused(host: _Host) -> None:
-    host.workspace.isolation_handle.host_workspace_path = None
+    host.workspace.isolation_handle = _Isolation(None)
     with pytest.raises(RecipeUnavailableError, match="on this host"):
         async with host.serve():
             pytest.fail("the agent started")

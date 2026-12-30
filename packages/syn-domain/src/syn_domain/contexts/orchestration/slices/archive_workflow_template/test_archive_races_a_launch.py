@@ -10,7 +10,7 @@ the template's stream and the execution aggregates, never from a read model.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -331,6 +331,11 @@ class TestTheExecuteHandlerRecordsTheLaunch:
         run.assert_not_awaited()
 
 
+@dataclass(frozen=True)
+class _NothingInherited:
+    inherited_phases: tuple[()] = ()
+
+
 @dataclass
 class _ResumeStart:
     """The fields of a StartResumeCommand the handler reads before the run."""
@@ -338,6 +343,8 @@ class _ResumeStart:
     aggregate_id: str = "exec-child"
     workflow_id: str = WF
     source_commits: tuple[()] = ()
+    pinned_phases: tuple[()] = ()
+    resumed_from: _NothingInherited = field(default_factory=_NothingInherited)
     continuation_candidates: tuple[()] = ()
     remote_branches: list[object] | None = None
 

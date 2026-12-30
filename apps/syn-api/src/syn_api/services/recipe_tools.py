@@ -18,11 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from syn_domain.contexts.orchestration._shared.required_recipes import require_recipe
 from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
     RecipeUnavailableError,
     ServedRecipe,
 )
-from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import require_recipe
 from syn_shared.agents import AgentProvider
 from syn_shared.settings.recipes import RecipeSettings
 

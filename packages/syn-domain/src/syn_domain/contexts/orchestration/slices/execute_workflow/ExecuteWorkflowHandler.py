@@ -18,6 +18,7 @@ from event_sourcing import StreamAlreadyExistsError
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
 from syn_domain.contexts.orchestration._shared.eval_choice import EvalSelection, LaunchEval
+from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     WorkspaceResourceRequest,
     deployment_memory_ceiling_mb,
@@ -43,9 +44,6 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.errors import (
     DuplicateExecutionError,
     UnsupportedToolPolicyForProviderError,
     WorkflowNotFoundError,
-)
-from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import (
-    require_recipes,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.source_commits import (
     source_commits_for,

@@ -110,9 +110,7 @@ if TYPE_CHECKING:
 
     from syn_adapters.control import ExecutionController
     from syn_adapters.conversations import ConversationStoragePort
-    from syn_adapters.workspace_backends.agentic.session_capture_service import (
-        SessionCapturePort,
-    )
+    from syn_adapters.workspace_backends.agentic.session_capture_service import SessionCapturePort
     from syn_adapters.workspace_backends.service import WorkspaceService
     from syn_domain.contexts._shared.maintenance import AdmissionTicket
     from syn_domain.contexts.agent_sessions.delegate_usage import SessionStorePort
@@ -123,9 +121,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.artifacts.domain.services.artifact_query_service import (
         ArtifactQueryServiceProtocol,
     )
-    from syn_domain.contexts.artifacts.ports import (
-        ArtifactContentStoragePort,
-    )
+    from syn_domain.contexts.artifacts.ports import ArtifactContentStoragePort
     from syn_domain.contexts.orchestration._shared.eval_choice import LaunchEval
     from syn_domain.contexts.orchestration._shared.shipped_ledger import ShippedLedger
     from syn_domain.contexts.orchestration._shared.tags import TagSet

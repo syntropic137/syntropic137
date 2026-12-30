@@ -77,6 +77,7 @@ async def _build_resume_handler() -> StartResumeHandler:
         get_workflow_repository,
     )
     from syn_api._wiring_admission import get_maintenance_port
+    from syn_api.services.recipe_tools import usable_recipe_tools
     from syn_domain.contexts.orchestration import StartResumeHandler
 
     return StartResumeHandler(
@@ -88,6 +89,7 @@ async def _build_resume_handler() -> StartResumeHandler:
         remote_branches=GitHubRemoteBranchReader(get_github_client),
         # #1588: a resumed child is a launch of its template like any other.
         launches=TemplateLaunches(get_workflow_repository()),
+        recipe_tools=usable_recipe_tools(),
     )
 
 
