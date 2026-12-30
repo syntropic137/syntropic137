@@ -38,6 +38,7 @@ from syn_api.routes.executions.repo_access import (
     _parse_repo_from_url,
     _validate_all_repos_access,
 )
+from syn_api.services.recipe_tools import RecipePreflightError, require_servable_recipes
 from syn_api.services.skill_preflight import (
     SkillPreflightUnavailableError,
     UnresolvableSkillRefError,
@@ -62,6 +63,7 @@ from syn_domain.contexts.orchestration import (
     RepositoryOutsideBaselineError,
     RequestExecutionCommand,
     TagSet,
+    UnservableRecipeError,
     UnsupportedExecutionTypeError,
     UnsupportedToolPolicyForProviderError,
     WorkspaceMemoryOverCapError,
@@ -576,6 +578,7 @@ def _check_phase_declarations(workflow: WorkflowTemplateAggregate) -> None:
     except (
         UnsupportedExecutionTypeError,
         InconsistentPhaseKindError,  # #963: an agent phase stored with no prompt
+        UnservableRecipeError,
         UnsupportedToolNameError,
         UnsupportedToolPolicyForProviderError,
         UnrunnablePhaseSandboxError,
@@ -608,6 +611,14 @@ async def _reject_unresolvable_skill_refs(workflow: WorkflowTemplateAggregate) -
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SkillPreflightUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+async def _reject_unservable_recipes(workflow: WorkflowTemplateAggregate) -> None:
+    """A recipe that is unknown here, or whose tools are not registered, is a 422 (ADR-082)."""
+    try:
+        await require_servable_recipes(workflow)
+    except RecipePreflightError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _launch_eval(
@@ -659,6 +670,7 @@ async def _validate_execution_request(
     # #998: an unresolvable skill ref must be a 422 here, not a 200 followed by
     # an execution that never exists.
     await _reject_unresolvable_skill_refs(workflow)
+    await _reject_unservable_recipes(workflow)
 
     # ADR-063: repository identity is typed on `repos[]`, not smuggled through `inputs`.
     # Reject at the boundary so silent-success-then-BackgroundTask-failure can't happen.

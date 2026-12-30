@@ -7,6 +7,7 @@ This module exists for backward compatibility with code that imported from _shar
 from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
     PhaseDefinition,
     PhaseExecutionType,
+    UnservableRecipeError,
     UnsupportedExecutionTypeError,
     WorkflowClassification,
     WorkflowType,
@@ -16,6 +17,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
 __all__ = [
     "PhaseDefinition",
     "PhaseExecutionType",
+    "UnservableRecipeError",
     "UnsupportedExecutionTypeError",
     "WorkflowClassification",
     "WorkflowType",

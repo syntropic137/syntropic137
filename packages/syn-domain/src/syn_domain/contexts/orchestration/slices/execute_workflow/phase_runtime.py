@@ -281,7 +281,7 @@ class PhaseRuntime:
 
         self._workspaces: dict[str, ManagedWorkspace] = {}
         self._starting_points = starting_points or PhaseStartingPoints()
-        self._workspace_cms: dict[str, AbstractAsyncContextManager[ManagedWorkspace]] = {}
+        self._workspace_cms: dict[str, AbstractAsyncContextManager[object]] = {}
         self._envs: dict[str, dict[str, str]] = {}
         self._cmds: dict[str, list[str]] = {}
         self._fallbacks: dict[str, FallbackLaunch | None] = {}
@@ -379,7 +379,7 @@ class PhaseRuntime:
         phase_id: str,
         *,
         workspace: ManagedWorkspace,
-        workspace_cm: AbstractAsyncContextManager[ManagedWorkspace],
+        workspace_cm: AbstractAsyncContextManager[object],
         agent_env: dict[str, str],
         claude_cmd: list[str],
         delivers_repo_changes: bool,

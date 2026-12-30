@@ -754,6 +754,18 @@ class TestDefaultTrueFieldsSurviveExport:
         reinstalled = PhaseYamlDefinition.model_validate(emitted)
         assert reinstalled.platform_access is PlatformScope.EVAL
 
+    @pytest.mark.parametrize("name", ["build-it", "no", "123"])
+    def test_a_recipe_is_emitted_and_reinstalls(self, name: str) -> None:
+        """ADR-082: dropped, a reinstalled phase has no tools and no word that it lost them."""
+        phase = _valid_phase().model_copy(update={"recipe": name})
+        emitted = yaml.safe_load("phases:\n" + "\n".join(_yaml_phase_lines(phase)))["phases"][0]
+        emitted.pop("prompt_file", None)
+        emitted["prompt_template"] = "body"
+        assert PhaseYamlDefinition.model_validate(emitted).recipe == name
+
+    def test_no_recipe_stays_absent(self) -> None:
+        assert not _parsed_phase(_valid_phase()).declares("recipe")
+
     def test_read_platform_access_stays_absent(self) -> None:
         entry = _parsed_phase(_valid_phase())
         assert not entry.declares("platform_access")

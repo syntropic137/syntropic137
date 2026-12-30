@@ -138,6 +138,7 @@ if TYPE_CHECKING:
         DelegationEvidencePort,
         ExecutionRunQueue,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.ports.RemoteBranchPort import RemoteBranchPort
     from syn_domain.contexts.orchestration.ports.RemoteTreePort import RemoteTreePort
     from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProcessor import (
@@ -240,6 +241,7 @@ class WorkflowExecutionProcessor:
         execution_events: ExecutionEventStream | None = None,
         todo_projection_type: TodoProjectionType | None = None,
         evidence_steps: EvidenceStepDriver = UNWIRED_EVIDENCE_STEPS,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         #: Where an admitted run waits for an Executor (ADR-072, #1310 1.3).
         #: None is today's path: `run` starts AND drains in this call. Set,
@@ -302,6 +304,8 @@ class WorkflowExecutionProcessor:
         self._claude_plugin_materializer = claude_plugin_materializer
         # WHY (#772): mirrors claude_plugin_materializer above but for skills; handler hard-fails (no silent skip) on unmatched skills
         self._skill_materializer = skill_materializer
+        #: Answers the tools of a phase that names a recipe (ADR-082). None refuses such a phase.
+        self._recipe_tools = recipe_tools
         # Infrastructure state (not domain state — ephemeral). One object per
         # RUN, not thirteen maps and not one object for the whole processor:
         # see `phase_runtime` for why the maps are only ever correct together,
@@ -349,6 +353,7 @@ class WorkflowExecutionProcessor:
             journal=journal or self._journal,
             inputs=inputs,
             evidence_heads=self._evidence_heads,
+            recipe_tools=self._recipe_tools,
         )
 
     def _journal_of(self, dispatch_ctx: _DispatchContext) -> ExecutionJournal:

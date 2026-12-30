@@ -554,7 +554,7 @@ async def record_workspace_runtime(
 async def close_phase_workspaces(
     context: str,
     *,
-    workspace_cms: dict[str, AbstractAsyncContextManager[ManagedWorkspace]],
+    workspace_cms: dict[str, AbstractAsyncContextManager[object]],
     workspaces: dict[str, ManagedWorkspace],
     session_ids: dict[str, str],
     leader_native_ids: dict[tuple[str, str], str],

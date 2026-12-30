@@ -91,6 +91,8 @@ _EVERY_FIELD: Mapping[str, object] = {
     # path's ceiling check passes and only the mapping is measured (okrs-51p.30).
     # pids_limit 128: below the 256 default ceiling, and not the default.
     "resources": {"memory_mb": 2048, "pids_limit": 128},
+    # NOT the default (None). A dropped mapping runs the agent without its tools (ADR-082).
+    "recipe": "dreamship-implement",
     "argument_hint": "[task]",
     "model": "claude-opus-5-5",
     # NOT the default (None). Claude, not codex: a codex phase cannot carry
@@ -174,6 +176,7 @@ def test_every_field_a_caller_sends_survives_into_the_domain() -> None:
     # only the caller's declaration arriving satisfies this (#1744).
     assert phase.platform_access is PlatformScope.EVAL
     assert phase.requires_verdict is True
+    assert phase.recipe == "dreamship-implement"
     # 2048 cannot come from any fallback: every hop defaults to None.
     assert phase.resources.memory_mb == 2048
     assert phase.resources.pids_limit == 128

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,10 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.phase_runtime imp
 from syn_domain.contexts.orchestration.slices.execute_workflow.processor_types import (
     PhaseOutputCache,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import (
+    ServedLaunch,
+    serve_recipe,
+)
 from syn_shared.agents import AgentProvider, require_executable_provider
 from syn_shared.env_constants import (
     ENV_SYN_PHASE_DEADLINE,
@@ -84,6 +89,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration._shared.workspace_credential_policy import (
         WorkspaceCredentialPolicy,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.slices.execute_workflow.ArtifactCollector import (
         ArtifactCollector,
     )
@@ -298,7 +304,7 @@ class ProvisionResult:
     def __init__(
         self,
         workspace: ManagedWorkspace,
-        workspace_cm: AbstractAsyncContextManager[ManagedWorkspace],
+        workspace_cm: AbstractAsyncContextManager[object],
         agent_env: dict[str, str],
         claude_cmd: list[str],
         command: ProvisionWorkspaceCompletedCommand,
@@ -329,6 +335,7 @@ class WorkspaceProvisionHandler:
         command_builder: CommandBuilder,
         claude_plugin_materializer: ClaudePluginMaterializerProtocol | None = None,
         skill_materializer: SkillMaterializerProtocol | None = None,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         self._workspace_service = workspace_service
         self._prompt_builder = prompt_builder
@@ -344,6 +351,8 @@ class WorkspaceProvisionHandler:
         # materializer wired is a hard error (see
         # ``_materialize_and_install_skills``) rather than a silent skip.
         self._skill_materializer = skill_materializer
+        # Optional like the materializers: a phase that names a recipe without it is refused.
+        self._recipe_tools = recipe_tools
 
     async def handle(
         self,
@@ -410,6 +419,9 @@ class WorkspaceProvisionHandler:
 
         # Enter the async context manager; clean up on any exception (P0: container leak fix)
         workspace = await workspace_cm.__aenter__()
+        # What is opened in the workspace is closed before it, however the phase ends.
+        resources = AsyncExitStack()
+        resources.push_async_exit(workspace_cm)
         try:
             include_codex_auth, inline_instructions = _agent_staging(phase)
             await self._hydrate_workspace(
@@ -444,9 +456,13 @@ class WorkspaceProvisionHandler:
                 todo,
                 collected_artifact_ids or {},
             )
+            # Last, so that nothing of ours changes the files that the tools build.
+            served = await serve_recipe(
+                self._recipe_tools, phase, workspace, resources, effective_repos
+            )
             return await self._build_provision_result(
                 workspace,
-                workspace_cm,
+                resources,
                 todo,
                 phase,
                 workflow_id,
@@ -455,9 +471,10 @@ class WorkspaceProvisionHandler:
                 outputs.primary,
                 inputs,
                 checked_out,
+                served,
             )
         except BaseException as exc:
-            await workspace_cm.__aexit__(type(exc), exc, exc.__traceback__)
+            await resources.__aexit__(type(exc), exc, exc.__traceback__)
             raise
 
     async def _hydrate_workspace(
@@ -694,7 +711,7 @@ class WorkspaceProvisionHandler:
     async def _build_provision_result(
         self,
         workspace: ManagedWorkspace,
-        workspace_cm: AbstractAsyncContextManager[ManagedWorkspace],
+        workspace_cm: AbstractAsyncContextManager[object],
         todo: TodoItem,
         phase: ExecutablePhase,
         workflow_id: str,
@@ -703,6 +720,7 @@ class WorkspaceProvisionHandler:
         outputs: dict[str, str],
         inputs: dict[str, object] | None,
         checked_out: Sequence[SourceCommit] = (),
+        served: ServedLaunch | None = None,
     ) -> ProvisionResult:
         """Build prompt, CLI command, and return the ProvisionResult.
 
@@ -733,9 +751,13 @@ class WorkspaceProvisionHandler:
         prompt = await self._prompt_builder(
             phase, todo.execution_id, workflow_id, repo_url_for_prompt, outputs, inputs or {}
         )
+        if served is not None:
+            prompt = served.prompt(prompt)
         claude_cmd, agent_env = await self._launch_for(
             phase, prompt, workspace, session_id, effective_repos
         )
+        if served is not None:
+            agent_env.update(served.environment)
         fallback: FallbackLaunch | None = None
         if phase.fallback_agent is not None:
             # The SAME prompt, built once: the fallback re-runs this phase, it

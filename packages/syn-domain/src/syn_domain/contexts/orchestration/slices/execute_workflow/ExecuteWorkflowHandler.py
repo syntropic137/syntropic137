@@ -33,6 +33,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
     PhaseExecutionType,
     PhaseKind,
     require_consistent_phase_kind,
+    require_servable_recipe,
     require_supported_execution_type,
 )
 from syn_domain.contexts.orchestration.domain.events.WorkflowExecutionStartedEvent import (
@@ -208,6 +209,7 @@ def _require_consistent_kind(phase: object) -> None:
     stand-ins that predate kinds, and every one of them is an agent phase."""
     if isinstance(phase, PhaseDefinition):
         require_consistent_phase_kind(phase)
+        require_servable_recipe(phase)
 
 
 def _command_phase(phase: PhaseDefinition) -> ExecutablePhase:
@@ -785,6 +787,7 @@ class ExecuteWorkflowHandler:
                     delivers_repo_changes=phase.delivers_repo_changes,
                     platform_access=phase.platform_access,
                     requires_verdict=phase.requires_verdict,
+                    recipe=getattr(phase, "recipe", None),
                     # Dropped, a build phase that declared 12 GB would run in
                     # the default and be OOM-killed mid-build (okrs-51p.30).
                     resources=_phase_resources(phase),

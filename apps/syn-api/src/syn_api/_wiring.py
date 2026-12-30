@@ -117,7 +117,8 @@ from syn_api._wiring_import_ledger import get_import_ledger
 from syn_api._wiring_launch import _build_resume_handler, get_execute_workflow_handler
 from syn_api._wiring_signal import _NullSignalQueueAdapter
 from syn_api._wiring_workspace_memory import get_workspace_memory_ledger, ledger_applies
-from syn_api.services.skill_preflight import require_resolvable_skills_for
+from syn_api.services.recipe_tools import require_servable_recipes, usable_recipe_tools
+from syn_api.services.skill_preflight import require_resolvable_skills
 from syn_domain.contexts.artifacts import ArtifactQueryService
 from syn_domain.contexts.orchestration import WorkflowExecutionProcessor
 from syn_shared import settings as shared_settings
@@ -328,6 +329,8 @@ async def get_execution_processor() -> WorkflowExecutionProcessor:
         interrupt_budget_seconds=_settings.execution.interrupt_budget_s,
         # #1310 1.3: None (the flag off) is today's path - start and drain here.
         run_queue=await get_execution_run_queue(),
+        # ADR-082: None (no usable recipes here) refuses a phase that names one.
+        recipe_tools=usable_recipe_tools(),
     )
 
 
@@ -702,6 +705,18 @@ def get_controller() -> ExecutionController:
 logger = logging.getLogger(__name__)
 
 
+async def require_startable(workflow_id: str) -> None:
+    """Every skill and recipe that a stored workflow names can be had, or raise.
+
+    A missing workflow is not this check's business: `handle()` raises
+    `WorkflowNotFoundError` for it.
+    """
+    workflow = await get_workflow_repository().get_by_id(workflow_id)
+    if workflow is not None:
+        await require_resolvable_skills(workflow)
+        await require_servable_recipes(workflow)
+
+
 async def get_workflow_dispatcher() -> BackgroundWorkflowDispatcher:
     """Create a BackgroundWorkflowDispatcher backed by the processor."""
     handler = await get_execute_workflow_handler()
@@ -724,9 +739,9 @@ async def get_workflow_dispatcher() -> BackgroundWorkflowDispatcher:
         # deployment, resuming or not.
         resume_handler=_build_resume_handler,
         launch_eval_for_workflow=admitted_launch_eval,
-        # #1003: the same skill preflight `POST /execute` runs, so a trigger
-        # whose skill cannot resolve fails with the resolver's message.
-        skill_preflight=require_resolvable_skills_for,
+        # #1003: the same preflight `POST /execute` runs, so a trigger whose
+        # skill or recipe cannot be had fails with the message that says why.
+        skill_preflight=require_startable,
         # #1310 1.3: starts end at `admitted` in the run queue, awaited inline.
         admits_to_run_queue=shared_settings.get_settings().execution.run_queue_enabled,
     )

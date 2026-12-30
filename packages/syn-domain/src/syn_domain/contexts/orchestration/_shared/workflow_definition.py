@@ -48,6 +48,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_eval.value_objects impor
     EvalId,
 )
 from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
+    RECIPE_NAME,
     FallbackAgent,
     InputDeclaration,
     PhaseDefinition,
@@ -55,6 +56,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
     WorkflowClassification,
     WorkflowType,
     require_consistent_phase_kind,
+    require_servable_recipe,
     require_supported_execution_type,
 )
 from syn_shared.agents import (
@@ -472,6 +474,15 @@ class PhaseYamlDefinition(BaseModel):
     phase that never judges anything cannot be asked to report a judgement.
     Declare it on every verify and reverify phase."""
 
+    recipe: str | None = Field(default=None, pattern=RECIPE_NAME)
+    """The agent recipe this phase runs with, by its name in the operator's recipes (ADR-082).
+
+    The agent of the recipe whose harness is this phase's provider gives the phase its
+    instructions, put before the prompt, and its tools: the program ``tool`` in the workspace,
+    which the platform answers. A workflow only names the recipe. What a tool runs is the
+    operator's, and a deployment without recipes refuses the workflow. It needs exactly one
+    repository, checked out."""
+
     resources: WorkspaceResourceRequest = Field(default_factory=WorkspaceResourceRequest)
     """What this phase's workspace needs beyond the deployment default (okrs-51p.30).
 
@@ -636,6 +647,13 @@ class PhaseYamlDefinition(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_recipe_is_servable(self) -> PhaseYamlDefinition:
+        """Refuse a recipe beside something its tools cannot work with (ADR-082)."""
+        if self.recipe is not None and (self.prompt_file is None or self.prompt_template):
+            require_servable_recipe(self.to_domain())
+        return self
+
+    @model_validator(mode="after")
     def validate_cost_limit_is_enforceable(self) -> PhaseYamlDefinition:
         """Refuse ``max_cost_usd`` on a provider that cannot be stopped by it (#1376)."""
         for provider in self._declared_providers():
@@ -762,6 +780,7 @@ class PhaseYamlDefinition(BaseModel):
             delivers_repo_changes=self.delivers_repo_changes,
             platform_access=self.platform_access,
             requires_verdict=self.requires_verdict,
+            recipe=self.recipe,
             resources=self.resources,
             argument_hint=self.argument_hint,
             model=model,

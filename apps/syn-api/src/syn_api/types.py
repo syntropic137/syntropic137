@@ -642,6 +642,8 @@ class PhaseDefinitionResponse(BaseModel):
     can launch runs into a named eval and score them."""
     # PC-116: the phase fails when it reports no review_verdict.
     requires_verdict: bool = False
+    recipe: str | None = None
+    """The agent recipe this phase runs with, by its name in the operator's recipes (ADR-082)."""
     kind: Literal["agent", "command"] = "agent"
     """What runs this phase (ADR-078): an agent, or ``commands`` at 0 tokens."""
     commands: list[CommandStepResponse] = Field(default_factory=list)

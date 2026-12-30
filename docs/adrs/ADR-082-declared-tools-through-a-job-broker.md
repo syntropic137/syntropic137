@@ -155,7 +155,9 @@ Built so far, in `syn_recipe.jobs`: the general broker (1), registration with di
 before the start (2, without the connectors), and the call record (4, without the scorecard). It has
 one kind of binding, `workspace-commit`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
-in a container of the platform. Nothing in the platform starts a job this way yet.
+in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
+Its agent gets the recipe's instructions and tools. The recipe's hooks, model and allowed tools are
+not applied there yet: those stay what the phase says.
 
 1. General broker over a Unix socket, with the eval runner as its first user. The rules for
    which verdict counts stay as they are. A verdict the broker rejects gets the retry advice of its new

@@ -103,6 +103,24 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+class _AgentHarness(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    harness: str | None = None
+
+
+def agent_for(recipe: RecipeExtensions, harness: str) -> str:
+    """The one agent of the recipe that is written for ``harness``."""
+    files = sorted((recipe.root / "agents").glob("*.yaml"))
+    fitting = [f.stem for f in files if read_yaml(f, _AgentHarness).harness == harness]
+    if len(fitting) != 1:
+        found = " and ".join(fitting) or "none"
+        msg = (
+            f"{recipe.root.name} needs exactly one agent for the harness {harness}, and has {found}"
+        )
+        raise NotSettledError(msg)
+    return fitting[0]
+
+
 def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
     """The tools with a contract that this agent lists."""
     path = recipe.root / "agents" / f"{agent}.yaml"

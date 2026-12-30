@@ -92,6 +92,7 @@ from syn_domain.contexts.orchestration._shared.workflow_definition import (
 from syn_domain.contexts.orchestration._shared.WorkflowValueObjects import (
     PhaseDefinition,
     PhaseExecutionType,
+    UnservableRecipeError,
     UnsupportedExecutionTypeError,
     WorkflowClassification,
     WorkflowType,
@@ -639,6 +640,7 @@ __all__ = [
     "TrialExclusion",
     "TrialOutcome",
     "TriggerDispatchStreakCheck",
+    "UnservableRecipeError",
     "UnsupportedExecutionTypeError",
     "UnsupportedToolPolicyForProviderError",
     "UpdateEvalHandler",

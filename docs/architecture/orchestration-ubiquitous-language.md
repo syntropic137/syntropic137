@@ -167,6 +167,18 @@ of it. An `eval` Phase whose Execution is in no eval can write nothing. A Phase 
 `read`. The declaration is per Phase, not per Workflow, so the one Phase that
 scores does not lend that power to the others.
 
+## Phase Recipe
+
+The agent recipe a Phase runs with, declared per Phase as `recipe` (ADR-082): the
+name of a folder in the operator's recipes (`SYN_RECIPES_DIR`). The recipe's agent
+whose harness is the Phase's provider gives the Phase instructions, put before its
+prompt, and tools: the program `tool` in the workspace, which the platform answers
+from outside. The workflow only names the recipe. What a tool runs comes from the
+operator's registry, and a workflow whose recipe or tools are not there is refused
+before it starts. Such a Phase needs exactly one repository, checked out, and
+cannot have a fallback agent. Its tools end with the Phase. The record says what
+passed for exactly the last files; nothing gates on that record yet.
+
 ## Workspace Resource Request
 
 What a Phase asks its workspace to be beyond the deployment default, declared
