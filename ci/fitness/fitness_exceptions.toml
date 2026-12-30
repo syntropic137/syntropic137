@@ -553,7 +553,7 @@ reason = "History: names the command removed in v0.32, in a callout that says it
 # "<path>" = { reason = "..." }
 "apps/syn-api/src/syn_api/services/reconciliation.py" = { reason = "Startup reap: force-removes agentic-ws containers after the unpushed-work guard ran inside them (#1560)." }
 "apps/syn-api/src/syn_api/services/unlabelled_containers.py" = { reason = "Force-removes unlabelled agentic-ws containers after the guard (#1560)." }
-"apps/syn-api/src/syn_api/services/recipe_tools.py" = { reason = "Removes the clone it made for one job of a recipe's tools (ADR-082): <records>/<new uuid>/clone, in a directory that it created itself and that no workspace mounts. The record of the job stays." }
+"apps/syn-api/src/syn_api/services/recipe_tools.py" = { reason = "Removes the clone it made for one job of a recipe's tools (ADR-082): <records>/<new uuid>/clone, in a directory that it created itself. The operator keeps <records> out of the workspaces. The record of the job stays." }
 "packages/syn-adapters/src/syn_adapters/session_inventory/capture_outboxes.py" = { reason = "Removes an outbox the platform itself wrote: after delivery, or to cancel unsent replica deletes an older build queued (#2107, purged once per destination, failures raise)." }
 "packages/syn-adapters/src/syn_adapters/session_inventory/docker_recovery.py" = { reason = "Removes its own recovery helper container, and a capture volume only once spool_release proved it drained and unreferenced." }
 "packages/syn-adapters/src/syn_adapters/workspace_backends/dependency_seed.py" = { reason = "Platform-owned dependency seed store: prunes seeds it published, and scratch copies it made." }
