@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -651,15 +653,97 @@ def test_the_name_of_an_object_counts_where_two_reads_meet(platform: Platform, b
         platform.commit()
 
 
-def test_a_rule_with_a_long_value_is_refused_in_parts(
-    platform: Platform, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("at_once", [1, 2, 7, 64 * 1024])
+def test_the_rule_of_the_last_file_counts_wherever_a_read_ends(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, at_once: int
 ) -> None:
     for number in range(7):
         (platform.project / f"{number}.x").touch()
-    (platform.project / ".gitattributes").write_text("6.x working-tree-encoding=UTF-7\n")
-    monkeypatch.setattr(trees, "_FILES_AT_ONCE", 2)
+    rules = "*.x working-tree-encoding=UTF-8\n"
+    (platform.project / ".gitattributes").write_text(rules)
+    monkeypatch.setattr(trees, "_AT_ONCE", at_once)
+    platform.commit()
+    (platform.project / ".gitattributes").write_text(f"{rules}6.x working-tree-encoding=UTF-7\n")
     with pytest.raises(BadFilesError, match="working-tree-encoding"):
         platform.commit()
+
+
+def test_a_rule_as_long_as_git_reads_is_refused(platform: Platform) -> None:
+    for number in range(300):
+        (platform.project / f"{number}.x").touch()
+    rule = f"* working-tree-encoding={'x' * 1900}\n"
+    (platform.project / ".gitattributes").write_text(rule)
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
+        platform.commit()
+
+
+class Endless(io.RawIOBase):
+    """Git, with a value that does not end."""
+
+    def __init__(self) -> None:
+        self.start = b"a.x\0working-tree-encoding\0"
+        self.given = 0
+
+    def read(self, size: int = -1, /) -> bytes:
+        self.given += size
+        some, self.start = self.start, b""
+        return some.ljust(size, b"x")
+
+
+def test_of_a_long_value_only_the_start_is_read() -> None:
+    said = Endless()
+    (value,) = trees._values(said)
+    assert set(value) == {ord("x")}
+    assert said.given == trees._AT_ONCE
+
+
+def other_check_attr(monkeypatch: pytest.MonkeyPatch, place: Path, code: str) -> None:
+    """Git, but `check-attr` is this Python program."""
+    place.mkdir()
+    program = place / "git"
+    real = shutil.which("git")
+    program.write_text(
+        f"#!{sys.executable} -I\nimport os, sys, time\n"
+        f"if 'check-attr' not in sys.argv: os.execv({real!r}, ['git', *sys.argv[1:]])\n{code}\n"
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{place}{os.pathsep}{os.environ['PATH']}")
+
+
+# A git without a limit for the length of a rule, and any number of files.
+REPEATS = (
+    "while True: sys.stdout.write('a.x\\0working-tree-encoding\\0' + 'x' * 100 * 1024 + '\\0')"
+)
+
+
+def test_git_is_stopped_at_the_first_long_value(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (platform.project / "a.x").touch()
+    other_check_attr(monkeypatch, tmp_path / "bin", REPEATS)
+    with pytest.raises(BadFilesError, match="names a working-tree-encoding"):
+        platform.commit()
+
+
+def test_a_git_that_does_not_say_every_encoding_is_no_yes(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (platform.project / "a.x").touch()
+    other_check_attr(monkeypatch, tmp_path / "bin", "sys.exit(1)")
+    with pytest.raises(GitError, match="did not answer for 1 files") as caught:
+        platform.commit()
+    assert not isinstance(caught.value, BadFilesError)
+
+
+def test_a_git_that_never_answers_is_stopped(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (platform.project / "a.x").touch()
+    other_check_attr(monkeypatch, tmp_path / "bin", "time.sleep(600)")
+    paths, env = ("a.x",), {"GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=platform.clone)}
+    monkeypatch.setattr(trees, "_ADD_LIMIT_S", 1)
+    with pytest.raises(BadFilesError, match="within 1 s"):
+        trees._refuse_encodings(platform.project, env, paths)
 
 
 @pytest.mark.parametrize("name", ["IBM037", "UTF-7", "ebcdic-us", "CP930", "cp1250x"])

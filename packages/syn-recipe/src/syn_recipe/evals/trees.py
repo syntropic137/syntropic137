@@ -8,7 +8,6 @@ own clone, so a build service can build exactly that.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import os
 import re
 import secrets
@@ -16,8 +15,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class GitError(RuntimeError):
@@ -61,7 +66,9 @@ _OUR_SETTINGS = (
 
 # For all files of a project. Minutes on a large one, on a busy machine.
 _ADD_LIMIT_S = 900
-_FILES_AT_ONCE = 5000
+# What is read of an answer at once, and more than the name of any encoding has.
+_AT_ONCE = 64 * 1024
+_LONGEST_ENCODING = 64
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
 # In these, plain letters are as in ASCII, some with empty bytes between them, and no character
@@ -109,6 +116,13 @@ def check_path() -> None:
         raise GitError(msg)
 
 
+def _environment(env: dict[str, str] | None) -> dict[str, str]:
+    check_path()
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**inherited, **_ENV, **(env or {})}
+
+
 def git(
     *args: str,
     cwd: Path,
@@ -132,13 +146,10 @@ def _git(
 
     ``told`` is its input, and ``fine`` are the exit codes that are no failure.
     """
-    check_path()
-    # Without the caller's GIT_*: one can name another repository, index or template.
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
-        env={**inherited, **_ENV, **(env or {})},
+        env=_environment(env),
         input=told.encode("utf-8", "surrogateescape"),
         capture_output=True,
         check=False,
@@ -353,12 +364,11 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
-def _read_files(*args: str, source: Path, env: dict[str, str], told: str = "") -> str:
-    """Git, on files that an agent made and may still be changing."""
+@contextlib.contextmanager
+def _agents_files(source: Path) -> Iterator[None]:
+    """Git works on files that an agent made and may still be changing."""
     try:
-        # In English, because the next lines look for some words of it.
-        plain = env | {"LC_ALL": "C"}
-        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S, told=told)
+        yield
     except subprocess.TimeoutExpired as err:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
@@ -369,6 +379,13 @@ def _read_files(*args: str, source: Path, env: dict[str, str], told: str = "") -
             raise
         msg = "the directory of these files is gone or closed"
         raise BadFilesError(msg) from err
+
+
+def _read_files(*args: str, source: Path, env: dict[str, str], told: str = "") -> str:
+    # In English, because the next lines look for some words of it.
+    plain = env | {"LC_ALL": "C"}
+    with _agents_files(source):
+        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S, told=told)
     if "could not open directory" in problem:
         # To git that is only a warning, and it goes on without the files in there.
         msg = "git cannot look into every directory of these files"
@@ -419,13 +436,67 @@ def _update(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) 
 def _refuse_encodings(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
     """Of an encoding that we do not know, nobody could say how long a checkout gets."""
     how = ("check-attr", *how, "-z", "--stdin", "working-tree-encoding")
-    # Not all at once, because the answer repeats for every file whatever its rule says.
-    for some in itertools.batched(paths, _FILES_AT_ONCE):
-        said = _read_files(*how, source=tree, env=env, told="\0".join(some)).split("\0")
-        named = {*said[2::3]} - {"unspecified", ""}
-        if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
-            msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
-            raise BadFilesError(msg)
+    open_paths = sum(map(bool, paths))
+    with _agents_files(tree), _answer(*how, cwd=tree, env=env, told=paths) as said:
+        for value in _values(said):
+            if value not in (b"unspecified", b"") and not _is_known(value):
+                msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
+                raise BadFilesError(msg)
+            open_paths -= 1
+    if open_paths:
+        msg = f"git {' '.join(how)}: it did not answer for {open_paths} files"
+        raise GitError(msg)
+
+
+def _is_known(encoding: bytes) -> bool:
+    return bool(_KNOWN_ENCODINGS.fullmatch(encoding.decode("ascii", "replace")))
+
+
+@contextlib.contextmanager
+def _answer(
+    *args: str, cwd: Path, env: dict[str, str], told: tuple[str, ...]
+) -> Iterator[IO[bytes]]:
+    """What git says while it says it. It is stopped as soon as nobody wants to know more."""
+    with tempfile.TemporaryFile() as asked:
+        # From a file, so git never waits for us to write while we wait for it.
+        asked.writelines(path.encode("utf-8", "surrogateescape") + b"\0" for path in told if path)
+        asked.seek(0)
+        command = ["git", *_OUR_SETTINGS, *args]
+        with subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=_environment(env),
+            stdin=asked,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as running:
+            end = time.monotonic() + _ADD_LIMIT_S
+            timer = threading.Timer(_ADD_LIMIT_S, running.kill)
+            timer.start()
+            try:
+                assert running.stdout is not None
+                yield running.stdout
+            finally:
+                timer.cancel()
+                running.kill()
+            if time.monotonic() >= end:
+                raise subprocess.TimeoutExpired(command, _ADD_LIMIT_S)
+
+
+def _values(said: IO[bytes]) -> Iterator[bytes]:
+    """The third of every path, attribute and value.
+
+    An agent can write a value of any length, and git repeats it for every file. So only the start
+    of one that is too long for an encoding is ever kept, and it is the last.
+    """
+    rest, place = b"", 0
+    while some := said.read(_AT_ONCE):
+        *whole, rest = (rest + some).split(b"\0")
+        yield from whole[(2 - place) % 3 :: 3]
+        place = (place + len(whole)) % 3
+        if place == 2 and len(rest) > _LONGEST_ENCODING:
+            yield rest
+            return
 
 
 def _refuse_encodings_in_a_checkout(source: Path | Exact | None, env: dict[str, str]) -> None:
