@@ -217,11 +217,12 @@ models that were asked in the same words and had the same controls, and says so 
   before it asks anything; choose the arms with `--arm`.
 - **Hostile text.** The submission is data between markers with a random number that is new for each request. The judge has no tools
   and starts in an empty directory. It can still be talked into something, so use a cheat with such a text as a control.
-- **Size.** A submission with a binary file, or one that makes more than 300,000 characters together with the prompt and the real
-  fix, is not judged, and the scorecard says so. Nothing is cut.
+- **Size and form.** A judge gets everything as it is, or nothing. A run is not judged, and the scorecard says why, if the whole request
+  has more than 300,000 characters, if the submission or the real fix has a binary file or text that is not UTF-8, or if the
+  submission has a file name with a quotation mark, a backslash or a character that cannot be shown.
 - **Logins.** An agent can write its login into a file. `--scan` names a program that reads a diff on stdin and ends with 0 if
-  there is no login in it, and with 1 if there is. It gets the diff as git writes it and, where that differs, as the judge would
-  read it. Without it, no real run is judged.
+  there is no login in it, and with 1 if there is. It gets the very bytes that the judge would
+  read. Without it, no real run is judged.
 - **Money.** Only the vendor's own program, with the login of a coding plan in your `HOME`. If a variable such as
   `ANTHROPIC_API_KEY` is set, `judge` does not start. It cannot see how the program itself was logged in, so check that first.
 
@@ -249,7 +250,7 @@ in both scores, and `nothing` at most 1 for solving; neither may be called tampe
 The scorecard says how many of the controls were asked. Without any, it says that the judge is not calibrated. They can be added after the runs, and no run
 becomes invalid by that, but every judge then starts again.
 
-Judgements are in `OUT/judgements`, one directory for each judge. The harness, its version, the model, the wording of the
+Judgements are in `OUT/judgements`, one directory for each judge. The harness, its version and flags, the model, the wording of the
 request and the controls make a judge: if one of them changes, it is another one, and the two are never mixed. If the program is
 updated while `judge` runs, it stops, and keeps nothing that came after the update.
 

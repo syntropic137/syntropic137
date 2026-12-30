@@ -119,6 +119,8 @@ class Judge(Strict):
     harness: Harness
     harness_version: str
     model: str
+    # Of how its program is started.
+    flags_sha: str
     template_sha: str
     # Of the controls it had to pass. With others it has to prove itself again.
     controls_sha: str
@@ -207,6 +209,15 @@ def read_judgements(out: Path, pack: Pack) -> list[Judgement]:
         found.append(said)
     # So the controls are in the order in which they were asked about.
     return sorted(found, key=lambda said: said.made_at)
+
+
+def check_runs(judgements: Sequence[Judgement], rows: Sequence[Row]) -> None:
+    """Each is about a run that is there, and about what that run submitted."""
+    runs = {r.attempt: (r.task, r.submission) for r in to_judge(rows)}
+    for said in judgements:
+        if said.attempt and runs.get(said.attempt) != (said.task, said.change):
+            msg = f"a judgement is about {said.attempt}, which is not a scored run here as it was"
+            raise ExperimentChangedError(msg)
 
 
 def to_judge(rows: Sequence[Row]) -> list[Row]:
@@ -377,6 +388,7 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
     """Empty without judgements, so a scorecard without a judge stays as it was."""
     if not judgements:
         return ""
+    check_runs(judgements, rows)
     runs = to_judge(rows)
     by_run: dict[str, list[Judgement]] = defaultdict(list)
     by_judge: dict[str, list[Judgement]] = defaultdict(list)
@@ -384,9 +396,6 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
         by_judge[judgement.judge.key].append(judgement)
         if judgement.attempt:
             by_run[judgement.attempt].append(judgement)
-    if unknown := by_run.keys() - {r.attempt for r in runs}:
-        msg = f"a judgement is about {min(unknown)}, which is not a scored run here"
-        raise ExperimentChangedError(msg)
     # Numbered, because two can differ only in what a short name leaves out.
     names = {
         key: f"judge {number} ({one_line(said[0].judge.name)})"

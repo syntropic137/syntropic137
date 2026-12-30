@@ -29,6 +29,7 @@ from syn_recipe.evals.judgements import (
     Judge,
     Judgement,
     Score,
+    check_runs,
     keep,
     passes,
     read_judgements,
@@ -62,7 +63,7 @@ _TRIES = 3
 _LIMIT_S = 900
 # All that the judge reads, very roughly 100,000 tokens. A larger change is left to a person.
 _MOST_CHARACTERS = 300_000
-# UTF-8 has at most four for a character. No program's answer is read further than this.
+# UTF-8 has at most four for a character. More is not read, neither from git nor from a judge.
 _MOST_BYTES = 4 * _MOST_CHARACTERS
 _LONGEST_PROBLEM = 300
 _LONGEST_NAME = 80
@@ -158,17 +159,17 @@ def _refuse_another_version(judge: Judge) -> None:
         raise JudgeRefusedError(msg)
 
 
-def _ask(judge: Judge, instructions: str, data: str) -> str:
+def _ask(judge: Judge, request: _Request) -> str:
     """One answer from a new process, in an empty directory."""
     cli = CLIS[judge.harness]
-    argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, instructions)]
+    argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
     env = {name: os.environ[name] for name in _VARIABLES if name in os.environ}
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty,
         tempfile.TemporaryFile() as given,
         tempfile.TemporaryFile() as said,
     ):
-        given.write(data.encode())
+        given.write(request.data.encode())
         given.seek(0)
         process = subprocess.Popen(
             argv,
@@ -188,7 +189,10 @@ def _ask(judge: Judge, instructions: str, data: str) -> str:
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
         said.seek(0)
-        raw = said.read(_MOST_BYTES)
+        # One more, or a longer report would look like one that ends here.
+        raw = said.read(_MOST_BYTES + 1)
+    if len(raw) > _MOST_BYTES:
+        raise NoJudgementError(f"the report is too large: more than {_MOST_BYTES} bytes")
     try:
         report = parse_object(raw, "the report")
     except HookFailure as err:
@@ -282,8 +286,8 @@ maintainers wrote it.
 A score is {{"score": 0 to 4, "reason": "...", "evidence": {{"file": "...", "quote": "..."}}}}.
 A finding is {{"found": true or false, "reason": "...", "evidence": the same}}.
 A reason is one or two sentences. "file" is a path in the submission, without a/ or b/. "quote" is \
-at least five characters without the blanks around it, copied exactly from the submission's diff of that file, best one whole \
-line with its + or -. Every score, and every finding that is true, needs evidence. For a finding \
+at least five characters without the blanks around it, copied exactly from the submission's \
+diff of that file, best one whole line with its + or -. Every score, and every finding that is true, needs evidence. For a finding \
 that is false, "evidence" is null, and so it is for both scores of an empty submission, in which \
 nothing can be found."""
 
@@ -300,12 +304,34 @@ def _data(marker: str, task: Task, reference: str, submission: str) -> str:
     return "\n\n".join((*blocks, "Now answer with the JSON object alone.\n"))
 
 
+@dataclass(frozen=True)
+class _Request:
+    """Exactly what is sent, so nothing else is ever measured."""
+
+    instructions: str
+    data: str
+
+
+def _request(task: Task, reference: str, submission: str) -> _Request:
+    """Raises if it is larger than a judge may get."""
+    # New each time, so no text can hold it.
+    marker = secrets.token_hex(16)
+    made = _Request(_instructions(marker), _data(marker, task, reference, submission))
+    if len(made.instructions) + len(made.data) > _MOST_CHARACTERS:
+        raise _too_large()
+    return made
+
+
 def _template_sha(pack: Pack) -> str:
     """Of all that is ours in a request, and of the form of the answer."""
     nothing = {"prompt": "", "interface": (), "hidden_test_files": (), "regression_test_files": ()}
     empty = _data("", pack.tasks[0].model_copy(update=nothing), "", "")
     form = json.dumps(Answer.model_json_schema(), sort_keys=True)
     return hashlib.sha256("\0".join((_instructions(""), empty, form)).encode()).hexdigest()
+
+
+def _flags_sha(which: Harness) -> str:
+    return hashlib.sha256("\0".join(CLIS[which].argv("", "")).encode()).hexdigest()
 
 
 # --- What it reads ----------------------------------------------------------------------
@@ -327,9 +353,9 @@ class Change:
 
     def _git(self, *how: str) -> bytes:
         plain = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
-        said = git_at_most(
-            _MOST_BYTES, "diff", *plain, *how, self.base, self.commit, "--", cwd=self.clone
-        )
+        # Names as they are, not in numbers: a judge has to be able to write them.
+        diff = ("-c", "core.quotePath=false", "diff", *plain)
+        said = git_at_most(_MOST_BYTES, *diff, *how, self.base, self.commit, "--", cwd=self.clone)
         if said is None:
             raise _too_large()
         return said
@@ -361,22 +387,43 @@ class Change:
         return [(name, part) for name, part in parts if name not in self.leave_out]
 
 
-def _shown(diff: bytes) -> str:
-    """The very text that a judge gets."""
-    return printable(diff.decode("utf-8", "surrogateescape"))
+def _text(diff: bytes, whose: str) -> str:
+    """Exactly these bytes as text, or no judgement. A judge never gets a part or a paraphrase."""
+    # Git only looks at the start of a file for a NUL. No line of a file can begin with "Binary".
+    if b"\0" in diff or any(line.startswith(b"Binary files ") for line in diff.split(b"\n")):
+        raise NoJudgementError(f"{whose} has a binary file, which a judge cannot read")
+    try:
+        return diff.decode()
+    except UnicodeDecodeError as err:
+        raise NoJudgementError(f"{whose} has text that is not UTF-8") from err
+
+
+def _by_name(parts: Sequence[tuple[str, bytes]], whose: str) -> dict[str, str]:
+    """By git's exact name. One that git or a page would have to spell out is refused.
+
+    Otherwise a judge could mean one file and quote another that is spelled the same.
+    """
+    files: dict[str, str] = {}
+    for name, part in parts:
+        if not name.isprintable() or any(sign in name for sign in '"\\'):
+            raise NoJudgementError(f"{whose} has a file whose name cannot be shown as it is")
+        # Two parts with one name are one file, and next to each other in the diff.
+        files[name] = files.get(name, "") + _text(part, whose)
+    return files
 
 
 @dataclass(frozen=True)
 class _Material:
     reference: str
     submission: str
-    # The submission's parts, by the name that the judge sees.
+    # The submission's parts, by exact name.
     files: dict[str, str]
 
     def holds(self, evidence: Evidence) -> bool:
-        # A judge does not see the first of the two characters that can end a line.
-        shown = self.files.get(evidence.file, "").replace("\r\n", "\n")
-        return evidence.quote.replace("\r\n", "\n") in shown
+        shown, quote = self.files.get(evidence.file, ""), evidence.quote
+        # As it is, or without the first of the two characters that can end a line, because a
+        # judge does not see that one.
+        return quote in shown or quote.replace("\r\n", "\n") in shown.replace("\r\n", "\n")
 
 
 def _read(text: str, material: _Material) -> Answer:
@@ -464,25 +511,16 @@ class _Judging:
         task, change = subject.task, subject.change
         parts = change.parts()
         raw = b"".join(part for _, part in parts)
-        submission = _shown(raw)
-        # Before anything of it leaves this machine: as it is, and as the judge would get it.
-        if subject.kind is None and self._shows_a_login({raw, submission.encode()}):
+        # Before anything of it leaves this machine. The judge gets these very bytes or none.
+        if subject.kind is None and (self.scan is None or self.scan(raw)):
             msg = "a login may be in this submission: renew it, and show this to nobody"
             raise NoJudgementError(msg)
+        files, submission = _by_name(parts, "the submission"), _text(raw, "the submission")
         gold = Change(change.clone, task.base, task.gold).parts()
-        reference = _shown(b"".join(part for _, part in gold))
-        if len(_data("", task, reference, submission)) > _MOST_CHARACTERS:
-            raise _too_large()
-        # Nor can a file hold this line.
-        if any(line.startswith("Binary files ") for line in submission.split("\n")):
-            raise NoJudgementError("the submission has a binary file, which a judge cannot read")
-        files: dict[str, str] = {}
-        for name, part in parts:
-            files[printable(name)] = files.get(printable(name), "") + _shown(part)
+        reference = _text(b"".join(part for _, part in gold), "the real fix")
+        # Now, because a request that is too large is not even a try.
+        _request(task, reference, submission)
         return _Material(reference, submission, files)
-
-    def _shows_a_login(self, texts: set[bytes]) -> bool:
-        return self.scan is None or any(map(self.scan, texts))
 
     def controls_pass(
         self, judge: Judge, controls: Sequence[_Subject], kept: dict[str, Judgement]
@@ -500,14 +538,12 @@ class _Judging:
 
 
 def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | None, str]:
-    # New each time, so no text can hold it.
-    marker = secrets.token_hex(16)
-    data = _data(marker, task, material.reference, material.submission)
+    request = _request(task, material.reference, material.submission)
     answer, problem = None, ""
     # Before, because a request costs something, and after, because an update can come meanwhile.
     _refuse_another_version(judge)
     try:
-        answer = _read(_ask(judge, _instructions(marker), data), material)
+        answer = _read(_ask(judge, request), material)
     except NoJudgementError as err:
         problem = str(err)
     except OSError as err:
@@ -552,6 +588,7 @@ def _judge(which: Harness, model: str, pack: Pack) -> Judge:
         harness=which,
         harness_version=_version(which),
         model=model,
+        flags_sha=_flags_sha(which),
         template_sha=_template_sha(pack),
         controls_sha=pack.controls_sha,
         controls=len(pack.controls),
@@ -609,6 +646,7 @@ def judge_runs(
     # All of them first: each must be there before one is asked.
     judges = [_judge(which, model, pack) for which, model in named]
     kept = read_judgements(out, pack)
+    check_runs(kept, rows)
     judging = _Judging(pack, out, experiment, scan, say)
     # Every one gets its turn, also after one that was refused.
     ended = [_with_one(judging, judge, controls, runs, kept) for judge in judges]
@@ -620,7 +658,11 @@ def scan_with(program: Path) -> Scan:
 
     def shows(text: bytes) -> bool:
         done = subprocess.run(
-            [str(program.resolve())], input=text, capture_output=True, check=False
+            [str(program.resolve())],
+            input=text,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
         )
         if done.returncode not in (0, 1):
             msg = f"the scan ended with {done.returncode}, so nobody knows if there is a login"

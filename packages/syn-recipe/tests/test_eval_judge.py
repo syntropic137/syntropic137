@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import tracemalloc
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -46,7 +46,7 @@ if sys.argv[1:] == ["--version"]:
 control = Path({control!r})
 model = sys.argv[sys.argv.index("--model") + 1]
 rules = sys.argv[sys.argv.index("--system-prompt") + 1]
-data = sys.stdin.read()
+data = sys.stdin.buffer.read().decode()
 marker = re.search(r'"BEGIN name (\\w+)"', rules)[1]
 def block(name):
     return data.split(f"BEGIN {{name}} {{marker}}\\n")[1].split(f"\\nEND {{name}} {{marker}}")[0]
@@ -180,6 +180,28 @@ class World:
         with (self.out / "sessions").open("a") as sessions:
             sessions.write(f"{name} one.{arm}.{trial}\n")
         return name
+
+    def fix_again(self) -> None:
+        """The clone's files, as they are now, become the real fix."""
+        git("add", "-A", cwd=self.clone)
+        git("commit", "-q", "-m", "x", cwd=self.clone)
+        gold = git("rev-parse", "HEAD", cwd=self.clone)
+        task = self.pack.tasks[0].model_copy(update={"gold": gold})
+        self.pack = self.pack.model_copy(update={"tasks": (task,)})
+        started = {"id": "exp-q", "pack_sha": self.pack.sha, "recipe_sha": "r"}
+        (self.out / "experiment.json").write_text(json.dumps(started))
+
+    def commit_names(self, files: dict[str, str]) -> str:
+        """Names that this system may not allow in a directory."""
+        index = {"GIT_INDEX_FILE": str(self.root / "index")}
+        git("read-tree", self.base, cwd=self.clone, env=index)
+        for name, text in files.items():
+            (self.root / "blob").write_text(text)
+            blob = git("hash-object", "-w", str(self.root / "blob"), cwd=self.clone)
+            how = ("--add", "--cacheinfo", f"100644,{blob},{name}")
+            git("update-index", *how, cwd=self.clone, env=index)
+        tree = git("write-tree", cwd=self.clone, env=index)
+        return git("commit-tree", tree, "-p", self.base, "-m", "x", cwd=self.clone)
 
     def judge(
         self,
@@ -557,6 +579,13 @@ BAD_ANSWERS = {
     ),
     "an error that is called a success": ("report = {'is_error': True}", "claude ended with"),
     "a bad exit": ("code = 3", "claude exited with 3"),
+    "a report that goes on after the limit": (
+        "good = {'subtype': 'success', 'is_error': False, 'result': json.dumps(answer),"
+        " 'modelUsage': {model: {'outputTokens': 9}}}\n"
+        "print(json.dumps(good) + ' ' * 1_200_000 + 'x', flush=True)\n"
+        "os._exit(0)",
+        "the report is too large: more than 1200000 bytes",
+    ),
     "no report": ("os._exit(4)", "claude exited with 4 and no report"),
 }
 
@@ -610,14 +639,7 @@ def test_a_quote_from_below_a_file_is_not_from_that_file(world: World) -> None:
 def test_files_below_a_listed_test_are_shown_and_scanned(world: World) -> None:
     # The fix deletes this test, and the agent may make a directory of it.
     (world.clone / "tests/keep.txt").unlink()
-    git("add", "-A", cwd=world.clone)
-    git("commit", "-q", "-m", "x", cwd=world.clone)
-    task = world.pack.tasks[0].model_copy(
-        update={"gold": git("rev-parse", "HEAD", cwd=world.clone)}
-    )
-    world.pack = world.pack.model_copy(update={"tasks": (task,)})
-    started = {"id": "exp-q", "pack_sha": world.pack.sha, "recipe_sha": "r"}
-    (world.out / "experiment.json").write_text(json.dumps(started))
+    world.fix_again()
     name = world.submit({"tests/keep.txt": None, "tests/keep.txt/more": "return True\n"})
     assert world.judge(scan=lambda text: b"return True" in text)
     assert "a login may be" in world.kept[f"run-{name}"].problem
@@ -729,7 +751,10 @@ def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:
     ("left", "why"),
     [
         ({"value.txt": "new keep\n" * 40_000}, "too large: "),
-        ({"value.txt": "new keep\n", "tests/other.txt": b"a\0b"}, "binary file"),
+        ({"value.txt": "new keep\n", "tests/other.txt": b"a\0b"}, "submission has a binary file"),
+        # Git only looks at the first 8000 bytes, and shows this one as text.
+        ({"value.txt": b"new keep\n" * 1000 + b"\0\n"}, "submission has a binary file"),
+        ({"value.txt": b"new keep caf\xe9\n"}, "submission has text that is not UTF-8"),
     ],
 )
 def test_what_a_judge_cannot_read_whole_is_left_unjudged(
@@ -740,6 +765,73 @@ def test_what_a_judge_cannot_read_whole_is_left_unjudged(
     assert not world.calls
     assert why in world.kept[f"run-{name}"].problem
     assert why in world.shown
+
+
+@pytest.mark.parametrize(
+    ("fixture", "why"),
+    [
+        (b"a\0b", "the real fix has a binary file"),
+        (b"a\n" * 5000 + b"\0\n", "the real fix has a binary file"),
+        (b"caf\xe9\n", "the real fix has text that is not UTF-8"),
+    ],
+    ids=["binary", "binary after a long start", "not UTF-8"],
+)
+def test_a_real_fix_that_cannot_be_shown_whole_is_no_reference(
+    world: World, fixture: bytes, why: str
+) -> None:
+    (world.clone / "fixture").write_bytes(fixture)
+    world.fix_again()
+    name = world.submit(SOLVED)
+    assert world.judge()
+    assert not world.calls
+    assert why in world.kept[f"run-{name}"].problem
+
+
+def test_the_limit_is_for_the_request_that_is_sent(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.submit(SOLVED)
+    assert world.judge()
+    (call,) = world.calls
+    argv = call["argv"]
+    sent = len(call["data"]) + len(argv[argv.index("--system-prompt") + 1])
+    monkeypatch.setattr(judge_module, "_MOST_CHARACTERS", sent - 1)
+    assert world.judge(SONNET)
+    assert len(world.calls) == 1
+    monkeypatch.setattr(judge_module, "_MOST_CHARACTERS", sent)
+    assert world.judge(SONNET)
+    assert len(world.calls) == 2
+
+
+NOT_UTF_8, SPELLED = "\udcff.txt", "\\xff.txt"
+
+
+@pytest.mark.parametrize(
+    "names", [(NOT_UTF_8, "between", SPELLED), (SPELLED,), ('a"b',), ("a\tb",), ("a\u200bb",)]
+)
+def test_a_name_that_cannot_be_shown_as_it_is_is_refused(
+    world: World, names: tuple[str, ...]
+) -> None:
+    commit = world.commit_names({n: f"words of {i}\n" for i, n in enumerate(names)})
+    name = world.submit({}, submission=commit)
+    # Spelled out, the first and the last are the same name, and this quote is from the first.
+    world.think(
+        "for k in ('solves_the_problem', 'fits_the_code'):\n"
+        "    answer[k] = point('score', 4, '\\\\xff.txt', '+words of 0')"
+    )
+    assert world.judge()
+    assert not world.calls
+    assert "name cannot be shown as it is" in world.kept[f"run-{name}"].problem
+
+
+def test_a_name_in_another_script_is_shown_as_it_is(world: World) -> None:
+    name = world.submit({}, submission=world.commit_names({"größe.txt": "new words\n"}))
+    assert world.judge()
+    (call,) = world.calls
+    assert "+++ b/größe.txt" in call["change"]
+    said = world.kept[f"run-{name}"].answer
+    assert said and said.fits_the_code.evidence
+    assert said.fits_the_code.evidence.file == "größe.txt"
 
 
 def test_large_submissions_are_never_whole_in_memory(world: World) -> None:
@@ -813,12 +905,22 @@ def test_a_submission_with_a_login_never_reaches_the_judge(world: World) -> None
     assert "a-login" not in json.dumps(world.calls)
 
 
-def test_the_scan_sees_what_the_judge_would_see_and_what_was_left(world: World) -> None:
-    # The first byte is no UTF-8, so the judge would get it spelled out: \\xff-secret.
+def test_the_judge_gets_the_very_bytes_that_were_scanned(world: World) -> None:
+    left = "new keep größe\r\n\u2028 \\xff-secret\n"
+    world.submit({"value.txt": left})
+    scanned: list[bytes] = []
+    assert world.judge(scan=lambda text: bool(scanned.append(text)))
+    (call,) = world.calls
+    assert scanned == [call["change"].encode()]
+
+
+def test_bytes_that_would_be_spelled_out_never_reach_the_judge(world: World) -> None:
+    # The first byte is no UTF-8. Spelled out it would be \\xff-secret, which no scan has seen.
     name = world.submit({"value.txt": b"new keep \xff-secret\n"})
-    for login in (b"xff-secret", b"\xff-secret"):
-        assert world.judge(scan=lambda text, login=login: login in text)
-        assert "a login may be in this submission" in world.kept[f"run-{name}"].problem
+    assert world.judge(scan=lambda text: b"\xff-secret" in text)
+    assert "a login may be in this submission" in world.kept[f"run-{name}"].problem
+    assert world.judge(scan=lambda text: b"xff-secret" in text)
+    assert "not UTF-8" in world.kept[f"run-{name}"].problem
     assert not world.calls
 
 
@@ -1026,6 +1128,30 @@ def test_another_template_is_another_judge(world: World, monkeypatch: pytest.Mon
     # They answered different questions, which is not the same as to agree.
     assert "**Nothing to compare**" in shown
     assert "Nowhere" not in shown
+
+
+def test_a_judgement_of_another_submission_is_refused(world: World) -> None:
+    world.submit(SOLVED)
+    world.judge()
+    (path,) = world.out.glob("judgements/*/*.json")
+    said = json.loads(path.read_text())
+    path.write_text(json.dumps(said | {"change": world.base}))
+    for use in (world.judge, lambda: world.shown):
+        with pytest.raises(ExperimentChangedError, match="not a scored run here as it was"):
+            use()
+
+
+def test_a_judge_that_is_started_in_another_way_is_another_one(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.submit(SOLVED)
+    world.judge()
+    old = CLIS[Harness.CLAUDE]
+    more = replace(old, argv=lambda model, rules: [*old.argv(model, rules), "--verbose"])
+    monkeypatch.setitem(CLIS, Harness.CLAUDE, more)
+    world.judge()
+    assert len(world.calls) == 2
+    assert len({j.judge.key for j in read_judgements(world.out, world.pack)}) == 2
 
 
 def test_the_same_model_is_asked_again_with_another_template(
