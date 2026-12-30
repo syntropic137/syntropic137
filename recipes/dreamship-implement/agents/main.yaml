@@ -1,0 +1,19 @@
+name: main
+description: Implements one DreamShip OS change and proves it on the build service.
+harness: claude
+model:
+  name: anthropic/claude-opus-5-6
+  effort: high
+# No web tools: the task and the repository are the whole input.
+tools:
+  - Bash
+  - BashOutput
+  - KillShell
+  - Read
+  - Edit
+  - MultiEdit
+  - Write
+  - Glob
+  - Grep
+  - TodoWrite
+  - build-service

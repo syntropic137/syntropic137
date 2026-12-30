@@ -40,6 +40,10 @@ def read_object(text):
     return value
 
 
+# `syn_recipe.tools` reads 4 MiB. In ASCII, as `json.dumps` writes it, a character is a byte.
+LONGEST_ANSWER = 4 * 1024 * 1024 - 1
+
+
 def git(*args):
     """What git printed, or None when it could not answer."""
     try:
@@ -105,25 +109,36 @@ def check_complete(result, ended, unfinished):
         raise NoVerdict(f"the result counts {counts}, but its list of tests has {listed}")
 
 
-def check_subject(result, repo, sha, package, tree):
+def check_subject(result, repo, sha, package, tree, operation):
     """Refuse a result about another repository, package or version of the code."""
     source = result.get("source")
     source = source if isinstance(source, dict) else {}
     same_code = source.get("tree") == tree if tree else source.get("commit") == sha
     if not same_code:
         raise NoVerdict(f"the result is about commit {source.get('commit')}")
-    if result.get("repo") != repo or result.get("packages") != [package]:
-        raise NoVerdict(f"the result is about {result.get('repo')} {result.get('packages')}")
+    # `bs` names the package only once the tests have run, so not for code that does not compile.
+    # For the rest nothing in the result shows it: what ties it to the package is that this call
+    # named it, and that the store held nothing else.
+    ran_tests = operation == "test" and result.get("outcome") != "BUILD_FAIL"
+    is_unnamed = "packages" not in result and not ran_tests
+    packages = [package] if is_unnamed else result.get("packages")
+    if result.get("repo") != repo or packages != [package]:
+        raise NoVerdict(f"the result is about {result.get('repo')} {packages}")
+
+
+def check_operation(result, operation):
+    """Refuse a result of another operation."""
+    # `bs` names every operation but a test, and there the tests themselves have to show it.
+    named = {result[key] for key in ("op", "operation") if key in result}
+    if named != {operation} and (named or operation != "test"):
+        raise NoVerdict(f"the result is about {named or 'no operation'}, not {operation}")
 
 
 def check_verdict(result, code, operation):
-    """Refuse a result that contradicts the exit code or comes from another operation."""
+    """Refuse a result that contradicts the exit code or itself."""
     outcome = result.get("outcome")
     if outcome not in VERDICTS[code]:
         raise NoVerdict(f"bs exited {code} with outcome {outcome}")
-    if result.get("operation", operation) != operation:
-        raise NoVerdict(f"the result is about {result['operation']}, not {operation}")
-    # Today's `bs` does not record the operation, so the tests themselves have to show it.
     if operation != "test":
         if outcome == "TEST_FAIL":
             raise NoVerdict(f"the result is about tests, not {operation}")
@@ -156,9 +171,20 @@ def run_bs(operation, target, package, store):
     )
     print(done.stdout, file=sys.stderr)
     found = list(Path(store).glob("*/result.json"))
-    if len(found) > 1 or (done.returncode in VERDICTS and not found):
-        raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
-    return done, read_object(found[0].read_text()) if found else {}
+    try:
+        if len(found) != 1:
+            raise NoVerdict(f"bs exited {done.returncode} and left {len(found)} results")
+        return done, read_object(found[0].read_text())
+    except Exception:
+        if done.returncode in VERDICTS:
+            raise
+        # Its exit code says enough, for example that the job may still run.
+        return done, {}
+
+
+def spent(result):
+    """The job, and what it cost. That shows whether the pool's cache helped."""
+    return {key: result.get(key) for key in ("job_id", "build_secs", "crates_compiled")}
 
 
 def run(operation, target, package, *, list_tests):
@@ -168,16 +194,26 @@ def run(operation, target, package, *, list_tests):
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
         done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
-        code = done.returncode
+        code, listed = done.returncode, None
         # Only for a verdict: a damaged list must not hide how anything else ended.
-        listed = named_tests(store) if list_tests and code in VERDICTS else None
-    if code in VERDICTS:
-        check_subject(result, repo, sha, package, tree)
-        check_verdict(result, code, operation)
-        if listed:
-            check_complete(result, *listed[1:])
-    answer = {key: result.get(key) for key in ("outcome", "repo", "packages", "counts", "failed")}
-    answer |= {"commit": sha, "reason": result.get("reason"), "job_id": result.get("job_id")}
+        if code in VERDICTS:
+            try:
+                check_subject(result, repo, sha, package, tree, operation)
+                check_operation(result, operation)
+                check_verdict(result, code, operation)
+                if list_tests:
+                    listed = named_tests(store)
+                    check_complete(result, *listed[1:])
+            except Exception as err:
+                # It proves nothing, but it was paid for.
+                return NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"} | spent(result)
+    answer = {key: result.get(key) for key in ("outcome", "repo", "counts", "failed")}
+    answer |= {
+        "packages": [package],
+        "commit": sha,
+        "reason": result.get("reason"),
+    }
+    answer |= spent(result)
     if code == 1:
         answer["log_tail"] = done.stdout[-8000:]
     if listed:
@@ -192,7 +228,14 @@ def main():
     # Everything: an uncaught error would exit 1, which means "the commit failed".
     except Exception as err:
         code, answer = NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"}
-    print(json.dumps(answer))
+    said = json.dumps(answer)
+    if len(said) > LONGEST_ANSWER:
+        # Nobody would read it. What it cost still has to arrive.
+        reason = f"the report has {len(said)} bytes, and only {LONGEST_ANSWER} are read"
+        said = json.dumps({"reason": reason} | spent(answer))
+        # A verdict needs its report. Anything else, such as a job that may still run, stays.
+        code = NO_VERDICT if code in VERDICTS else code
+    print(said)
     return code
 
 

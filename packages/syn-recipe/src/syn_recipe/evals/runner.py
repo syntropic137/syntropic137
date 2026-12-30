@@ -146,6 +146,15 @@ def _started_with(out: Path) -> dict[str, str]:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def experiment_of(out: Path, pack: Pack) -> str:
+    """The id of the experiment in ``out``, which has to be one with this pack."""
+    started = _started_with(out)
+    if "id" not in started or started.get("pack_sha") != pack.sha:
+        msg = f"{out} holds no experiment with this {pack.name}"
+        raise ExperimentChangedError(msg)
+    return started["id"]
+
+
 def _listed(out: Path, name: str) -> list[str]:
     """The lines of a list that every experiment has from its beginning, even if it is empty.
 

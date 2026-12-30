@@ -91,7 +91,8 @@ def _names_a_program(command: str) -> bool:
     return command.startswith("/") or not (command.startswith(".") or set(command) & {"/", ":"})
 
 
-def _load_tool(directory: Path) -> Tool:
+def load_tool(directory: Path) -> Tool:
+    """One tool: a folder that holds ``tool.yaml`` and all it needs."""
     links = [p for p in directory.rglob("*") if p.is_symlink()]
     if directory.is_symlink() or links:
         msg = f"{directory}: a tool may not contain symlinks, they would escape the bundle digest"
@@ -148,7 +149,7 @@ def load_recipe(root: Path) -> RecipeExtensions:
     if tools_dir.is_symlink():
         msg = f"{tools_dir}: may not be a symlink, its target is not part of the recipe"
         raise RecipeError(msg)
-    tools = tuple(_load_tool(d) for d in sorted(tools_dir.iterdir())) if tools_dir.is_dir() else ()
+    tools = tuple(load_tool(d) for d in sorted(tools_dir.iterdir())) if tools_dir.is_dir() else ()
     hooks = _read_hooks(hooks_file.parent)
     recipe_extensions = RecipeExtensions(root=root, hooks=hooks, tools=tools)
     for hook in hooks.hooks if hooks else ():
