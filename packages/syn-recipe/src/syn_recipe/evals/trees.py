@@ -422,12 +422,12 @@ def commit_tree(
         env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
-            tree = source.tree if isinstance(source, Exact) else source
-            env["GIT_WORK_TREE"] = str(tree)
+            env["GIT_WORK_TREE"] = str(source.tree if isinstance(source, Exact) else source)
             _add(source, env)
-            _refuse_repositories(tree, clone, env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
+        if source is not None:
+            _refuse_repositories(Path(env["GIT_WORK_TREE"]), clone, env)
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():

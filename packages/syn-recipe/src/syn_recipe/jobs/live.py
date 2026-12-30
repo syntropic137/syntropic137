@@ -11,6 +11,7 @@ import contextlib
 import json
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.broker import RequestRefusedError, Submission, clean
@@ -26,6 +27,7 @@ from syn_recipe.evals.trees import (
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
+from syn_recipe.jobs.snapshot import Start, start_from
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -100,7 +102,7 @@ def opened(live: Live) -> Iterator[Open]:
     turn, is_over, before = threading.Lock(), threading.Event(), _stored(live.clone)
 
     @contextlib.contextmanager
-    def copied() -> Iterator[Exact]:
+    def copied(start: Start) -> Iterator[Exact]:
         # One at a time: each needs room for the whole project.
         with turn:
             if is_over.is_set():
@@ -112,11 +114,14 @@ def opened(live: Live) -> Iterator[Open]:
             if _stored(live.clone) - before > limits.job_bytes - 2 * limits.most_stored:
                 msg = f"this job may not store more than {limits.job_bytes} bytes for its builds"
                 raise BadFilesError(msg)
-            with live.files.copied(live.clone, base, live.out) as copy:
+            with live.files.copied(live.clone, start, live.out) as copy:
                 yield copy.files
 
     with checked_out(live.clone, live.out) as checkout:
-        submission = Submission(checkout, base, (), "", (), is_over=is_over, copied=copied)
+        start = start_from(checkout, base)
+        submission = Submission(
+            *(checkout, base, (), "", ()), is_over=is_over, copied=partial(copied, start)
+        )
         desk = _desk(live, grants, checkout, submission)
         job = Open(live.client / "tool")
         try:
@@ -124,7 +129,7 @@ def opened(live: Live) -> Iterator[Open]:
                 yield job
         finally:
             # No request is running any more. Also if the caller failed: the agent may have worked.
-            job.done = _finished(live, base, desk)
+            job.done = _finished(live, start, desk)
     if desk.broken:
         raise desk.broken
 
@@ -143,13 +148,13 @@ def _desk(live: Live, grants: dict[str, Grant], checkout: Path, submission: Subm
     return desk
 
 
-def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
+def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
     done: JsonObject = {
         "schema": "syn137.job/v1",
         "job": live.job,
         "agent": live.agent,
         "repo": live.repo,
-        "base": base,
+        "base": start.commit,
         "commit": None,
         # To compare with a commit of the same files that somebody else made.
         "tree": None,
@@ -160,8 +165,8 @@ def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
         "detail": "",
     }
     try:
-        with live.files.copied(live.clone, base, live.out) as copy:
-            commit = commit_tree(live.clone, base, copy.files)
+        with live.files.copied(live.clone, start, live.out) as copy:
+            commit = commit_tree(live.clone, start.commit, copy.files)
             left_out: list[JsonValue] = [printable(n) for n in copy.left_out[:MOST_NAMED]]
         git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
         tree = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)

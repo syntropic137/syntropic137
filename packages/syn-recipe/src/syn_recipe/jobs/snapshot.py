@@ -35,7 +35,10 @@ _CHUNK = 1024 * 1024
 # Git keeps every line of these in memory, at many times its length.
 _RULES = (".gitignore", ".gitattributes")
 # What the smallest object of git takes on a disk, with its header.
-_OBJECT = 4096 + 64
+_OBJECT = 4096 + 128
+# How long a file can get when git writes it: a letter in an encoding of four bytes, and `$Id$`
+# with the name of an object of 64 letters in it.
+_WIDEST, _LONGEST_ID = 4, 71
 # These say something about our own machine, not about the agent's files.
 _OURS = (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM)
 
@@ -55,11 +58,36 @@ class Limits:
     # What the builds of one job may add to our clone, all together. A build needs room for the
     # most that it and the end of the job can store.
     job_bytes: int = 10 * 1024**3
+    # What a build's checkout may take, at the worst that a .gitattributes can make of these files.
+    checkout_bytes: int = 10 * 1024**3
 
     @property
     def most_stored(self) -> int:
         """For one copy. Git may store a file in another encoding, which can be half as long again."""
-        return self.total_bytes * 3 // 2 + self.entries * _OBJECT + self.name_bytes
+        # Two more objects: the directory at the top, and the commit.
+        return self.total_bytes * 3 // 2 + (self.entries + 2) * _OBJECT + self.name_bytes
+
+
+@dataclass(frozen=True)
+class Start:
+    """What the agent began with. Git can store a file in another form than it checks it out."""
+
+    commit: str
+    # Of each file: whether it is a program, and the digest of its bytes in a checkout.
+    files: dict[str, tuple[bool, str]]
+
+
+def start_from(checkout: Path, commit: str) -> Start:
+    """``checkout`` is one of ours, that no agent can reach."""
+    git("checkout", "-q", "--force", "--detach", commit, cwd=checkout)
+    files: dict[str, tuple[bool, str]] = {}
+    for entry in git("ls-tree", "-r", "-z", commit, cwd=checkout).split("\0"):
+        about, _, name = entry.partition("\t")
+        if about.startswith("100"):
+            with (checkout / name).open("rb") as file:
+                is_program = bool(os.fstat(file.fileno()).st_mode & stat.S_IXUSR)
+                files[name] = (is_program, hashlib.file_digest(file, "sha256").hexdigest())
+    return Start(commit, files)
 
 
 @dataclass(frozen=True)
@@ -71,17 +99,17 @@ class Shared:
     limits: Limits = field(default_factory=Limits)
 
     @contextlib.contextmanager
-    def copied(self, clone: Path, base: str, place: Path) -> Iterator[Copy]:
+    def copied(self, clone: Path, start: Start, place: Path) -> Iterator[Copy]:
         """Its files as they are now, without what a ``.gitignore`` keeps out of a commit."""
         with tempfile.TemporaryDirectory(prefix="files-", dir=place) as tmp:
-            copy = Copy(Path(tmp, "tree"), self.limits)
+            copy = Copy(Path(tmp, "tree"), self.limits, start)
             copy.tree.mkdir()
             env = {
                 "GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=clone),
                 "GIT_INDEX_FILE": str(Path(tmp, "index")),
                 "GIT_WORK_TREE": str(copy.tree),
             }
-            git("read-tree", base, cwd=clone, env=env)
+            git("read-tree", start.commit, cwd=clone, env=env)
             with _opened(self.root, self.inside) as top:
                 copy.fill(top, env)
             yield copy
@@ -131,11 +159,15 @@ class Copy:
 
     tree: Path
     limits: Limits
+    start: Start
     # What no commit has, for people to read: what a .gitignore names, and the files of a
     # submodule. A whole directory is one entry.
     left_out: list[str] = field(default_factory=list)
-    # What the base has at each path: its mode and its object.
-    _base: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # All paths of the base, except for directories.
+    _base: set[str] = field(default_factory=set)
+    # The directories that they are in.
+    _above: set[str] = field(default_factory=set)
+    _submodules: set[str] = field(default_factory=set)
     # The files and links to commit. True if the base has exactly the same.
     _taken: dict[str, bool] = field(default_factory=dict)
     _copied: dict[str, bool] = field(default_factory=dict)
@@ -144,54 +176,48 @@ class Copy:
     _entries: int = 0
     _name_bytes: int = 0
     _bytes: int = 0
+    _checkout_bytes: int = 0
     _rule_bytes: int = 0
     _rules_s: float = 0
 
     def fill(self, top: int, env: dict[str, str]) -> None:
         """One level of directories after the other, so that nothing in an ignored one is read."""
-        tracked, submodules = self._tracked(env)
+        self._look_at_the_base(env)
         level = [""]
         for _ in range(self.limits.depth + 1):
             found = [item for place in level for item in self._list(top, place)]
-            # A .gitignore says nothing about what the project already has.
-            ignored = self._ignored([p for p, kind in found if p not in tracked[kind]], env)
+            ignored = self._ignored(found, env)
             for path, kind in found:
-                if path in ignored:
-                    self._leave_out(top, path, kind)
-                else:
-                    self._take(top, path, kind)
-            directories = [p for p, kind in found if kind is _Kind.DIRECTORY and p not in ignored]
-            # Git stores only the name of a submodule's commit. An empty directory keeps that of
-            # the base, and the agent's own repository in there is never asked.
-            level = [path for path in directories if path not in submodules]
-            kept = [path for path in directories if path in submodules]
-            self._kept.update(kept)
-            # Before all others, because a long list is not shown to its end.
-            self.left_out[:0] = [path for path in kept if self._has_files(top, path)]
+                (self._leave_out if path in ignored else self._take)(top, path, kind)
+            level = self._further_down(found, ignored)
             if not level:
                 return
         msg = f"directories more than {self.limits.depth} deep cannot be submitted"
         raise BadFilesError(msg)
+
+    def _further_down(self, found: list[tuple[str, _Kind]], ignored: set[str]) -> list[str]:
+        closed = ignored | self._kept
+        return [path for path, kind in found if kind is _Kind.DIRECTORY and path not in closed]
 
     @property
     def files(self) -> Exact:
         """What nobody changed keeps the base's version, also where a .gitattributes asks for
         another one. A plain ``git add`` does so too, as long as it believes its index."""
         changed = tuple(path for path, is_same in self._taken.items() if not is_same)
-        return Exact(self.tree, changed, tuple(self._base.keys() - self._taken.keys() - self._kept))
+        return Exact(self.tree, changed, tuple(self._base - self._taken.keys() - self._kept))
 
-    def _tracked(self, env: dict[str, str]) -> tuple[dict[_Kind, set[str]], set[str]]:
-        """What the project already has of each kind, and which of its directories are submodules."""
-        files, submodules = set[str](), set[str]()
+    def _look_at_the_base(self, env: dict[str, str]) -> None:
         for entry in git("ls-files", "--stage", "-z", cwd=self.tree, env=env).split("\0"):
             about, _, name = entry.partition("\t")
             if name:
-                mode, blob, _ = about.split()
-                self._base[name] = (mode, blob)
-                (submodules if mode == "160000" else files).add(name)
-        above = {str(place) for name in files | submodules for place in Path(name).parents}
-        directories = files | submodules | above
-        return {_Kind.FILE: files, _Kind.LINK: files, _Kind.DIRECTORY: directories}, submodules
+                self._base.add(name)
+                self._above.update(str(place) for place in Path(name).parents)
+                if about.startswith("160000 "):
+                    self._submodules.add(name)
+
+    def _is_new(self, path: str, kind: _Kind) -> bool:
+        is_above = kind is _Kind.DIRECTORY and path in self._above
+        return not is_above and path not in self._base
 
     @staticmethod
     def _has_files(top: int, place: str) -> bool:
@@ -214,6 +240,13 @@ class Copy:
                 self._copy_file(top, path)
             if path in self._copied:
                 self._taken[path] = self._copied[path]
+        elif path in self._submodules:
+            # Git stores only the name of a submodule's commit. An empty directory keeps that of
+            # the base, and the agent's own repository in there is never asked.
+            self._kept.add(path)
+            if self._has_files(top, path):
+                # Before all others, because a long list is not shown to its end.
+                self.left_out.insert(0, path)
 
     def _list(self, top: int, place: str) -> list[tuple[str, _Kind]]:
         """What is in ``place``. Git needs its directories and its rules in the copy to judge it."""
@@ -252,8 +285,9 @@ class Copy:
             msg = f"{place} is a repository of its own, whose files would not be submitted"
             raise BadFilesError(msg)
 
-    def _ignored(self, paths: list[str], env: dict[str, str]) -> set[str]:
-        """Which of these git keeps out."""
+    def _ignored(self, found: list[tuple[str, _Kind]], env: dict[str, str]) -> set[str]:
+        """Which of these git keeps out. A .gitignore says nothing about what the base has."""
+        paths = [path for path, kind in found if self._is_new(path, kind)]
         if not paths:
             return set()
         started = time.monotonic()
@@ -296,19 +330,25 @@ class Copy:
                     msg = "a file changed into something else while it was read"
                     raise BadFilesError(msg)
                 is_program = bool(about.st_mode & stat.S_IXUSR)
-                before = self._base.get(path, ("", ""))
-                # The name that git gives to these bytes if nothing converts them.
-                kind = "sha256" if len(before[1]) == 64 else "sha1"
-                blob = hashlib.new(kind, b"blob %d\0" % about.st_size, usedforsecurity=False)
+                digest = hashlib.sha256()
                 target = os.open(self.tree / path, _NEW_FILE, 0o600)
                 with open(target, "wb") as copy:  # noqa: PTH123
                     while chunk := file.read(_CHUNK):
                         self._count_bytes(len(chunk), is_rule=name in _RULES)
+                        self._count_checkout(chunk)
                         copy.write(chunk)
-                        blob.update(chunk)
+                        digest.update(chunk)
                     os.fchmod(target, 0o755 if is_program else 0o644)
-                now = ("100755" if is_program else "100644", blob.hexdigest())
-                self._copied[path] = now == before
+                now = (is_program, digest.hexdigest())
+                self._copied[path] = now == self.start.files.get(path)
+
+    def _count_checkout(self, chunk: bytes) -> None:
+        # A line can get one more character at its end.
+        longest = len(chunk) + chunk.count(b"\n") + _LONGEST_ID * chunk.count(b"$Id")
+        self._checkout_bytes += _WIDEST * longest
+        if self._checkout_bytes > self.limits.checkout_bytes:
+            msg = f"files that may take more than {self.limits.checkout_bytes} bytes in a checkout"
+            raise BadFilesError(f"{msg} cannot be submitted")
 
     def _count_bytes(self, more: int, *, is_rule: bool) -> None:
         self._bytes += more

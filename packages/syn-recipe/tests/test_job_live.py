@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -19,11 +21,12 @@ from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git
 from syn_recipe.jobs import live, snapshot
 from syn_recipe.jobs.live import Live, copy_history, opened
 from syn_recipe.jobs.registry import NotSettledError
-from syn_recipe.jobs.snapshot import Copy, Limits, Shared
+from syn_recipe.jobs.run import checked_out
+from syn_recipe.jobs.snapshot import Copy, Limits, Shared, start_from
 from syn_recipe.loader import load_recipe
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -66,8 +69,28 @@ class Platform:
             out=self.ours / "job",
         )
 
+    @contextmanager
+    def copied(self) -> Iterator[Copy]:
+        with checked_out(self.clone, self.ours) as checkout:
+            start = start_from(checkout, self.base)
+        with self.files.copied(self.clone, start, self.ours) as copy:
+            yield copy
+
+    def started_again(self) -> None:
+        """What the project has now is the base."""
+        git("add", "-A", cwd=self.project)
+        git("commit", "-q", "-m", "more", cwd=self.project)
+        self.clone = self.ours / "clone-2"
+        self.base = copy_history(self.project, URL, self.clone)
+
+    def same_as_git(self, sha: str) -> bool:
+        """Whether a plain ``git add -A`` of the agent gives the same."""
+        git("add", "-A", cwd=self.project)
+        mine = git("write-tree", cwd=self.project)
+        return git("rev-parse", f"{sha}^{{tree}}", cwd=self.clone) == mine
+
     def commit(self) -> str:
-        with self.files.copied(self.clone, self.base, self.ours) as copy:
+        with self.copied() as copy:
             return commit_tree(self.clone, self.base, copy.files)
 
     def in_commit(self, sha: str) -> dict[str, str]:
@@ -185,20 +208,32 @@ def test_who_waits_when_the_job_ends_is_not_copied_for(
     assert (len(copies), codes.count(0), codes.count(1)) == (2, 0, 0)
 
 
-def test_there_is_an_end_to_what_a_job_stores(platform: Platform) -> None:
-    limits = Limits(entries=100, name_bytes=9_000, total_bytes=100_000, job_bytes=1_500_000)
+@pytest.mark.parametrize(
+    ("limits", "small", "big"),
+    [
+        (
+            Limits(entries=100, name_bytes=9_000, total_bytes=100_000, job_bytes=1_500_000),
+            *(80, 90_000),
+        ),
+        # The directory and the commit are as large as the files here.
+        (Limits(entries=5, name_bytes=100, total_bytes=100, job_bytes=62_000), 1, 20),
+    ],
+)
+def test_there_is_an_end_to_what_a_job_stores(
+    platform: Platform, limits: Limits, small: int, big: int
+) -> None:
     platform.files = replace(platform.files, limits=limits)
     before = live._stored(platform.clone)
     with opened(platform.live()) as job:
         for _ in range(3):
             # Git needs a whole block for each of the small ones.
-            for n in range(80):
+            for n in range(small):
                 (platform.project / f"small-{n}").write_bytes(os.urandom(4))
-            (platform.project / "big").write_bytes(os.urandom(90_000))
+            (platform.project / "big").write_bytes(os.urandom(big))
             code, said = _tool(job.client, "builder", "test", "package=core")
         assert code == 2
         assert "may not store more than" in str(said["detail"])
-        (platform.project / "big").write_bytes(os.urandom(90_000))
+        (platform.project / "big").write_bytes(os.urandom(big))
     assert live._stored(platform.clone) - before <= limits.job_bytes
     # The last files are still recorded.
     names = git("ls-tree", "-r", "--name-only", str(job.done["commit"]), cwd=platform.clone)
@@ -217,7 +252,7 @@ def test_the_copy_is_what_a_commit_would_hold(platform: Platform) -> None:
     (project / "target/debug/big").write_text("x")
     (project / "new/trace.log").write_text("x")
     (project / "value.txt").unlink()
-    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+    with platform.copied() as copy:
         sha = commit_tree(platform.clone, platform.base, copy.files)
         assert copy.left_out == ["target", "new/trace.log"]
         assert not (copy.tree / "target").exists()
@@ -248,7 +283,7 @@ def test_an_ignored_file_that_the_project_has_is_copied(platform: Platform) -> N
 
 def test_a_link_is_a_link_and_never_what_it_leads_to(platform: Platform) -> None:
     (platform.project / "leak").symlink_to(platform.ours / "secret")
-    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+    with platform.copied() as copy:
         assert (copy.tree / "leak").is_symlink()
     with pytest.raises(BadFilesError, match="symlink"):
         platform.commit()
@@ -350,6 +385,20 @@ def test_a_repository_inside_is_refused(platform: Platform, kind: str) -> None:
         platform.commit()
 
 
+def test_a_repository_in_a_place_that_is_left_out_harms_nobody(platform: Platform) -> None:
+    """As the evals submit: from the files where they are, without the hidden tests."""
+    inner = platform.project / "inner"
+    inner.mkdir()
+    git("init", "-q", cwd=inner)
+    (inner / "file").write_text("x")
+    git("add", "-A", cwd=inner)
+    git("commit", "-q", "-m", "inner", cwd=inner)
+    with pytest.raises(BadFilesError, match="repository of its own"):
+        commit_tree(platform.clone, platform.base, platform.project)
+    sha = commit_tree(platform.clone, platform.base, platform.project, leave_out=("inner",))
+    assert "inner" not in platform.in_commit(sha)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
 @pytest.mark.parametrize("name", ["closed", "value.txt"])
 def test_what_cannot_be_read_is_not_left_out_in_silence(platform: Platform, name: str) -> None:
@@ -373,6 +422,7 @@ def test_what_cannot_be_read_is_not_left_out_in_silence(platform: Platform, name
         (Limits(total_bytes=30), "more than 30 bytes"),
         (Limits(rule_bytes=3), "files of more than 3 bytes"),
         (Limits(rules_s=0), "in reasonable time"),
+        (Limits(checkout_bytes=4 * 100), "more than 400 bytes in a checkout"),
     ],
 )
 def test_there_is_an_end_to_how_much_is_copied(
@@ -381,6 +431,8 @@ def test_there_is_an_end_to_how_much_is_copied(
     (platform.project / "a/b/c").mkdir(parents=True)
     (platform.project / "a/b/c/d").write_text("x")
     (platform.project / "a/link").symlink_to("x" * 40)
+    # Git can put the name of the file's object into each of these.
+    (platform.project / "a/names").write_text("$Id$" * 2)
     platform.files = replace(platform.files, limits=limits)
     with pytest.raises(BadFilesError, match=says):
         platform.commit()
@@ -404,7 +456,7 @@ def test_rules_that_are_ignored_themselves_still_count(platform: Platform) -> No
     (src / ".gitignore").write_text(".gitignore\n*.tmp\n!keep.log\n")
     for name in ("a.tmp", "keep.log", "more/b.tmp", "more/keep.log", "more/main"):
         (src / name).write_text("x")
-    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+    with platform.copied() as copy:
         sha = commit_tree(platform.clone, platform.base, copy.files)
         assert copy.left_out == [
             *("cache/.gitignore", "cache/v", "src/.gitignore", "src/a.tmp"),
@@ -440,10 +492,7 @@ def test_a_new_rule_changes_only_the_files_that_the_agent_changed(platform: Plat
         (platform.project / name).write_bytes(b"a\r\n")
         # Git reads a file again that is as new as its index, and would then convert it.
         os.utime(platform.project / name, (1_600_000_000, 1_600_000_000))
-    git("add", "-A", cwd=platform.project)
-    git("commit", "-q", "-m", "lines", cwd=platform.project)
-    platform.clone = platform.ours / "clone-2"
-    platform.base = copy_history(platform.project, URL, platform.clone)
+    platform.started_again()
     (platform.project / ".gitattributes").write_text("*.txt text eol=lf\n")
     (platform.project / "edited.txt").write_bytes(b"ab\r\n")
     sha = platform.commit()
@@ -452,10 +501,28 @@ def test_a_new_rule_changes_only_the_files_that_the_agent_changed(platform: Plat
         for name in ("old.txt", "edited.txt")
     ]
     assert sizes == ["3", "3"]
-    assert git("cat-file", "-s", f"{platform.base}:edited.txt", cwd=platform.clone) == "3"
-    git("add", "-A", cwd=platform.project)
-    mine = git("write-tree", cwd=platform.project)
-    assert git("rev-parse", f"{sha}^{{tree}}", cwd=platform.clone) == mine
+    assert platform.same_as_git(sha)
+
+
+def test_a_file_that_git_checks_out_in_another_form_is_compared_in_that_form(
+    platform: Platform,
+) -> None:
+    rules = "*.txt text eol=crlf\n*.wide working-tree-encoding=UTF-16LE\n"
+    (platform.project / ".gitattributes").write_text(rules)
+    (platform.project / "old.txt").write_bytes(b"a\r\n")
+    (platform.project / "a.wide").write_bytes("AB".encode("utf-16-le"))
+    os.utime(platform.project / "old.txt", (1_600_000_000, 1_600_000_000))
+    platform.started_again()
+    # The bytes that git stores for "AB", which are one other letter in this encoding.
+    (platform.project / "a.wide").write_bytes(b"AB")
+    sha = platform.commit()
+    assert platform.in_commit(sha)["a.wide"] == b"AB".decode("utf-16-le")
+    assert platform.same_as_git(sha)
+    git("checkout", "-q", "--", "a.wide", cwd=platform.project)
+    (platform.project / ".gitattributes").unlink()
+    sha = platform.commit()
+    # Two characters, as in the base: nobody touched it.
+    assert git("cat-file", "-s", f"{sha}:old.txt", cwd=platform.clone) == "2"
 
 
 def test_what_became_something_else_is_committed_so(platform: Platform) -> None:
@@ -463,10 +530,7 @@ def test_what_became_something_else_is_committed_so(platform: Platform) -> None:
         (platform.project / name).write_text("x")
     (platform.project / "place").mkdir()
     (platform.project / "place/inside").write_text("x")
-    git("add", "-A", cwd=platform.project)
-    git("commit", "-q", "-m", "more", cwd=platform.project)
-    platform.clone = platform.ours / "clone-2"
-    platform.base = copy_history(platform.project, URL, platform.clone)
+    platform.started_again()
     (platform.project / "gone").unlink()
     (platform.project / "tool").chmod(0o755)
     (platform.project / "file").unlink()
@@ -476,9 +540,7 @@ def test_what_became_something_else_is_committed_so(platform: Platform) -> None:
     (platform.project / "place").rmdir()
     (platform.project / "place").write_text("z")
     sha = platform.commit()
-    git("add", "-A", cwd=platform.project)
-    mine = git("write-tree", cwd=platform.project)
-    assert git("rev-parse", f"{sha}^{{tree}}", cwd=platform.clone) == mine
+    assert platform.same_as_git(sha)
     assert {"file/inside", "place", "tool"} < set(platform.in_commit(sha))
 
 
@@ -504,12 +566,18 @@ def test_a_submodule_stays_at_the_commit_of_the_base(platform: Platform) -> None
     platform.base = copy_history(platform.project, URL, platform.clone)
     (platform.project / "vendor/lib/file").write_text("changed")
     (platform.project / "a.log").write_text("x")
-    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+    with platform.copied() as copy:
         sha = commit_tree(platform.clone, platform.base, copy.files)
         # First, although the other one was found sooner.
         assert copy.left_out == ["vendor/lib", "a.log"]
     trees = [git("rev-parse", f"{c}^{{tree}}", cwd=platform.clone) for c in (sha, platform.base)]
     assert trees[0] == trees[1]
+    # Not a submodule any more, so it is a file of the project like any other.
+    shutil.rmtree(platform.project / "vendor/lib")
+    (platform.project / "vendor/lib").write_text("a file")
+    with (platform.project / ".gitignore").open("a") as rules:
+        rules.write("vendor/lib\n")
+    assert platform.in_commit(platform.commit())["vendor/lib"] == "a file"
 
 
 def test_a_strange_name_is_only_a_name(platform: Platform) -> None:
