@@ -141,8 +141,10 @@ services:
 
 In `.env`: `SYN_RECIPES_DIR=/recipes`, `SYN_RECIPES_REGISTRY=/recipe-tools/registry.yaml` and
 `SYN_RECIPES_RECORDS_DIR=/recipe-records`. With the run queue on, the `executor` service needs the same
-volumes. Write the registry with `python -m syn_recipe.jobs register` in that container, because it
-keeps the programs' paths and digests. Without these settings a phase that names a recipe is refused.
+volumes. Run `python -m syn_recipe.jobs register` in that container, because the entry that it prints
+has the tool's directory in there and the digests of the programs in there. Put it into
+`./recipe-tools/registry.yaml` on the host, since the container cannot write to that mount. Without
+these settings a phase that names a recipe is refused.
 
 **Register only programs here that send the work elsewhere**, for example a small client of a build
 service on another machine. A registered program runs in this container as the platform's own user, so
