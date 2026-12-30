@@ -13,8 +13,16 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.broker import Submission, clean
-from syn_recipe.evals.trees import GitError, check_clone, commit_tree, git, printable, write_whole
+from syn_recipe.evals.broker import RequestRefusedError, Submission, clean
+from syn_recipe.evals.trees import (
+    BadFilesError,
+    GitError,
+    check_clone,
+    commit_tree,
+    git,
+    printable,
+    write_whole,
+)
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
@@ -86,23 +94,41 @@ def opened(live: Live) -> Iterator[Open]:
     live.out.mkdir(mode=0o700, parents=True)
     # Of an earlier job, or put there by the project: its files would be used instead of ours.
     live.client.mkdir()
-    turn = threading.Lock()
+    turn, is_over, before = threading.Lock(), threading.Event(), _stored(live.clone)
 
     @contextlib.contextmanager
     def copied() -> Iterator[Path]:
         # One at a time: each needs room for the whole project.
-        with turn, live.files.copied(live.clone, base, live.out) as copy:
-            yield copy.tree
+        with turn:
+            if is_over.is_set():
+                # The end of the job waits for everyone who is in this line.
+                msg = "the job is over"
+                raise RequestRefusedError(msg)
+            if _stored(live.clone) - before > live.files.limits.job_bytes:
+                msg = f"this job has already built more than {live.files.limits.job_bytes} bytes"
+                raise BadFilesError(msg)
+            with live.files.copied(live.clone, base, live.out) as copy:
+                yield copy.tree
 
     with checked_out(live.clone, live.out) as checkout:
-        desk = _desk(live, grants, checkout, Submission(checkout, base, (), "", (), copied=copied))
-        with desk.open(live.client, live.client_python, leave=True) as client:
-            job = Open(client)
-            yield job
-        # No request is running any more.
-        job.done = _finished(live, base, desk)
+        submission = Submission(checkout, base, (), "", (), is_over=is_over, copied=copied)
+        desk = _desk(live, grants, checkout, submission)
+        job = Open(live.client / "tool")
+        try:
+            with desk.open(live.client, live.client_python, leave=True):
+                yield job
+        finally:
+            # No request is running any more. Also if the caller failed: the agent may have worked.
+            job.done = _finished(live, base, desk)
     if desk.broken:
         raise desk.broken
+
+
+def _stored(clone: Path) -> int:
+    """The bytes of all objects, also of those that no commit uses."""
+    said = git("count-objects", "-v", cwd=clone).splitlines()
+    sizes = dict(line.split(": ", 1) for line in said)
+    return 1024 * sum(int(sizes[kind]) for kind in ("size", "size-pack", "size-garbage"))
 
 
 def _desk(live: Live, grants: dict[str, Grant], checkout: Path, submission: Submission) -> Desk:
@@ -126,7 +152,7 @@ def _finished(live: Live, base: str, desk: Desk) -> JsonObject:
     }
     try:
         with live.files.copied(live.clone, base, live.out) as copy:
-            commit = commit_tree(live.clone, base, copy.tree)
+            commit = commit_tree(live.clone, base, copy.tree, is_exact=True)
             left_out: list[JsonValue] = [printable(n) for n in copy.left_out[:MOST_NAMED]]
         git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
     except (GitError, OSError) as err:

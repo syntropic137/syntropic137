@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -65,7 +68,7 @@ class Platform:
 
     def commit(self) -> str:
         with self.files.copied(self.clone, self.base, self.ours) as copy:
-            return commit_tree(self.clone, self.base, copy.tree)
+            return commit_tree(self.clone, self.base, copy.tree, is_exact=True)
 
     def in_commit(self, sha: str) -> dict[str, str]:
         names = git("ls-tree", "-r", "-z", "--name-only", sha, cwd=self.clone).split("\0")
@@ -140,6 +143,60 @@ def test_the_end_of_a_job_removes_no_socket_of_another(platform: Platform) -> No
     assert (other / "tool.sock").exists()
 
 
+def test_a_caller_that_fails_still_gets_a_record(platform: Platform) -> None:
+    (platform.project / "value.txt").write_text("good\n")
+
+    def fail() -> None:
+        with opened(platform.live()) as job:
+            assert _tool(job.client, "builder", "test", "package=core")[0] == 0
+            msg = "the container is gone"
+            raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="the container is gone"):
+        fail()
+    done = json.loads((platform.ours / "job/job.json").read_text())
+    assert done["passed"] == ["builder test core"]
+
+
+def test_who_waits_when_the_job_ends_is_not_copied_for(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copying, go_on, copies = threading.Event(), threading.Event(), list[int]()
+    real = Shared.copied
+
+    def slow(self: Shared, clone: Path, base: str, place: Path) -> object:
+        copies.append(1)
+        copying.set()
+        go_on.wait(20)
+        return real(self, clone, base, place)
+
+    monkeypatch.setattr(Shared, "copied", slow)
+    with ThreadPoolExecutor() as pool:
+        with opened(platform.live()) as job:
+            asks = [
+                pool.submit(_tool, job.client, "builder", "test", "package=core") for _ in range(4)
+            ]
+            assert copying.wait(20)
+            # Long enough for the others to be in line.
+            time.sleep(2)
+            threading.Timer(1, go_on.set).start()
+        codes = [ask.result()[0] for ask in asks]
+    # One for the agent and one for the end, and nothing was built after the end.
+    assert (len(copies), codes.count(0), codes.count(1)) == (2, 0, 0)
+
+
+def test_there_is_an_end_to_what_a_job_stores(platform: Platform) -> None:
+    platform.files = replace(platform.files, limits=Limits(job_bytes=8 * 1024))
+    with opened(platform.live()) as job:
+        (platform.project / "big").write_bytes(os.urandom(64 * 1024))
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 1
+        _, said = _tool(job.client, "builder", "test", "package=core")
+    assert "already built more than" in str(said["detail"])
+    # The last files are still recorded.
+    names = git("ls-tree", "-r", "--name-only", str(job.done["commit"]), cwd=platform.clone)
+    assert "big" in names.splitlines()
+
+
 # --- the copy -----------------------------------------------------------------
 
 
@@ -153,7 +210,7 @@ def test_the_copy_is_what_a_commit_would_hold(platform: Platform) -> None:
     (project / "new/trace.log").write_text("x")
     (project / "value.txt").unlink()
     with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
-        sha = commit_tree(platform.clone, platform.base, copy.tree)
+        sha = commit_tree(platform.clone, platform.base, copy.tree, is_exact=True)
         assert copy.left_out == ["target", "new/trace.log"]
         assert not (copy.tree / "target").exists()
     assert set(platform.in_commit(sha)) == {".gitignore", "new/deep/run.sh"}
@@ -304,6 +361,9 @@ def test_what_cannot_be_read_is_not_left_out_in_silence(platform: Platform, name
         (Limits(entries=3), "more than 3 files"),
         (Limits(total_bytes=3), "more than 3 bytes"),
         (Limits(depth=2), "more than 2 deep"),
+        (Limits(name_bytes=20), "names of more than 20 bytes"),
+        (Limits(rule_bytes=3), "files of more than 3 bytes"),
+        (Limits(rules_s=0), "in reasonable time"),
     ],
 )
 def test_there_is_an_end_to_how_much_is_copied(
@@ -314,6 +374,59 @@ def test_there_is_an_end_to_how_much_is_copied(
     platform.files = replace(platform.files, limits=limits)
     with pytest.raises(BadFilesError, match=says):
         platform.commit()
+
+
+def test_the_deepest_directory_that_is_allowed_can_be_submitted(platform: Platform) -> None:
+    (platform.project / "a/b").mkdir(parents=True)
+    (platform.project / "a/b/c").write_text("x")
+    platform.files = replace(platform.files, limits=Limits(depth=2))
+    assert "a/b/c" in platform.in_commit(platform.commit())
+
+
+def test_rules_that_are_ignored_themselves_still_count(platform: Platform) -> None:
+    # Many tools leave a directory like this one.
+    cache = platform.project / "cache"
+    (cache / "v/deep").mkdir(parents=True)
+    (cache / ".gitignore").write_text("*\n")
+    (cache / "v/deep/data").write_text("x")
+    src = platform.project / "src"
+    (src / "more").mkdir(parents=True)
+    (src / ".gitignore").write_text(".gitignore\n*.tmp\n!keep.log\n")
+    for name in ("a.tmp", "keep.log", "more/b.tmp", "more/keep.log", "more/main"):
+        (src / name).write_text("x")
+    with platform.files.copied(platform.clone, platform.base, platform.ours) as copy:
+        sha = commit_tree(platform.clone, platform.base, copy.tree, is_exact=True)
+        assert copy.left_out == [
+            *("cache/.gitignore", "cache/v", "src/.gitignore", "src/a.tmp"),
+            "src/more/b.tmp",
+        ]
+    new = {n for n in platform.in_commit(sha) if n.startswith(("cache", "src"))}
+    assert new == {"src/keep.log", "src/more/keep.log", "src/more/main"}
+
+
+def test_a_strange_name_is_only_a_name(platform: Platform) -> None:
+    names = {":(top)x", "*", "-f", "a\nb", "!c", "#d", " e ", "\\f", 'g"h'}
+    for name in names:
+        (platform.project / name).write_text("x")
+    (platform.project / "i\nj.log").write_text("x")
+    listed = git("ls-tree", "-r", "-z", "--name-only", platform.commit(), cwd=platform.clone)
+    assert {*listed.split("\0")} - {"", ".gitignore", "value.txt"} == names
+
+
+def test_a_name_that_comes_twice_writes_through_no_link(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory that changes while it is read can list one so."""
+    real = Copy._list
+
+    def twice(self: Copy, top: int, place: str) -> list[tuple[str, snapshot._Kind]]:
+        (self.tree / "value.txt").symlink_to(platform.ours / "secret")
+        return real(self, top, place)
+
+    monkeypatch.setattr(Copy, "_list", twice)
+    with pytest.raises(BadFilesError):
+        platform.commit()
+    assert (platform.ours / "secret").read_text() == SECRET
 
 
 def test_what_is_ignored_does_not_count(platform: Platform) -> None:

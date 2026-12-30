@@ -181,7 +181,7 @@ class Submission:
     package: str
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
-    # Where to read the files, if not in the workspace itself.
+    # Where to read exactly the files to commit, if not in the workspace itself.
     copied: Callable[[], AbstractContextManager[Path]] | None = None
 
     def files(self) -> AbstractContextManager[Path]:
@@ -392,7 +392,11 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
     try:
         with submission.files() as source:
             commit = commit_tree(
-                builder.checkout, submission.base, source, leave_out=submission.leave_out
+                builder.checkout,
+                submission.base,
+                source,
+                is_exact=submission.copied is not None,
+                leave_out=submission.leave_out,
             )
         with builder.turn:
             if submission.is_over.is_set():

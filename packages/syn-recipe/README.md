@@ -114,7 +114,9 @@ The agent can change that directory at any moment, and the platform sees more th
 So **nothing of ours reads those files where they are**. Each build and the end of the job take a
 copy first (`jobs/snapshot.py`): every directory and file is opened from the one above it, never
 through a link, and git works only on the copy. What a `.gitignore` names is not copied, a repository
-inside the project is refused, and so are more than 200,000 files, 2 GiB or 100 levels.
+inside the project is refused, and so is more than `Limits` allows: 200,000 files, 2 GiB, 100 levels,
+and 10 GiB for all builds of a job together. A copy of 16,000 files and 360 MB takes about 4 s, and
+its commit 3 s.
 
 `run` does not do this. Its command already runs as you.
 

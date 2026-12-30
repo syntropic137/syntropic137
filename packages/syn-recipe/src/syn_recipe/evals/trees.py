@@ -98,15 +98,28 @@ def check_path() -> None:
 
 
 def git(
-    *args: str, cwd: Path, env: dict[str, str] | None = None, limit_s: float | None = None
+    *args: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    limit_s: float | None = None,
+    told: str = "",
+    fine: tuple[int, ...] = (0,),
 ) -> str:
-    return _git(*args, cwd=cwd, env=env, limit_s=limit_s)[0]
+    return _git(*args, cwd=cwd, env=env, limit_s=limit_s, told=told, fine=fine)[0]
 
 
 def _git(
-    *args: str, cwd: Path, env: dict[str, str] | None, limit_s: float | None
+    *args: str,
+    cwd: Path,
+    env: dict[str, str] | None,
+    limit_s: float | None,
+    told: str = "",
+    fine: tuple[int, ...] = (0,),
 ) -> tuple[str, str]:
-    """What git said, and what it complained about although it succeeded."""
+    """What git said, and what it complained about although it succeeded.
+
+    ``told`` is its input, and ``fine`` are the exit codes that are no failure.
+    """
     check_path()
     # Without the caller's GIT_*: one can name another repository, index or template.
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -114,6 +127,7 @@ def _git(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
         env={**inherited, **_ENV, **(env or {})},
+        input=told.encode("utf-8", "surrogateescape"),
         capture_output=True,
         check=False,
         timeout=limit_s,
@@ -121,7 +135,7 @@ def _git(
     # The name of a file need not be UTF-8, and can hold any line break. So no text mode, which
     # would change one, and no strip().
     said, problem = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))
-    if done.returncode != 0:
+    if done.returncode not in fine:
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
     return said.removesuffix("\n"), problem
@@ -367,6 +381,7 @@ def commit_tree(
     base: str,
     source: Path | None = None,
     *,
+    is_exact: bool = False,
     leave_out: tuple[str, ...] = (),
     take_from: str | None = None,
     take: tuple[str, ...] = (),
@@ -374,7 +389,8 @@ def commit_tree(
     """Commit a tree on top of ``base`` in ``clone`` and return its sha.
 
     The tree is ``source``'s files (or ``base`` itself), without ``leave_out``, and with
-    every path in ``take`` replaced by its version at ``take_from``.
+    every path in ``take`` replaced by its version at ``take_from``. If ``source`` ``is_exact``,
+    its ``.gitignore`` files keep nothing out.
     """
     git_dir = git("rev-parse", "--absolute-git-dir", cwd=clone)
     with tempfile.TemporaryDirectory() as tmp:
@@ -382,7 +398,8 @@ def commit_tree(
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
             env["GIT_WORK_TREE"] = str(source)
-            _read_files("add", "-A", ".", source=source, env=env)
+            how = ("-A", "-f") if is_exact else ("-A",)
+            _read_files("add", *how, ".", source=source, env=env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
         if source is not None:
