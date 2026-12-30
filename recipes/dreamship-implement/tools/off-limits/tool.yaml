@@ -1,0 +1,4 @@
+name: off-limits
+description: Refuses edits to files an agent may not change, and a finish that leaves one changed.
+command: ./off_limits.py
+protocol: subprocess

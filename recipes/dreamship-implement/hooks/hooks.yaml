@@ -1,0 +1,22 @@
+schema: apss.recipe-hooks/v1
+required_capabilities: [pre_tool_block, pre_tool_fail_closed, stop_continue]
+hooks:
+  - id: off-limits
+    description: An agent cannot push a workflow, and only its owner relaxes a baseline.
+    event: pre-tool
+    match:
+      tools: [write, edit]
+      paths: [".github/workflows/**", "harness/sensors/baseline.json"]
+    run: { tool: off-limits }
+    effect: block
+    on_failure: deny
+    timeout_ms: 5000
+  - id: off-limits-at-the-end
+    description: The same for what a shell command wrote.
+    event: stop
+    run: { tool: off-limits }
+    effect: continue
+    on_failure: warn
+    timeout_ms: 20000
+    max_continuations: 2
+    verify_after_exit: true

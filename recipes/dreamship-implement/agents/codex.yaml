@@ -1,0 +1,16 @@
+name: codex
+description: Implements one DreamShip OS change and proves it on the build service.
+harness: codex
+model:
+  name: openai/gpt-6.3-astra
+  effort: high
+# No web tools: the task and the repository are the whole input.
+tools:
+  - shell
+  - shell_command
+  - exec_command
+  - write_stdin
+  - apply_patch
+  - update_plan
+  - view_image
+  - build-service

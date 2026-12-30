@@ -131,7 +131,7 @@ A task is refused if git changes a file at `base` that nobody touched, because i
 to it (`git add --renormalize .` shows which): doing nothing could then solve the task.
 
 A submission with a new or changed symlink is `unresolved` and is never built: a build could follow it
-to the hidden tests or out of the tree. The same goes for files that git cannot commit, such as an empty repository inside the workspace, and
+to the hidden tests or out of the tree. The same goes for files that git cannot commit, for a repository inside the workspace, and
 for a new file whose path in the project has more than 2000 bytes.
 
 ## How a run is graded

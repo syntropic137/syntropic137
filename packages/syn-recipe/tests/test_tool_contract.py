@@ -47,6 +47,10 @@ if code in (0, 1, 3):
         },
         "job_id": "job-1",
     }
+    if operation != "test":
+        # The real client counts nothing here, and names the operation but not the package.
+        result = {k: v for k, v in result.items() if k not in ("packages", "counts")}
+        result |= {"op": operation}
     (job / "result.json").write_text(
         json.dumps(result | json.loads(os.environ.get("FAKE_RESULT", "{}")))[: int(os.environ.get("FAKE_CUT", "9999"))]
     )
@@ -135,8 +139,88 @@ def test_a_build_result_does_not_answer_for_the_tests(
         assert call(build_service, "build", GOOD).outcome is ExitClass.PASS
     for code in "01":
         monkeypatch.setenv("FAKE_EXIT", code)
-        monkeypatch.setenv("FAKE_RESULT", '{"operation": "build"}')
+        monkeypatch.setenv("FAKE_RESULT", '{"op": "build"}')
         assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_report_that_proves_nothing_still_says_what_it_cost(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counts = '"counts": {"passed": 1, "failed": 0, "ignored": 0}'
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", f'{{{counts}, "build_secs": 1.5, "crates_compiled": 7}}')
+    result = call(build_service, "test-report", GOOD)
+    assert result.outcome is ExitClass.NO_VERDICT
+    spent = {key: result.data[key] for key in ("job_id", "build_secs", "crates_compiled")}
+    assert spent == {"job_id": "job-1", "build_secs": 1.5, "crates_compiled": 7}
+
+
+def test_a_report_that_is_too_long_still_says_what_it_cost(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long = FAKE_BS.replace('"core::one"', '"core::" + "o" * 4_300_000')
+    (tmp_path / "bin/bs").write_text(long)
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_RESULT", '{"build_secs": 1.5}')
+    result = call(build_service, "test-report", GOOD)
+    assert (result.outcome, "bytes" in result.data["reason"]) == (ExitClass.NO_VERDICT, True)
+    assert (result.data["job_id"], result.data["build_secs"]) == ("job-1", 1.5)
+
+
+def test_a_long_reason_does_not_hide_that_a_job_may_still_run(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(
+        fake.replace('"job_id"', '"reason": "x" * 4_300_000, "job_id"')
+    )
+    monkeypatch.setenv("FAKE_EXIT", "4")
+    monkeypatch.setenv("FAKE_CUT", "9999999")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["job_id"]) == (ExitClass.UNKNOWN, "job-1")
+
+
+def test_a_damaged_result_does_not_hide_that_a_job_may_still_run(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FAKE_BS.replace("in (0, 1, 3)", "in (0, 1, 3, 4)").replace("3: ", '4: "INFRA", 3: ')
+    (tmp_path / "bin/bs").write_text(fake)
+    monkeypatch.setenv("FAKE_CUT", "20")
+    monkeypatch.setenv("FAKE_EXIT", "4")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.UNKNOWN
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+def test_a_test_report_does_not_answer_for_anything_else(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = tmp_path / "bin/bs"
+    fake.write_text(FAKE_BS.replace('operation != "test"', "False"))
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    assert call(build_service, "test", GOOD).outcome is ExitClass.PASS
+    for operation in ("build", "check", "clippy", "doc"):
+        assert call(build_service, operation, GOOD).outcome is ExitClass.NO_VERDICT
+    monkeypatch.setenv("FAKE_RESULT", '{"operation": "build"}')
+    assert call(build_service, "test", GOOD).outcome is ExitClass.NO_VERDICT
+
+
+@pytest.mark.parametrize("operation", ["build", "check", "clippy", "doc"])
+def test_an_operation_without_tests_gets_its_verdict(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    result = call(build_service, operation, GOOD)
+    assert (result.outcome, result.data["packages"]) == (ExitClass.PASS, ["core"])
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", '{"outcome": "BUILD_FAIL"}')
+    assert call(build_service, operation, GOOD).outcome is ExitClass.FAIL
+    # About another operation, another package, or without a word on either.
+    others = ('{"op": "test"}', '{"packages": ["other"]}', '{"op": null}', '{"operation": "test"}')
+    for other in others:
+        monkeypatch.setenv("FAKE_EXIT", "0")
+        monkeypatch.setenv("FAKE_RESULT", other)
+        assert call(build_service, operation, GOOD).outcome is ExitClass.NO_VERDICT
 
 
 def test_only_the_report_needs_the_list_of_tests(
