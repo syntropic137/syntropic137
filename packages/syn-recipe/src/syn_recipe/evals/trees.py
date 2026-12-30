@@ -8,6 +8,7 @@ own clone, so a build service can build exactly that.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import re
 import secrets
@@ -60,6 +61,7 @@ _OUR_SETTINGS = (
 
 # For all files of a project. Minutes on a large one, on a busy machine.
 _ADD_LIMIT_S = 900
+_FILES_AT_ONCE = 5000
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
 # In these, plain letters are as in ASCII, some with empty bytes between them, and no character
@@ -417,11 +419,26 @@ def _update(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) 
 def _refuse_encodings(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
     """Of an encoding that we do not know, nobody could say how long a checkout gets."""
     how = ("check-attr", *how, "-z", "--stdin", "working-tree-encoding")
-    said = _read_files(*how, source=tree, env=env, told="\0".join(paths)).split("\0")
-    named = {*said[2::3]} - {"unspecified", ""}
-    if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
-        msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
-        raise BadFilesError(msg)
+    # Not all at once, because the answer repeats for every file whatever its rule says.
+    for some in itertools.batched(paths, _FILES_AT_ONCE):
+        said = _read_files(*how, source=tree, env=env, told="\0".join(some)).split("\0")
+        named = {*said[2::3]} - {"unspecified", ""}
+        if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
+            msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
+            raise BadFilesError(msg)
+
+
+def check_out(commit: str, checkout: Path) -> None:
+    """Every file as a new checkout of ``commit`` has it. Git leaves one alone that has the same
+    content in both commits, also if a .gitattributes now asks for another form of it."""
+    before = git("rev-parse", "HEAD", cwd=checkout)
+    how = ("checkout", "-q", "--force", "--detach", commit)
+    git(*how, cwd=checkout)
+    changed = git("diff-tree", "-r", "-z", "--name-only", before, commit, cwd=checkout)
+    if any(Path(name).name == ".gitattributes" for name in changed.split("\0")):
+        # Not every time: a new file would tell the build that it has to start over.
+        git("read-tree", "--empty", cwd=checkout)
+        git(*how, cwd=checkout)
 
 
 def commit_tree(

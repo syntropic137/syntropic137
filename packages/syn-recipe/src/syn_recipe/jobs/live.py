@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.broker import RequestRefusedError, Submission, clean
+from syn_recipe.evals.sockets import holding
 from syn_recipe.evals.trees import (
     BadFilesError,
     GitError,
@@ -31,7 +34,6 @@ from syn_recipe.jobs.snapshot import Start, start_from
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from syn_recipe.evals.trees import Exact
     from syn_recipe.jobs.registry import Grant
@@ -92,13 +94,20 @@ def copy_history(checkout: Path, url: str, clone: Path) -> str:
 @contextlib.contextmanager
 def opened(live: Live) -> Iterator[Open]:
     """Answer the agent until the block ends, and then say what passed for its last files."""
+    # First: this is the last moment at which nobody else can have changed what is there.
+    with holding(live.client.parent.resolve()) as above, _opened(live, above) as job:
+        yield job
+
+
+@contextlib.contextmanager
+def _opened(live: Live, above: int) -> Iterator[Open]:
     check_python(live.client_python)
     grants = settle(live.recipe, live.agent, live.registry)
     check_clone(live.clone)
     base = git("rev-parse", "--verify", f"{live.base}^{{commit}}", cwd=live.clone)
     live.out.mkdir(mode=0o700, parents=True)
     # Of an earlier job, or put there by the project: its files would be used instead of ours.
-    live.client.mkdir()
+    os.mkdir(live.client.name, dir_fd=above)
     turn, is_over, before = threading.Lock(), threading.Event(), _stored(live.clone)
 
     @contextlib.contextmanager
@@ -125,7 +134,10 @@ def opened(live: Live) -> Iterator[Open]:
         desk = _desk(live, grants, checkout, submission)
         job = Open(live.client / "tool")
         try:
-            with desk.open(live.client, live.client_python, leave=True):
+            with (
+                holding(Path(live.client.name), above) as place,
+                desk.open(place, live.client_python),
+            ):
                 yield job
         finally:
             # No request is running any more. Also if the caller failed: the agent may have worked.

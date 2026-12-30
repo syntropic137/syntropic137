@@ -16,8 +16,8 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.sockets import answering, install_client
-from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
+from syn_recipe.evals.sockets import answering, holding, install_client
+from syn_recipe.evals.trees import BadFilesError, GitError, check_out, commit_tree, printable
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import InvalidCallError, ToolResult, call
@@ -77,7 +77,7 @@ class Builder:
         """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
             started = time.monotonic()
-            git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
+            check_out(commit, self.checkout)
             inputs = {"repo": self.repo, "sha": commit, "package": package}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
@@ -373,15 +373,15 @@ def serve(
     On a socket beside the client, not a port: whoever sees that directory may build, and in
     the sandbox that is the agent of this trial alone.
     """
-    client = install_client(client_dir, "build", python)
-    # Its end waits for a build that is still running: it uses the checkout.
-    with answering(
-        client_dir / "build.sock", lambda request: _answer(builder, submission, request)
-    ):
-        try:
-            yield client
-        finally:
-            submission.is_over.set()
+    client_dir.mkdir(parents=True, exist_ok=True)
+    with holding(client_dir) as here:
+        install_client(here, "build", python)
+        # Its end waits for a build that is still running: it uses the checkout.
+        with answering(here, "build.sock", lambda request: _answer(builder, submission, request)):
+            try:
+                yield client_dir / "build"
+            finally:
+                submission.is_over.set()
 
 
 class RequestRefusedError(ValueError):

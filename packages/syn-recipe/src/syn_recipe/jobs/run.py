@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from syn_recipe.evals.broker import Builder, Submission, clean
 from syn_recipe.evals.sandbox import python
+from syn_recipe.evals.sockets import holding
 from syn_recipe.evals.trees import (
     GitError,
     check_clone,
@@ -141,7 +142,9 @@ def run(order: Order) -> JsonObject:
             order.out / "calls.jsonl",
         )
         desk.record.touch()
-        with desk.open(order.out / "bin", order.client_python) as client:
+        client = order.out / "bin/tool"
+        client.parent.mkdir()
+        with holding(client.parent) as place, desk.open(place, order.client_python):
             code = _run(order, workspace, client)
     if desk.broken:
         raise desk.broken

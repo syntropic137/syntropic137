@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING
 
 import pytest
 from test_job_tools import Setup
 
+from syn_recipe.evals import sockets, trees
 from syn_recipe.evals.sandbox import python
-from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git
-from syn_recipe.jobs import live, snapshot
+from syn_recipe.evals.trees import BadFilesError, GitError, check_out, commit_tree, git
+from syn_recipe.jobs import broker, live, snapshot
 from syn_recipe.jobs.live import Live, copy_history, opened
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.run import checked_out
@@ -164,6 +168,78 @@ def test_the_end_of_a_job_removes_no_socket_of_another(platform: Platform) -> No
         (platform.shared / ".tools").rename(platform.shared / "moved")
         (platform.shared / ".tools").symlink_to(other)
     assert (other / "tool.sock").exists()
+
+
+@pytest.mark.parametrize("step", ["start_from", "_desk", "install", "listen"])
+def test_a_client_directory_that_is_replaced_meanwhile_leads_nowhere(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    other = platform.ours / "other"
+    other.mkdir()
+    (other / "tool").write_text("ours")
+    (other / "tool").chmod(0o600)
+    where = {"install": (broker, "install_client"), "listen": (sockets, "listen")}
+    module, name = where.get(step, (live, step))
+    real = getattr(module, name)
+
+    def replaced(*args: object, **kwargs: object) -> object:
+        (platform.shared / ".tools").rename(platform.shared / "moved")
+        (platform.shared / ".tools").symlink_to(other)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, replaced)
+    # Either it notices, or it goes on in the directory that it made.
+    with contextlib.suppress(OSError), opened(platform.live()):
+        pass
+    assert [path.name for path in other.iterdir()] == ["tool"]
+    assert ((other / "tool").read_text(), (other / "tool").stat().st_mode & 0o777) == (
+        "ours",
+        0o600,
+    )
+
+
+def test_a_socket_that_became_a_link_changes_nothing_where_it_leads(tmp_path: Path) -> None:
+    (tmp_path / "secret").touch(0o600)
+    real = socketserver.UnixStreamServer.server_bind
+
+    class Replaced(sockets.Server):
+        def server_bind(self) -> None:
+            real(self)
+            (tmp_path / "s").unlink()
+            (tmp_path / "s").symlink_to("secret")
+
+    with pytest.MonkeyPatch.context() as patch, sockets.holding(tmp_path) as here:
+        patch.setattr(sockets, "Server", Replaced)
+        with contextlib.suppress(OSError):
+            sockets.listen(here, "s", BaseHTTPRequestHandler, mode=0o666).server_close()
+    assert (tmp_path / "secret").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_new_rule_also_changes_the_form_of_a_file_in_the_next_build(platform: Platform) -> None:
+    (platform.project / "value.txt").write_text("good\n")
+    with opened(platform.live()) as job:
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 0
+        rules = "value.txt working-tree-encoding=UTF-16LE\n"
+        (platform.project / ".gitattributes").write_text(rules)
+        (platform.project / "value.txt").write_bytes("good\n".encode("utf-16-le"))
+        # The same content for git, but not what this builder looks for.
+        assert _tool(job.client, "builder", "test", "package=core")[0] == 1
+
+
+def test_a_build_after_another_keeps_the_files_that_are_the_same(platform: Platform) -> None:
+    with checked_out(platform.clone, platform.ours) as checkout:
+        (platform.project / "new").write_text("x")
+        first = platform.commit()
+        (platform.project / ".gitattributes").write_text("*.none text\n")
+        second = platform.commit()
+        check_out(platform.base, checkout)
+        os.utime(checkout / "value.txt", (1_600_000_000, 1_600_000_000))
+        git("update-index", "-q", "--refresh", cwd=checkout)
+        check_out(first, checkout)
+        assert (checkout / "value.txt").stat().st_mtime == 1_600_000_000
+        check_out(second, checkout)
+        check_out(platform.base, checkout)
+        assert {path.name for path in checkout.iterdir()} == {".git", ".gitignore", "value.txt"}
 
 
 def test_a_caller_that_fails_still_gets_a_record(platform: Platform) -> None:
@@ -562,6 +638,27 @@ def test_names_of_objects_count_in_every_encoding(platform: Platform, encoding: 
     (platform.project / "names").write_bytes(("$Id$" * 100).encode(encoding))
     platform.files = replace(platform.files, limits=Limits(checkout_bytes=4 * 100 * 71))
     with pytest.raises(BadFilesError, match="in a checkout"):
+        platform.commit()
+
+
+@pytest.mark.parametrize("before", range(1, 5))
+def test_the_name_of_an_object_counts_where_two_reads_meet(platform: Platform, before: int) -> None:
+    text = b"x" * (1024**2 - before) + b"$Id$"
+    (platform.project / "names").write_bytes(text)
+    most = 4 * (len(text) + 1 + 70)
+    platform.files = replace(platform.files, limits=Limits(checkout_bytes=most))
+    with pytest.raises(BadFilesError, match="in a checkout"):
+        platform.commit()
+
+
+def test_a_rule_with_a_long_value_is_refused_in_parts(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for number in range(7):
+        (platform.project / f"{number}.x").touch()
+    (platform.project / ".gitattributes").write_text("6.x working-tree-encoding=UTF-7\n")
+    monkeypatch.setattr(trees, "_FILES_AT_ONCE", 2)
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
         platform.commit()
 
 

@@ -43,6 +43,7 @@ _WIDEST, _LONGEST_ID = 4, 71
 # As plain text, and in the encodings that have empty bytes between the letters. commit_tree
 # refuses those that write these letters in any other way.
 _ID = re.compile(rb"\$\0{0,3}I\0{0,3}d")
+_LONGEST_START = 8
 # These say something about our own machine, not about the agent's files.
 _OURS = (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM)
 
@@ -340,15 +341,16 @@ class Copy:
                     msg = "a file changed into something else while it was read"
                     raise BadFilesError(msg)
                 is_program = bool(about.st_mode & stat.S_IXUSR)
-                digest = hashlib.sha256()
+                digest, before = hashlib.sha256(), b""
                 self._count_checkout(1)
                 target = os.open(self.tree / path, _NEW_FILE, 0o600)
                 with open(target, "wb") as copy:  # noqa: PTH123
                     while chunk := file.read(_CHUNK):
                         self._count_bytes(len(chunk), is_rule=name in _RULES)
                         # A line can get one more character at its end.
-                        ends, names = chunk.count(b"\n"), len(_ID.findall(chunk))
+                        ends, names = chunk.count(b"\n"), _names_that_end_in(chunk, before)
                         self._count_checkout(len(chunk) + ends + _LONGEST_ID * names)
+                        before = (before + chunk)[-_LONGEST_START:]
                         copy.write(chunk)
                         digest.update(chunk)
                     os.fchmod(target, 0o755 if is_program else 0o644)
@@ -370,6 +372,11 @@ class Copy:
         if self._rule_bytes > self.limits.rule_bytes:
             msg = f"{' and '.join(_RULES)} files of more than {self.limits.rule_bytes} bytes"
             raise BadFilesError(f"{msg} cannot be submitted")
+
+
+def _names_that_end_in(chunk: bytes, before: bytes) -> int:
+    """Also one that began ``before`` it."""
+    return sum(found.end() > len(before) for found in _ID.finditer(before + chunk))
 
 
 @contextlib.contextmanager
