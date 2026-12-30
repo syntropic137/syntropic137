@@ -7,6 +7,7 @@ import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/com
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import { print, printError, printDim, printSuccess, printUnpricedNote } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM, GREEN, RED, YELLOW } from "../output/ansi.js";
 import { formatCost, formatDuration, formatStatus, formatTimestamp, formatTokens } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -228,7 +229,7 @@ const activityCommand: CommandDef = {
 
     for (const e of items) {
       table.addRow(
-        e.execution_id.slice(0, 12),
+        displayId(e.execution_id),
         e.workflow_name,
         formatStatus(e.status),
         formatTimestamp(e.started_at),
@@ -273,7 +274,7 @@ const patternsCommand: CommandDef = {
       table.addColumn("Ratio", { align: "right" });
       for (const o of outliers) {
         table.addRow(
-          o.execution_id.slice(0, 12),
+          displayId(o.execution_id),
           formatCost(o.cost_usd),
           formatCost(o.median_cost_usd),
           `${o.deviation_factor.toFixed(1)}x`,
@@ -307,7 +308,7 @@ const historyCommand: CommandDef = {
 
     for (const e of items) {
       table.addRow(
-        e.execution_id.slice(0, 12),
+        displayId(e.execution_id),
         e.workflow_name,
         formatStatus(e.status),
         formatTimestamp(e.started_at),

@@ -64,6 +64,38 @@ describe("sessions commands", () => {
     expect(out).toContain("$0.05");
   });
 
+  describe("list ids (#1871)", () => {
+    const originalTTY = process.stdout.isTTY;
+    const LONG_ID = "0a129131-8d27-4b6e-9f3c-5d1e2a7b8c90";
+    afterEach(() => Object.defineProperty(process.stdout, "isTTY", { value: originalTTY, configurable: true }));
+
+    async function listWithTTY(isTTY: boolean): Promise<string> {
+      Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
+      mockFetch.mockResolvedValue(jsonResponse({
+        sessions: [{
+          id: LONG_ID, workflow_id: "wf-1", phase_id: null, status: "completed",
+          agent_provider: "claude", agent_model: "claude-sonnet-4-6", agent_model_display: "claude-sonnet-4-6",
+          requested_model: "sonnet", total_tokens: 5000, total_tokens_display: "5.0k",
+          total_cost_usd: "0.05", total_cost_display: "$0.05", duration_seconds: 12.5,
+          duration_display: "12s", started_at: "2026-01-01T00:00:00Z",
+        }],
+        total: 1,
+      }));
+      await sessionsGroup.getCommand("list")!.handler({ positionals: [], values: {} });
+      return stdout();
+    }
+
+    it("prints full session ids when stdout is not a TTY", async () => {
+      expect(await listWithTTY(false)).toContain(LONG_ID);
+    });
+
+    it("shortens session ids to 8 characters for a terminal", async () => {
+      const out = await listWithTTY(true);
+      expect(out).toContain("0a129131...");
+      expect(out).not.toContain(LONG_ID);
+    });
+  });
+
   it("list shows the explicit unknown, never the provider, when no model was reported", async () => {
     mockFetch.mockResolvedValue(
       jsonResponse({

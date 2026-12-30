@@ -10,6 +10,7 @@ import type { components } from "../../generated/api-types.js";
 import { postYaml } from "../../client/yaml-upload.js";
 import { printError, printSuccess, print, printDim, printWarning } from "../../output/console.js";
 import { style, stripAnsi, BOLD, CYAN, DIM, GREEN, YELLOW } from "../../output/ansi.js";
+import { displayId } from "../../output/ids.js";
 import { Table } from "../../output/table.js";
 import { listAllWorkflows, PAGE_SIZE, resolveWorkflow } from "./resolver.js";
 import { detectFormat, resolvePackage } from "../../packages/resolver.js";
@@ -193,14 +194,14 @@ function pagingOption(parsed: ParsedArgs, name: string, fallback: string, max: n
   return value;
 }
 
-function renderWorkflowTable(workflows: WorkflowSummaryResponse[], shortIds: boolean): string {
+function renderWorkflowTable(workflows: WorkflowSummaryResponse[], showId: (id: string) => string): string {
   const table = new Table({ title: "Workflows" });
   table.addColumn("ID", { style: DIM });
   table.addColumn("Name", { style: CYAN });
   table.addColumn("Type", { style: GREEN });
   table.addColumn("Phases", { align: "right" });
   for (const w of workflows) {
-    table.addRow(shortIds ? w.id.slice(0, 12) + "..." : w.id, w.name, w.workflow_type, String(w.phase_count));
+    table.addRow(showId(w.id), w.name, w.workflow_type, String(w.phase_count));
   }
   return table.render();
 }
@@ -246,11 +247,12 @@ export const listCommand: CommandDef = {
     }
 
     // Full ids are what scripts and `syn workflow show` need; shorten them
-    // only for a terminal the full table would overflow.
-    const full = renderWorkflowTable(workflows, false);
+    // only when the full table would overflow (displayId never shortens for
+    // a non-TTY stdout).
+    const full = renderWorkflowTable(workflows, (id) => id);
     const width = Math.max(...full.split("\n").map((line) => stripAnsi(line).length));
-    const fits = !process.stdout.isTTY || width <= (process.stdout.columns ?? Infinity);
-    print(fits ? full : renderWorkflowTable(workflows, true));
+    const fits = width <= (process.stdout.columns ?? Infinity);
+    print(fits ? full : renderWorkflowTable(workflows, displayId));
 
     const first = all ? 1 : (page - 1) * pageSize + 1;
     const last = first + workflows.length - 1;

@@ -7,6 +7,7 @@ import { CommandGroup, type CommandDef, type ParsedArgs } from "../framework/com
 import { CLIError } from "../framework/errors.js";
 import { api, unwrap } from "../client/typed.js";
 import { print, printError, printDim, printUnpricedNote } from "../output/console.js";
+import { displayId } from "../output/ids.js";
 import { style, BOLD, CYAN, DIM } from "../output/ansi.js";
 import { formatCost, formatCostModelKey, formatCostWithCoverage, formatDuration, formatTimestamp, formatTokens, formatBreakdown } from "../output/format.js";
 import { Table } from "../output/table.js";
@@ -52,7 +53,7 @@ const summaryCommand: CommandDef = {
       table.addColumn("Cost", { align: "right" });
       for (const e of topSessions) {
         const sid = e.session_id;
-        table.addRow(sid.length > 12 ? sid.slice(0, 12) + "..." : sid, formatCost(e.total_cost_usd));
+        table.addRow(displayId(sid), formatCost(e.total_cost_usd));
       }
       table.print();
     }
@@ -89,7 +90,7 @@ const sessionsCommand: CommandDef = {
     for (const s of items) {
       const sid = s.session_id;
       table.addRow(
-        sid.length > 12 ? sid.slice(0, 12) + "..." : sid,
+        displayId(sid),
         formatCostWithCoverage(s.total_cost_usd, s.unpriced_observation_count),
         formatTokens(s.total_tokens),
         formatDuration(s.duration_ms),
@@ -145,7 +146,7 @@ const executionsCommand: CommandDef = {
     for (const e of items) {
       const eid = e.execution_id;
       table.addRow(
-        eid.length > 12 ? eid.slice(0, 12) + "..." : eid,
+        displayId(eid),
         formatCostWithCoverage(e.total_cost_usd, e.unpriced_observation_count),
         String(e.session_count),
         formatTokens(e.total_tokens),

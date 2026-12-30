@@ -21,5 +21,6 @@ export {
   formatStatus,
   statusStyle,
 } from "./format.js";
+export { displayId, ID_ELLIPSIS } from "./ids.js";
 export { Table } from "./table.js";
 export type { ColumnDef } from "./table.js";
