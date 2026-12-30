@@ -200,6 +200,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         PhaseExecutionType,
         PhaseKind,
         require_consistent_phase_kind,
+        require_servable_recipe,
         stored_resource_request,
     )
 
@@ -280,6 +281,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         # The YAML refuses this too; a phase created here never passes it (#1376).
         for d in defs:
             require_consistent_phase_kind(d)
+            require_servable_recipe(d)
             require_enforceable_cost_limit(d.provider, d.max_cost_usd, phase_id=d.phase_id)
             if d.fallback_agent is not None:
                 require_enforceable_cost_limit(

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
         ExecutablePhase,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.WorkspaceProvisionHandler import (
         ProvisionResult,
     )
@@ -70,7 +71,16 @@ phases:
 {extra}"""
 
 
-async def _phase(*lines: str) -> ExecutablePhase:
+class _Known:
+    """Says that it has every recipe but one."""
+
+    async def require(self, recipe: str, provider: str) -> None:
+        if recipe == "lost":
+            msg = f"{recipe} for {provider} is not here"
+            raise RecipeUnavailableError(msg)
+
+
+async def _phase(*lines: str, tools: object = _Known(), repos: int = 1) -> ExecutablePhase:
     """The phase production would run, after the template's event round trip."""
     origin = WorkflowTemplateAggregate()
     origin.create_workflow(
@@ -94,13 +104,29 @@ async def _phase(*lines: str) -> ExecutablePhase:
     handler = ExecuteWorkflowHandler(
         processor=MagicMock(run=run),
         workflow_repository=MagicMock(get_by_id=AsyncMock(return_value=stored)),
+        recipe_tools=cast("RecipeToolsPort | None", tools),
     )
-    repos = [RepositoryRef.parse(URL)]
-    await handler.handle(ExecuteWorkflowCommand(aggregate_id="wf-recipe", repos=repos))
+    given = [RepositoryRef.parse(f"{URL}-{n}" if n else URL) for n in range(repos)]
+    try:
+        await handler.handle(ExecuteWorkflowCommand(aggregate_id="wf-recipe", repos=given))
+    except RecipeUnavailableError:
+        assert not phases
+        raise
     return phases[0]
 
 
-class _Tools:
+async def test_nothing_starts_if_the_definition_that_starts_cannot_have_its_recipe() -> None:
+    """Whoever accepted the start may have read an older definition, or none."""
+    with pytest.raises(RecipeUnavailableError, match="lost for claude is not here"):
+        await _phase("recipe: lost")
+    with pytest.raises(RecipeUnavailableError, match="has no recipes"):
+        await _phase("recipe: build-it", tools=None)
+    with pytest.raises(RecipeUnavailableError, match="exactly one repository, and has 2"):
+        await _phase("recipe: build-it", repos=2)
+    assert (await _phase(tools=None, repos=2)).recipe is None
+
+
+class _Tools(_Known):
     def __init__(self, happened: list[str]) -> None:
         self.happened, self.asked = happened, list[RecipeRequest]()
 

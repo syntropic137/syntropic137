@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -14,7 +14,6 @@ from test_job_tools import Setup
 
 from syn_api.services import recipe_tools
 from syn_api.services.recipe_tools import (
-    RecipePreflightError,
     RecipeTools,
     get_recipe_tools,
     require_servable_recipes,
@@ -44,6 +43,18 @@ REQUEST = RecipeRequest(
 )
 
 
+@dataclass(frozen=True)
+class _Isolation:
+    host_workspace_path: str
+
+
+@dataclass(frozen=True)
+class _Done:
+    passed: list[str]
+    repo: str
+    base: str
+
+
 @dataclass
 class _Said:
     exit_code: int
@@ -57,7 +68,7 @@ class _Workspace:
 
     def __init__(self, shared: Path) -> None:
         self.shared = shared
-        self.isolation_handle = SimpleNamespace(host_workspace_path=str(shared))
+        self.isolation_handle = _Isolation(str(shared))
 
     async def execute(self, command: list[str], *, timeout_seconds: int) -> _Said:
         return await asyncio.to_thread(self.run, command, timeout_seconds)
@@ -85,9 +96,10 @@ class _Host:
     def serve(self, request: RecipeRequest = REQUEST) -> AbstractAsyncContextManager[ServedRecipe]:
         return self.tools.serve(request, cast("ManagedWorkspace", self.workspace))
 
-    def record(self) -> tuple[Path, dict[str, object]]:
+    def record(self) -> tuple[Path, _Done]:
         (place,) = self.records.iterdir()
-        return place, json.loads((place / "job/job.json").read_text())
+        done = json.loads((place / "job/job.json").read_text())
+        return place, _Done(done["passed"], done["repo"], done["base"])
 
 
 @pytest.fixture
@@ -109,8 +121,8 @@ async def test_the_agent_builds_its_files_and_the_record_stays(host: _Host) -> N
         (host.project / "value.txt").write_text("good\n")
         assert (await host.workspace.execute(build, timeout_seconds=60)).exit_code == 0
     place, done = host.record()
-    assert done["passed"] == ["builder test core"]
-    assert (done["repo"], done["base"]) == ("octo/repo", git("rev-parse", "HEAD", cwd=host.project))
+    assert done.passed == ["builder test core"]
+    assert (done.repo, done.base) == ("octo/repo", git("rev-parse", "HEAD", cwd=host.project))
     about = json.loads((place / "about.json").read_text())
     assert about == {
         "execution": "exec-1",
@@ -126,38 +138,54 @@ async def test_a_phase_that_fails_leaves_a_record(host: _Host) -> None:
     with pytest.raises(ZeroDivisionError):
         async with host.serve():
             raise ZeroDivisionError
-    assert host.record()[1]["passed"] == []
+    assert host.record()[1].passed == []
 
 
-async def test_a_phase_that_is_cancelled_while_its_tools_open_leaves_nothing_open(
-    host: _Host, monkeypatch: pytest.MonkeyPatch
+class _Held:
+    """A step in a thread that has begun, and goes on only when it may."""
+
+    def __init__(self) -> None:
+        self.begun, self.may_go_on = asyncio.Event(), threading.Event()
+        self._loop = asyncio.get_running_loop()
+
+    def wait(self) -> None:
+        self._loop.call_soon_threadsafe(self.begun.set)
+        assert self.may_go_on.wait(60)
+
+
+@pytest.mark.parametrize("step", ["opening", "closing"])
+async def test_a_phase_that_is_cancelled_keeps_its_workspace_until_its_tools_have_ended(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     from syn_recipe.jobs import live
 
-    started, real = asyncio.Event(), live.copy_history
-    loop = asyncio.get_running_loop()
-
-    def slow(checkout: Path, url: str, clone: Path) -> str:
-        loop.call_soon_threadsafe(started.set)
-        return real(checkout, url, clone)
-
-    monkeypatch.setattr(live, "copy_history", slow)
+    held = _Held()
+    if step == "opening":
+        copy = live.copy_history
+        monkeypatch.setattr(live, "copy_history", lambda *a: (held.wait(), copy(*a))[1])
+    else:
+        close = host.tools._close
+        monkeypatch.setattr(host.tools, "_close", lambda *a: (held.wait(), close(*a))[1])
+    at_the_end: list[bool] = []
 
     async def phase() -> None:
-        async with host.serve():
-            await asyncio.sleep(60)
+        try:
+            async with host.serve():
+                pass
+        finally:
+            # From here on, the workspace would be removed.
+            at_the_end.append((host.record()[0] / "clone").exists())
 
     task = asyncio.create_task(phase())
-    await started.wait()
-    task.cancel()
+    await held.begun.wait()
+    for _ in range(2):
+        task.cancel()
+        await asyncio.sleep(0.05)
+    assert not task.done()
+    held.may_go_on.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    for _ in range(300):
-        if list(host.records.glob("*/job/job.json")) and not list(host.records.glob("*/clone")):
-            break
-        await asyncio.sleep(0.1)
-    place, _ = host.record()
-    assert not (place / "clone").exists()
+    assert at_the_end == [False]
     assert host.workspace.run(["/workspace/.tools/tool"]).exit_code != 0
 
 
@@ -194,9 +222,21 @@ async def test_a_project_that_brings_its_own_tools_is_refused(host: _Host) -> No
 # --- before a run exists --------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Phase:
+    phase_id: str
+    recipe: str | None
+    provider: str | None
+
+
+@dataclass(frozen=True)
+class _Workflow:
+    phases: list[_Phase]
+
+
 def _workflow(recipe: str | None, provider: str | None = None) -> WorkflowTemplateAggregate:
-    phase = SimpleNamespace(phase_id="implement", recipe=recipe, provider=provider)
-    return cast("WorkflowTemplateAggregate", SimpleNamespace(phases=[phase]))
+    phase = _Phase("implement", recipe, provider)
+    return cast("WorkflowTemplateAggregate", _Workflow([phase]))
 
 
 @pytest.fixture
@@ -221,14 +261,23 @@ async def test_a_workflow_whose_recipes_are_known_may_start() -> None:
 async def test_a_recipe_that_cannot_be_had_is_refused(
     recipe: str, provider: str | None, says: str
 ) -> None:
-    with pytest.raises(RecipePreflightError, match=says) as caught:
+    with pytest.raises(RecipeUnavailableError, match=says) as caught:
         await require_servable_recipes(_workflow(recipe, provider))
     assert "phase 'implement'" in str(caught.value)
 
 
+@pytest.mark.usefixtures("configured")
+@pytest.mark.parametrize("repositories", [0, 2])
+async def test_a_run_without_exactly_one_repository_is_refused(repositories: int) -> None:
+    await require_servable_recipes(_workflow("recipe"), 1)
+    await require_servable_recipes(_workflow(None), repositories)
+    with pytest.raises(RecipeUnavailableError, match="exactly one repository"):
+        await require_servable_recipes(_workflow("recipe"), repositories)
+
+
 async def test_a_tool_that_is_not_registered_is_refused(configured: _Host) -> None:
     configured.operator.register("example.other")
-    with pytest.raises(RecipePreflightError, match=r"example\.build is not registered"):
+    with pytest.raises(RecipeUnavailableError, match=r"example\.build is not registered"):
         await require_servable_recipes(_workflow("recipe"))
 
 
@@ -238,7 +287,7 @@ async def test_without_recipes_only_a_phase_that_names_one_is_refused(
     monkeypatch.delenv("SYN_RECIPES_DIR", raising=False)
     assert get_recipe_tools() is None
     await require_servable_recipes(_workflow(None))
-    with pytest.raises(RecipePreflightError, match="has no recipes"):
+    with pytest.raises(RecipeUnavailableError, match="has no recipes"):
         await require_servable_recipes(_workflow("recipe"))
 
 
@@ -247,5 +296,5 @@ async def test_a_bad_setting_stops_only_phases_with_a_recipe(
 ) -> None:
     monkeypatch.setenv("SYN_RECIPES_DIR", "recipes")
     assert usable_recipe_tools() is None
-    with pytest.raises(RecipePreflightError, match="absolute path"):
+    with pytest.raises(RecipeUnavailableError, match="absolute path"):
         await require_servable_recipes(_workflow("recipe"))

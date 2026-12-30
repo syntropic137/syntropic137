@@ -18,16 +18,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_domain.contexts._shared.start_refusal import WorkflowNotStartableError
 from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
     RecipeUnavailableError,
     ServedRecipe,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import require_recipe
 from syn_shared.agents import AgentProvider
 from syn_shared.settings.recipes import RecipeSettings
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Coroutine, Iterator
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
     from syn_domain.contexts.orchestration import WorkflowTemplateAggregate
@@ -40,10 +40,6 @@ logger = logging.getLogger(__name__)
 _CLIENT = ".tools"
 _IN_WORKSPACE = f"/workspace/{_CLIENT}"
 _PROBE_LIMIT_S = 60
-
-
-class RecipePreflightError(WorkflowNotStartableError):
-    """A phase names a recipe that it cannot have; ``str(exc)`` says which and why."""
 
 
 @dataclass(frozen=True)
@@ -74,6 +70,9 @@ class RecipeTools:
             raise RecipeUnavailableError(msg) from err
         return _Chosen(recipe, agent, instructions)
 
+    async def require(self, recipe: str, provider: str) -> None:
+        await asyncio.to_thread(self.choose, recipe, provider)
+
     @contextlib.asynccontextmanager
     async def serve(
         self, request: RecipeRequest, workspace: ManagedWorkspace
@@ -103,8 +102,7 @@ class RecipeTools:
                 f"{_IN_WORKSPACE}:{search_path}",
             )
         finally:
-            # Shielded: a phase that is cancelled still leaves its record.
-            await asyncio.shield(self._end(opening, serving, job))
+            await _to_its_end(self._end(opening, serving, job))
 
     async def _end(
         self,
@@ -170,6 +168,22 @@ class RecipeTools:
             logger.info("Recipe job %s ended; its record is in %s", job, self._records / job)
 
 
+async def _to_its_end(work: Coroutine[None, None, None]) -> None:
+    """Also if the phase is cancelled meanwhile, and only then say so.
+
+    Whoever is cancelled goes on to remove the workspace, which the job still reads.
+    """
+    ending, cancelled = asyncio.ensure_future(work), None
+    while not ending.done():
+        try:
+            await asyncio.wait([ending])
+        except asyncio.CancelledError as err:
+            cancelled = err
+    if cancelled is not None:
+        raise cancelled
+    ending.result()
+
+
 async def _look_inside(workspace: ManagedWorkspace) -> tuple[str, str]:
     """The Python and the PATH that the agent will have."""
     script = 'command -v python3 && printf "%s" "$PATH"'
@@ -212,19 +226,13 @@ def usable_recipe_tools() -> RecipeTools | None:
         return None
 
 
-async def require_servable_recipes(workflow: WorkflowTemplateAggregate) -> None:
-    """Raise :class:`RecipePreflightError` before a run exists that could not have its recipes."""
-    for phase in workflow.phases:
-        if phase.recipe is None:
-            continue
-        try:
-            tools = get_recipe_tools()
-            if tools is None:
-                msg = "this deployment has no recipes (SYN_RECIPES_DIR)"
-                raise RecipeUnavailableError(msg)
-            await asyncio.to_thread(
-                tools.choose, phase.recipe, phase.provider or AgentProvider.CLAUDE
-            )
-        except RecipeUnavailableError as err:
-            msg = f"phase '{phase.phase_id}' names the recipe '{phase.recipe}': {err}"
-            raise RecipePreflightError(msg) from err
+async def require_servable_recipes(
+    workflow: WorkflowTemplateAggregate, repositories: int | None = None
+) -> None:
+    """Raise ``RecipeUnavailableError`` before a run exists that could not have its recipes."""
+    phases = [phase for phase in workflow.phases if phase.recipe is not None]
+    # Not asked for without need, because a wrong setting is an error here.
+    tools = get_recipe_tools() if phases else None
+    for phase in phases:
+        provider = phase.provider or AgentProvider.CLAUDE
+        await require_recipe(tools, phase.phase_id, str(phase.recipe), provider, repositories)

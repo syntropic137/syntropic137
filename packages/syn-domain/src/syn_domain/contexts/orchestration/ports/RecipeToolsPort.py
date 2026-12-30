@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from syn_domain.contexts._shared.start_refusal import WorkflowNotStartableError
+
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
@@ -38,11 +40,15 @@ class ServedRecipe:
     search_path: str
 
 
-class RecipeUnavailableError(RuntimeError):
+class RecipeUnavailableError(WorkflowNotStartableError):
     """The phase cannot have the recipe it names. The message says why."""
 
 
 class RecipeToolsPort(Protocol):
+    async def require(self, recipe: str, provider: str) -> None:
+        """Raise ``RecipeUnavailableError`` if a phase of this provider cannot have the recipe."""
+        ...
+
     def serve(
         self, request: RecipeRequest, workspace: ManagedWorkspace
     ) -> AbstractAsyncContextManager[ServedRecipe]:

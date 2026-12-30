@@ -41,6 +41,7 @@ async def get_execute_workflow_handler() -> ExecuteWorkflowHandler:
         get_workflow_repository,
     )
     from syn_api._wiring_admission import get_maintenance_port
+    from syn_api.services.recipe_tools import usable_recipe_tools
     from syn_domain.contexts.orchestration import ExecuteWorkflowHandler
 
     processor = await get_execution_processor()
@@ -62,6 +63,7 @@ async def get_execute_workflow_handler() -> ExecuteWorkflowHandler:
         # #1457: every start records the commit each repository was at, so a
         # resume of it can name the code its parent ran against.
         commit_resolver=GitHubSourceCommitResolver(get_github_client),
+        recipe_tools=usable_recipe_tools(),
     )
 
 

@@ -44,6 +44,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.errors import (
     UnsupportedToolPolicyForProviderError,
     WorkflowNotFoundError,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import (
+    require_recipes,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.source_commits import (
     source_commits_for,
 )
@@ -76,6 +79,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration.domain.commands.ExecuteWorkflowCommand import (
         ExecuteWorkflowCommand,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.ports.SourceCommitResolverPort import (
         SourceCommitResolverPort,
     )
@@ -473,6 +477,7 @@ class ExecuteWorkflowHandler:
         maintenance: MaintenancePort | None = None,
         commit_resolver: SourceCommitResolverPort | None = None,
         launches: TemplateLaunches | None = None,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         self._processor = processor
         self._workflow_repo = workflow_repository
@@ -499,6 +504,8 @@ class ExecuteWorkflowHandler:
         # handler directly launch against no archive. Production passes it,
         # and test_execute_handler_records_launches checks the wiring.
         self._launches = launches
+        # ADR-082. None refuses a workflow that names a recipe, and no other.
+        self._recipe_tools = recipe_tools
 
     async def handle(
         self,
@@ -547,6 +554,9 @@ class ExecuteWorkflowHandler:
         phases = await self._get_executable_phases(workflow)
         merged_inputs = self._merge_inputs(command, workflow)
         repos = self._resolve_repos(command, merged_inputs, workflow)
+        # ADR-082: of exactly the phases that start now. The callers asked sooner, and the workflow
+        # can have changed while its start waited.
+        await require_recipes(self._recipe_tools, phases, len(repos))
 
         # #967: the launch snapshot, read from the template NOW, so a later tag
         # edit changes future runs only. Raises (ValueError) over the tag limit.

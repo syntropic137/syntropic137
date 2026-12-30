@@ -11,6 +11,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
     UnsupportedExecutionTypeError,
     WorkflowClassification,
     WorkflowType,
+    require_servable_recipe,
     require_supported_execution_type,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "UnsupportedExecutionTypeError",
     "WorkflowClassification",
     "WorkflowType",
+    "require_servable_recipe",
     "require_supported_execution_type",
 ]

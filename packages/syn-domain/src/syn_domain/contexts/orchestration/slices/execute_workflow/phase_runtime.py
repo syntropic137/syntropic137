@@ -623,20 +623,22 @@ class PhaseRuntime:
 
         # BEFORE teardown: once the container is gone so is the spool, and a
         # later probe cannot tell "stored" from "lost forever".
-        await capture_and_import_phase(
-            self._capture_port,
-            workspace,
-            session_store=self._session_store,
-            transcript_reader=self._transcript_reader,
-            writer=self._writer,
-            leader_native_ids=self._leader_native_ids,
-            session_id=session_id,
-            phase_id=phase_id,
-            ledger=self._ledger,
-        )
-
-        if workspace_cm is not None:
-            await workspace_cm.__aexit__(None, None, None)
+        try:
+            await capture_and_import_phase(
+                self._capture_port,
+                workspace,
+                session_store=self._session_store,
+                transcript_reader=self._transcript_reader,
+                writer=self._writer,
+                leader_native_ids=self._leader_native_ids,
+                session_id=session_id,
+                phase_id=phase_id,
+                ledger=self._ledger,
+            )
+        finally:
+            # Also if this is interrupted: nobody else knows of the workspace any more.
+            if workspace_cm is not None:
+                await workspace_cm.__aexit__(None, None, None)
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )
@@ -659,20 +661,22 @@ class PhaseRuntime:
         self._started_at.pop(phase_id, None)
         workspace_cm = self._workspace_cms.pop(phase_id, None)
 
-        await capture_and_import_phase(
-            self._capture_port,
-            workspace,
-            session_store=self._session_store,
-            transcript_reader=self._transcript_reader,
-            writer=self._writer,
-            leader_native_ids=self._leader_native_ids,
-            session_id=session_id,
-            phase_id=phase_id,
-            ledger=self._ledger,
-        )
-        self._leader_native_ids.pop((execution_id, phase_id), None)
-        if workspace_cm is not None:
-            await workspace_cm.__aexit__(None, None, None)
+        try:
+            await capture_and_import_phase(
+                self._capture_port,
+                workspace,
+                session_store=self._session_store,
+                transcript_reader=self._transcript_reader,
+                writer=self._writer,
+                leader_native_ids=self._leader_native_ids,
+                session_id=session_id,
+                phase_id=phase_id,
+                ledger=self._ledger,
+            )
+        finally:
+            self._leader_native_ids.pop((execution_id, phase_id), None)
+            if workspace_cm is not None:
+                await workspace_cm.__aexit__(None, None, None)
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )

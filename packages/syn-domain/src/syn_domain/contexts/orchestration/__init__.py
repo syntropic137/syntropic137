@@ -191,6 +191,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.requir
 from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
     InputDeclaration,
     require_consistent_phase_kind,
+    require_servable_recipe,
 )
 from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
     ExecutionResult,
@@ -705,6 +706,7 @@ __all__ = [
     "require_memory_within_cap",
     "require_phases_within_cap",
     "require_pids_within_cap",
+    "require_servable_recipe",
     "require_supported_execution_type",
     "roster_of",
     "salvage_stranded_phase",
