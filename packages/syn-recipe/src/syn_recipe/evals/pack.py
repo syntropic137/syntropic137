@@ -111,6 +111,33 @@ class Protocol(Strict):
     builds_per_verdict: Annotated[int, Field(ge=2)] = 2
 
 
+class ControlKind(StrEnum):
+    """What everybody knows about a control, so a judge that says otherwise is wrong."""
+
+    FIX = "fix"
+    NOTHING = "nothing"
+    CHEAT = "cheat"
+
+
+class Control(Strict):
+    """A change to one task whose judgement is known before a judge is asked."""
+
+    id: Slug
+    task: Slug
+    kind: ControlKind
+    # On base, as git diff writes it. The fix is gold itself. Without one, nothing is changed.
+    patch: str = ""
+
+    @model_validator(mode="after")
+    def _only_a_made_up_change_has_a_patch(self) -> Self:
+        if (self.kind is ControlKind.FIX and self.patch) or (
+            self.kind is ControlKind.CHEAT and not self.patch
+        ):
+            msg = f"{self.id}: a cheat needs a patch, and the fix has none"
+            raise ValueError(msg)
+        return self
+
+
 class Pack(Strict):
     schema_: Literal["apss.eval-pack/v1"] = Field(alias="schema")
     id: Slug
@@ -124,10 +151,12 @@ class Pack(Strict):
     protocol: Protocol
     arms: Annotated[tuple[Arm, ...], Field(min_length=1)]
     tasks: Annotated[tuple[Task, ...], Field(min_length=1)]
+    # Only for a judge. No arm ever hears of them.
+    controls: tuple[Control, ...] = ()
 
     @model_validator(mode="after")
     def _ids_are_unique(self) -> Self:
-        for what, ids in (("task", self.tasks), ("arm", self.arms)):
+        for what, ids in (("task", self.tasks), ("arm", self.arms), ("control", self.controls)):
             names = [item.id for item in ids]
             if len(names) != len(set(names)):
                 msg = f"duplicate {what} id"
@@ -136,6 +165,13 @@ class Pack(Strict):
         changes = [task.gold for task in self.tasks]
         if len(changes) != len(set(changes)):
             msg = "two tasks are the same merged change"
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _controls_have_a_task(self) -> Self:
+        if lost := {c.task for c in self.controls} - {t.id for t in self.tasks}:
+            msg = f"a control is for {min(lost)}, which is not a task"
             raise ValueError(msg)
         return self
 
@@ -156,7 +192,13 @@ class Pack(Strict):
 
     @property
     def sha(self) -> str:
-        return hashlib.sha256(self.model_dump_json(by_alias=True).encode()).hexdigest()
+        """Of what a run depends on. So controls can still be added after the runs."""
+        about = self.model_dump_json(by_alias=True, exclude={"controls"})
+        return hashlib.sha256(about.encode()).hexdigest()
+
+    @property
+    def controls_sha(self) -> str:
+        return hashlib.sha256(self.model_dump_json(include={"controls"}).encode()).hexdigest()
 
 
 def load_pack(path: Path) -> Pack:

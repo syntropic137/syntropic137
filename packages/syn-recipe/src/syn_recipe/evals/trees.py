@@ -108,12 +108,10 @@ def _git(
 ) -> tuple[str, str]:
     """What git said, and what it complained about although it succeeded."""
     check_path()
-    # Without the caller's GIT_*: one can name another repository, index or template.
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     done = subprocess.run(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
-        env={**inherited, **_ENV, **(env or {})},
+        env=_environment(env),
         capture_output=True,
         check=False,
         timeout=limit_s,
@@ -125,6 +123,36 @@ def _git(
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
     return said.removesuffix("\n"), problem
+
+
+def _environment(more: dict[str, str] | None) -> dict[str, str]:
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**inherited, **_ENV, **(more or {})}
+
+
+def git_at_most(
+    limit: int, *args: str, cwd: Path, env: dict[str, str] | None = None
+) -> bytes | None:
+    """What git said, or None if that is more than ``limit`` bytes. The rest is never read."""
+    check_path()
+    command = ["git", *_OUR_SETTINGS, *args]
+    with (
+        tempfile.TemporaryFile() as problem,
+        subprocess.Popen(
+            command, cwd=cwd, env=_environment(env), stdout=subprocess.PIPE, stderr=problem
+        ) as process,
+    ):
+        said = process.stdout.read(limit + 1) if process.stdout else b""
+        if len(said) > limit:
+            process.kill()
+            return None
+        if process.wait() != 0:
+            problem.seek(0)
+            why = problem.read().decode("utf-8", "surrogateescape").strip()
+            msg = printable(f"git {' '.join(args)}: {why}")
+            raise GitError(msg)
+    return said
 
 
 def check_clone(clone: Path) -> None:
@@ -393,3 +421,18 @@ def commit_tree(
             _take(path, str(take_from), clone, base, env)
         tree = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
+
+
+def commit_patch(clone: Path, base: str, patch: str) -> str:
+    """Commit ``base`` with a patch from the pack, without touching any file of ``clone``."""
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp, "patch")
+        file.write_text(patch)
+        env = {
+            "GIT_DIR": git("rev-parse", "--absolute-git-dir", cwd=clone),
+            "GIT_INDEX_FILE": str(Path(tmp, "index")),
+        }
+        git("read-tree", base, cwd=clone, env=env)
+        git("apply", "--cached", str(file), cwd=clone, env=env)
+        tree = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", tree, "-p", base, "-m", "eval control", cwd=clone)
