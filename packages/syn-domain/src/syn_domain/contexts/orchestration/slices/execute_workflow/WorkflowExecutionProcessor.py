@@ -418,7 +418,7 @@ class WorkflowExecutionProcessor:
             workflow_version=workflow_version,
         )
         aggregate.start_execution(start_cmd)
-        return await self._run_started(aggregate, workflow_id, phases, inputs, repos, admitted)
+        return await self._run_started(aggregate, phases, inputs, repos, admitted)
 
     async def run_resume(
         self,
@@ -437,7 +437,6 @@ class WorkflowExecutionProcessor:
         aggregate.start_resume(command)
         return await self._run_started(
             aggregate,
-            command.workflow_id,
             command.pinned_phases,
             dict(command.inputs),
             repos,
@@ -448,7 +447,6 @@ class WorkflowExecutionProcessor:
     async def _run_started(
         self,
         aggregate: WorkflowExecutionAggregate,
-        workflow_id: str,
         phases: list[ExecutablePhase],
         inputs: dict[str, Any],
         repos: list[RepositoryRef] | None,
@@ -461,14 +459,13 @@ class WorkflowExecutionProcessor:
         phase_outputs = await self._start(aggregate, admitted, origin)
         if self._run_queue is not None:
             return WorkflowExecutionResult(
-                workflow_id=workflow_id,
+                workflow_id=aggregate.workflow_id or "",
                 execution_id=aggregate.id or "",
                 status="admitted",
                 started_at=started_at,
             )
         return await self._drain(
             aggregate,
-            workflow_id,
             phases,
             _DispatchContext(inputs=inputs),
             repos,
@@ -533,7 +530,6 @@ class WorkflowExecutionProcessor:
         phase_outputs = await inherited_outputs(self._artifact_query, pins.resumed_from)
         return await self._drain(
             aggregate,
-            aggregate.workflow_id or "",
             pins.pinned_phases,
             _DispatchContext(inputs=dict(pins.inputs), fold=fold),
             repos or None,
@@ -545,7 +541,6 @@ class WorkflowExecutionProcessor:
     async def _drain(
         self,
         aggregate: WorkflowExecutionAggregate,
-        workflow_id: str,
         phases: list[ExecutablePhase],
         dispatch_ctx: _DispatchContext,
         repos: list[RepositoryRef] | None,
@@ -554,7 +549,7 @@ class WorkflowExecutionProcessor:
         started_at: datetime,
     ) -> WorkflowExecutionResult:
         """Drain the to-do list of a started run until it ends."""
-        execution_id = aggregate.id or ""
+        execution_id, workflow_id = aggregate.id or "", aggregate.workflow_id or ""
         journal = self._journal_of(dispatch_ctx)
         phase_map = {p.phase_id: p for p in phases}
 

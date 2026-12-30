@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
 from syn_domain.contexts.orchestration._shared.skill_errors import SkillInstallFailed
+from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     ExecutablePhase,
     SourceCommit,
@@ -474,7 +475,7 @@ class WorkspaceProvisionHandler:
                 served,
             )
         except BaseException as exc:
-            await resources.__aexit__(type(exc), exc, exc.__traceback__)
+            await see_through(resources.__aexit__(type(exc), exc, exc.__traceback__))
             raise
 
     async def _hydrate_workspace(

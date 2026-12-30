@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_domain.contexts.orchestration._shared.required_recipes import require_recipe
+from syn_domain.contexts.orchestration import phases_the_resume_runs
+from syn_domain.contexts.orchestration._shared.required_recipes import (
+    require_recipe,
+    require_recipes,
+)
+from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
     RecipeUnavailableError,
     ServedRecipe,
@@ -27,10 +32,13 @@ from syn_shared.agents import AgentProvider
 from syn_shared.settings.recipes import RecipeSettings
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Coroutine, Iterator
+    from collections.abc import AsyncIterator, Iterator
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
     from syn_domain.contexts.orchestration import WorkflowTemplateAggregate
+    from syn_domain.contexts.orchestration.domain.aggregate_execution.commands import (
+        StartResumeCommand,
+    )
     from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeRequest
     from syn_recipe.loader import RecipeExtensions
 
@@ -102,7 +110,8 @@ class RecipeTools:
                 f"{_IN_WORKSPACE}:{search_path}",
             )
         finally:
-            await _to_its_end(self._end(opening, serving, job))
+            # Whoever is cancelled goes on to remove the workspace, which the job still reads.
+            await see_through(self._end(opening, serving, job))
 
     async def _end(
         self,
@@ -168,22 +177,6 @@ class RecipeTools:
             logger.info("Recipe job %s ended; its record is in %s", job, self._records / job)
 
 
-async def _to_its_end(work: Coroutine[None, None, None]) -> None:
-    """Also if the phase is cancelled meanwhile, and only then say so.
-
-    Whoever is cancelled goes on to remove the workspace, which the job still reads.
-    """
-    ending, cancelled = asyncio.ensure_future(work), None
-    while not ending.done():
-        try:
-            await asyncio.wait([ending])
-        except asyncio.CancelledError as err:
-            cancelled = err
-    if cancelled is not None:
-        raise cancelled
-    ending.result()
-
-
 async def _look_inside(workspace: ManagedWorkspace) -> tuple[str, str]:
     """The Python and the PATH that the agent will have."""
     script = 'command -v python3 && printf "%s" "$PATH"'
@@ -236,3 +229,10 @@ async def require_servable_recipes(
     for phase in phases:
         provider = phase.provider or AgentProvider.CLAUDE
         await require_recipe(tools, phase.phase_id, str(phase.recipe), provider, repositories)
+
+
+async def require_recipes_of_resume(command: StartResumeCommand) -> None:
+    """Raise ``RecipeUnavailableError`` for a resume whose phases could not have their recipes."""
+    phases = [phase for phase in phases_the_resume_runs(command) if phase.recipe is not None]
+    if phases:
+        await require_recipes(get_recipe_tools(), phases, len(command.source_commits))

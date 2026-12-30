@@ -22,6 +22,7 @@ from syn_domain.contexts.agent_sessions import (
     ObservationType,
     import_phase_delegates,
 )
+from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_capture import (
     capture_phase_session,
 )
@@ -607,7 +608,7 @@ async def close_phase_workspaces(
 
 async def _close(workspace_cm: AbstractAsyncContextManager[object], context: str) -> None:
     try:
-        await workspace_cm.__aexit__(None, None, None)
+        await see_through(workspace_cm.__aexit__(None, None, None))
     except Exception:
         logger.exception("Error cleaning up workspace during %s", context)
 

@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from syn_domain.contexts.artifacts import AgentIdentity
+from syn_domain.contexts.orchestration._shared.through_cancellation import see_through
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     PhaseUsage,
@@ -638,7 +639,7 @@ class PhaseRuntime:
         finally:
             # Also if this is interrupted: nobody else knows of the workspace any more.
             if workspace_cm is not None:
-                await workspace_cm.__aexit__(None, None, None)
+                await see_through(workspace_cm.__aexit__(None, None, None))
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )
@@ -676,7 +677,7 @@ class PhaseRuntime:
         finally:
             self._leader_native_ids.pop((execution_id, phase_id), None)
             if workspace_cm is not None:
-                await workspace_cm.__aexit__(None, None, None)
+                await see_through(workspace_cm.__aexit__(None, None, None))
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )

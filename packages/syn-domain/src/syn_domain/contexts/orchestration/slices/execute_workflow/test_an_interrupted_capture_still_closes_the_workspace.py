@@ -109,3 +109,42 @@ async def test_a_shutdown_that_is_cancelled_closes_the_workspaces_of_all_phases(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert closed == ["p-1", "p-2"]
+
+
+@pytest.mark.parametrize("end", [_finalize, _abandon, _abandon_all])
+async def test_a_cancelled_close_is_seen_through(
+    monkeypatch: pytest.MonkeyPatch, end: object
+) -> None:
+    """The container goes after the credentials, so half an exit leaves it running."""
+    revoking, revoked, steps = asyncio.Event(), asyncio.Event(), []
+
+    async def captured(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    @contextlib.asynccontextmanager
+    async def opened() -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            revoking.set()
+            await revoked.wait()
+            steps.append("container removed")
+
+    for module in (phase_runtime, phase_delegate_import):
+        monkeypatch.setattr(module, "capture_and_import_phase", captured)
+    runtime = PhaseRuntime(capture_port=None, session_store=None, writer=None, ledger=None)
+    workspace = opened()
+    await workspace.__aenter__()
+    runtime._workspace_cms["p-1"] = workspace
+    runtime._workspaces["p-1"] = cast("ManagedWorkspace", object())
+
+    task = asyncio.ensure_future(end(runtime))  # type: ignore[operator]
+    await revoking.wait()
+    for _ in range(2):  # a shutdown cancels more than once
+        task.cancel()
+        await asyncio.sleep(0)
+    assert not task.done()
+    revoked.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert steps == ["container removed"]

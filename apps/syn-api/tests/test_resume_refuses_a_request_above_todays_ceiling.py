@@ -56,7 +56,9 @@ pytestmark = pytest.mark.unit
 
 
 def _parent(
-    requests: Mapping[str, int], pids: Mapping[str, int] = MappingProxyType({})
+    requests: Mapping[str, int],
+    pids: Mapping[str, int] = MappingProxyType({}),
+    recipes: Mapping[str, str] = MappingProxyType({}),
 ) -> WorkflowExecutionAggregate:
     """Completed `research`, failed before `plan`: a resume runs `plan` and `implement`."""
     aggregate = WorkflowExecutionAggregate()
@@ -78,6 +80,7 @@ def _parent(
                     order=i + 1,
                     agent_config=AgentConfiguration(),
                     prompt_template=f"{p} as pinned",
+                    recipe=recipes.get(p),
                     resources=WorkspaceResourceRequest(
                         memory_mb=requests.get(p), pids_limit=pids.get(p)
                     ),

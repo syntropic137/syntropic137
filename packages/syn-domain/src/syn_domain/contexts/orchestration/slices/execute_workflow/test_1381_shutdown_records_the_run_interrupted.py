@@ -166,7 +166,7 @@ class _Harness:
         self.aggregate = aggregate
         return asyncio.create_task(
             self.processor._run_started(  # pyright: ignore[reportPrivateUsage]
-                aggregate, WORKFLOW, [], {}, None, None
+                aggregate, [], {}, None, None
             )
         )
 
