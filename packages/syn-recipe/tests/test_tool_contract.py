@@ -352,6 +352,39 @@ def test_a_build_that_fails_before_the_tests_needs_no_list(
     assert (result.outcome, result.data["tests"]) == (ExitClass.FAIL, {})
 
 
+@pytest.mark.parametrize("operation", ["test", "test-report"])
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ('{"outcome": "BUILD_FAIL"}', ExitClass.FAIL),
+        ('{"outcome": "BUILD_FAIL", "packages": ["other"]}', ExitClass.NO_VERDICT),
+        ('{"outcome": "BUILD_FAIL", "packages": null}', ExitClass.NO_VERDICT),
+        ('{"outcome": "BUILD_FAIL", "repo": "someone/else"}', ExitClass.NO_VERDICT),
+        ('{"outcome": "TEST_FAIL", "counts": {"passed": 0, "failed": 1}}', ExitClass.NO_VERDICT),
+    ],
+)
+def test_tests_that_do_not_compile_are_a_failure(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    said: str,
+    expected: ExitClass,
+) -> None:
+    """The real client then writes an empty list, and names neither the package nor any counts."""
+    write = '    (job / "result.json").write_text('
+    fake = FAKE_BS.replace('if operation != "test":', "if True:")
+    fake = fake.replace('        result |= {"op": operation}\n', "")
+    fake = fake.replace(write, f'    (job / "tests.jsonl").write_text("")\n{write}')
+    (tmp_path / "bin/bs").write_text(fake)
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    monkeypatch.setenv("FAKE_RESULT", said)
+    result = call(build_service, operation, GOOD)
+    assert result.outcome is expected
+    if expected is ExitClass.FAIL:
+        assert (result.data["packages"], result.data["counts"]) == (["core"], None)
+
+
 @pytest.mark.parametrize("ending", ["ok", "failed"])
 def test_a_slow_test_is_listed_the_way_it_ended(
     build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
