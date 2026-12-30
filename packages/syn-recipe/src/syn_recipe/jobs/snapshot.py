@@ -38,19 +38,11 @@ _RULES = (".gitignore", ".gitattributes")
 # What the smallest object of git takes on a disk, with its header.
 _OBJECT = 4096 + 128
 # How long a file can get when git writes it: a letter in an encoding of four bytes, and `$Id$`
-# with the name of an object of 64 letters in it.
+# with the name of an object of 64 letters in it. One more at the start can name the encoding.
 _WIDEST, _LONGEST_ID = 4, 71
-# As plain text, and in the encodings that have empty bytes between the letters.
+# As plain text, and in the encodings that have empty bytes between the letters. commit_tree
+# refuses those that write these letters in any other way.
 _ID = re.compile(rb"\$\0{0,3}I\0{0,3}d")
-_ENCODING = re.compile(rb"working-tree-encoding=(\S+)", re.IGNORECASE)
-# All others here write plain letters as ASCII does, so _ID finds them. Named one by one, because
-# the number next to one of these can be an EBCDIC.
-_KNOWN_ENCODINGS = re.compile(
-    rb"UTF-?8|UTF-?(16|32)([BL]E)?(-BOM)?|(US-)?ASCII|ISO-?8859-\d{1,2}|LATIN-?1"
-    rb"|(WINDOWS-|CP)125\d|CP(932|936|949|950)|SHIFT[_-]JIS|SJIS|EUC-(JP|KR|CN|TW)"
-    rb"|GBK|GB2312|GB18030|BIG5(-HKSCS)?|KOI8-[RU]",
-    re.IGNORECASE,
-)
 # These say something about our own machine, not about the agent's files.
 _OURS = (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM)
 
@@ -349,33 +341,22 @@ class Copy:
                     raise BadFilesError(msg)
                 is_program = bool(about.st_mode & stat.S_IXUSR)
                 digest = hashlib.sha256()
+                self._count_checkout(1)
                 target = os.open(self.tree / path, _NEW_FILE, 0o600)
                 with open(target, "wb") as copy:  # noqa: PTH123
                     while chunk := file.read(_CHUNK):
                         self._count_bytes(len(chunk), is_rule=name in _RULES)
-                        self._count_checkout(chunk)
+                        # A line can get one more character at its end.
+                        ends, names = chunk.count(b"\n"), len(_ID.findall(chunk))
+                        self._count_checkout(len(chunk) + ends + _LONGEST_ID * names)
                         copy.write(chunk)
                         digest.update(chunk)
                     os.fchmod(target, 0o755 if is_program else 0o644)
                 now = (is_program, digest.hexdigest())
                 self._copied[path] = now == self.start.files.get(path)
-        if name == ".gitattributes":
-            self._check_encodings((self.tree / path).read_bytes())
 
-    @staticmethod
-    def _check_encodings(rules: bytes) -> None:
-        """In one that we do not know, nobody could say how long a checkout gets."""
-        # Git skips a line that begins with #, also after blanks.
-        lines = [line for line in rules.split(b"\n") if not line.lstrip().startswith(b"#")]
-        named = [name for line in lines for name in _ENCODING.findall(line)]
-        if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
-            msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
-            raise BadFilesError(msg)
-
-    def _count_checkout(self, chunk: bytes) -> None:
-        # A line can get one more character at its end.
-        longest = len(chunk) + chunk.count(b"\n") + _LONGEST_ID * len(_ID.findall(chunk))
-        self._checkout_bytes += _WIDEST * longest
+    def _count_checkout(self, characters: int) -> None:
+        self._checkout_bytes += _WIDEST * characters
         if self._checkout_bytes > self.limits.checkout_bytes:
             msg = f"files that may take more than {self.limits.checkout_bytes} bytes in a checkout"
             raise BadFilesError(f"{msg} cannot be submitted")

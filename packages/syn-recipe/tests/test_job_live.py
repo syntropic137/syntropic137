@@ -568,15 +568,60 @@ def test_names_of_objects_count_in_every_encoding(platform: Platform, encoding: 
 @pytest.mark.parametrize("name", ["IBM037", "UTF-7", "ebcdic-us", "CP930", "cp1250x"])
 def test_an_encoding_that_we_cannot_count_in_is_refused(platform: Platform, name: str) -> None:
     (platform.project / ".gitattributes").write_text(f"*.x ident working-tree-encoding={name}\n")
+    (platform.project / "a.x").write_text("x")
     with pytest.raises(BadFilesError, match="working-tree-encoding"):
         platform.commit()
 
 
-def test_an_encoding_that_is_known_or_only_in_a_comment_is_fine(platform: Platform) -> None:
-    rules = " # once working-tree-encoding=UTF-7\n*.a working-tree-encoding=Shift_JIS\n"
+def test_a_name_that_only_looks_like_a_comment_has_its_encoding(platform: Platform) -> None:
+    (platform.project / ".gitattributes").write_text("\v#a working-tree-encoding=CP930\n")
+    (platform.project / "\v#a").write_text("x")
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
+        platform.commit()
+
+
+def test_an_ignored_rule_does_not_hide_the_encoding_that_a_checkout_uses(
+    platform: Platform,
+) -> None:
+    (platform.project / "place").mkdir()
+    (platform.project / "place/a.x").write_text("x")
+    (platform.project / ".gitattributes").write_text("*.x working-tree-encoding=UTF-7\n")
+    (platform.project / ".gitignore").write_text("/place/.gitattributes\n")
+    (platform.project / "place/.gitattributes").write_text("*.x working-tree-encoding=UTF-8\n")
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
+        platform.commit()
+
+
+def test_a_rule_that_git_can_only_read_once_it_is_stored_counts(platform: Platform) -> None:
+    (platform.project / "place").mkdir()
+    (platform.project / "place/a.x").write_text("x")
+    rules = "place/.gitattributes working-tree-encoding=UTF-16LE\n"
+    (platform.project / ".gitattributes").write_text(rules)
+    hidden = "*.x working-tree-encoding=UTF-7\n".encode("utf-16-le")
+    (platform.project / "place/.gitattributes").write_bytes(hidden)
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
+        platform.commit()
+
+
+def test_an_encoding_that_is_known_or_that_no_file_has_is_fine(platform: Platform) -> None:
+    rules = (
+        " # once working-tree-encoding=UTF-7\n*.a working-tree-encoding=Shift_JIS\n"
+        "*.a custom=working-tree-encoding=UTF-7\n*.b working-tree-encoding=UTF-7\n"
+    )
     (platform.project / ".gitattributes").write_text(rules)
     (platform.project / "new.a").write_bytes("\u3042".encode("shift_jis"))
     assert platform.in_commit(platform.commit())["new.a"] == "\u3042"
+
+
+def test_what_names_the_encoding_of_a_file_counts_in_a_checkout(platform: Platform) -> None:
+    for number in range(100):
+        (platform.project / f"{number}.txt").write_text("x")
+    platform.started_again()
+    (platform.project / ".gitattributes").write_text("*.txt working-tree-encoding=UTF-32\n")
+    # Four bytes for the letter, and four that say how it is written.
+    platform.files = replace(platform.files, limits=Limits(checkout_bytes=100 * 8 - 1))
+    with pytest.raises(BadFilesError, match="in a checkout"):
+        platform.commit()
 
 
 def test_a_job_that_could_not_store_its_end_is_not_possible() -> None:

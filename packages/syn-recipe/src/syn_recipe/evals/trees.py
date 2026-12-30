@@ -62,6 +62,15 @@ _OUR_SETTINGS = (
 _ADD_LIMIT_S = 900
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
+# In these, plain letters are as in ASCII, some with empty bytes between them, and no character
+# takes more than four bytes. So jobs/snapshot.py can say how long a checkout may get. Named one by
+# one, because the number next to one of these can be an EBCDIC.
+_KNOWN_ENCODINGS = re.compile(
+    r"UTF-?8|UTF-?(16|32)([BL]E)?(-BOM)?|(US-)?ASCII|ISO-?8859-\d{1,2}|LATIN-?1"
+    r"|(WINDOWS-|CP)125\d|CP(932|936|949|950)|SHIFT[_-]JIS|SJIS|EUC-(JP|KR|CN|TW)"
+    r"|GBK|GB2312|GB18030|BIG5(-HKSCS)?|KOI8-[RU]",
+    re.IGNORECASE | re.ASCII,
+)
 # What a plain `git clone` sets, and settings about talking to a server. Any other could run a
 # program or change what a submission holds.
 _HARMLESS = (
@@ -394,13 +403,25 @@ def _add(source: Path | Exact, env: dict[str, str]) -> None:
         _read_files("add", "-A", ".", source=source, env=env)
         return
     # First what is gone: a directory may be where a file was.
-    for how, paths in (
-        (("--force-remove",), source.gone),
-        (("--add", "--replace"), source.changed),
-    ):
-        if paths:
-            how = ("update-index", *how, "-z", "--stdin")
-            _read_files(*how, source=source.tree, env=env, told="\0".join(paths))
+    _update(source.tree, env, source.gone, "--force-remove")
+    _refuse_encodings(source.tree, env, source.changed)
+    _update(source.tree, env, source.changed, "--add", "--replace")
+
+
+def _update(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
+    if paths:
+        how = ("update-index", *how, "-z", "--stdin")
+        _read_files(*how, source=tree, env=env, told="\0".join(paths))
+
+
+def _refuse_encodings(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
+    """Of an encoding that we do not know, nobody could say how long a checkout gets."""
+    how = ("check-attr", *how, "-z", "--stdin", "working-tree-encoding")
+    said = _read_files(*how, source=tree, env=env, told="\0".join(paths)).split("\0")
+    named = {*said[2::3]} - {"unspecified", ""}
+    if not all(map(_KNOWN_ENCODINGS.fullmatch, named)):
+        msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
+        raise BadFilesError(msg)
 
 
 def commit_tree(
@@ -432,5 +453,9 @@ def commit_tree(
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             _take(path, str(take_from), clone, base, env)
+        if isinstance(source, Exact):
+            # A checkout goes by the rules in the commit, and not all of the agent's are in there.
+            paths = tuple(git("ls-files", "-z", cwd=clone, env=env).split("\0"))
+            _refuse_encodings(source.tree, env, paths, "--cached")
         written = git("write-tree", cwd=clone, env=env)
     return git("commit-tree", written, "-p", base, "-m", "eval submission", cwd=clone)
