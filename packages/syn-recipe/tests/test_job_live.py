@@ -544,6 +544,39 @@ def test_what_became_something_else_is_committed_so(platform: Platform) -> None:
     assert {"file/inside", "place", "tool"} < set(platform.in_commit(sha))
 
 
+def test_an_ignored_file_where_a_directory_was_is_left_out_as_git_does(platform: Platform) -> None:
+    (platform.project / "place").mkdir()
+    (platform.project / "place/inside").write_text("x")
+    platform.started_again()
+    (platform.project / "place/inside").unlink()
+    (platform.project / "place").rmdir()
+    (platform.project / "place").write_text("y")
+    (platform.project / ".gitignore").write_text("/place\n")
+    with platform.copied() as copy:
+        assert platform.same_as_git(commit_tree(platform.clone, platform.base, copy.files))
+        assert copy.left_out == ["place"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le"])
+def test_names_of_objects_count_in_every_encoding(platform: Platform, encoding: str) -> None:
+    (platform.project / "names").write_bytes(("$Id$" * 100).encode(encoding))
+    platform.files = replace(platform.files, limits=Limits(checkout_bytes=4 * 100 * 71))
+    with pytest.raises(BadFilesError, match="in a checkout"):
+        platform.commit()
+
+
+@pytest.mark.parametrize("name", ["IBM037", "UTF-7", "ebcdic-us"])
+def test_an_encoding_that_we_cannot_count_in_is_refused(platform: Platform, name: str) -> None:
+    (platform.project / ".gitattributes").write_text(f"*.x ident working-tree-encoding={name}\n")
+    with pytest.raises(BadFilesError, match="working-tree-encoding"):
+        platform.commit()
+
+
+def test_a_job_that_could_not_store_its_end_is_not_possible() -> None:
+    with pytest.raises(ValueError, match="room for two copies"):
+        Limits(job_bytes=1024**2)
+
+
 def test_a_submodule_stays_at_the_commit_of_the_base(platform: Platform) -> None:
     lib = platform.operator.clone.parent / "lib"
     lib.mkdir()

@@ -12,6 +12,7 @@ import contextlib
 import errno
 import hashlib
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -39,6 +40,15 @@ _OBJECT = 4096 + 128
 # How long a file can get when git writes it: a letter in an encoding of four bytes, and `$Id$`
 # with the name of an object of 64 letters in it.
 _WIDEST, _LONGEST_ID = 4, 71
+# As plain text, and in the encodings that have empty bytes between the letters.
+_ID = re.compile(rb"\$\0{0,3}I\0{0,3}d")
+_ENCODING = re.compile(rb"working-tree-encoding=(\S+)", re.IGNORECASE)
+# Every other one of these writes plain letters as ASCII does, so _ID finds them.
+_KNOWN_ENCODINGS = re.compile(
+    rb"UTF-?(8|16|32)[\w-]*|(ISO-?8859|WINDOWS|CP-?125|CP-?93|LATIN|KOI8|EUC|GB|BIG-?5)[\w-]*"
+    rb"|(SHIFT[_-]?|S)JIS|US-ASCII|ASCII",
+    re.IGNORECASE,
+)
 # These say something about our own machine, not about the agent's files.
 _OURS = (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM)
 
@@ -60,6 +70,12 @@ class Limits:
     job_bytes: int = 10 * 1024**3
     # What a build's checkout may take, at the worst that a .gitattributes can make of these files.
     checkout_bytes: int = 10 * 1024**3
+
+    def __post_init__(self) -> None:
+        # Otherwise the end of a job, which nobody can refuse, would store more than it may.
+        if self.job_bytes < 2 * self.most_stored:
+            msg = f"a job needs room for two copies, which is {2 * self.most_stored} bytes"
+            raise ValueError(msg)
 
     @property
     def most_stored(self) -> int:
@@ -341,10 +357,19 @@ class Copy:
                     os.fchmod(target, 0o755 if is_program else 0o644)
                 now = (is_program, digest.hexdigest())
                 self._copied[path] = now == self.start.files.get(path)
+        if name == ".gitattributes":
+            self._check_encodings((self.tree / path).read_bytes())
+
+    @staticmethod
+    def _check_encodings(rules: bytes) -> None:
+        """In one that we do not know, nobody could say how long a checkout gets."""
+        if not all(_KNOWN_ENCODINGS.fullmatch(name) for name in _ENCODING.findall(rules)):
+            msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
+            raise BadFilesError(msg)
 
     def _count_checkout(self, chunk: bytes) -> None:
         # A line can get one more character at its end.
-        longest = len(chunk) + chunk.count(b"\n") + _LONGEST_ID * chunk.count(b"$Id")
+        longest = len(chunk) + chunk.count(b"\n") + _LONGEST_ID * len(_ID.findall(chunk))
         self._checkout_bytes += _WIDEST * longest
         if self._checkout_bytes > self.limits.checkout_bytes:
             msg = f"files that may take more than {self.limits.checkout_bytes} bytes in a checkout"
