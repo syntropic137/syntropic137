@@ -144,8 +144,11 @@ In `.env`: `SYN_RECIPES_DIR=/recipes`, `SYN_RECIPES_REGISTRY=/recipe-tools/regis
 volumes. Write the registry with `python -m syn_recipe.jobs register` in that container, because it
 keeps the programs' paths and digests. Without these settings a phase that names a recipe is refused.
 
-A registered program runs beside the platform's own secrets, as its user. Register only programs that
-you would give those.
+**Register only programs here that send the work elsewhere**, for example a small client of a build
+service on another machine. A registered program runs in this container as the platform's own user, so
+it and all that it starts can read the platform's secrets. A program that runs code of the project,
+such as `cargo`, `pytest` or `bun`, would hand them to whatever the agent wrote. Nothing checks this:
+it is up to you. The digest in the registry only proves that a program is still the one you registered.
 
 What it does not do yet:
 

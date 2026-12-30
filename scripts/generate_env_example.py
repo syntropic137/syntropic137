@@ -528,7 +528,8 @@ def generate_env_example() -> str:
             description=(
                 "Recipes that a workflow phase may name, and the tools that they may use. All "
                 "three are paths in the API container, so mount them there. The registered "
-                "programs run in that container too, outside every workspace."
+                "programs run in that container too, beside the platform's secrets. Register only "
+                "clients that send the work elsewhere, never a program that runs a project's code."
             ),
         )
     )
