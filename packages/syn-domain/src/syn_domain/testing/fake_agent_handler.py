@@ -29,7 +29,6 @@ from syn_domain.contexts.orchestration import (
     SubagentTracker,
     TokenAccumulator,
 )
-from syn_shared.agents import AgentRunner
 from syn_shared.in_memory import assert_test_only
 
 if TYPE_CHECKING:
@@ -177,8 +176,8 @@ class FakeAgentExecutionHandler:
         session_id: str,
         agent_model: str | None,
         timeout_seconds: int,
+        runner: Runner,
         collector: ObservabilityCollector | None = None,
-        runner: Runner = AgentRunner.CLAUDE,
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
@@ -201,10 +200,10 @@ class FakeAgentExecutionHandler:
                 session_id,
                 agent_model,
                 timeout_seconds,
-                collector,
-                runner,
-                on_launch,
-                cost_limit,
+                runner=runner,
+                collector=collector,
+                on_launch=on_launch,
+                cost_limit=cost_limit,
             )
         if self._produces:
             await workspace.inject_files(list(self._produces))

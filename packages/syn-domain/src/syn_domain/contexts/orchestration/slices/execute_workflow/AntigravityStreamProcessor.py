@@ -68,7 +68,6 @@ from syn_shared.antigravity_stream import (
     AntigravityToolParameters,
     AntigravityUsage,
     load_antigravity_json,
-    may_be_antigravity_event,
     parse_antigravity_line,
 )
 from syn_shared.observed_model import RecordedModel
@@ -151,15 +150,15 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
 def _is_a_lost_event(line: str) -> bool:
     """Whether an unreadable line held an event the platform has to read.
 
-    One that is not proper JSON may have been any event. One that has the name or the
-    payload of a known event may have reported a failure, which a later success
-    must not hide.
+    One that is not one proper JSON object may have been any event. One that has
+    the name or the payload of a known event may have reported a failure, which a
+    later success must not hide.
     """
     try:
         event = load_antigravity_json(line)
     except ValueError:
         return True
-    return isinstance(event, dict) and any(
+    return not isinstance(event, dict) or any(
         known in event or known == event.get("event") for known in AntigravityEvent
     )
 
@@ -307,7 +306,9 @@ class AntigravityStreamProcessor:
         return True, over
 
     async def _process_line(self, line: str) -> None:
-        if not may_be_antigravity_event(line):
+        if "{" not in line:
+            # Plain text. With a brace it may be an event that something got in
+            # front of or around, so it has to be read, or it breaks the stream.
             return
         event = parse_antigravity_line(line)
         if event is not None and event.init is not None:

@@ -327,6 +327,8 @@ async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
         '{"event": "result", "result": {"status": "SUCCESS", "extra": NaN}}',
         '\ufeff{"event": "result", "result": {"status": "ERROR"}}',
         'a warning{"event": "result", "result": {"status": "ERROR"}}',
+        '[{"event": "result", "result": {"status": "ERROR"}}]',
+        '\ufeff{"ev\\u0065nt": "result", "result": {"status": "ERROR"}}',
         '{"event": "other", "result": {"status": "ERROR"}}',
         '{"event": "init", "init": {}, "result": {"status": "ERROR"}}',
     ],

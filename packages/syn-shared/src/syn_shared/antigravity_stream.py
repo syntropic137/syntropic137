@@ -172,11 +172,6 @@ def load_antigravity_json(line: str) -> object:
     return json.loads(line, object_pairs_hook=_no_key_twice, parse_constant=_no_such_number)
 
 
-def may_be_antigravity_event(line: str) -> bool:
-    """Whether ``line`` is not plain text: an object, or an event with something before it."""
-    return line.lstrip().startswith("{") or '"event"' in line
-
-
 def parse_antigravity_line(line: str) -> AntigravityLine | None:
     """The event on ``line``, or None: stdout also carries text that is not one."""
     if not line.lstrip().startswith("{"):
