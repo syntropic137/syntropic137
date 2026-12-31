@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -22,18 +23,20 @@ import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
-from syn_recipe.evals.broker import Submission, clean
+from syn_recipe.evals.broker import Door, RequestRefusedError, Submission, clean
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
 from syn_recipe.jobs.broker import Ask, Desk
 from syn_recipe.jobs.registry import Grant, NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
+from syn_recipe.tools import call
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from syn_recipe.evals.broker import Builder
+    from syn_recipe.runtime.hook_dispatch import JsonObject
     from syn_recipe.tools import ToolResult
 
 pytestmark = pytest.mark.unit
@@ -363,7 +366,16 @@ print(json.dumps({
 """
 
 
-def test_a_tool_without_a_binding_answers_and_proves_nothing(setup: Setup) -> None:
+def test_a_tool_without_a_binding_answers_and_proves_nothing(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desks, real = [], Desk._write
+
+    def write(desk: Desk, asked: JsonObject, result: ToolResult, seconds: float) -> None:
+        desks.append(desk)
+        real(desk, asked, result, seconds)
+
+    monkeypatch.setattr(Desk, "_write", write)
     operation = _takes(["find", "{query}", "{limit}"], "query", "limit")
     _install(setup, operation, "none", LOOKUP)
     done = run(setup.order(f"tool builder test query=a/b limit=5 > {setup.root}/said"))
@@ -378,7 +390,7 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(setup: Setup) -> No
     # The whole answer is shown, but for what looks like a secret.
     assert data["found"] == [{"link": "https://[removed]@example.org/x", "n": 3, "ok": None}]
     # Its pass is about no files, whatever commit it names.
-    assert (done["exit_code"], done["passed"]) == (0, [])
+    assert (done["exit_code"], done["passed"], desks[0].passed) == (0, [], {})
     (record,) = setup.calls()
     assert (record["outcome"], record["inputs"]) == ("pass", {"query": "a/b", "limit": "5"})
     assert (record["commit"], record["build_job"], record["build_secs"]) == (None, None, None)
@@ -460,6 +472,39 @@ def test_a_call_that_was_let_in_does_not_run_once_another_one_failed(
     assert [call["outcome"] for call in setup.calls()] == ["unknown", "unknown"]
 
 
+def test_a_door_that_closes_waits_for_who_is_in_it_and_lets_nobody_else_in(setup: Setup) -> None:
+    """The process starts inside. So it runs before the end, which waits for it, or never."""
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
+    order, door = [], Door()
+
+    def close() -> None:
+        door.close(RequestRefusedError("too late"))
+        order.append("closed")
+
+    closing = threading.Thread(target=close)
+    with door.held():
+        closing.start()
+        time.sleep(0.2)
+        order.append("started")
+    closing.join()
+    assert order == ["started", "closed"]
+    inputs = {"repo": "octo/repo", "sha": "a" * 40, "package": "core"}
+    with pytest.raises(RequestRefusedError, match="too late"):
+        call(grants["builder"].tool, "test", inputs, setup.clone, starting=door.held())
+    assert not (setup.root / "control/turn").exists()
+
+
+def test_a_short_secret_in_a_long_run_is_one_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOME_TOKEN", "0000")
+    text = "a" + "0" * 200_000 + "b0000c000d00000"
+    tracemalloc.start()
+    try:
+        assert clean(text, ()) == "a[removed]b[removed]c000d[removed]"
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
 def test_a_failed_check_counts_before_its_call_has_cleaned_up(tmp_path: Path) -> None:
     desk = Desk("job", {}, {}, Submission(tmp_path, "base", (), (), ()), tmp_path / "calls.jsonl")
 
@@ -484,7 +529,7 @@ def test_nothing_starts_if_the_job_ends_during_the_check(
     order, real = setup.order(f"tool builder test query=a > {setup.root}/said"), Desk._carry_out
 
     def carry_out(desk: Desk, ask: Ask) -> ToolResult:
-        monkeypatch.setattr(Grant, "check", lambda _: desk.submission.is_over.set())
+        monkeypatch.setattr(Grant, "check", lambda _: desk.submission.end())
         return real(desk, ask)
 
     monkeypatch.setattr(Desk, "_carry_out", carry_out)

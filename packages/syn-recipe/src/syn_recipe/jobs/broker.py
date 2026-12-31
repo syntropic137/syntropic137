@@ -154,13 +154,17 @@ class Desk:
         for builder in self.builders.values():
             builder.unchanged = partial(self._still_good, builder.unchanged)
 
+    def _stop(self, err: Exception) -> None:
+        self.broken = self.broken or err
+        self.submission.door.close(err)
+
     def _still_good(self, check: Callable[[], None]) -> None:
         """The last thing before a tool runs, and again before its answer counts."""
         try:
             check()
         except Exception as err:
             # At once, and not when this call has cleaned up: others wait to start.
-            self.broken = self.broken or err
+            self._stop(err)
             raise
         # Another call may have found something during this check.
         if self.broken:
@@ -182,7 +186,7 @@ class Desk:
             self._write(asked, result, time.monotonic() - started)
         except OSError as err:
             # A verdict that is not on record does not count.
-            self.broken = err
+            self._stop(err)
             result = self._failed(ask)
         if result.outcome is ExitClass.PASS and ask.ref in self.builders:
             about = ask.in_words()
@@ -232,7 +236,7 @@ class Desk:
         except RequestRefusedError as err:
             return self._refused(ask, str(err))
         except Exception as err:
-            self.broken = err
+            self._stop(err)
             return self._failed(ask)
 
     def _call(self, ask: Ask) -> ToolResult:
@@ -240,12 +244,13 @@ class Desk:
         grant = self.grants[ask.ref]
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
             self._still_good(grant.check)
-            # After the check, which can take a while. The end of the job waits for this call.
-            if self.submission.is_over.is_set():
-                msg = "the job is over"
-                raise RequestRefusedError(msg)
             result = call(
-                grant.tool, ask.operation, dict(ask.inputs), cwd=Path(empty), env=grant.env()
+                grant.tool,
+                ask.operation,
+                dict(ask.inputs),
+                cwd=Path(empty),
+                env=grant.env(),
+                starting=self.submission.door.held(),
             )
             self._still_good(grant.check)
         return result
@@ -291,4 +296,4 @@ class Desk:
             try:
                 yield
             finally:
-                self.submission.is_over.set()
+                self.submission.end()

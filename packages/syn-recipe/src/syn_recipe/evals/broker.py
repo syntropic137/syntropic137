@@ -38,6 +38,25 @@ _GIT_ESCAPES = {
 }
 
 
+class Door:
+    """Calls start through it until it is closed. Once ``close`` has returned, none starts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._why: Exception | None = None
+
+    def close(self, why: Exception) -> None:
+        with self._lock:
+            self._why = self._why or why
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            if self._why:
+                raise self._why
+            yield
+
+
 @dataclass
 class Builder:
     """Runs the build tool on commits, one at a time, in a checkout only the runner uses."""
@@ -74,20 +93,23 @@ class Builder:
         inputs: Inputs,
         commit: str,
         keep: Callable[[ToolResult], None] | None = None,
-        may_start: Callable[[], None] = lambda: None,
+        door: Door | None = None,
     ) -> ToolResult:
-        """``keep`` stores a verdict before its job counts as used, so none can get lost.
-
-        ``may_start`` raises if it is too late. It is asked last, when all else is ready.
-        """
+        """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
             started = time.monotonic()
             check_out(commit, self.checkout)
             asked = dict(inputs) | {"repo": self.repo, "sha": commit}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
-            may_start()
-            result = call(self.tool, operation, asked, cwd=self.checkout, env=self.env)
+            result = call(
+                self.tool,
+                operation,
+                asked,
+                cwd=self.checkout,
+                env=self.env,
+                starting=door.held() if door else None,
+            )
             self.times.append((started, time.monotonic()))
             self.unchanged()
             checked = self._checked(result, commit, inputs, keep)
@@ -189,8 +211,13 @@ class Submission:
     inputs: Inputs
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
+    door: Door = field(default_factory=Door)
     # Where to read exactly the files to commit, if not in the workspace itself.
     copied: Callable[[], AbstractContextManager[Exact]] | None = None
+
+    def end(self) -> None:
+        self.door.close(RequestRefusedError("the job is over"))
+        self.is_over.set()
 
     def files(self) -> AbstractContextManager[Path | Exact]:
         return self.copied() if self.copied else contextlib.nullcontext(self.workspace)
@@ -357,18 +384,25 @@ def own_secrets(secret_names: tuple[str, ...]) -> set[str]:
 def without(values: set[str], text: str) -> str:
     """``clean`` for many texts: the runner's secrets are looked up only once."""
     text = printable(text)
-    spans: list[tuple[int, int]] = []
-    for value in values:
-        start = text.find(value)
-        while start >= 0:
-            spans.append((start, start + len(value)))
-            start = text.find(value, start + 1)
+    spans = [span for value in values for span in _places(text, value)]
     text = _cut(text, spans)
     # Each rule by itself: what one removes can be how another one finds a secret.
     found = (match for rule in _SECRET_TEXT for match in rule.finditer(text))
     return _cut(
         text, [(match.end(1) if match.re.groups else match.start(), match.end()) for match in found]
     )
+
+
+def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
+    """Where it is, with one span for all that overlap: it can begin again at every character."""
+    start = text.find(value)
+    while start >= 0:
+        stop = start + len(value)
+        last = start
+        while (last := text.find(value, last + 1, stop + len(value) - 1)) >= 0:
+            stop = last + len(value)
+        yield start, stop
+        start = text.find(value, stop)
 
 
 def _cut(text: str, spans: list[tuple[int, int]]) -> str:
@@ -415,7 +449,7 @@ def serve(
             try:
                 yield client_dir / "build"
             finally:
-                submission.is_over.set()
+                submission.end()
 
 
 class RequestRefusedError(ValueError):
@@ -424,12 +458,6 @@ class RequestRefusedError(ValueError):
 
 def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
     """Commit the agent's files as they are now, and build that commit."""
-
-    def may_start() -> None:
-        if submission.is_over.is_set():
-            msg = "the trial is over"
-            raise RequestRefusedError(msg)
-
     try:
         with submission.files() as source:
             commit = commit_tree(
@@ -439,9 +467,11 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
                 leave_out=submission.leave_out,
             )
         with builder.turn:
-            # Also before the checkout, which can take a while.
-            may_start()
-            return builder.build(operation, submission.inputs, commit, may_start=may_start)
+            if submission.is_over.is_set():
+                # Without the door too, this saves a checkout.
+                msg = "the trial is over"
+                raise RequestRefusedError(msg)
+            return builder.build(operation, submission.inputs, commit, door=submission.door)
     except BadFilesError as err:
         raise RequestRefusedError(builder.clean(str(err))) from err
     except InvalidCallError as err:
