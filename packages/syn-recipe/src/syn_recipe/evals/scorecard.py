@@ -237,17 +237,24 @@ def _further(scored: Sequence[Row]) -> Further | None:
     return Further(tasks, len(scored), len(solved), None if unknown else paid)
 
 
+def _rate_range(scored: Sequence[Row]) -> Interval | None:
+    rates = [_mean([_resolved(r) for r in runs]) for runs in _by_task(scored).values()]
+    return _exact_interval(rates) if rates else None
+
+
+def _weight(pack: Pack, solved: Sequence[Row]) -> int:
+    times = Counter(r.task for r in solved)
+    return sum(t.weight * times[t.id] for t in pack.tasks)
+
+
 def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> ArmScore:
     every = [r for r in mine if r.outcome in SCORED]
     scored = [r for r in every if r.task in shared]
     solved = _ended(scored, Outcome.RESOLVED)
     lost = _ended(mine, Outcome.INVALID)
-    rates = [_mean([_resolved(r) for r in runs]) for runs in _by_task(scored).values()]
     expected = len(pack.tasks) * pack.protocol.trials_per_arm
     paid, unknown = _paid(scored)
     cost = None if unknown or not scored else paid
-    solved_tasks = Counter(r.task for r in solved)
-    value = sum(t.weight * solved_tasks[t.id] for t in pack.tasks)
     lost_paid, lost_unknown = _paid(lost)
     return ArmScore(
         arm=arm.id,
@@ -257,9 +264,9 @@ def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> Ar
         expected_runs=expected,
         further=_further([r for r in every if r.task not in shared]),
         # Before that, tasks differ in their number of runs, and the exact count explodes.
-        interval=_exact_interval(rates) if len(every) == expected and rates else None,
+        interval=_rate_range(scored) if len(every) == expected else None,
         cost_usd=cost,
-        value_per_usd=value / cost if cost else None,
+        value_per_usd=_weight(pack, solved) / cost if cost else None,
         median_wall_s=_median([r.wall_s for r in scored]),
         median_build_wait_s=_median([r.build_wait_s for r in scored]),
         reruns=len(lost),
