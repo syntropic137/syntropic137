@@ -9,7 +9,9 @@ error of the HTTP library or an answer.
 from __future__ import annotations
 
 import http.client
+import queue
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,7 +28,12 @@ if TYPE_CHECKING:
 JOB_ID = r"^[0-9a-f]{32}$"
 # The service accepts results of up to 2 MiB, and adds little to them.
 MOST_ANSWER_BYTES = 4 * 1024 * 1024
-_TIMEOUT_S = 20.0
+# For one request as a whole, from the name of the host to the last byte.
+REQUEST_LIMIT_S = 20.0
+# The one form of an answer, and of a result in it, whose fields mean what is written here.
+KNOWN_ANSWER, KNOWN_RESULT = 1, 1
+# A shorter one could be a part of an ordinary word, and then it cannot be removed from a text.
+SHORTEST_CREDENTIAL = 16
 
 
 class SettingsError(RecipeError):
@@ -43,39 +50,55 @@ class Loose(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", strict=True, allow_inf_nan=False)
 
 
+class Named(Loose):
+    """What a job is about. The service and its workers spell some of it in more than one way."""
+
+    job_id: str | None = None
+    repo: str | None = None
+    sha: str | None = None
+    commit: str | None = None
+    op: str | None = None
+    operation: str | None = None
+
+    def said(self, *names: str) -> tuple[str | None, ...]:
+        """The values of those names that are there, also an empty one or a null."""
+        return tuple(getattr(self, name) for name in names if name in self.model_fields_set)
+
+
 class Source(Loose):
     commit: str | None = None
+    tree: str | None = None
+    # Whether anything was there that is not in the commit.
+    dirty: bool | None = None
 
 
-class Counts(Loose):
-    passed: int | None = None
-    failed: int | None = None
-
-
-class BuildResult(Loose):
+class BuildResult(Named):
     """What the worker reported. Which of it is there depends on the operation and how it ended."""
 
-    op: str | None = None
+    schema_: int | None = None
     outcome: str | None = None
     packages: tuple[str, ...] | None = None
     cargo_args: tuple[str, ...] | None = None
     libtest_args: tuple[str, ...] | None = None
     source: Source = Source()
-    counts: Counts | None = None
+    counts: dict[str, int] | None = None
+    failed: tuple[str, ...] | None = None
+    tests: dict[str, str] | None = None
+    unfinished_tests: tuple[str, ...] | None = None
+    build_secs: float | None = None
+    crates_compiled: int | None = None
     # When the tests ended, in seconds since 1970, and how long that step took.
     finished_unix: float | None = None
     wall_secs: float | None = None
 
+    model_config = ConfigDict(alias_generator=lambda name: name.removesuffix("_"))
 
-class BuildJob(Loose):
+
+class BuildJob(Named):
     """One job as the service shows it to the caller that started it."""
 
-    job_id: str
+    v: int | None = None
     state: str | None = None
-    # These three are what the service was asked for.
-    repo: str | None = None
-    sha: str | None = None
-    op: str | None = None
     outcome: str | None = None
     result: BuildResult | None = None
 
@@ -102,24 +125,22 @@ class History:
         is_tls, host, port = _address(setting("BS_COORDINATOR", "coordinator"))
         plain_host = f"[{host}]" if ":" in host else host
         header = setting("BS_HOST", "host") or f"{plain_host}:{port}"
+        # Checked here, because the HTTP library repeats a header that it does not accept.
+        if not _is_plain(header):
+            msg = "the host of the build service (BS_HOST) cannot be sent in a header"
+            raise SettingsError(msg)
         file = Path(env.get("BS_TOKEN_FILE", "") or folder / "token")
         token = _credential(setting("BS_AUTH", "auth") or "token", file)
-        # Checked here, because the HTTP library repeats a header that it does not accept.
-        if not (_is_plain(header) and _is_plain(token or "none")):
-            msg = "the host or the credential of the build service cannot be sent in a header"
-            raise SettingsError(msg)
         return cls(host, port, is_tls, header, token)
 
-    def job(self, job_id: str) -> BuildJob:
+    def without_credential(self, text: str) -> str:
+        return text.replace(self.credential, "[removed]") if self.credential else text
+
+    def job(self, job_id: str, limit_s: float = REQUEST_LIMIT_S) -> BuildJob:
         if not re.fullmatch(JOB_ID, job_id):
             msg = "this is no id of a job"
             raise NoAnswerError(msg)
-        status, body = self._get(f"/v1/jobs/{job_id}")
-        if problem := _refusal(status):
-            raise NoAnswerError(problem)
-        if len(body) > MOST_ANSWER_BYTES:
-            msg = "the answer of the service is too long"
-            raise NoAnswerError(msg)
+        body = self._within(min(limit_s, REQUEST_LIMIT_S), f"/v1/jobs/{job_id}")
         try:
             # First for two keys with one name, which the model would not notice.
             parse_object(body, "the answer")
@@ -127,27 +148,71 @@ class History:
         except (HookFailure, ValidationError):
             msg = "the answer of the service cannot be read"
             raise NoAnswerError(msg) from None
+        if found.v != KNOWN_ANSWER:
+            msg = f"the answer of the service is not in the known form, version {KNOWN_ANSWER}"
+            raise NoAnswerError(msg)
         if found.job_id != job_id:
             msg = "the service answered about another job"
             raise NoAnswerError(msg)
         return found
 
-    def _get(self, path: str) -> tuple[int, bytes]:
+    def _within(self, limit_s: float, path: str) -> bytes:
+        """The body, or an error after ``limit_s``.
+
+        In a thread, because a timeout of a socket starts again with every byte, and looking up
+        the name of a host has none.
+        """
+        answers: queue.SimpleQueue[bytes | NoAnswerError] = queue.SimpleQueue()
+
+        def ask() -> None:
+            try:
+                answers.put(self._get(path, limit_s))
+            except NoAnswerError as err:
+                answers.put(err)
+
+        threading.Thread(target=ask, daemon=True).start()
+        try:
+            answer = answers.get(timeout=limit_s)
+        except queue.Empty:
+            msg = "the service did not answer in time"
+            raise NoAnswerError(msg) from None
+        if isinstance(answer, NoAnswerError):
+            raise answer
+        return answer
+
+    def _get(self, path: str, limit_s: float) -> bytes:
         kind = http.client.HTTPSConnection if self.is_tls else http.client.HTTPConnection
-        connection = kind(self.host, self.port, timeout=_TIMEOUT_S)
+        connection = kind(self.host, self.port, timeout=limit_s)
         headers = {"Host": self.host_header}
         if self.credential:
             headers["Authorization"] = f"Bearer {self.credential}"
         try:
             # It follows no redirect, so the credential goes to nobody else.
             connection.request("GET", path, headers=headers)
-            answer = connection.getresponse()
-            return answer.status, answer.read(MOST_ANSWER_BYTES + 1)
+            return _whole_body(connection.getresponse())
         except (OSError, http.client.HTTPException, ValueError):
-            msg = "the service did not answer"
+            msg = "the service did not answer, or not to the end"
             raise NoAnswerError(msg) from None
         finally:
             connection.close()
+
+
+def _whole_body(answer: http.client.HTTPResponse) -> bytes:
+    if problem := _refusal(answer.status):
+        raise NoAnswerError(problem)
+    if not answer.chunked and answer.length is None:
+        # It would end wherever the connection does.
+        msg = "the service does not say how long its answer is"
+        raise NoAnswerError(msg)
+    # A chunked body without its last chunk is an error of its own.
+    body = answer.read(MOST_ANSWER_BYTES + 1)
+    if len(body) > MOST_ANSWER_BYTES:
+        msg = "the answer of the service is too long"
+        raise NoAnswerError(msg)
+    if answer.length:
+        msg = "the answer of the service is shorter than it says"
+        raise NoAnswerError(msg)
+    return body
 
 
 def _refusal(status: int) -> str:
@@ -188,6 +253,12 @@ def _credential(mode: str, path: Path) -> str:
     token = _read(path).partition("\n")[0].strip()
     if not token:
         msg = "no readable credential for the build service (BS_TOKEN_FILE or ~/.config/bs/token)"
+        raise SettingsError(msg)
+    if not _is_plain(token) or len(token) < SHORTEST_CREDENTIAL:
+        msg = (
+            f"the credential of the build service has less than {SHORTEST_CREDENTIAL} characters, "
+            "or some that cannot be sent in a header"
+        )
         raise SettingsError(msg)
     return token
 

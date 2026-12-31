@@ -119,27 +119,42 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 uv run python -m syn_recipe.jobs.proof NEW_DIRECTORY/calls.jsonl --repo OWNER/NAME
 ```
 
-For each call that claims a pass or a fail it reads that job from the service and compares the
-repository, commit, operation, package, arguments, outcome and time. It starts nothing.
+For each call that claims a pass or a fail it reads that job from the service. It starts nothing.
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| `PROVEN` | 0 | The service confirms every field of every such call |
-| `UNPROVEN` | 3 | The service does not know the job (any more), or does not say something; or there is no build |
+| `PROVEN` | 0 | Everything in the next table was compared, for every such call, and agreed |
+| `UNPROVEN` | 3 | Something was missing, unknown, not reached or in a form that is not known; or there is no build |
 | `CONTRADICTED` | 4 | The service says something else, or two calls name one job. The field is named |
 
 It ends with 2 if nothing was checked: no usable record, address or credential. JSON
-(`syn137.build-proof/v1`) goes to stdout and a summary to stderr. The address and the credential
-come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to be the credential that
-started the builds, because the service shows a job only to its caller. If the job also had tools
-that build nothing, name the build tool's contract with `--tool ID`.
+(`syn137.build-proof/v1`) goes to stdout and a summary to stderr.
 
-- **Only tests can be proven today.** For `build`, `check`, `clippy` and `doc`, and for a test whose
-  code did not compile, the service names no package, no arguments and no time. Such a call is
-  `UNPROVEN` at best, and so is its job.
-- **What a proof rests on.** The repository, commit and operation that were asked for, and the
-  outcome, are in the service's own record. The package, the arguments, the counts and the time of a
-  test come from the worker, out of the container in which the tested code ran.
+| Compared | Reported by |
+|---|---|
+| id of the build job, repository, commit, operation, state, outcome | the service's own record, and again by the worker, as far as it repeats them. All have to agree |
+| commit and tree that were built, and that nothing else was there (`source`) | the worker |
+| package, arguments (there may be none), when the tests ran | the worker, out of the container in which the tested code ran |
+| counts, failed and unfinished tests: only that they support the outcome, by the broker's own rules | the same |
+| `build_secs` and `crates_compiled` | the same; the broker took its numbers from there too |
+
+**Nobody confirms** the name of the job, the contract and its version, the exact `at` and `seconds`
+(only that the tests ran between them, give or take 5 s), and lines without a verdict. The number
+of tests, the worker and the toolchain are not in the record, so they are not compared.
+
+- **Only tests can be proven today.** That is what the service reports now, not a rule here: for
+  `build`, `check`, `clippy` and `doc`, and for a test whose code did not compile, it names no
+  package, no arguments and no time. Such a call is `UNPROVEN` at best, and so is its job.
+- **Files that nobody has pushed.** The build tool may send them under a commit of its own, with the
+  same files. `--clone CLONE`, a clone that has the job's commits, lets the check compare the trees.
+  Without it such a call is `UNPROVEN`. If the commit is the same, the tree is only compared with
+  `--clone`.
+- **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
+  `--tool ID`. Only a verdict that plainly names another contract, and no build, is then left out.
+- **Limits.** One request may take 20 s and all together 300 s. What was not reached is `UNPROVEN`.
+- **Address and credential** come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to
+  be the credential that started the builds, because the service shows a job only to its caller. It
+  needs 16 characters or more: a shorter one could not be removed safely from what is printed.
 - `PROVEN` says that the builds ran, not that they passed, nor that one of them was of the final
   files. That is what `passed` in `job.json` is for.
 

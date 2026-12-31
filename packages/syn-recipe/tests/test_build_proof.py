@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +17,7 @@ import pytest
 import yaml
 
 from syn_recipe.evals.broker import Builder, Submission
+from syn_recipe.evals.trees import git
 from syn_recipe.jobs import build_history, proof
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.build_history import History, NoAnswerError, SettingsError
@@ -24,7 +27,7 @@ from syn_recipe.runtime.hook_dispatch import as_object
 from syn_recipe.tools import ToolResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -33,6 +36,7 @@ pytestmark = pytest.mark.unit
 TOOL = Path(__file__).parents[1] / "examples/verified-builder/tools/build-service"
 REPO = "example/shop"
 COMMIT, OTHER_COMMIT = "c" * 40, "d" * 40
+TREE = "e" * 40
 JOB, OTHER_JOB = "1" * 32, "2" * 32
 TOKEN = "invented-credential-4711"
 # 2026-01-02T03:04:05Z
@@ -61,13 +65,31 @@ def call(**changes: JsonValue) -> JsonObject:
 
 
 def tested(result: JsonObject | None = None, **changes: JsonValue) -> JsonObject:
-    """What the service says about a job that ran tests."""
+    """What the service says about a job that ran tests, with every field that it has."""
     said: JsonObject = {
+        "schema": 1,
+        "attempt": 1,
         "outcome": "PASS",
+        "reason": None,
+        "failed": [],
+        "build_secs": 1.5,
+        "test_secs": 2.5,
+        "overhead_secs": 0.25,
+        "crates_compiled": 3,
+        "cache": {"slot": None, "why": "--source"},
+        "doctest_packages": ["cart"],
+        "kind": "local",
+        "where": "local",
+        "runner": "nextest",
+        "slot": 2,
+        "threads": 8,
+        "test_timeout": {"repo_may_override": False, "s": 600},
+        "tests_jsonl_truncated": False,
+        "toolchain": {"cargo": "cargo 1.0.0", "nextest": "0.9.0", "rustc_vv": "rustc 1.0.0"},
         "packages": ["cart"],
         "cargo_args": [],
         "libtest_args": [],
-        "source": {"commit": COMMIT, "tree": "e" * 40, "dirty": False},
+        "source": {"commit": COMMIT, "tree": TREE, "dirty": False, "digest": "f0", "inputs": {}},
         "counts": {"passed": 4, "failed": 0, "ignored": 1},
         "finished_unix": ENDED - 3,
         "wall_secs": 4.25,
@@ -76,6 +98,10 @@ def tested(result: JsonObject | None = None, **changes: JsonValue) -> JsonObject
     job: JsonObject = {
         "v": 1,
         "job_id": JOB,
+        "attempt": 1,
+        "phase": "testing",
+        "artifacts": {"log": {"bytes": 9, "sha256": "ab"}},
+        "telemetry": {"build_ms": 1500, "complete": True},
         "state": "done",
         "repo": REPO,
         "sha": COMMIT,
@@ -90,8 +116,9 @@ def tested(result: JsonObject | None = None, **changes: JsonValue) -> JsonObject
 
 def linted(**changes: JsonValue) -> JsonObject:
     """For anything but a test the service names no package, no arguments and no time."""
-    source: JsonObject = {"commit": COMMIT, "tree": "e" * 40}
-    result: JsonObject = {"op": "clippy", "outcome": "PASS", "build_secs": 2.5, "source": source}
+    source: JsonObject = {"commit": COMMIT, "tree": TREE}
+    result: JsonObject = {"op": "clippy", "outcome": "PASS", "source": source}
+    result |= {"build_secs": 1.5, "crates_compiled": 3}
     return tested(op="clippy") | {"result": result} | changes
 
 
@@ -102,6 +129,8 @@ class Service:
     port: int = 0
     answers: dict[str, bytes] = field(default_factory=dict)
     status: int = 200
+    # Writes the headers about the body, and the body, if it is not to be a usual one.
+    send: Callable[[BaseHTTPRequestHandler, bytes], None] | None = None
     asked: list[tuple[str, str | None, str | None]] = field(default_factory=list)
 
     def knows(self, *jobs: JsonObject) -> None:
@@ -119,6 +148,9 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Service
             body = fake.answers.get(self.path.removeprefix("/v1/jobs/"))
             self.send_response(404 if body is None else fake.status)
             body = body or b'{"v":1,"error":"not_found","detail":"no such job"}'
+            if fake.send:
+                fake.send(self, body)
+                return
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Location", "/v1/jobs/elsewhere")
             self.end_headers()
@@ -192,7 +224,8 @@ def test_a_build_that_ran_is_proven(service: Service, checker: Checker) -> None:
     said = json.loads(out)
     assert (code, said["schema"], said["verdict"]) == (0, "syn137.build-proof/v1", "PROVEN")
     assert [check["field"] for check in said["calls"][0]["checks"]] == [
-        *("build_job", "repo", "commit", "operation", "package", "arguments", "outcome", "time")
+        *("record", "form", "build_job", "repo", "commit", "source", "operation", "package"),
+        *("arguments", "outcome", "cost", "time"),
     ]
     assert checker.text.startswith("PROVEN")
     assert service.asked == [
@@ -201,7 +234,8 @@ def test_a_build_that_ran_is_proven(service: Service, checker: Checker) -> None:
 
 
 def test_a_failure_that_the_service_saw_is_proven_too(service: Service, checker: Checker) -> None:
-    failed: JsonObject = {"outcome": "TEST_FAIL", "counts": {"passed": 3, "failed": 1}}
+    failed: JsonObject = {"outcome": "TEST_FAIL", "failed": ["cart::two"]}
+    failed["counts"] = {"passed": 3, "failed": 1, "ignored": 0}
     service.knows(tested(failed, outcome="TEST_FAIL"))
     assert checker.on(call(outcome="fail", operation="test-report"))[0] == 0
 
@@ -211,7 +245,18 @@ def test_a_failure_that_the_service_saw_is_proven_too(service: Service, checker:
     [
         (tested(repo="example/other"), "repo"),
         (tested(sha=OTHER_COMMIT), "commit"),
-        (tested({"source": {"commit": OTHER_COMMIT}}), "commit"),
+        (tested({"source": {"commit": OTHER_COMMIT, "dirty": False}}), "commit"),
+        (tested(commit=OTHER_COMMIT), "commit"),
+        (tested({"sha": OTHER_COMMIT}), "commit"),
+        (tested({"source": {"commit": COMMIT, "dirty": True}}), "source"),
+        (tested({"repo": "example/other"}), "repo"),
+        (tested({"repo": ""}), "repo"),
+        (tested({"job_id": OTHER_JOB}), "build_job"),
+        (tested({"op": ""}), "operation"),
+        (tested({"operation": "check"}), "operation"),
+        (tested(operation="check"), "operation"),
+        (tested({"build_secs": 1.25}), "cost"),
+        (tested({"crates_compiled": 4}), "cost"),
         (tested(op="check"), "operation"),
         (tested({"op": "check"}), "operation"),
         (tested({"packages": ["till"]}), "package"),
@@ -244,7 +289,16 @@ def test_a_mismatch_contradicts_and_names_the_field(
     [
         (tested(repo=None), "repo"),
         (tested(sha=None), "commit"),
-        (tested({"source": {}}), "commit"),
+        (tested({"source": {"dirty": False}}), "commit"),
+        (tested({"source": {"commit": COMMIT}}), "source"),
+        (tested({"op": None}), "operation"),
+        (tested({"build_secs": None}), "cost"),
+        (tested({"failed": None}), "outcome"),
+        # The broker takes none of these either.
+        (tested({"failed": ["cart::two"]}), "outcome"),
+        (tested({"counts": {"passed": 4, "failed": 0, "ignored": 1, "total": 0}}), "outcome"),
+        (tested({"tests": {"cart::two": "failed"}}), "outcome"),
+        (tested({"unfinished_tests": ["cart::two"]}), "outcome"),
         (tested(op=None), "operation"),
         (tested({"packages": None}), "package"),
         (tested({"libtest_args": None}), "arguments"),
@@ -252,8 +306,8 @@ def test_a_mismatch_contradicts_and_names_the_field(
         (tested(state="resting"), "outcome"),
         (tested({"outcome": "TEST_FAIL"}), "outcome"),
         (tested({"counts": None}), "outcome"),
-        (tested({"counts": {"passed": 0, "failed": 0}}), "outcome"),
-        (tested({"counts": {"passed": 4, "failed": 1}}), "outcome"),
+        (tested({"counts": {"passed": 0, "failed": 0, "ignored": 5}}), "outcome"),
+        (tested({"counts": {"passed": 4, "failed": 1, "ignored": 0}}), "outcome"),
         (tested({"finished_unix": None}), "time"),
         (tested({"wall_secs": None}), "time"),
     ],
@@ -273,13 +327,26 @@ def test_a_job_without_its_result_is_unproven(service: Service, checker: Checker
     assert (code, bad_fields(out)["commit"]) == (3, "UNPROVEN")
 
 
+@pytest.mark.parametrize("answer", [tested(v=2), tested(v=None), tested({"schema": 2})])
+def test_a_form_that_is_not_known_is_not_read(
+    service: Service, checker: Checker, answer: JsonObject
+) -> None:
+    # Also not to find a contradiction.
+    service.knows(answer | {"repo": "example/other"})
+    code, _ = checker.on(call())
+    assert code == 3
+    assert "known form" in checker.text
+
+
 def test_a_lint_run_is_unproven_because_the_service_names_no_package_or_time(
     service: Service, checker: Checker
 ) -> None:
     service.knows(linted())
     code, out = checker.on(call(operation="clippy"))
     assert code == 3
-    assert bad_fields(out) == dict.fromkeys(("package", "arguments", "time"), "UNPROVEN")
+    assert bad_fields(out) == dict.fromkeys(
+        ("form", "source", "package", "arguments", "time"), "UNPROVEN"
+    )
 
 
 def test_a_wrong_commit_of_a_lint_run_is_still_found(service: Service, checker: Checker) -> None:
@@ -294,7 +361,8 @@ def test_a_wrong_commit_of_a_lint_run_is_still_found(service: Service, checker: 
         b"",
         b"<html>",
         b"[]",
-        b'{"job_id": "' + JOB.encode() + b'", "job_id": "' + JOB.encode() + b'"}',
+        # Good apart from that: the last of the two counts for most readers.
+        json.dumps(tested()).replace("{", '{"state": "failed", ', 1).encode(),
         json.dumps(tested(repo=7)).encode(),
         json.dumps(tested({"finished_unix": "yesterday"})).encode(),
         json.dumps(tested()).replace(str(ENDED - 3), "1e999").encode(),
@@ -388,10 +456,33 @@ def test_calls_of_another_tool_count_only_if_the_build_tool_is_named(
     assert checker.on(call(), hidden, options=named)[0] == 3
 
 
+@pytest.mark.parametrize(
+    "contract", [None, "", 7, "example.search", "example.search@1", "Example Search@1.0.0"]
+)
+def test_a_verdict_of_nobody_in_particular_is_not_left_out(
+    service: Service, checker: Checker, contract: JsonValue
+) -> None:
+    service.knows(tested())
+    nobody = call(contract=contract, commit=None, build_job=None)
+    code, out = checker.on(call(), nobody, options=("--tool", "example.build-service"))
+    assert (code, json.loads(out)["lines_without_a_claim"]) == (3, 0)
+    missing = {key: value for key, value in nobody.items() if key != "contract"}
+    assert checker.on(call(), missing, options=("--tool", "example.build-service"))[0] == 3
+
+
+def test_a_build_that_names_another_tool_is_unproven(service: Service, checker: Checker) -> None:
+    service.knows(tested())
+    line = call(contract="example.search@1.0.0")
+    code, out = checker.on(line, options=("--tool", "example.build-service"))
+    assert (code, bad_fields(out)) == (3, {"record": "UNPROVEN"})
+    # Nothing is hidden by a mistyped name either.
+    assert checker.on(call(), options=("--tool", "build service")) == (2, "")
+
+
 def test_calls_of_two_jobs_are_not_one_job(service: Service, checker: Checker) -> None:
     service.knows(tested(), tested(job_id=OTHER_JOB))
     code, out = checker.on(call(), call(job="job-b", build_job=OTHER_JOB))
-    assert (code, bad_fields(out)) == (3, {"job": "UNPROVEN"})
+    assert (code, bad_fields(out)) == (3, {"record": "UNPROVEN"})
 
 
 @pytest.mark.parametrize(
@@ -402,6 +493,8 @@ def test_calls_of_two_jobs_are_not_one_job(service: Service, checker: Checker) -
         (call(build_job=None), {"build_job"}),
         (call(build_job="../health"), {"build_job"}),
         (call(at="2026-01-02T03:04:05"), {"at"}),
+        (call(contract="example.build-service"), {"contract"}),
+        (call(crates_compiled="3"), {"crates_compiled"}),
         (call(seconds=None), {"seconds"}),
         (call(seconds=-1), {"seconds"}),
         (call(seconds=10**9), {"seconds"}),
@@ -483,6 +576,9 @@ def test_the_credential_is_not_in_an_error(
         code, out = checker.on(call())
         assert (code, out) == (2, "")
         assert TOKEN not in checker.text
+    # One that could be a part of any text cannot be removed from one.
+    token.write_text("PROVEN")
+    assert checker.on(call())[0] == 2
     token.write_text(TOKEN)
     token.chmod(0o644)
     assert checker.on(call())[0] == 2
@@ -500,23 +596,29 @@ def test_a_proxy_adds_the_credential_itself(
     monkeypatch.setenv("BS_HOST", "builds.example")
     assert checker.on(call())[0] == 0
     assert service.asked == [(f"/v1/jobs/{JOB}", None, "builds.example")]
+    monkeypatch.setenv("BS_HOST", "two words")
+    assert checker.on(call()) == (2, "")
 
 
 def test_settings_come_from_the_variables_and_then_from_the_files(tmp_path: Path) -> None:
     config = tmp_path / ".config/bs"
     config.mkdir(parents=True)
     (config / "coordinator").write_text("builds.example:7000\n")
-    (config / "token").write_text("from-the-file\n")
+    (config / "token").write_text("written-in-the-file\n")
     (config / "token").chmod(0o600)
     found = History.from_env({}, tmp_path)
-    assert (found.host, found.port, found.credential) == ("builds.example", 7000, "from-the-file")
+    assert (found.host, found.port, found.credential) == (
+        "builds.example",
+        7000,
+        "written-in-the-file",
+    )
     named = tmp_path / "named"
-    named.write_text("from-the-variable")
+    named.write_text("named-by-the-variable")
     named.chmod(0o600)
     env = {"BS_COORDINATOR": "https://other.example", "BS_TOKEN_FILE": str(named)}
     found = History.from_env(env, tmp_path)
     assert (found.host, found.port, found.is_tls) == ("other.example", 443, True)
-    assert found.credential == "from-the-variable"
+    assert found.credential == "named-by-the-variable"
     addresses = (
         "ftp://a",
         "http://user:secret@a",
@@ -556,7 +658,7 @@ def test_a_line_of_the_broker_can_be_checked(
     record = tmp_path / "written.jsonl"
     submission = Submission(tmp_path, COMMIT, (), (), ())
     desk = Desk("job-a", {}, {"build-service": builder}, submission, record)
-    data: JsonObject = {"commit": COMMIT, "job_id": JOB}
+    data: JsonObject = {"commit": COMMIT, "job_id": JOB, "build_secs": 1.5, "crates_compiled": 3}
     result = ToolResult(
         *("example.build-service@1.0.0", "test", ExitClass.PASS, Retry.NEVER, 0, "", data)
     )
@@ -577,3 +679,228 @@ def test_every_operation_of_the_build_tool_is_known() -> None:
         argv = as_object(operation)["argv"]
         assert isinstance(argv, list)
         assert argv[0] == proof._KINDS[name]
+
+
+# --- the whole answer, field by field -----------------------------------------
+
+# Fields of a good answer that carry no evidence about a call. Whatever they say, or if they are
+# not there, the call is as proven as before. Every other field has to matter.
+NO_EVIDENCE = {
+    # Where it ran. No call claims that yet.
+    *(("worker",), ("result", "worker"), ("result", "slot")),
+    # How the service got there: tries, steps, and stored files that nobody here reads.
+    *(("attempt",), ("phase",), ("artifacts",), ("telemetry",), ("result", "attempt")),
+    # Words for people. The outcome is a field of its own.
+    *(("detail",), ("result", "reason")),
+    # How the tests were run, and with what. No call claims any of it.
+    *(("result", name) for name in ("runner", "threads", "toolchain", "cache", "test_timeout")),
+    *(("result", name) for name in ("kind", "where", "doctest_packages")),
+    ("result", "tests_jsonl_truncated"),
+    # Parts of the time that is compared as a whole.
+    *(("result", name) for name in ("test_secs", "overhead_secs")),
+    # Other names for the files that the commit and the tree already name.
+    *(("result", "source", name) for name in ("digest", "inputs")),
+}
+# These have to be there, and no call claims their number: only that some passed and none failed.
+NUMBER_NOT_CLAIMED = {("result", "counts", "passed"), ("result", "counts", "ignored")}
+
+
+def fields_of(value: JsonObject, above: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+    """The place of every field, down to those that hold no other object with fields."""
+    for name, inner in value.items():
+        place = (*above, name)
+        yield place
+        if isinstance(inner, dict) and place not in NO_EVIDENCE:
+            yield from fields_of(inner, place)
+
+
+def another(value: JsonValue) -> JsonValue:
+    """Something else of the same type, so that only its meaning can give it away."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, int | float):
+        return value + 1000
+    if isinstance(value, str):
+        return value[:-1] + ("1" if value[-1:] != "1" else "2")
+    if isinstance(value, list):
+        return [*value, "other"]
+    return {"other": 1} if isinstance(value, dict) else "other"
+
+
+def verdict_with(answer: JsonObject) -> str:
+    record = proof.read_record(json.dumps(call()).encode())
+
+    def ask(job_id: str) -> build_history.BuildJob:
+        try:
+            found = build_history.BuildJob.model_validate_json(json.dumps(answer))
+        except ValueError:
+            msg = "unreadable"
+            raise NoAnswerError(msg) from None
+        # As ``History.job`` does.
+        if found.v != build_history.KNOWN_ANSWER or found.job_id != job_id:
+            msg = "no evidence"
+            raise NoAnswerError(msg)
+        return found
+
+    return proof.check(record, proof.Evidence(REPO, ask, lambda _: TREE)).verdict
+
+
+@pytest.mark.parametrize("place", fields_of(tested()), ids=".".join)
+def test_every_field_of_a_good_answer_matters(place: tuple[str, ...]) -> None:
+    assert verdict_with(tested()) == "PROVEN"
+    removed, null, changed = (copy.deepcopy(tested()) for _ in range(3))
+    *above, name = place
+    inside = [removed, null, changed]
+    for step in above:
+        inside = [as_object(value[step]) for value in inside]
+    del inside[0][name]
+    inside[1][name] = None
+    inside[2][name] = another(inside[2][name])
+    verdicts = [verdict_with(answer) for answer in (removed, null, changed)]
+    if place in NO_EVIDENCE:
+        # So that the list stays as short as it can be.
+        assert verdicts == ["PROVEN"] * 3
+    else:
+        assert "PROVEN" not in verdicts[: 2 if place in NUMBER_NOT_CLAIMED else 3]
+
+
+def test_a_check_that_did_not_run_is_not_a_check_that_agreed() -> None:
+    every = tuple(proof.Check(field=f, verdict=proof.Verdict.PROVEN) for f in sorted(proof.NEEDED))
+    assert proof.judge(every) == "PROVEN"
+    for n in range(len(every)):
+        assert proof.judge(every[:n] + every[n + 1 :]) == "UNPROVEN"
+    assert proof.judge(()) == "UNPROVEN"
+
+
+# --- files that nobody has pushed ---------------------------------------------
+
+
+@pytest.fixture
+def clone(tmp_path: Path) -> Path:
+    place = tmp_path / "clone"
+    place.mkdir()
+    git("init", "-q", cwd=place)
+    git("commit", "-q", "--allow-empty", "-m", "of the job", cwd=place)
+    return place
+
+
+def test_a_commit_of_the_build_tool_counts_if_it_has_the_same_files(
+    service: Service, checker: Checker, clone: Path
+) -> None:
+    mine = git("rev-parse", "HEAD", cwd=clone)
+    tree = git("rev-parse", "HEAD^{tree}", cwd=clone)
+    named = ("--clone", str(clone))
+
+    def built(tree: str | None) -> None:
+        source: JsonObject = {"commit": OTHER_COMMIT, "tree": tree, "dirty": False}
+        service.knows(tested({"source": source}, sha=OTHER_COMMIT))
+
+    built(tree)
+    assert checker.on(call(commit=mine), options=named)[0] == 0
+    # Without the clone, or if it does not have the commit, nobody can say.
+    for line, options in ((call(commit=mine), ()), (call(), named)):
+        code, out = checker.on(line, options=options)
+        assert (code, bad_fields(out)) == (3, {"commit": "UNPROVEN"})
+        assert "same files" in checker.text
+    built(None)
+    assert checker.on(call(commit=mine), options=named)[0] == 3
+    built(TREE)
+    code, out = checker.on(call(commit=mine), options=named)
+    assert (code, bad_fields(out)) == (4, {"commit": "CONTRADICTED"})
+    assert checker.on(call(), options=("--clone", str(clone / "missing"))) == (2, "")
+
+
+# --- answers that do not end well ---------------------------------------------
+
+
+def too_short(handler: BaseHTTPRequestHandler, body: bytes) -> None:
+    handler.send_header("Content-Length", str(len(body) + 80))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def of_no_length(handler: BaseHTTPRequestHandler, body: bytes) -> None:
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def in_chunks(handler: BaseHTTPRequestHandler, body: bytes, end: bytes = b"0\r\n\r\n") -> None:
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.end_headers()
+    for start in range(0, len(body), 100):
+        part = body[start : start + 100]
+        handler.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+    handler.wfile.write(end)
+
+
+def test_an_answer_in_chunks_is_read_to_its_end(
+    service: Service, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service.knows(tested())
+    service.send = in_chunks
+    assert checker.on(call())[0] == 0
+    # It says no length, so nothing else would notice that the rest is not read.
+    good = json.dumps(tested()).encode()
+    monkeypatch.setattr(build_history, "MOST_ANSWER_BYTES", len(good))
+    service.answers[JOB] = good + b" " * 200
+    assert checker.on(call())[0] == 3
+    assert "too long" in checker.text
+
+
+@pytest.mark.parametrize(
+    "send",
+    [too_short, of_no_length, lambda handler, body: in_chunks(handler, body, b"")],
+    ids=["short", "no length", "no last chunk"],
+)
+def test_an_answer_that_is_cut_short_is_no_evidence(
+    service: Service, checker: Checker, send: Callable[[BaseHTTPRequestHandler, bytes], None]
+) -> None:
+    service.knows(tested())
+    service.send = send
+    code, out = checker.on(call())
+    assert (code, bad_fields(out)) == (3, {"build_job": "UNPROVEN"})
+
+
+def test_a_request_has_one_limit_also_if_bytes_keep_coming(
+    service: Service, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slowly(handler: BaseHTTPRequestHandler, body: bytes) -> None:
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        for byte in body[:100]:
+            try:
+                handler.wfile.write(bytes([byte]))
+            except OSError:
+                return
+            time.sleep(0.1)
+
+    service.knows(tested())
+    service.send = slowly
+    monkeypatch.setattr(build_history, "REQUEST_LIMIT_S", 0.5)
+    started = time.monotonic()
+    code, _ = checker.on(call())
+    assert (code, time.monotonic() - started < 8) == (3, True)
+    assert "in time" in checker.text
+
+
+def test_what_the_whole_command_does_not_reach_is_unproven(
+    service: Service, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service.knows(tested(), tested(job_id=OTHER_JOB))
+    monkeypatch.setattr(proof, "COMMAND_LIMIT_S", 0.0)
+    code, _ = checker.on(call(), call(build_job=OTHER_JOB))
+    assert (code, service.asked) == (3, [])
+    assert checker.text.count("not asked") == 2
+
+
+def test_removing_the_credential_leaves_the_document_whole(
+    service: Service, checker: Checker, tmp_path: Path
+) -> None:
+    """It is as unlucky as it can be: also the name of the job, and an id."""
+    (tmp_path / ".config/bs/token").write_text(JOB)
+    service.knows(tested())
+    code, out = checker.on(call(job=f"job-{JOB}"))
+    said = json.loads(out)
+    assert (code, said["verdict"], said["calls"][0]["claim"]["seconds"]) == (0, "PROVEN", 90.5)
+    assert JOB not in out + checker.text
+    assert said["calls"][0]["claim"]["build_job"] == "[removed]"
