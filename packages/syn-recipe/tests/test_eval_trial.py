@@ -149,6 +149,9 @@ import json, os, sys
 if sys.argv[1] == "--version":
     print("2.1.358 (Claude Code)")
     sys.exit()
+if sys.argv[1:] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "someone"}))
+    sys.exit()
 prompt = sys.argv[2]
 exec(os.environ["AGENT"])
 report = {
@@ -1122,9 +1125,9 @@ def test_a_gate_runs_in_the_sandbox_and_cannot_change_the_submission(
     host = replace(runner.host or Host(Notes()), sandbox=Notes())
     row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
-    assert [argv[0] for argv in wrapped] == ["env", "claude", "env"]
+    assert [argv[0] for argv in wrapped] == ["env", "claude", "claude", "env"]
     # The merged fix and the submission are looked at in paths of the same length.
-    on_the_fix, _, on_the_work = places
+    on_the_fix, *_, on_the_work = places
     assert [len(p) for p in on_the_fix.parts] == [len(p) for p in on_the_work.parts]
 
 
@@ -2585,7 +2588,9 @@ def test_a_session_that_could_not_start_is_not_an_interrupted_one(
         with pytest.raises(SandboxError, match="not installed"):
             runner.run_trial(task, arm, 1)
     with monkeypatch.context() as patch:
-        patch.setattr(Unprotected, "wrap", lambda *_: ["/does/not/exist"])
+        # Gone only after it was asked for its login.
+        gone = ["/does/not/exist"]
+        patch.setattr(Unprotected, "wrap", lambda _, argv, __: argv if "auth" in argv else gone)
         with pytest.raises(FileNotFoundError):
             runner.run_trial(task, arm, 1)
     assert (read_rows(runner.out), unfinished(runner.out)) == ([], 0)

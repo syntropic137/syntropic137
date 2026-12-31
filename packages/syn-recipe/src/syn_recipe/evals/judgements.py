@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from syn_recipe.capabilities import Harness  # noqa: TC001 - pydantic needs it at runtime
+from syn_recipe.capabilities import Harness
 from syn_recipe.evals.pack import SCORED, ControlKind, Sha
 from syn_recipe.evals.runner import ExperimentChangedError, experiment_of
 from syn_recipe.evals.scorecard import one_line
@@ -34,6 +34,13 @@ _APART = 2
 # The limits of an answer. The judge is told each of them.
 HIGHEST_SCORE = 4
 LONGEST_REASON = 1000
+# No program says more than this, so a judgement may not claim more.
+_WHO_ANSWERED = {
+    Harness.CLAUDE: "This model wrote most of what each session wrote. Claude Code does not say "
+    "which model wrote the final answer.",
+    Harness.CODEX: "This is the model that Codex wrote down for each session, and Codex named no "
+    "other. The provider confirms none.",
+}
 
 
 # --- The rubric -------------------------------------------------------------------
@@ -341,6 +348,8 @@ def _one_judge(
     judge = said[0].judge
     yield f"### {name}: {one_line(judge.title)}"
     yield ""
+    if who := _WHO_ANSWERED.get(judge.harness):
+        yield f"- {who}"
     yield from _calibration(pack, judge, [j for j in said if j.control])
     yield f"- {len(answers)} runs judged, {len(runs) - len(answers)} not judged."
     yield from _unjudged(runs, said)

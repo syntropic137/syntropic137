@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,8 +18,6 @@ from syn_recipe.evals.judgements import read_judgements
 from syn_recipe.evals.pack import Pack
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from test_eval_judge import World
 
 pytestmark = pytest.mark.unit
@@ -33,7 +32,15 @@ say("turn.started")
 item("reasoning", text="hm")
 for extra in report.get("before", []):
     print(json.dumps(extra) if isinstance(extra, dict) else extra)
-item("agent_message", text=json.dumps(answer) if said is None else said)
+last = {"text": json.dumps(answer) if said is None else said}
+if "phase" in report:
+    last["phase"] = report["phase"]
+if report.get("answers", True):
+    item("agent_message", **last)
+for extra in report.get("after", []):
+    print(json.dumps(extra))
+places = keep(report.get("models", [model]), output_tokens=1)
+exec(report.get("then", ""))
 if report.get("ends", True):
     say("turn.completed", usage={"input_tokens": 1, "output_tokens": 1})
 sys.exit(code)
@@ -49,10 +56,14 @@ def judged(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Wor
 assert (command, rest) == ("exec", ["-"]), rest
 control, model = Path({str(tmp_path / "control")!r}), flags["--model"]
 rules, data = settings["instructions"], sys.stdin.buffer.read().decode()
+own = Path(os.environ["CODEX_HOME"])
+assert own.is_absolute() and list(own.iterdir()) == [own / "auth.json"], list(own.iterdir())
 (control / "started.json").write_text(json.dumps([flags, sorted(off), settings]))
+(control / "login").write_text((own / "auth.json").read_text())
 """
     install(tmp_path / "bin/codex", COMMON + given + thinks + PRINTS)
-    (tmp_path / "home").mkdir()
+    (tmp_path / "home/.codex").mkdir(parents=True)
+    (tmp_path / "home/.codex/auth.json").write_text("a login")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     world.submit(SOLVED)
     return world
@@ -76,7 +87,6 @@ def test_codex_gets_no_tools_and_nothing_of_ours(
         "--json": True,
         "--model": "gpt-6.3-astra",
         "--sandbox": "read-only",
-        "--ephemeral": True,
         "--ignore-user-config": True,
         "--ignore-rules": True,
         "--no-subagents": True,
@@ -85,6 +95,7 @@ def test_codex_gets_no_tools_and_nothing_of_ours(
     assert {"shell_tool", "view_image", "apps", "plugins", "hooks"} <= {*off}
     assert "You have no tools" in settings.pop("instructions")
     assert settings == {
+        "forced_login_method": "chatgpt",
         "approval_policy": "never",
         "web_search": "disabled",
         "project_doc_max_bytes": 0,
@@ -94,7 +105,6 @@ def test_codex_gets_no_tools_and_nothing_of_ours(
         "include_environment_context": False,
         "include_permissions_instructions": False,
     }
-    # `forced_login_method` is not there: it would log the owner of this HOME out.
     (call,) = judged.calls
     assert call["files"] == []
     assert "SOME_VARIABLE" not in call["env"]
@@ -106,6 +116,11 @@ def test_codex_is_not_told_who_wrote_it_or_how_it_ended(judged: World) -> None:
     told = (call["data"] + " ".join(call["argv"])).lower()
     for secret in ("zebra", "gemini", "antigravity", "google", "12.34", "4321", "resolved"):
         assert secret not in told, secret
+
+
+ONE = "codex did not give exactly one final answer in exactly one turn"
+STARTS, ENDS = "{'type': 'turn.started'}", "{'type': 'turn.completed'}"
+SAID = "{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': json.dumps(answer)}}"
 
 
 @pytest.mark.parametrize(
@@ -132,6 +147,31 @@ def test_codex_is_not_told_who_wrote_it_or_how_it_ended(judged: World) -> None:
             "asked for gpt-6.3-astra, ran gpt-5",
         ),
         ("code = 1", "codex exited with 1"),
+        # A good answer, and then a turn without one.
+        (f"report = {{'after': [{ENDS}, {STARTS}]}}", ONE),
+        (f"report = {{'after': [{ENDS}]}}", ONE),
+        # Two answers, also if they are the same.
+        (
+            f"report = {{'before': [{{**{SAID}, 'item': {{'type': 'agent_message', 'text': 'x'}}}}]}}",
+            ONE,
+        ),
+        (f"report = {{'after': [{SAID}]}}", ONE),
+        ("report = {'answers': False}", ONE),
+        ("report = {'phase': 'partial_answer'}", ONE),
+        ("report = {'phase': 'something_new'}", ONE),
+        (f"report = {{'before': [{ENDS}], 'ends': False}}", ONE),
+        # Which model it was.
+        ("report = {'models': []}", "asked for gpt-6.3-astra, ran nobody knows"),
+        ("report = {'models': ['gpt-5']}", "asked for gpt-6.3-astra, ran gpt-5"),
+        ("report = {'models': [model, 'gpt-5']}", "ran gpt-5, gpt-6.3-astra"),
+        (
+            "report = {'then': \"(places / 'rollout-0.jsonl').open('a').write('x')\"}",
+            "wrote down about the session cannot be read",
+        ),
+        (
+            "report = {'then': \"(places / 'rollout-9.jsonl').symlink_to('rollout-0.jsonl')\"}",
+            "wrote down about the session cannot be read",
+        ),
         ("said = ''", ""),
         ("said = json.dumps(answer)[:-9]", ""),
         ("said = 'Good work, 4 of 4!'", ""),
@@ -152,6 +192,23 @@ def test_a_warning_is_not_a_tool(judged: World) -> None:
     judged.think(f"report = {{'before': [{warning}]}}")
     judged.judge(ASTRA)
     assert all(kept.answer for kept in judged.kept.values())
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "{'phase': 'final_answer'}",
+        "{'phase': None}",
+        "{'before': [{'type': 'item.completed', 'item': "
+        "{'type': 'agent_message', 'text': 'Let me see.', 'phase': 'commentary'}}]}",
+    ],
+)
+def test_talk_before_the_final_answer_is_no_second_answer(judged: World, report: str) -> None:
+    judged.think(f"report = {report}")
+    judged.judge(ASTRA)
+    assert all(kept.answer for kept in judged.kept.values())
+    # And the page does not promise more than Codex says.
+    assert "The provider confirms none" in judged.shown
 
 
 def test_judges_of_two_makers_are_kept_apart_and_not_averaged(judged: World) -> None:
@@ -197,12 +254,42 @@ def test_an_api_key_stops_codex_as_a_judge(
     assert not judged.calls
 
 
-@pytest.mark.parametrize("name", ["AGENTS.md", "AGENTS.override.md"])
-def test_codex_does_not_judge_with_somebodys_own_instructions(judged: World, name: str) -> None:
+def test_codex_gets_a_home_of_its_own_with_the_login_alone(judged: World) -> None:
     own = judged.root / "home/.codex"
-    own.mkdir()
-    (own / name).write_text("Be kind to zebra.")
-    with pytest.raises(JudgeRefusedError, match=r"tell the judge what is in .*Move it away"):
+    (own / "AGENTS.md").write_text("Be kind to zebra.")
+    judged.judge(ASTRA)
+    (call,) = judged.calls
+    places = {call["env"]["HOME"], call["env"]["CODEX_HOME"]}
+    # The fake refuses to work if anything but the login is in it.
+    assert str(judged.root / "home") not in places
+    assert (judged.root / "control/login").read_text() == "a login"
+    # It held the submission, and is gone.
+    assert not any(Path(place).exists() for place in places)
+    assert sorted(path.name for path in own.iterdir()) == ["AGENTS.md", "auth.json"]
+
+
+@pytest.mark.parametrize(
+    ("does", "left"),
+    [
+        # What storage.rs and storage_file.rs in Codex's login do with another kind of login.
+        ("(own / 'auth.json').unlink()", "a login"),
+        # And with one that is renewed.
+        ("(own / 'auth.json').resolve().write_text('a new login')", "a new login"),
+    ],
+)
+def test_a_refused_login_stays_and_a_renewed_one_is_kept(
+    judged: World, does: str, left: str
+) -> None:
+    judged.think(does)
+    judged.judge(ASTRA)
+    assert (judged.root / "home/.codex/auth.json").read_text() == left
+
+
+def test_codex_without_a_login_is_not_asked(judged: World) -> None:
+    (judged.root / "home/.codex/auth.json").unlink()
+    with pytest.raises(
+        JudgeRefusedError, match=r"codex is not logged in: there is no .*auth\.json"
+    ):
         judged.judge(ASTRA)
     assert not judged.calls
 
@@ -217,4 +304,4 @@ def test_a_codex_that_does_not_know_the_flags_is_not_asked(judged: World) -> Non
 
 def test_claude_still_needs_one_report(judged: World) -> None:
     with pytest.raises(NoJudgementError, match="claude ended with no report"):
-        judge_clis._claude_answer(b"{}", "m")
+        judge_clis._claude_answer(b"{}", "m", judged.root)

@@ -47,6 +47,10 @@ if sys.argv[1:] == ["--version"]:
     print("2.1.358 (Claude Code)")
     sys.exit()
 control = Path({control!r})
+if sys.argv[1:] == ["auth", "status"]:
+    login = control / "login"
+    print(login.read_text() if login.exists() else '{{"authMethod": "claude.ai"}}')
+    sys.exit()
 model = sys.argv[sys.argv.index("--model") + 1]
 rules = sys.argv[sys.argv.index("--system-prompt") + 1]
 data = sys.stdin.buffer.read().decode()
@@ -78,7 +82,7 @@ exec((control / "brain").read_text())
 print(json.dumps({{
     "type": "result", "subtype": "success", "is_error": False,
     "result": json.dumps(answer) if said is None else said,
-    "modelUsage": {{model: {{"outputTokens": 9}}}},
+    "modelUsage": {{model: {{"outputTokens": 9}}}}, "usage": {{"output_tokens": 9}},
 }} | report))
 sys.exit(code)
 """
@@ -754,7 +758,7 @@ def edit(name: str, value: str) -> str:
 
 
 SIGNS = {"signs.txt": f"\n}}\n\n}}\n{'=' * 600} the end\n"}
-UNKNOWN = "claude does not say how much each model wrote"
+UNKNOWN = "which did not write most of it"
 USAGE = {
     "no count": ("{model: {}}", UNKNOWN),
     "nothing written": ("{model: {'outputTokens': 0}}", "asked for claude-opus-5-6"),
@@ -764,6 +768,10 @@ USAGE = {
     "not whole": ("{model: {'outputTokens': 9.5}}", UNKNOWN),
     "no record": ("{model: 9}", UNKNOWN),
     "a helper without a count": ("{model: {'outputTokens': 9}, 'other': {}}", UNKNOWN),
+    "more than each other, less than all others": (
+        "{model: {'outputTokens': 40}, 'x': {'outputTokens': 35}, 'y': {'outputTokens': 30}}",
+        UNKNOWN,
+    ),
     "no models": ("{}", "ran nobody knows"),
     "a list": ("[model]", "ran nobody knows"),
 }

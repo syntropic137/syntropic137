@@ -62,6 +62,22 @@ command = rest.pop(0)
 def say(kind, **more):
     print(json.dumps({"type": kind, **more}), flush=True)
 
+# What Codex writes down about its sessions, one for each model.
+def keep(models, **total):
+    kept = Path(os.environ["CODEX_HOME"]) / "sessions/2026/12/31"
+    kept.mkdir(parents=True)
+    for number, model in enumerate(models):
+        count = {"type": "token_count", "info": {"total_token_usage": total}}
+        lines = [
+            {"type": "session_meta", "payload": {"cli_version": "0.179.0"}},
+            {"type": "turn_context", "payload": {"model": model}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+            {"type": "event_msg", "payload": count},
+        ]
+        text = "".join(json.dumps(x) + "\\n" for x in lines)
+        (kept / f"rollout-{number}.jsonl").write_text(text)
+    return kept
+
 def item(kind, **more):
     say("item.completed", item={"id": "item_0", "type": kind, **more})
 """
@@ -84,26 +100,16 @@ seen = {
     "home": sorted(p.name for p in own.iterdir()), "hooks": (own / "hooks.json").read_text(),
 }
 (control / "seen.json").write_text(json.dumps(seen))
-kept = own / "sessions/2026/12/31"
-kept.mkdir(parents=True)
 total = {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 10,
          "output_tokens": 7, "reasoning_output_tokens": 3}
-for number, model in enumerate(report.get("models", [flags["--model"]])):
-    count = {"type": "token_count", "info": {"total_token_usage": total}}
-    lines = [
-        {"type": "session_meta", "payload": {"cli_version": "0.179.0"}},
-        {"type": "turn_context", "payload": {"model": model}},
-        {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
-        {"type": "event_msg", "payload": count},
-    ]
-    (kept / f"rollout-{number}.jsonl").write_text("".join(json.dumps(x) + "\\n" for x in lines))
+kept = keep(report.get("models", [flags["--model"]]), **total)
 say("thread.started", thread_id="t")
 say("turn.started")
 exec(os.environ["AGENT"])
 item("command_execution", command="ls", aggregated_output="", exit_code=0, status="completed")
 item("agent_message", text="done")
 for line in report.get("lines", []):
-    print(json.dumps(line))
+    print(json.dumps(line) if isinstance(line, dict) else line)
 if report.get("ends", True):
     say("turn.completed", usage=total)
 sys.exit(int(os.environ.get("AGENT_EXIT", "0")))

@@ -11,6 +11,8 @@ import os
 import re
 import stat
 from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
 from syn_recipe.evals.counts import count
@@ -18,7 +20,6 @@ from syn_recipe.runtime.hook_dispatch import HookFailure, as_object, as_text, pa
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from pathlib import Path
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -31,6 +32,14 @@ _LONGEST_NAME = 200
 _REROUTED = re.compile(r"model rerouted: .* -> (\S+) \(")
 # What a session holds that only says something. Every other kind of item is something it did.
 _TALK = ("agent_message", "reasoning", "error")
+
+
+class _Bad(Enum):
+    """A line that is no JSON object."""
+
+    WRONG = "wrong"
+    # The last one, without its end. A program that was stopped can leave one.
+    CUT = "cut"
 
 
 class TooLargeError(ValueError):
@@ -88,13 +97,26 @@ class Printed:
     last_turn: str = ""
     # Why it failed, if it says so.
     failure: str = ""
+    # The last message that can be a final answer, and how many there are.
     answer: str = ""
+    answers: int = 0
+    # One of them was outside of a turn, or says that it is only a part.
+    is_unclear: bool = False
+    started: int = 0
+    ended: int = 0
     # Kinds of items that are more than talk.
     did: set[str] = field(default_factory=set)
     # Models that the provider named instead of the one that was asked for.
     rerouted: set[str] = field(default_factory=set)
     tokens: Tokens = field(default_factory=Tokens)
     unreadable: int = 0
+    cut: int = 0
+
+    @property
+    def has_one_answer(self) -> bool:
+        """One turn from its start to its end, and one final answer in it."""
+        is_one = (self.started, self.ended, self.answers) == (1, 1, 1)
+        return is_one and self.is_complete and not self.is_unclear
 
     @property
     def is_complete(self) -> bool:
@@ -112,10 +134,12 @@ class Kept:
     # Those it asked for, one for each turn.
     models: set[str] = field(default_factory=set)
     tokens: Tokens = field(default_factory=Tokens)
+    # Lines, files that Codex did not make, and tokens without a model.
+    unreadable: int = 0
+    cut: int = 0
 
 
-def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | None]:
-    """None for a line that is too long or is no JSON object."""
+def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | _Bad]:
     read, goes_on = 0, False
     while line := file.readline(_LONGEST_LINE):
         read += len(line)
@@ -126,26 +150,33 @@ def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | None]:
         if goes_on:
             # Its last part, if there is one, belongs to it.
             if not is_part:
-                yield None
+                yield _Bad.WRONG
             continue
         if is_part or not line.strip():
             continue
         try:
             yield parse_object(line, "a line")
         except HookFailure:
-            yield None
+            yield _Bad.WRONG if line.endswith(b"\n") else _Bad.CUT
+
+
+def _note_bad(found: Printed | Kept, line: _Bad) -> None:
+    found.unreadable += line is _Bad.WRONG
+    found.cut += line is _Bad.CUT
 
 
 def printed(file: IO[bytes], most: int = MOST_BYTES) -> Printed:
     """Raises TooLargeError."""
     found = Printed()
     for event in _objects(file, most):
-        if event is None:
-            found.unreadable += 1
+        if isinstance(event, _Bad):
+            _note_bad(found, event)
             continue
         kind = as_text(event.get("type"))
         if kind.startswith("turn."):
             found.last_turn = kind
+            found.started += kind == "turn.started"
+            found.ended += kind != "turn.started"
             found.failure = as_text(as_object(event.get("error")).get("message"))
             found.tokens.add(Tokens.of(as_object(event.get("usage"))))
         elif kind.startswith("item."):
@@ -158,9 +189,20 @@ def _note_item(found: Printed, item: JsonObject, *, is_done: bool) -> None:
     if kind not in _TALK:
         found.did.add(kind[:_LONGEST_NAME] or "something without a name")
     elif kind == "agent_message" and is_done:
-        found.answer = as_text(item.get("text"))
+        _note_message(found, item)
     elif kind == "error" and (other := _REROUTED.match(as_text(item.get("message")))):
         found.rerouted.add(other[1][:_LONGEST_NAME])
+
+
+def _note_message(found: Printed, message: JsonObject) -> None:
+    """Not every model says what kind of message it is. Without that it can be the final one."""
+    phase = message.get("phase")
+    if phase == "commentary":
+        return
+    found.answers += 1
+    found.answer = as_text(message.get("text"))
+    if phase not in (None, "final_answer") or found.last_turn != "turn.started":
+        found.is_unclear = True
 
 
 def _open(path: Path) -> IO[bytes] | None:
@@ -175,12 +217,28 @@ def _open(path: Path) -> IO[bytes] | None:
     return os.fdopen(found, "rb")
 
 
+def _sessions(place: Path, found: Kept) -> Iterator[Path]:
+    """Codex makes no links there. It can pack an old session, which no trial has."""
+    if place.is_symlink():
+        found.unreadable += 1
+        return
+
+    def note(_: OSError) -> None:
+        # A session that was stopped early may not have made the directory.
+        found.unreadable += place.exists()
+
+    for folder, folders, files in os.walk(place, onerror=note):
+        found.unreadable += sum((Path(folder) / name).is_symlink() for name in folders)
+        yield from (Path(folder) / name for name in sorted(files) if name.startswith("rollout-"))
+
+
 def kept(codex_home: Path, most: int = MOST_BYTES) -> Kept:
     """Of every session below ``codex_home``, helpers included. Raises TooLargeError."""
     found = Kept()
-    for path in sorted((codex_home / "sessions").rglob("rollout-*.jsonl")):
-        file = _open(path)
+    for path in _sessions(codex_home / "sessions", found):
+        file = _open(path) if path.suffix == ".jsonl" else None
         if file is None:
+            found.unreadable += 1
             continue
         with file:
             most -= os.fstat(file.fileno()).st_size
@@ -191,17 +249,27 @@ def kept(codex_home: Path, most: int = MOST_BYTES) -> Kept:
     return found
 
 
-def _note_session(found: Kept, lines: Iterable[JsonObject | None]) -> None:
-    before = Tokens()
+def _note_session(found: Kept, lines: Iterable[JsonObject | _Bad]) -> None:
+    before, has_model = Tokens(), False
     for line in lines:
-        said = as_object((line or {}).get("payload"))
-        kind = as_text((line or {}).get("type"))
-        if kind == "turn_context" and (model := as_text(said.get("model"))):
-            found.models.add(model[:_LONGEST_NAME])
-        elif kind == "event_msg" and said.get("type") == "token_count":
-            total = as_object(said.get("info")).get("total_token_usage")
-            # Some of these are only about the limits of the plan.
-            if isinstance(total, dict):
-                now = Tokens.of(total)
-                found.tokens.add(now.since(before))
-                before = now
+        if isinstance(line, _Bad):
+            _note_bad(found, line)
+            continue
+        said, kind = as_object(line.get("payload")), as_text(line.get("type"))
+        if kind == "turn_context":
+            model = as_text(said.get("model"))[:_LONGEST_NAME]
+            has_model = bool(model)
+            found.unreadable += not model
+            found.models |= {model} - {""}
+        elif kind == "event_msg" and (now := _total(said)):
+            found.tokens.add(now.since(before))
+            before = now
+            # Somebody was asked for these, and it does not say who.
+            found.unreadable += not has_model
+
+
+def _total(said: JsonObject) -> Tokens | None:
+    """None for what has no tokens, such as a count that is only about the limits of the plan."""
+    total = as_object(said.get("info")).get("total_token_usage")
+    is_count = said.get("type") == "token_count" and isinstance(total, dict)
+    return Tokens.of(as_object(total)) if is_count else None

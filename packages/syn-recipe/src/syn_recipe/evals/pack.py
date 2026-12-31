@@ -236,6 +236,8 @@ class Effective(Strict):
     # The digest of the sandbox, tools and settings that the agent had.
     environment_sha: str
     hooks_enforced: tuple[str, ...]
+    # Whether it is known that a coding plan paid.
+    login: Literal["plan", "not checked"] = "not checked"
 
 
 class Usage(Strict):

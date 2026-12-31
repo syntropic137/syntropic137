@@ -336,8 +336,8 @@ def test_the_table_is_only_about_tasks_that_every_arm_has_run() -> None:
     # Without the 5 that t6 weighs, which only one of them could win.
     assert first.value_per_usd == second.value_per_usd == pytest.approx(3 / 12)
     page = render(PACK, mine + theirs + lost)
-    assert "| a | 3/12 (25%) |" in page
-    assert "| b | 3/12 (25%) |" in page
+    assert "| a | 25% (3 of 12 runs) |" in page
+    assert "| b | 25% (3 of 12 runs) |" in page
     assert "about 4 of 6 tasks" in page
     assert "- Left out: t5. No scored run by b (not run)." in page
     assert "- Left out: t6. No scored run by b (1 invalid, 1 waiting for a verdict)." in page
@@ -368,7 +368,7 @@ def test_without_a_shared_task_there_is_no_table() -> None:
 def test_an_arm_that_never_ran_does_not_empty_the_table() -> None:
     page = render(PACK, [*rows("a", ("t1",)), row("b", "t1", 1, Outcome.INVALID)])
     assert "about 6 of 6 tasks" in page
-    assert "| a | 3/18" in page
+    assert "| a | 17% (3 of 18 runs) |" in page
     assert "| b |" not in page
     assert "- **b is not compared**: it has no scored run." in page
 
@@ -381,8 +381,43 @@ def test_a_test_that_was_changed_is_named_outside_of_the_table_too() -> None:
 
 def test_what_harnesses_read_by_themselves_is_said() -> None:
     page = render(PACK, [])
-    assert "it reads the project's `AGENTS.md` or `GEMINI.md`" in page
-    assert "it does not get the project's `CLAUDE.md`" in page
+    assert "at most 24,000 bytes of it, and also a `GEMINI.md`, which no other arm gets" in page
+    assert "adds the project's `AGENTS.md` to its system prompt, whole" in page
+
+
+def test_a_login_that_nobody_checked_is_said() -> None:
+    known = row("a", "t1", 1)
+    effective = known.effective.model_copy(update={"login": "plan"})
+    page = render(PACK, [known.model_copy(update={"effective": effective}), row("b", "t1", 1)])
+    assert (
+        "Not checked: whether b was logged in with a coding plan. antigravity did not say" in page
+    )
+    assert "whether a was" not in page
+
+
+def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
+    lost = Outcome.UNRESOLVED
+    ours = [*(row("a", "t1", n) for n in (1, 2, 3)), row("a", "t2", 1, lost)]
+    theirs = [row("b", "t1", 1), *(row("b", "t2", n, lost) for n in (1, 2, 3))]
+    first, second = score_arms(PACK, ours + theirs)
+    assert (first.rate, second.rate) == (0.5, 0.5)
+    gap = compare(PACK, ours + theirs, "a", "b")
+    assert gap is not None
+    assert gap.rate == 0
+    page = render(PACK, ours + theirs)
+    assert "| a | 50% (3 of 4 runs) |" in page
+    assert "| b | 50% (1 of 4 runs) |" in page
+    assert "- a did not run each task equally often (t1 3, t2 1)." in page
+    assert "- b did not run each task equally often (t1 1, t2 3)." in page
+    assert "equally often" not in render(PACK, rows("a", ("t1",)) + rows("b", ()))
+
+
+def test_the_column_that_is_about_all_tasks_says_so() -> None:
+    lost = [row("a", "t2", 1, Outcome.INVALID), row("b", "t2", 1)]
+    page = render(PACK, [row("a", "t1", 1), row("b", "t1", 1), *lost])
+    header, _, first, *_ = (line for line in page.splitlines() if line.startswith("|"))
+    assert header.endswith("| Invalid (all tasks) |")
+    assert first.endswith("| 1 |")
 
 
 def test_the_page_says_what_it_cannot_show() -> None:

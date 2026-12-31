@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals import codex_events, codex_flags
+from syn_recipe.evals.broker import clean
 from syn_recipe.evals.pack import Usage
 from syn_recipe.evals.sandbox import SandboxError
-from syn_recipe.evals.trees import printable
 
 if TYPE_CHECKING:
     from syn_recipe.bundle import Launch
@@ -66,7 +66,8 @@ def _check_sandbox(host: Host, view: View, env: dict[str, str], client: Path) ->
         if done.returncode == 2 and b"use one of: " in done.stdout:
             return
         said = (done.stderr or done.stdout).decode(errors="replace")
-        why = f"exit {done.returncode}: {printable(said)[-_LONGEST_WHY:]}"
+        # It had the login. Cleaned as a whole, because nobody recognizes half a secret.
+        why = f"exit {done.returncode}: {clean(said, host.hidden_names)[-_LONGEST_WHY:]}"
     msg = f"a command in codex's own sandbox does not reach the build broker here ({why})"
     raise SandboxError(msg)
 
@@ -104,16 +105,26 @@ def read(arm: Arm, log: Path, home: Path, *, was_stopped: bool) -> Seen:
         return Seen(f"codex left too much to read: {err}", (), Usage())
     models = tuple(sorted(wrote.models | said.rerouted))
     return Seen(
-        problem=_problem(arm, said, models, was_stopped=was_stopped),
+        problem=_problem(arm, said, wrote, models, was_stopped=was_stopped),
         models=models,
         usage=_usage(said, wrote),
     )
 
 
-def _problem(arm: Arm, said: Printed, models: tuple[str, ...], *, was_stopped: bool) -> str:
+def _is_readable(said: Printed, wrote: Kept, *, was_stopped: bool) -> bool:
+    """Only a session that was stopped may have a last line without its end."""
+    is_cut = said.cut or wrote.cut
+    return not (said.unreadable or wrote.unreadable or (is_cut and not was_stopped))
+
+
+def _problem(
+    arm: Arm, said: Printed, wrote: Kept, models: tuple[str, ...], *, was_stopped: bool
+) -> str:
     # Before the limit: a loss of another model is not a loss of this one.
     if models and models != (arm.model,):
         return f"asked for {arm.model}, ran {', '.join(models)}"
+    if not _is_readable(said, wrote, was_stopped=was_stopped):
+        return "some of what codex left cannot be read, so nobody knows if another model ran"
     if was_stopped:
         return ""
     if not said.is_complete:

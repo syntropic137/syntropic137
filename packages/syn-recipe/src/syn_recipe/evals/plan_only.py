@@ -15,7 +15,10 @@ PAID_BY_USE = re.compile(
     # The login of a plan, whose name also ends in AUTH_TOKEN.
     r"(?!CLAUDE_CODE_OAUTH_TOKEN$)"
     r"((ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY|AZURE|VERTEX)\w*(API_?KEY|AUTH_TOKEN)"
-    r"|CLAUDE_CODE_USE_\w+|GOOGLE_APPLICATION_CREDENTIALS)",
+    # Other providers, from code.claude.com/docs/en/env-vars. By name, because
+    # CLAUDE_CODE_USE_POWERSHELL_TOOL is something else.
+    r"|CLAUDE_CODE_USE_(ANTHROPIC_AWS|ANTHROPIC_GOOGLE_CLOUD|BEDROCK|FOUNDRY|MANTLE|VERTEX)"
+    r"|GOOGLE_APPLICATION_CREDENTIALS)",
     re.IGNORECASE,
 )
 

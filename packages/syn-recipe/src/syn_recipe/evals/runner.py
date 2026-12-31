@@ -678,6 +678,7 @@ class Runner:
                     environment_sha=_digest(environment),
                     harness_sha=harness_sha,
                     hooks_enforced=tuple(h.id for h in hooks),
+                    login=session.login,
                 ),
                 "started_at": started.isoformat(),
                 "wall_s": round(session.wall_s, 1),

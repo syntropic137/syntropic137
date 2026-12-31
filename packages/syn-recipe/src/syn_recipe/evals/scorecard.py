@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals.differences import differences
+from syn_recipe.evals.differences import differences, unchecked_logins
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
@@ -49,6 +49,10 @@ class ArmScore:
     arm: str
     runs: int
     resolved: int
+    # The mean of the tasks' own rates, so a task that was tried more often counts no more.
+    rate: float | None
+    # The runs of each task, if they are not all as many.
+    uneven: str
     # On all tasks of the pack.
     all_runs: int
     expected_runs: int
@@ -69,10 +73,6 @@ class ArmScore:
     waiting: int
     # Solved, but the agent changed an existing test that the pack does not list.
     to_look_at: tuple[str, ...]
-
-    @property
-    def rate(self) -> float | None:
-        return self.resolved / self.runs if self.runs else None
 
     @property
     def is_complete(self) -> bool:
@@ -237,9 +237,15 @@ def _further(scored: Sequence[Row]) -> Further | None:
     return Further(tasks, len(scored), len(solved), None if unknown else paid)
 
 
-def _rate_range(scored: Sequence[Row]) -> Interval | None:
-    rates = [_mean([_resolved(r) for r in runs]) for runs in _by_task(scored).values()]
-    return _exact_interval(rates) if rates else None
+def _rates(scored: Sequence[Row]) -> dict[str, Fraction]:
+    """Of each task by itself. Both the table and the comparison of two arms are made of these."""
+    return {task: _mean([_resolved(r) for r in runs]) for task, runs in _by_task(scored).items()}
+
+
+def _uneven(scored: Sequence[Row]) -> str:
+    times = Counter(r.task for r in scored)
+    is_even = len(set(times.values())) < 2
+    return "" if is_even else ", ".join(f"{task} {n}" for task, n in sorted(times.items()))
 
 
 def _weight(pack: Pack, solved: Sequence[Row]) -> int:
@@ -253,6 +259,7 @@ def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> Ar
     solved = _ended(scored, Outcome.RESOLVED)
     lost = _ended(mine, Outcome.INVALID)
     expected = len(pack.tasks) * pack.protocol.trials_per_arm
+    rates = list(_rates(scored).values())
     paid, unknown = _paid(scored)
     cost = None if unknown or not scored else paid
     lost_paid, lost_unknown = _paid(lost)
@@ -260,11 +267,13 @@ def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> Ar
         arm=arm.id,
         runs=len(scored),
         resolved=len(solved),
+        rate=float(_mean(rates)) if rates else None,
+        uneven=_uneven(scored),
         all_runs=len(every),
         expected_runs=expected,
         further=_further([r for r in every if r.task not in shared]),
         # Before that, tasks differ in their number of runs, and the exact count explodes.
-        interval=_rate_range(scored) if len(every) == expected else None,
+        interval=_exact_interval(rates) if rates and len(every) == expected else None,
         cost_usd=cost,
         value_per_usd=_weight(pack, solved) / cost if cost else None,
         median_wall_s=_median([r.wall_s for r in scored]),
@@ -306,9 +315,8 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     if not shared:
         return None
 
-    gaps = {
-        t: _mean([_resolved(r) for r in a[t]]) - _mean([_resolved(r) for r in b[t]]) for t in shared
-    }
+    ours, theirs = (_rates([r for t in shared for r in arm[t]]) for arm in (a, b))
+    gaps = [ours[t] - theirs[t] for t in shared]
 
     every = len(pack.tasks) * pack.protocol.trials_per_arm
     is_complete = all(sum(map(len, runs.values())) == every for runs in (a, b))
@@ -317,9 +325,9 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
         second,
         len(shared),
         is_complete,
-        float(_mean(list(gaps.values()))),
+        float(_mean(gaps)),
         # Before that, tasks differ in their number of runs, and the exact count explodes.
-        _exact_interval(list(gaps.values())) if is_complete else None,
+        _exact_interval(gaps) if is_complete else None,
     )
 
 
@@ -357,9 +365,9 @@ def _dollars(score: ArmScore) -> str:
 
 
 def _line(s: ArmScore) -> str:
-    share = "" if s.rate is None else f" ({_percent(s.rate)})"
+    share = "-" if s.rate is None else _percent(s.rate)
     return (
-        f"| {s.arm} | {s.resolved}/{s.runs}{share} "
+        f"| {s.arm} | {share} ({s.resolved} of {s.runs} runs) "
         f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
         f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
     )
@@ -368,6 +376,11 @@ def _line(s: ArmScore) -> str:
 def _notes(s: ArmScore) -> Iterator[str]:
     if not s.is_complete:
         yield f"- **{s.arm} is incomplete**: {s.all_runs} of {s.expected_runs} runs."
+    if s.uneven:
+        yield (
+            f"- {s.arm} did not run each task equally often ({s.uneven}). Every task counts the "
+            "same in its rate, but every run does in what is said about money and time."
+        )
     if s.further:
         f = s.further
         cost = "no price" if f.cost_usd is None else f"${f.cost_usd:.2f}"
@@ -421,7 +434,7 @@ def _table(scores: Sequence[ArmScore]) -> Iterator[str]:
     if inside := [s for s in scores if s.runs]:
         yield (
             "| Arm | Resolved | 95% range | Value per $ | Cost per solve | Cost | Median time "
-            "| Median build wait | Invalid |"
+            "| Median build wait | Invalid (all tasks) |"
         )
         yield "|---|---|---|---|---|---|---|---|---|"
         yield from map(_line, inside)
@@ -450,9 +463,10 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
         *_coverage(pack, rows, scores),
         *itertools.chain.from_iterable(map(_notes, scores)),
         *differences(pack),
+        *unchecked_logins(pack, rows),
         *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
-        "Value per $ is the weight of the resolved tasks divided by the list price of all scored "
+        "Resolved is the mean of the tasks' own rates. Value per $ is the weight of the resolved tasks divided by the list price of all scored "
         "runs in the table. Ranges come from resampling whole tasks; with few tasks they are too narrow.",
         "",
     ]

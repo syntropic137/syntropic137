@@ -3,39 +3,39 @@
 from __future__ import annotations
 
 import io
-import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import codex_events, codex_flags
+from syn_recipe.evals import claude_models, codex_events, codex_flags, harness, logins
 from syn_recipe.evals.broker import clean
-from syn_recipe.evals.counts import count, is_count
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, parse_object
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from syn_recipe.runtime.hook_dispatch import JsonValue
+    from collections.abc import Callable, Mapping
 
 
 class NoJudgementError(Exception):
     """The message says why, the kind of problem first. It is never turned into a score."""
 
 
-def _nothing(_: str) -> str:
-    return ""
+def _no_place(_: Path, __: Mapping[str, str]) -> Mapping[str, str]:
+    return {}
 
 
 @dataclass(frozen=True)
 class Cli:
     # The model, and the instructions. What it has to judge comes on stdin.
     argv: Callable[[str, str], list[str]]
-    # All that it printed, and the model that had to answer. Raises HookFailure if it is no report.
-    answer: Callable[[bytes, str], str]
-    # Why this version may not judge on this machine, or empty.
-    objection: Callable[[str], str] = _nothing
+    # All that it printed, the model that had to answer, and its throwaway home. Raises HookFailure
+    # if it is no report.
+    answer: Callable[[bytes, str, Path], str]
+    # Why this version may not judge with this environment, or empty.
+    objection: Callable[[str, Mapping[str, str]], str]
+    # Prepares the throwaway home, and says which variables lead there.
+    settle: Callable[[Path, Mapping[str, str]], Mapping[str, str]] = _no_place
 
 
 # --- Claude Code ------------------------------------------------------------------------
@@ -52,32 +52,31 @@ def _claude_argv(model: str, instructions: str) -> list[str]:
     ]
 
 
-def _written(used: JsonValue) -> int:
-    said = as_object(used).get("outputTokens")
-    if not is_count(said):
-        raise NoJudgementError("claude does not say how much each model wrote")
-    return count(said)
+def _claude_objection(_: str, env: Mapping[str, str]) -> str:
+    argv = [str(harness.program(Harness.CLAUDE)), *logins.CLAUDE_STATUS]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
+        return logins.objection_to_claude(argv, env, Path(empty))
 
 
-def _claude_answer(raw: bytes, model: str) -> str:
+def _claude_answer(raw: bytes, model: str, _: Path) -> str:
     report = parse_object(raw, "the report")
     said, ended = as_text(report.get("result")), as_text(report.get("subtype"))
     if ended != "success" or report.get("is_error") is not False:
         raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
-    written = {name: _written(used) for name, used in as_object(report.get("modelUsage")).items()}
-    # A small helper is normal. The answer itself has to be from the judge, who wrote something.
-    others = max((n for name, n in written.items() if name != model), default=0)
-    if written.get(model, 0) <= others:
-        raise NoJudgementError(f"asked for {model}, ran {', '.join(written) or 'nobody knows'}")
+    # A small helper is normal. The rule is the one for an arm.
+    models = as_object(report.get("modelUsage"))
+    if not claude_models.is_from(model, models, as_object(report.get("usage"))):
+        ran = ", ".join(models) or "nobody knows"
+        raise NoJudgementError(f"asked for {model}, which did not write most of it; ran {ran}")
     return said
 
 
 # --- Codex --------------------------------------------------------------------------------
 
 
-def _codex_answer(raw: bytes, model: str) -> str:
+def _codex_answer(raw: bytes, model: str, home: Path) -> str:
     said = codex_events.printed(io.BytesIO(raw))
-    if said.unreadable:
+    if said.unreadable or said.cut:
         raise NoJudgementError("codex printed something that is not one of its events")
     if said.rerouted:
         raise NoJudgementError(f"asked for {model}, ran {', '.join(sorted(said.rerouted))}")
@@ -86,29 +85,52 @@ def _codex_answer(raw: bytes, model: str) -> str:
         raise NoJudgementError(f"codex used a tool: {', '.join(sorted(said.did))}")
     if not said.is_complete:
         raise NoJudgementError(f"codex ended with {said.end}: {clean(said.failure, ())}")
+    if not said.has_one_answer:
+        raise NoJudgementError("codex did not give exactly one final answer in exactly one turn")
+    _check_codex_model(model, home)
     return said.answer
 
 
-def _codex_objection(version: str) -> str:
+def _check_codex_model(model: str, home: Path) -> None:
+    """What it prints does not name the model, but what it writes down about the session does."""
+    try:
+        kept = codex_events.kept(home)
+    except codex_events.TooLargeError as err:
+        raise NoJudgementError(f"codex left too much to read: {err}") from err
+    if kept.unreadable or kept.cut:
+        raise NoJudgementError("some of what codex wrote down about the session cannot be read")
+    if kept.models != {model}:
+        ran = ", ".join(sorted(kept.models)) or "nobody knows"
+        raise NoJudgementError(f"asked for {model}, ran {ran}")
+
+
+def _codex_login(env: Mapping[str, str]) -> Path:
+    return Path(env.get("HOME", "/")) / ".codex/auth.json"
+
+
+def _codex_objection(version: str, env: Mapping[str, str]) -> str:
     if why := codex_flags.too_old(version):
         return why
-    # They are given to the model, and no flag prevents it.
-    own = Path(os.environ.get("HOME", "/")) / ".codex"
-    found = [
-        str(own / name) for name in ("AGENTS.md", "AGENTS.override.md") if (own / name).exists()
-    ]
-    if not found:
-        return ""
-    return (
-        f"codex would also tell the judge what is in {' and '.join(found)}, and no flag prevents "
-        "that. Move it away until the judge is done, or name another judge"
-    )
+    login = _codex_login(env)
+    # It is not looked into: codex itself refuses any other login than that of a plan.
+    return "" if login.is_file() else f"codex is not logged in: there is no {login}"
+
+
+def _codex_place(home: Path, env: Mapping[str, str]) -> Mapping[str, str]:
+    """Nothing of the user's own but the login, so no AGENTS.md, settings or skills.
+
+    A link and not a copy, because renewing a login ends the old one. Codex follows a link when it
+    writes a renewed login, and removes only the link when it refuses one: ``storage_file.rs`` and
+    ``storage.rs`` in ``login/src/auth``.
+    """
+    (home / "auth.json").symlink_to(_codex_login(env).resolve())
+    return {"HOME": str(home), "CODEX_HOME": str(home)}
 
 
 # The one place that says who can judge. Claude Code's flags are from its own --help, 2.1.358, and
 # those of Codex from its source, see `codex_flags`. Antigravity is missing because `agy --help`
 # (1.6.5) names no switch that takes the tools away.
 CLIS: dict[Harness, Cli] = {
-    Harness.CLAUDE: Cli(_claude_argv, _claude_answer),
-    Harness.CODEX: Cli(codex_flags.for_a_judge, _codex_answer, _codex_objection),
+    Harness.CLAUDE: Cli(_claude_argv, _claude_answer, _claude_objection),
+    Harness.CODEX: Cli(codex_flags.for_a_judge, _codex_answer, _codex_objection, _codex_place),
 }

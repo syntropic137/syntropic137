@@ -1,4 +1,4 @@
-"""What every arm is asked, in the same words."""
+"""What every arm is told: the task in the same words, and the project's own instructions."""
 
 from __future__ import annotations
 
@@ -9,6 +9,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from syn_recipe.evals.pack import Task
+
+
+def project_instructions(workspace: Path) -> Path | None:
+    """The project's AGENTS.md. For an agent, a link out of its workspace leads nowhere."""
+    path = workspace / "AGENTS.md"
+    is_inside = path.resolve().is_relative_to(workspace.resolve())
+    return path if is_inside and path.is_file() and path.stat().st_size else None
 
 
 def prompt_for(task: Task, client: Path, operations: tuple[str, ...]) -> str:

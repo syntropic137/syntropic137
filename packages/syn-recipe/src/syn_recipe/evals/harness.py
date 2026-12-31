@@ -16,10 +16,12 @@ from typing import TYPE_CHECKING
 from syn_recipe.adapters import ADAPTERS
 from syn_recipe.bundle import LaunchRefusedError, refuse_unproven
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import codex_arm, codex_flags
-from syn_recipe.evals.counts import count, is_count
+from syn_recipe.evals import claude_models, codex_arm, codex_flags, logins
+from syn_recipe.evals.counts import count
 from syn_recipe.evals.pack import Usage
 from syn_recipe.evals.plan_only import refuse_for_arms
+from syn_recipe.evals.prompts import project_instructions
+from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.runtime.hook_dispatch import (
     HookFailure,
     JsonObject,
@@ -48,6 +50,7 @@ class Session:
     # As the harness reported them. Empty when it does not say.
     models: tuple[str, ...]
     usage: Usage
+    login: logins.Login = "not checked"
 
 
 _BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.CODEX: "codex"}
@@ -95,8 +98,17 @@ def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, handed: tuple[st
             raise LaunchRefusedError(msg) from err
 
 
-def _argv(arm: Arm, prompt: str, budget_usd: float | None, recipe: tuple[str, ...]) -> list[str]:
-    """``recipe`` is what the compiled recipe adds."""
+def _argv(
+    arm: Arm,
+    prompt: str,
+    budget_usd: float | None,
+    recipe: tuple[str, ...],
+    instructions: Path | None,
+) -> list[str]:
+    """``recipe`` is what the compiled recipe adds, and ``instructions`` the project's AGENTS.md.
+
+    The other two harnesses read that file by themselves.
+    """
     if arm.harness is Harness.CODEX:
         return codex_flags.for_an_arm(arm.model, str(arm.effort), prompt, recipe)
     if arm.harness is Harness.CLAUDE:
@@ -106,6 +118,7 @@ def _argv(arm: Arm, prompt: str, budget_usd: float | None, recipe: tuple[str, ..
             *(() if budget_usd is None else ("--max-budget-usd", str(budget_usd))),
             # Nothing from the machine it runs on: only the recipe may add to the agent.
             *("--setting-sources", "", "--strict-mcp-config", "--dangerously-skip-permissions"),
+            *(("--append-system-prompt-file", str(instructions)) if instructions else ()),
             *recipe,
         ]
     if arm.harness is Harness.ANTIGRAVITY:
@@ -136,8 +149,11 @@ def run(
     refuse_for_arms(host.handed)
     if arm.harness is Harness.CODEX:
         launch, view = codex_arm.ready(launch, host, view, home, client)
-    argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv), view)
     env = host.env(home) | dict(launch.env)
+    if arm.harness is Harness.CLAUDE:
+        _check_claude_login(host, view, env)
+    instructions = project_instructions(view.workspace)
+    argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv, instructions), view)
     started = time.monotonic()
     with log.open("wb") as out, log.with_suffix(".stderr").open("wb") as err:
         # Before, because from the start on it can cost money.
@@ -165,11 +181,19 @@ def run(
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
     wall_s = time.monotonic() - started
-    session = _session(arm, log, home, wall_s, timed_out)
+    session = replace(
+        _session(arm, log, home, wall_s, timed_out), login=logins.of_an_arm(arm.harness)
+    )
     if process.returncode and not (session.problem or timed_out or session.over_budget):
         # Whatever its report says.
         return replace(session, problem=f"{arm.harness} exited with {process.returncode}")
     return session
+
+
+def _check_claude_login(host: Host, view: View, env: dict[str, str]) -> None:
+    argv = host.sandbox.wrap(["claude", *logins.CLAUDE_STATUS], view)
+    if why := logins.objection_to_claude(argv, env, view.workspace):
+        raise SandboxError(why)
 
 
 def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) -> Session:
@@ -213,34 +237,9 @@ def _read_antigravity(_: Arm, report: JsonObject, wall_s: float, timed_out: bool
     )
 
 
-def _wrote_alone(used: JsonObject, usage: JsonObject) -> bool:
-    """Nobody else to credit, so it may leave the count out. A wrong one is still wrong."""
-    total = usage.get("output_tokens", 0)
-    if not is_count(total):
-        return False
-    if "outputTokens" not in used:
-        return bool(used)
-    return is_count(used["outputTokens"]) and count(used["outputTokens"]) >= count(total)
-
-
-def _wrote_most(model: str, models: JsonObject, usage: JsonObject) -> bool:
-    """Without full counts nobody knows how much a helper did.
-
-    The counts per model include everything in `usage`, and may include more.
-    """
-    written = {name: as_object(used).get("outputTokens") for name, used in models.items()}
-    if not all(map(is_count, (*written.values(), usage.get("output_tokens")))):
-        return False
-    total, mine = sum(map(count, written.values())), count(written.get(model))
-    return total >= count(usage.get("output_tokens")) and mine > total - mine
-
-
 def _did_the_work(arm: Arm, models: JsonObject, usage: JsonObject) -> bool:
-    if arm.model not in models or models.keys() - {arm.model, *arm.helper_models}:
-        return False
-    if len(models) == 1:
-        return _wrote_alone(as_object(models[arm.model]), usage)
-    return _wrote_most(arm.model, models, usage)
+    is_declared = not models.keys() - {arm.model, *arm.helper_models}
+    return is_declared and claude_models.is_from(arm.model, models, usage)
 
 
 def _problem(arm: Arm, report: JsonObject, models: JsonObject, *, was_stopped: bool) -> str:

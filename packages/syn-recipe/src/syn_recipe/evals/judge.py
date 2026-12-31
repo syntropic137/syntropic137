@@ -18,6 +18,7 @@ import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
@@ -52,8 +53,7 @@ from syn_recipe.evals.trees import (
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
-    from pathlib import Path
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
 
@@ -112,17 +112,35 @@ def _refuse_another_version(judge: Judge) -> None:
         raise JudgeRefusedError(msg)
 
 
+def _env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _VARIABLES if name in os.environ}
+
+
 def _ask(judge: Judge, request: _Request) -> str:
-    """One answer from a new process, in an empty directory."""
-    cli = CLIS[judge.harness]
+    """One answer from a new process, with a throwaway home for what it writes down."""
+    cli, env = CLIS[judge.harness], _env()
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
-    env = {name: os.environ[name] for name in _VARIABLES if name in os.environ}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        env |= cli.settle(Path(home), env)
+        raw, code = _printed(argv, env, request.data)
+        try:
+            answer = cli.answer(raw, judge.model, Path(home))
+        except HookFailure as err:
+            msg = f"{judge.harness} exited with {code} and no report"
+            raise NoJudgementError(msg) from err
+    if code:
+        raise NoJudgementError(f"{judge.harness} exited with {code}")
+    return answer
+
+
+def _printed(argv: Sequence[str], env: Mapping[str, str], data: str) -> tuple[bytes, int]:
+    """All that it printed in an empty directory, and how it ended."""
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty,
         tempfile.TemporaryFile() as given,
         tempfile.TemporaryFile() as said,
     ):
-        given.write(request.data.encode())
+        given.write(data.encode())
         given.seek(0)
         process = subprocess.Popen(
             argv,
@@ -146,14 +164,7 @@ def _ask(judge: Judge, request: _Request) -> str:
         raw = said.read(_MOST_BYTES + 1)
     if len(raw) > _MOST_BYTES:
         raise NoJudgementError(f"the report is too large: more than {_MOST_BYTES} bytes")
-    try:
-        answer = cli.answer(raw, judge.model)
-    except HookFailure as err:
-        msg = f"{judge.harness} exited with {process.returncode} and no report"
-        raise NoJudgementError(msg) from err
-    if process.returncode:
-        raise NoJudgementError(f"{judge.harness} exited with {process.returncode}")
-    return answer
+    return raw, process.returncode
 
 
 # --- Who may judge whom ---------------------------------------------------------------
@@ -580,7 +591,7 @@ def _runs(
 
 def _judge(which: Harness, model: str, pack: Pack) -> Judge:
     version = _version(which)
-    if why := CLIS[which].objection(version):
+    if why := CLIS[which].objection(version, _env()):
         raise JudgeRefusedError(why)
     return Judge(
         harness=which,

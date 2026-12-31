@@ -131,7 +131,7 @@ def test_how_codex_is_started(trial: Trial) -> None:
         "approval_policy": "never",
         "forced_login_method": "chatgpt",
         "web_search": "disabled",
-        "project_doc_max_bytes": 0,
+        "project_doc_max_bytes": 32768,
         "model_reasoning_effort": "xhigh",
     }
 
@@ -241,6 +241,29 @@ def test_a_codex_that_does_not_know_the_flags_is_refused(trial: Trial) -> None:
     assert not (trial.runner.out / "trials").exists()
 
 
+@pytest.mark.parametrize("version", ["0.179.0-alpha.1", "0.178.9", "nightly-0.180.0", "1"])
+def test_only_a_release_counts_as_a_version(version: str) -> None:
+    assert bool(codex_flags.too_old(version)) is (version != "1")
+
+
+def test_a_failing_sandbox_does_not_show_a_secret(trial: Trial) -> None:
+    trial.monkeypatch.setenv("AN_ACCOUNT", "hunter-of-things")
+    program = trial.root / "bin/codex"
+    leak = 'sys.exit("no: " + os.environ["AN_ACCOUNT"] + " " + "x" * 290)'
+    text = program.read_text()
+    assert text.count('sys.exit("bwrap: No permissions to create new namespace")') == 1
+    program.write_text(
+        text.replace('sys.exit("bwrap: No permissions to create new namespace")', leak)
+    )
+    (trial.root / "control/no-sandbox").touch()
+    assert trial.runner.host
+    host = replace(trial.runner.host, pass_secrets=("AN_ACCOUNT",))
+    with pytest.raises(SandboxError, match="does not reach") as stopped:
+        replace(trial, runner=replace(trial.runner, host=host)).run()
+    # Also not its end, which is what is left of it after the text is made shorter.
+    assert "things" not in str(stopped.value)
+
+
 def test_codex_without_its_own_sandbox_is_not_a_bad_model(trial: Trial) -> None:
     (trial.root / "control/no-sandbox").touch()
     with pytest.raises(SandboxError, match=r"does not reach the build broker here .*namespace"):
@@ -272,6 +295,9 @@ def rerouted(model: str) -> JsonObject:
     return {"type": "item.completed", "item": {"id": "i", "type": "error", "message": said}}
 
 
+UNREADABLE = "some of what codex left cannot be read, so nobody knows if another model ran"
+
+
 @pytest.mark.parametrize(
     ("report", "why"),
     [
@@ -284,6 +310,9 @@ def rerouted(model: str) -> JsonObject:
             {"ends": False, "lines": [{"type": "turn.failed", "error": {"message": "x"}}]},
             "codex ended with turn.failed",
         ),
+        # A turn that has no model is as good as one of another.
+        ({"models": [MODEL, None]}, UNREADABLE),
+        ({"lines": ["{not json"]}, UNREADABLE),
         # A second turn that nobody finished.
         (
             {"ends": False, "lines": [{"type": "turn.completed"}, {"type": "turn.started"}]},
@@ -302,6 +331,41 @@ def test_a_program_that_failed_is_invalid_whatever_it_printed(trial: Trial) -> N
     trial.monkeypatch.setenv("AGENT_EXIT", "3")
     row = trial.run()
     assert (row.outcome, row.detail) == (Outcome.INVALID, "codex exited with 3")
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        "(kept / 'rollout-0.jsonl').open('a').write('no json\\n')",
+        # Only a session that was stopped may end in the middle of a line.
+        "(kept / 'rollout-0.jsonl').open('a').write('{\"type\": \"turn_con')",
+        "(kept / 'rollout-1.jsonl').symlink_to('rollout-0.jsonl')",
+        "(kept / 'rollout-1.jsonl').mkdir()\n(kept / 'rollout-1.jsonl/a').symlink_to('/')",
+        "(kept / 'rollout-1.jsonl.zst').touch()",
+        "(kept / 'rollout-1.jsonl').touch(mode=0)",
+        "(own / 'sessions/2027').mkdir(mode=0)",
+        "(own / 'sessions').rename(own / 'other')\n(own / 'sessions').symlink_to(own / 'other')",
+    ],
+)
+def test_a_session_file_that_cannot_be_read_makes_a_run_invalid(trial: Trial, agent: str) -> None:
+    row = trial.run(f"{SOLVE}\n{agent}")
+    assert row.outcome is Outcome.INVALID
+    assert row.detail == UNREADABLE
+
+
+@pytest.mark.parametrize(
+    ("left", "outcome"),
+    [('{"type": "turn_con', Outcome.LIMIT), ('{"type": "turn_con\\n', Outcome.INVALID)],
+)
+def test_only_a_stopped_session_may_end_in_the_middle_of_a_line(
+    trial: Trial, left: str, outcome: Outcome
+) -> None:
+    protocol = trial.runner.pack.protocol.model_copy(update={"wall_limit_s": 8})
+    pack = trial.runner.pack.model_copy(update={"protocol": protocol})
+    short = replace(trial, runner=replace(trial.runner, pack=pack))
+    writes = f"file = (kept / 'rollout-0.jsonl').open('a')\nfile.write('{left}')\nfile.close()"
+    row = short.run(f"{writes}\ntime.sleep(600)")
+    assert row.outcome is outcome, row.detail
 
 
 @pytest.mark.parametrize(
@@ -360,6 +424,9 @@ def test_a_count_that_is_none_is_not_counted(wrong: object) -> None:
     assert printed(json.dumps(event)).tokens.output == 0
 
 
+CONTEXT: JsonObject = {"type": "turn_context", "payload": {"model": "m"}}
+
+
 def keep(home: Path, name: str, *lines: JsonObject) -> Path:
     path = home / "sessions/2026/12/31" / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,18 +441,27 @@ def tokens(output: int) -> JsonObject:
 
 
 def test_tokens_are_not_lost_when_codex_counts_from_the_start_again(tmp_path: Path) -> None:
-    keep(tmp_path, "rollout-a.jsonl", tokens(5), tokens(9), tokens(2), tokens(3))
-    keep(tmp_path, "rollout-b.jsonl", tokens(100))
+    counts = (tokens(5), tokens(9), tokens(2), tokens(3))
+    keep(tmp_path, "rollout-a.jsonl", CONTEXT, *counts)
+    keep(tmp_path, "rollout-b.jsonl", CONTEXT, tokens(100))
+    found = codex_events.kept(tmp_path)
     # 9 until it began again, 1 after that, and the other session.
-    assert codex_events.kept(tmp_path).tokens.output == 9 + 1 + 100
+    assert (found.tokens.output, found.unreadable) == (9 + 1 + 100, 0)
+
+
+def test_tokens_of_nobody_are_no_evidence(tmp_path: Path) -> None:
+    keep(tmp_path, "rollout-a.jsonl", CONTEXT, tokens(5))
+    keep(tmp_path, "rollout-b.jsonl", tokens(5))
+    found = codex_events.kept(tmp_path)
+    assert (found.models, found.unreadable) == ({"m"}, 1)
 
 
 def test_only_files_of_its_own_are_read(tmp_path: Path) -> None:
-    context: JsonObject = {"type": "turn_context", "payload": {"model": "m"}}
-    real = keep(tmp_path / "elsewhere", "rollout-a.jsonl", context)
+    real = keep(tmp_path / "elsewhere", "rollout-a.jsonl", CONTEXT)
     (tmp_path / "sessions").mkdir()
     (tmp_path / "sessions/rollout-link.jsonl").symlink_to(real)
-    assert not codex_events.kept(tmp_path).models
+    found = codex_events.kept(tmp_path)
+    assert (found.models, found.unreadable) == (set(), 1)
     with pytest.raises(TooLargeError):
         codex_events.kept(tmp_path / "elsewhere", most=10)
     assert codex_events.kept(tmp_path / "elsewhere").models == {"m"}

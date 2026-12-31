@@ -9,14 +9,17 @@ it ignores a setting that it does not know. So read those again before a newer v
 from __future__ import annotations
 
 import json
-import re
 from typing import TYPE_CHECKING
+
+from syn_recipe.capabilities import release
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 # 0.160.1 does not know all of them.
-_READ_IN = (0, 179, 0)
+_READ_IN = "0.179.0"
+# Of the project's AGENTS.md. It is Codex's own default, named here so that it stays.
+MOST_INSTRUCTIONS = 32 * 1024
 
 # Nothing from the machine: neither its settings nor its command rules. The login stays.
 _ALONE = ("--ignore-user-config", "--ignore-rules")
@@ -29,18 +32,21 @@ _COMMANDS: Mapping[str, str | bool] = {
     "sandbox_mode": "workspace-write",
     "sandbox_workspace_write.network_access": True,
 }
+# With another login it ends, and first deletes that login from its CODEX_HOME. So this is only
+# for a CODEX_HOME of the runner's own, where the file is a copy or a link.
+_ON_A_PLAN: Mapping[str, str] = {"forced_login_method": "chatgpt"}
 _ARM: Mapping[str, str | bool | int] = {
     **_COMMANDS,
     # There is nobody to ask. What its sandbox forbids fails.
     "approval_policy": "never",
-    # It logs out from anything else, which here is only the trial's copy.
-    "forced_login_method": "chatgpt",
+    **_ON_A_PLAN,
     # The provider runs it, so no hook of a recipe can see it.
     "web_search": "disabled",
-    # As for Claude Code, which gets no settings of the project either.
-    "project_doc_max_bytes": 0,
+    # Every arm gets the project's AGENTS.md.
+    "project_doc_max_bytes": MOST_INSTRUCTIONS,
 }
 _JUDGE: Mapping[str, str | bool | int] = {
+    **_ON_A_PLAN,
     "approval_policy": "never",
     "web_search": "disabled",
     "project_doc_max_bytes": 0,
@@ -61,9 +67,11 @@ _NOT_FOR_JUDGES = (
 
 def too_old(version: str) -> str:
     """Why this Codex cannot be started like this, or empty."""
-    if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) >= _READ_IN:
+    if release(version) >= release(_READ_IN):
         return ""
-    return f"codex {version} does not know every flag it would get; use {'.'.join(map(str, _READ_IN))} or newer"
+    return (
+        f"codex {version} does not know every flag it would get; use {_READ_IN} or a newer release"
+    )
 
 
 def _set(settings: Mapping[str, str | bool | int]) -> list[str]:
@@ -96,10 +104,11 @@ def for_a_command(*command: str) -> list[str]:
 def for_a_judge(model: str, instructions: str) -> list[str]:
     """Without the program. What it has to judge comes on stdin.
 
-    ``instructions`` take the place of Codex's own.
+    ``instructions`` take the place of Codex's own. It is not ``--ephemeral``: only what it
+    writes down about the session names the model.
     """
     return [
-        *("exec", "--json", "--model", model, "--sandbox", "read-only", "--ephemeral"),
+        *("exec", "--json", "--model", model, "--sandbox", "read-only"),
         *(*_ALONE, _NO_HELPERS, "--skip-git-repo-check", *_without(_NOT_FOR_JUDGES)),
         *_set({**_JUDGE, "instructions": instructions}),
         "-",

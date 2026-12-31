@@ -190,6 +190,20 @@ class Host:
     # The same for credentials, which are hidden too. They may be renewed, but not come or go.
     build_secrets: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        """Names are kept and shown. What is none is not repeated, because it may be NAME=SECRET."""
+        given = {
+            "--agent-env": self.pass_env,
+            "--agent-secret": self.pass_secrets,
+            "--redact": self.redact,
+            "--build-env": self.build_env,
+            "--build-secret": self.build_secrets,
+        }
+        for option, names in given.items():
+            if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
+                msg = f"{option} takes the name of a variable alone, without its value"
+                raise SandboxError(msg)
+
     @property
     def hidden_names(self) -> tuple[str, ...]:
         return (*self.pass_secrets, *self.redact, *self.build_secrets)
