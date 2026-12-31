@@ -35,6 +35,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
@@ -42,11 +43,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
+from syn_recipe.http_manifest import HttpContract
+from syn_recipe.jobs.http_call import Attempt, call_http
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -113,10 +119,19 @@ class Handler(BaseHTTPRequestHandler):
                 REQUEST_LOG.append(entry)
             payload = json.dumps(entry).encode()
 
-        self.send_response(200)
+        # The last part of the path can ask for another way to end the answer.
+        ends = self.path.rsplit("/", 1)[-1]
+        self.send_response(204 if ends == "no-content" else 200)
         self.send_header("Content-Type", "application/json")
+        if ends == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+            half = len(payload) // 2
+            parts = [payload[:half], payload[half:], b""]
+            payload = b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in parts)
+        elif ends == "no-content":
+            payload = b""
         # Without a length, the end of the connection is the end of the body.
-        if not self.path.endswith("/no-length"):
+        elif ends != "no-length":
             self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
         # Only Envoy may say this, so it has to be gone from every answer.
@@ -802,6 +817,97 @@ def test_an_answer_without_a_length_gets_an_end(wire_stack: dict[str, object]) -
     status, headers, body = _over_the_brokers_socket(wire_stack, url)
     assert (status, headers.get("transfer-encoding")) == (200, "chunked")
     assert json.loads(body)["path"] == "/v1/jobs/no-length"
+
+
+# Runs beside Envoy, and changes no byte. A socket in a container cannot be opened from outside on
+# every machine that these tests run on.
+_RELAY = """
+import os, socket, threading
+envoy = socket.socket(socket.AF_UNIX)
+envoy.connect("/run/syn-tool-broker/broker.sock")
+def up():
+    while data := os.read(0, 65536):
+        envoy.sendall(data)
+threading.Thread(target=up, daemon=True).start()
+with os.fdopen(1, "wb", buffering=0) as out:
+    while data := envoy.recv(65536):
+        while data:
+            data = data[out.write(data):]
+"""
+
+
+def _relay_once(server: socket.socket, command: list[str], raw: bytearray) -> None:
+    """Take one connection to ``command``, and keep what comes back as it is."""
+    here, _ = server.accept()
+    with here, subprocess.Popen(command, stdin=here, stdout=subprocess.PIPE) as relay:
+        assert relay.stdout is not None
+        while data := os.read(relay.stdout.fileno(), 65536):
+            raw += data
+            here.sendall(data)
+
+
+@pytest.mark.parametrize(
+    ("ends", "head", "last"),
+    [
+        ("length", b"\r\ncontent-length: ", b"}"),
+        ("chunked", b"\r\ntransfer-encoding: chunked\r\n", b"}\r\n0\r\n\r\n"),
+        ("no-length", b"\r\ntransfer-encoding: chunked\r\n", b"}\r\n0\r\n\r\n"),
+        ("no-content", b" 204 no content\r\n", b"\r\n\r\n"),
+    ],
+)
+def test_the_broker_itself_reads_what_envoy_sends(
+    wire_stack: dict[str, object], ends: str, head: bytes, last: bytes
+) -> None:
+    """With the code that a job uses. curl hides where an answer ends (ADR-082 D7)."""
+    passes = {"class": "pass", "retry": "never"}
+    contract = HttpContract.model_validate(
+        {
+            "id": "example.jobs",
+            "version": "1.0.0",
+            "implementation": {"version": "1.0.0"},
+            "credential": {"ref": "job-only", "delivery": "proxy-injected"},
+            "timeout_s": 30,
+            "operations": [
+                {
+                    "name": "show",
+                    "effects": "read-only",
+                    "http": {"method": "GET", "path": "/v1/jobs/{ends}"},
+                    "input": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["ends"],
+                        "properties": {"ends": {"type": "string", "pattern": "[a-z-]+"}},
+                    },
+                }
+            ],
+            "statuses": [{"status": 200, **passes}, {"status": 204, **passes}],
+        }
+    )
+    # As the user that the api runs as, who does not own the socket.
+    command = ["docker", "exec", "-i", "--user", "1000:1000", str(wire_stack["envoy_ctr"])]
+    command += ["python3", "-c", _RELAY]
+    raw = bytearray()
+    # Not in tmp_path: the path of a socket has room for about 100 bytes.
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as root,
+        socket.socket(socket.AF_UNIX) as server,
+    ):
+        place = Path(root) / "s"
+        server.bind(str(place))
+        server.listen()
+        threading.Thread(target=_relay_once, args=(server, command, raw), daemon=True).start()
+        attempt = Attempt(time.monotonic())
+        result = call_http(contract, "show", {"ends": ends}, place, nullcontext, attempt)
+    assert (result.outcome.value, result.retry.value) == ("pass", "never"), (result, bytes(raw))
+    # Else this would not show what it is meant to show.
+    assert head in raw.partition(b"\r\n\r\n")[0].lower() + b"\r\n"
+    assert raw.endswith(last)
+    if ends == "no-content":
+        assert result.data == {}
+        return
+    body = result.data["body"]
+    assert isinstance(body, dict)
+    assert body["path"] == f"/v1/jobs/{ends}"
 
 
 def test_no_service_can_say_that_envoy_refused(wire_stack: dict[str, object]) -> None:
