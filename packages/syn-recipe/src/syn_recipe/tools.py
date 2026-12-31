@@ -80,6 +80,17 @@ def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[s
     return (command, *tool.manifest.args, *filled)
 
 
+def refuse_files(tool: Tool, operation: str) -> None:
+    """For whoever has no place for files. The tool would run, and its files would be lost."""
+    contract = tool.manifest.contract
+    if contract and any(o.returns_files for o in contract.operations if o.name == operation):
+        msg = (
+            f"{operation} returns files, and only a job can take them: use it with "
+            "`python -m syn_recipe.jobs run`, or in a workflow phase that names a recipe"
+        )
+        raise InvalidCallError(msg)
+
+
 def _answer(stdout: IO[bytes]) -> JsonObject | None:
     stdout.seek(0)
     out = stdout.read(MAX_OUTPUT_BYTES + 1)
@@ -100,9 +111,12 @@ def call(
 ) -> ToolResult:
     """``starting`` is held while the process starts, and raises if it may not.
 
-    Only with an ``outbox`` does the tool learn of a place for files.
+    Only with an ``outbox`` does the tool learn of a place for files. An operation that returns
+    some is refused without one.
     """
     argv = build_argv(tool, operation, inputs)
+    if outbox is None:
+        refuse_files(tool, operation)
     contract = tool.manifest.contract
     assert contract is not None  # build_argv refused otherwise
 

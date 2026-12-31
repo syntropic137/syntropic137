@@ -4,7 +4,8 @@ Without arguments it lists the tools, their operations and what each one takes. 
 sees the files of this workspace exactly as they are now, committed or not.
 Prints one JSON object. Exit code: 0 pass, 1 fail, 2 refused, 3 no verdict or no answer.
 If an operation returns files, "returned_files" has a list under "files", with the path of each, or
-says under "refused" why there is none. The paths are outside the project.
+says under "refused" why there is none. The paths are outside the project. If the files could not be
+fetched, they have no path, and "files_error" says why.
 """
 
 import hashlib

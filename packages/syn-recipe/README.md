@@ -111,7 +111,10 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   before it ends: what it left running is killed first. **Only Linux can make sure of that, so on
   macOS the files are always refused.** `returned_files` in the answer is `{"files": [...]}`, with the
   `name`, `type`, `size`, `sha256` and `path` of each, or `{"refused": "WHY"}` if one file breaks a
-  rule or the tool was stopped. The verdict stays the same, and any verdict can have files. The
+  rule, or the tool did not run or was stopped. The verdict stays the same, and any verdict can have
+  files. **There is a third case:** the broker has the files, but the client could not fetch them.
+  Then they are listed without a `path`, `files_error` beside `returned_files` says why, and none is
+  left with the agent. `calls.jsonl` does not know of it: it says what was offered. The
   client puts them in a new directory beside itself, or in `TMPDIR` if it cannot write there, and
   never in the project. `NEW_DIRECTORY/files` keeps the bytes under their SHA-256, at most 256 MiB
   for a job.
@@ -158,7 +161,8 @@ What it does not do yet:
 - It trusts what the operator registers. A pattern in the contract is matched against what the agent
   sends, without a time limit, so it may not be one that backtracks, such as `(a+)+`.
 - `passed` means that the tests in the final files passed. The agent may have changed those tests.
-- `syn-recipe call` and the eval runner's own `build` client offer a tool no place for files.
+- Only a job can take files. `syn-recipe call` and the eval runner refuse an operation that returns
+  some, and do not run it.
 - A request for a returned file is not in `calls.jsonl`, unless it is refused. The call that returned
   the file is.
 

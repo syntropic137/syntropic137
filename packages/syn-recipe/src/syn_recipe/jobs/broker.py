@@ -48,6 +48,7 @@ _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
 _NO_SUCH_FILE = "no call of this job returned that file, or it is not the same any more"
 _NOT_COLLECTED = Returned(refused="the broker failed")
+_NOT_STARTED = Returned(refused="the tool did not run")
 
 
 def _worst(how: JsonValue) -> int:
@@ -204,11 +205,13 @@ class Desk:
             return 200, found
         ask = Ask.read(request)
         started = time.monotonic()
+        asked: JsonObject = {}
         returned: Returned | None = None
-        if problem := _NO_SUCH_FILE if "file" in request else self._problem(ask):
-            result = self._refused(ask, problem)
-            # Such a request may hold anything the agent likes, so it is only counted.
-            asked: JsonObject = {}
+        # A refused request may hold anything the agent likes, so it is only counted.
+        if "file" in request:
+            result = self._refused(ask, _NO_SUCH_FILE)
+        elif problem := self._problem(ask):
+            result, returned = self._refused(ask, problem), self._not_started(ask)
         else:
             result, returned = self._with_files(ask)
             asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
@@ -264,6 +267,11 @@ class Desk:
         contract = f"{grant.contract.id}@{grant.contract.version}" if grant else ""
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
+
+    def _not_started(self, ask: Ask) -> Returned | None:
+        """The outcome of an operation that returns files is always there. Others have none."""
+        grant = self.grants.get(ask.ref)
+        return _NOT_STARTED if grant and grant.returns_files(ask.operation) else None
 
     def _with_files(self, ask: Ask) -> tuple[ToolResult, Returned | None]:
         """Also what the tool left, if both its contract and its registration allow files."""

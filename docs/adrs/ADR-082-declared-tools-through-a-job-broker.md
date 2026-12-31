@@ -135,7 +135,12 @@ returned. They prove nothing about the commit of the agent, and neither do any o
 
 **The outcome** is a value of its own, `returned_files`, beside what the tool said. It is
 `{"files": [...]}`, possibly with no file, or `{"refused": "WHY"}`. An operation that returns files
-always has it, in the answer and in the call record.
+always has it, in the answer and in the call record, also if the call was refused before the tool ran.
+An unknown tool or operation has none. What the client could not fetch is no part of the outcome: it
+lists such files without a `path`, and says why in `files_error`.
+
+**Only a job takes files.** `syn-recipe call` and the eval runner have no place for them. They refuse
+such an operation, and do not run it and lose the files. The eval runner does so before any session.
 
 **A tool that has not really ended.** A process that goes on could change a file between the check and
 the delivery, and it can leave the group and the session of the tool. So a tool that may return files
@@ -226,7 +231,7 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
 before the start (2, without the connectors), the call record (4, without the scorecard), and files
-from a tool (D7). The eval runner's own protocol does not offer files. A
+from a tool (D7). The eval runner refuses an operation that returns files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).

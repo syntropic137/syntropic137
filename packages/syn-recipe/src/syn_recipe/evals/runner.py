@@ -75,7 +75,7 @@ from syn_recipe.evals.trees import (
     restore_git,
     write_whole,
 )
-from syn_recipe.tools import InvalidCallError, build_argv
+from syn_recipe.tools import InvalidCallError, build_argv, refuse_files
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -465,6 +465,7 @@ class Runner:
             try:
                 inputs = {"repo": self.pack.repo, "sha": sha, "package": task.package}
                 build_argv(tool, operation, inputs)
+                refuse_files(tool, operation)
             except InvalidCallError as err:
                 msg = f"{task.id}: {self.pack.build_tool} cannot do what the pack asks for: {err}"
                 raise UnusableTaskError(msg) from err

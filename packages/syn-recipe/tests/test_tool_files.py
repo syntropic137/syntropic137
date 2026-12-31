@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from pydantic import ValidationError
 from test_job_live import Platform
 from test_job_tools import BUILDER, CONTRACT, INPUT, Setup, tool_yaml
 
-from syn_recipe import tool_files
+from syn_recipe import cli, tool_files
 from syn_recipe.evals import sockets
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.sockets import Attachment, answering, holding, install_client
@@ -32,10 +33,10 @@ from syn_recipe.jobs.files import Files, Limits, type_of
 from syn_recipe.jobs.live import opened
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.run import run
-from syn_recipe.loader import RecipeError, load_tool
+from syn_recipe.loader import load_tool
 from syn_recipe.manifest import Operation
 from syn_recipe.runtime import tool_keeper
-from syn_recipe.tools import call
+from syn_recipe.tools import InvalidCallError, call
 
 if TYPE_CHECKING:
     from syn_recipe.jobs.files import Drop, Returned
@@ -291,25 +292,63 @@ def test_a_tool_that_is_called_without_a_job_hears_nothing_of_them(
     studio: Studio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("APSS_TOOL_FILES", str(studio.setup.root))
+    studio.install([_look()], may_return_files=False)
     studio.act("answer['env'] = sorted(os.environ)")
     data = call(load_tool(studio.setup.installed), "look", {"query": "a"}).data
     assert "PATH" in str(data["env"])
     assert "APSS_TOOL_FILES" not in str(data["env"])
 
 
-def test_a_tool_that_is_only_requests_returns_no_files(tmp_path: Path) -> None:
-    operation = _look(http={"method": "GET", "path": "/{query}"}, returns_files=True)
-    del operation["argv"]
-    contract = {name: value for name, value in CONTRACT.items() if name != "exit_codes"}
-    contract |= {
-        "operations": [operation],
-        "statuses": [{"status": "2xx", "class": "pass", "retry": "never"}],
-        "credential": {"ref": "api", "delivery": "proxy-injected"},
-    }
-    text = yaml.safe_dump({"name": "t", "protocol": "http", "contract": contract})
-    (tmp_path / "tool.yaml").write_text(text)
-    with pytest.raises(RecipeError):
-        load_tool(tmp_path)
+def test_whoever_has_no_place_for_files_refuses_the_operation(
+    studio: Studio, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    studio.install([_look(returns_files=True), _look("plain")])
+    shutil.copytree(
+        studio.setup.installed, studio.setup.recipe / "tools/builder", dirs_exist_ok=True
+    )
+    studio.act("(control / 'ran').touch()")
+    ran = studio.setup.root / "control/ran"
+
+    def called(operation: str) -> tuple[object, str]:
+        words = ["syn-recipe", "call", str(studio.setup.recipe), "builder", operation, "query=a"]
+        monkeypatch.setattr(sys, "argv", words)
+        with pytest.raises(SystemExit) as end:
+            cli.main()
+        said = capsys.readouterr()
+        return end.value.code, said.err or said.out
+
+    code, said = called("look")
+    assert (code, ran.exists()) == (2, False)
+    assert "look returns files, and only a job can take them" in said
+    assert "python -m syn_recipe.jobs run" in said
+    # The other operation of the same tool still works there.
+    assert (called("plain")[0], ran.exists()) == (0, True)
+    # Every other caller that gives no place gets the same.
+    with pytest.raises(InvalidCallError, match="only a job can take them"):
+        call(load_tool(studio.setup.installed), "look", {"query": "a"})
+
+
+def test_a_call_that_is_refused_before_it_starts_has_an_outcome_too(studio: Studio) -> None:
+    studio.install([_look(returns_files=True), _look("plain")])
+
+    def ask(tool: str, operation: str, **inputs: str) -> JsonObject:
+        return {"tool": tool, "operation": operation, "inputs": {**inputs}}
+
+    known = [ask("builder", "look", query="NOT ALLOWED"), ask("builder", "look")]
+    others = [
+        ask("builder", "plain", query="NOT ALLOWED"),
+        ask("builder", "nothing", query="a"),
+        ask("nobody", "look", query="a"),
+    ]
+    answers = [json.loads(said) for said in _asked(studio, "", *known, *others)]
+    _, *records = studio.setup.calls()
+    assert [said["outcome"] for said in answers] == ["refused"] * 5
+    for said in (*answers[:2], *records[:2]):
+        assert said["returned_files"] == {"refused": "the tool did not run"}
+    for said in (*answers[2:], *records[2:]):
+        assert "returned_files" not in said
+    # Still not a word of what was asked.
+    assert "NOT ALLOWED" not in json.dumps(records)
 
 
 def test_the_list_of_tools_says_what_returns_files(studio: Studio) -> None:
