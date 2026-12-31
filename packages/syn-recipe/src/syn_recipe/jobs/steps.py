@@ -31,6 +31,10 @@ class Step(StrEnum):
     REF = "no ref keeps its commit, so git can delete it"
     TREE = "nobody knows the tree of its commit"
     LEFT_OUT = "nobody knows what was left out"
+    CHANGED = "nobody knows what changed"
+    LOOK = "nobody could look at it"
+    PICTURE = "could not be checked"
+    JUDGE = "the judge could not be asked"
 
 
 @contextlib.contextmanager

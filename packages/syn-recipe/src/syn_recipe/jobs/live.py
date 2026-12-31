@@ -204,5 +204,6 @@ def _finished(live: Live, start: Start, desk: Desk, problems: list[str]) -> Json
         with noting(problems, Step.TREE):
             done["tree"] = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)
     if check := live.recipe.visual:
-        done["visual"] = look(check, live.brief, Ending(desk, live.clone, start.commit, commit))
+        end = Ending(desk, live.clone, start.commit, commit, problems)
+        done["visual"] = look(check, live.brief, end)
     return conclude(live.out, done, problems)

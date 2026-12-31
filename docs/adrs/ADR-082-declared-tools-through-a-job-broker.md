@@ -233,7 +233,8 @@ Earlier calls that were not complete are counted in the record.
 **4. What there has to be:** for each surface a screenshot, a video, and at least three frames of each
 video, as `NAME-frame-01.png` and so on beside `NAME.mp4`. The capture tool makes the frames. It has a
 video encoder anyway, and neither the workspace nor the platform needs one. That the frames are from
-that video is the tool's word. Pictures have to be PNG as browsers write it, because code reads every
+that video is the tool's word. Two videos of one name, such as `tour.mp4` and `tour.webm`, would share
+their frames, so that is `UNMEASURED`. Pictures have to be PNG as browsers write it, because code reads every
 point to find out whether it is blank, and there is no decoder for JPEG here.
 
 **5. A judge says what it sees, code works out what follows.** The operator names a program that brings
@@ -255,8 +256,12 @@ The outcome is the first of these that is true:
 | `PASS` | Everything was there, every criterion is met, and no picture shows a defect |
 
 So a known defect is never hidden by something that is missing, and `problems` still says what that is.
-That also holds for an error of the check itself, such as a full disk: what the tool said is read first,
-and what was found until then stays. If the check is not needed, a broken surface is only on record.
+That also holds for every error at the end of the job, such as a full disk or a broker that failed. The
+broker keeps a failure as soon as the tool has said it, also if the call cannot be written down. The
+end is a list of steps (`jobs/steps.py`). One that fails adds a problem, and the others still run. The
+outcome is worked out once, after the last of them, and a test makes each of them fail. If the broker
+failed, `job.json` is written before that is reported. If the check is not needed, a broken surface is
+only on record.
 For the same reason the judge is asked about the pictures that there are, also if the answer cannot
 become a pass any more.
 

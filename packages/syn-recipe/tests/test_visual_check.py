@@ -17,16 +17,20 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 from test_job_live import Platform
+from test_job_steps import LIVE, RUN
 from test_job_tools import Setup
+from test_tool_files import WEBM
 
 from syn_recipe import tool_files
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs import __main__ as command
-from syn_recipe.jobs import pictures, visual, visual_judge
+from syn_recipe.jobs import live, pictures, visual, visual_judge
+from syn_recipe.jobs import run as job_run
 from syn_recipe.jobs.live import opened
 from syn_recipe.jobs.registry import NotSettledError, file_digest
 from syn_recipe.jobs.run import run
+from syn_recipe.jobs.steps import Step, noting
 from syn_recipe.jobs.visual import Brief, Ending, is_in_the_way, read_criteria
 from syn_recipe.jobs.visual_judge import Judge
 from syn_recipe.loader import RecipeError, load_recipe
@@ -34,6 +38,7 @@ from syn_recipe.runtime import tool_keeper
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
     from syn_recipe.visual import VisualCheck
@@ -351,7 +356,8 @@ def test_files_that_cannot_be_committed_are_not_measured(site: Site) -> None:
     done = site.done("ln -s /etc/passwd site/link")
     assert done["commit"] is None
     problems = _problems(_visual(done))
-    assert problems == "its files cannot be committed, so nobody knows what changed"
+    assert problems == done["detail"]
+    assert problems.startswith("its files cannot be committed: ")
 
 
 # --- without the tool -----------------------------------------------------------
@@ -421,6 +427,16 @@ def test_whatever_is_missing_is_not_measured(site: Site, does: str, says: str) -
     assert says in _problems(site.look(_page("good")))
 
 
+@pytest.mark.parametrize(("which", "outcome"), [("good", "UNMEASURED"), ("defect", "FAIL")])
+def test_frames_that_can_be_of_two_videos_are_of_none(site: Site, which: str, outcome: str) -> None:
+    site.act(f"(place / 'tour.webm').write_bytes({WEBM!r})")
+    seen = site.look(_page(which))
+    assert seen["outcome"] == outcome
+    says = "site: there is more than one video tour, so its frames can be of any"
+    assert seen["problems"] == [says]
+    assert [video["name"] for video in seen["videos"]] == ["tour.mp4", "tour.webm"]
+
+
 def test_pictures_that_the_agent_could_not_fetch_do_not_count(site: Site) -> None:
     # Then the client has no place for them.
     closed = f"chmod 500 {site.root}/out/bin; TMPDIR=$PWD {CAPTURE} > {site.root}/said"
@@ -450,6 +466,12 @@ def test_a_broken_surface_fails_also_if_a_later_call_has_no_verdict(site: Site) 
     seen = site.look(_page("good", f"{CAPTURE}; {CAPTURE} || true"))
     assert (seen["outcome"], seen["broken_surfaces"]) == ("FAIL", ["site"])
     assert "the tool gave no verdict" in seen["problems"][0]
+
+
+def test_a_surface_that_was_repaired_since_does_not_fail(site: Site) -> None:
+    site.act("code = int(Path('site/page').read_text() == 'defect\\n')")
+    seen = site.look(f"{_page('defect', f'{CAPTURE} || true')}; {_page('good')}")
+    assert (seen["outcome"], seen["broken_surfaces"]) == ("PASS", [])
 
 
 def test_a_surface_that_was_only_shown_besides_fails_if_it_breaks(site: Site) -> None:
@@ -571,6 +593,118 @@ def test_no_error_loses_what_the_tool_found_broken(
     assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
     assert says in "; ".join(seen["problems"])
     assert is_in_the_way(seen)
+
+
+type Break = Callable[[pytest.MonkeyPatch], None]
+
+
+def _judge_fails(patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(visual, "ask", _no_room)
+
+
+# The steps of the check itself. Those of the end of the job come before it.
+CHECKS: dict[Step, Break] = {
+    Step.CHANGED: lambda patch: patch.setattr(visual, "_changed", _no_room),
+    Step.LOOK: lambda patch: patch.setattr(visual, "_collect", _no_room),
+    Step.PICTURE: lambda patch: patch.setattr(visual, "check_png", _no_room),
+    Step.JUDGE: _judge_fails,
+}
+
+
+def _run_ends(root: Path, code: int, which: str) -> JsonObject:
+    site = Site(Setup(root))
+    site.act(f"code = {code}")
+    return site.done(_page(which, f"{CAPTURE} || true"))
+
+
+def _live_ends(root: Path, code: int, which: str) -> JsonObject:
+    platform = Platform(root)
+    site = Site(platform.operator)
+    site.act(f"code = {code}")
+    (platform.project / "site").mkdir()
+    (platform.project / "site/page").write_text(which)
+    with opened(replace(platform.live(), brief=site.brief())) as job:
+        words = [job.client, *CAPTURE.split()[1:]]
+        subprocess.run(words, cwd=platform.project, check=code == 0, capture_output=True)
+    return job.done
+
+
+ENDS = [(_run_ends, RUN | CHECKS), (_live_ends, LIVE | CHECKS)]
+EACH = [(ends, step, breaks) for ends, steps in ENDS for step, breaks in steps.items()]
+
+
+@pytest.fixture
+def operator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / "control").mkdir()
+    monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
+    monkeypatch.setenv("SAMPLES", str(SAMPLES))
+    return tmp_path
+
+
+@pytest.mark.parametrize(("ends", "steps"), ENDS)
+def test_every_step_after_the_commit_is_in_the_lists_of_these_tests(
+    operator: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: Callable[[Path, int, str], JsonObject],
+    steps: dict[Step, Break],
+) -> None:
+    taken = set[Step]()
+
+    def seen(problems: list[str], step: Step, about: str = "") -> AbstractContextManager[None]:
+        taken.add(step)
+        return noting(problems, step, about)
+
+    for module in (job_run, live, visual):
+        monkeypatch.setattr(module, "noting", seen)
+    assert _visual(ends(operator, 0, "good"))["outcome"] == "PASS"
+    assert taken == {*steps, Step.COMMIT}
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize(("ends", "step", "breaks"), EACH)
+def test_no_step_after_the_commit_can_lose_a_defect_or_make_a_pass(
+    operator: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: Callable[[Path, int, str], JsonObject],
+    step: Step,
+    breaks: Break,
+    code: int,
+) -> None:
+    breaks(monkeypatch)
+    seen = _visual(ends(operator, code, "good"))
+    outcome = "FAIL" if code else "UNMEASURED"
+    assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
+    assert step.value in "; ".join(seen["problems"])
+    assert is_in_the_way(seen)
+
+
+# With the others there is no picture that a judge could see it on.
+@pytest.mark.parametrize(
+    ("ends", "step", "breaks"),
+    [each for each in EACH if each[1] not in {Step.LOOK, Step.PICTURE, Step.JUDGE}],
+)
+def test_the_judge_still_finds_a_defect_after_a_step_that_failed(
+    operator: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: Callable[[Path, int, str], JsonObject],
+    step: Step,
+    breaks: Break,
+) -> None:
+    breaks(monkeypatch)
+    seen = _visual(ends(operator, 0, "defect"))
+    assert seen["outcome"] == "FAIL"
+    assert step.value in "; ".join(seen["problems"])
+
+
+def test_the_judge_still_finds_a_defect_if_the_broker_failed_later(site: Site) -> None:
+    # The last call finds that the operator's tool changed.
+    script = f"{_page('defect')}; echo x > {site.setup.installed}/more"
+    with pytest.raises(NotSettledError):
+        site.done(script)
+    done = json.loads((site.root / "out/job.json").read_text())
+    seen = _visual(done)
+    assert (seen["outcome"], seen["problems"]) == ("FAIL", ["the broker failed"])
+    assert (seen["commit"], done["passed"]) == (done["commit"], [])
 
 
 @pytest.mark.parametrize("code", [0, 1])

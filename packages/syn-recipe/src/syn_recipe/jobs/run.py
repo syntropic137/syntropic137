@@ -202,5 +202,5 @@ def _finished(
             ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
             done["left_out"] = [printable(name) for name in ignored]
     if check := order.recipe.visual:
-        done["visual"] = look(check, brief, Ending(desk, order.clone, base, commit))
+        done["visual"] = look(check, brief, Ending(desk, order.clone, base, commit, problems))
     return conclude(order.out, done, problems)

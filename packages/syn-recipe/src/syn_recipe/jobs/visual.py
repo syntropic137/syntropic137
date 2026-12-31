@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -18,14 +19,15 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from syn_recipe.evals.broker import clean
-from syn_recipe.evals.trees import GitError, git, printable
+from syn_recipe.evals.trees import git, printable
 from syn_recipe.jobs.broker import Ask
 from syn_recipe.jobs.pictures import PictureError, check_png
 from syn_recipe.jobs.registry import maker_of
+from syn_recipe.jobs.steps import Step, noting
 from syn_recipe.jobs.visual_judge import NoAnswerError, Picture, Wanted, ask
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict
-from syn_recipe.visual import FILE, MOST_CRITERIA, Criterion
+from syn_recipe.visual import FILE, MOST_CRITERIA, Changed, Criterion
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
     from syn_recipe.jobs.visual_judge import Answer, Judge
     from syn_recipe.loader import RecipeExtensions
     from syn_recipe.runtime.hook_dispatch import JsonObject
-    from syn_recipe.visual import Changed, Surface, VisualCheck
+    from syn_recipe.visual import Surface, VisualCheck
 
 # Fewer would be hardly more than the screenshots. Which moments they show is up to the tool.
 FEWEST_FRAMES = 3
@@ -186,12 +188,16 @@ def is_in_the_way(visual: object) -> bool:
 
 @dataclass
 class _Found:
-    """What there is to look at. ``problems`` says what is missing."""
+    """All that is known. Each step only adds to it, and ``_record`` at the end says what follows.
+    ``problems`` says what is missing."""
 
-    desk: Desk
+    end: Ending
     # What the tool said. It is known before anything here can go wrong.
     broken: list[str]
-    problems: list[str]
+    problems: list[str] = field(default_factory=list)
+    # None if nobody knows.
+    changed: Changed | None = None
+    judgement: _Judgement | None = None
     # For the pictures, as long as somebody looks at them.
     place: Path = field(init=False)
     videos: list[ShownVideo] = field(default_factory=list)
@@ -218,7 +224,7 @@ class _Found:
             return f"the tool gave no verdict: {showing.outcome}"
         if showing.returned.refused:
             return f"its files were refused: {showing.returned.refused}"
-        lost = [f.name for f in showing.returned.files if f.digest not in self.desk.handed_over]
+        lost = [f.name for f in showing.returned.files if f.digest not in self.end.desk.handed_over]
         return f"the agent did not fetch {lost[0]}" if lost else ""
 
     def _take_call(self, surface: str, showing: Showing) -> None:
@@ -240,7 +246,11 @@ class _Found:
         for video in videos:
             mine = [int(at["number"]) for at in frames if at["video"] == Path(video.name).stem]
             self._take_video(surface, video, mine)
-        for name in {at["video"] for at in frames} - {Path(video.name).stem for video in videos}:
+        stems = Counter(Path(video.name).stem for video in videos)
+        for name in [stem for stem, times in stems.items() if times > 1]:
+            msg = f"{surface}: there is more than one video {name}, so its frames can be of any"
+            self.problems.append(msg)
+        for name in {at["video"] for at in frames} - {*stems}:
             self.problems.append(f"{surface}: there are frames of {name}, and no such video")
 
     def _take_video(self, surface: str, video: Kept, numbers: list[int]) -> None:
@@ -266,17 +276,18 @@ class _Found:
         # Every point is looked at, so nobody may send more and more of them.
         if len(self.pictures) > MOST_PICTURES:
             return
-        if problem := self._unreadable(label, file):
-            self.problems.append(f"{surface}: {file.name} {problem}")
-        else:
-            self.readable.add(label)
+        with noting(self.problems, Step.PICTURE, f"{surface}: {file.name} "):
+            if problem := self._unreadable(label, file):
+                self.problems.append(f"{surface}: {file.name} {problem}")
+            else:
+                self.readable.add(label)
 
     def _unreadable(self, label: str, file: Kept) -> str:
         """Puts the picture where the judge finds it. The bytes are checked again on the way."""
         if file.type != "image/png":
             return "is no PNG, and nobody here can check another picture"
         try:
-            kept = self.desk.files.find(file.digest)
+            kept = self.end.desk.files.find(file.digest)
             if kept is None:
                 return "is not the file any more that the agent was given"
             with kept.file as content:
@@ -284,9 +295,6 @@ class _Found:
             (self.place / f"{label}.png").write_bytes(check_png(data))
         except PictureError as err:
             return str(err)
-        except OSError as err:
-            # The others can still show a defect.
-            return _said(f"could not be checked: {err}")
         return ""
 
     def shown(self) -> list[Picture]:
@@ -310,6 +318,8 @@ class Ending:
     base: str
     # None if the files cannot be committed.
     commit: str | None
+    # What has gone wrong at the end of the job, apart from the check.
+    problems: Sequence[str]
 
 
 def _changed(end: Ending, commit: str) -> list[str]:
@@ -349,8 +359,12 @@ def _not_on_a_list(check: VisualCheck, changed: Changed) -> list[str]:
     return problems
 
 
-def _to_look_at(check: VisualCheck, brief: Brief, visible: Sequence[str]) -> list[Surface]:
-    """What the changed files are part of, and what the task names."""
+def _to_look_at(check: VisualCheck, brief: Brief, found: _Found) -> list[Surface]:
+    """What the changed files are part of, and what the task names. If nobody knows what changed,
+    all that the agent has looked at: it can show a defect."""
+    if found.changed is None:
+        return [surface for surface in check.surfaces if _about(check, found.end, surface)]
+    visible = found.changed.visible
     named = {_addressed(criterion)[0] for criterion in brief.criteria}
     return [s for s in check.surfaces if s.name in named or any(map(s.is_made_of, visible))]
 
@@ -375,13 +389,13 @@ def _broken(check: VisualCheck, end: Ending) -> list[str]:
     ]
 
 
-def _collect(check: VisualCheck, end: Ending, surfaces: Sequence[Surface], found: _Found) -> None:
+def _collect(check: VisualCheck, surfaces: Sequence[Surface], found: _Found) -> None:
     tool = check.capture.tool
-    if tool not in end.desk.grants:
+    if tool not in found.end.desk.grants:
         found.problems.append(f"nobody can take pictures: {tool} is not registered here")
         return
     for surface in surfaces:
-        found.take(surface.name, _about(check, end, surface))
+        found.take(surface.name, _about(check, found.end, surface))
     if len(found.pictures) > MOST_PICTURES:
         found.problems.append(f"there are more than {MOST_PICTURES} pictures, too many for a judge")
 
@@ -444,26 +458,23 @@ def _criteria(
     return {f"C{number}": one for number, one in enumerate(wanted, start=1)}
 
 
-def _judge(brief: Brief, surfaces: Sequence[Surface], found: _Found) -> _Judgement | None:
+def _judge(brief: Brief, surfaces: Sequence[Surface], found: _Found) -> None:
     """What a judge sees on the pictures that there are, also if some are missing: they can show a
-    defect. None if there is no answer that counts, and then ``found`` has the reason."""
+    defect. If there is no answer that counts, ``found`` has the reason."""
     if not brief.criteria:
         found.problems.append("nobody said what this task wants to be seen")
     if brief.judge is None:
         found.problems.append("no judge was named")
-        return None
+        return
     shown = found.shown()
     if not shown or len(found.pictures) > MOST_PICTURES:
-        return None
+        return
     criteria = _criteria(brief, surfaces, shown)
     try:
         answer, tries = ask(brief.judge, criteria, shown, found.place)
     except NoAnswerError as err:
         found.problems.append(str(err))
-        return None
-    except OSError as err:
-        found.problems.append(_said(f"the judge could not be asked: {err}"))
-        return None
+        return
     if any(criterion.met == "cannot-tell" for criterion in answer.criteria):
         found.problems.append("the pictures do not show whether every criterion is met")
     makers = (brief.judge.maker, brief.agent_maker)
@@ -475,20 +486,27 @@ def _judge(brief: Brief, surfaces: Sequence[Surface], found: _Found) -> _Judgeme
         agent_maker=brief.agent_maker,
         same_maker=None if None in makers else makers[0] == makers[1],
     )
-    return _Judgement(answer, criteria, by)
+    found.judgement = _Judgement(answer, criteria, by)
 
 
-def _record(end: Ending, changed: Changed, found: _Found, judgement: _Judgement | None) -> Visual:
+def _record(found: _Found) -> Visual:
+    """The one place where the result is made. Whatever went wrong before is only a problem here."""
+    changed, judgement = found.changed or Changed([], []), found.judgement
+    is_known = found.changed is not None and not changed.unclassified
+    is_needed = not is_known or bool(changed.visible)
+    problems = (*found.end.problems, *found.problems)
+    outcome = _outcome(problems, found.broken, judgement and judgement.answer)
     pictures = tuple(found.pictures.values())
     return Visual(
-        needed="unknown" if changed.unclassified else True,
-        outcome=_outcome(found.problems, found.broken, judgement and judgement.answer),
-        commit=end.commit,
+        needed=is_needed if is_known else "unknown",
+        # What is broken cannot be from a change that nobody can see. It is on record all the same.
+        outcome=outcome if is_needed else None,
+        commit=found.end.commit,
         because=tuple(map(printable, changed.visible[:_MOST_NAMED])),
         because_in_all=len(changed.visible),
         unclassified=tuple(map(printable, changed.unclassified[:_MOST_NAMED])),
         unclassified_in_all=len(changed.unclassified),
-        problems=tuple(found.problems),
+        problems=problems,
         broken_surfaces=tuple(found.broken),
         pictures=judgement.seen_on(pictures) if judgement else pictures,
         videos=tuple(found.videos),
@@ -498,62 +516,28 @@ def _record(end: Ending, changed: Changed, found: _Found, judgement: _Judgement 
     )
 
 
-def _look(
-    check: VisualCheck, brief: Brief, end: Ending, changed: Changed, found: _Found
-) -> _Judgement | None:
+def _look(check: VisualCheck, brief: Brief, found: _Found) -> None:
     # What the judge said is worth more than a directory that cannot be deleted.
     with tempfile.TemporaryDirectory(prefix="visual-", ignore_cleanup_errors=True) as place:
         found.place = Path(place)
-        surfaces = _to_look_at(check, brief, changed.visible)
-        _collect(check, end, surfaces, found)
-        return _judge(brief, surfaces, found)
-
-
-def _looked(
-    check: VisualCheck, brief: Brief, end: Ending, changed: Changed, found: _Found
-) -> Visual:
-    """What is found stays in ``found``, so nothing that goes wrong later can lose it."""
-    judgement = None
-    if end.desk.broken:
-        found.problems.append("the broker failed")
-    else:
-        try:
-            judgement = _look(check, brief, end, changed, found)
-        except OSError as err:
-            # The agent's work is done and paid for. That nobody could look at it is no reason to
-            # lose it.
-            found.problems.append(_said(f"it could not be checked: {err}"))
-    return _record(end, changed, found, judgement)
-
-
-def _unknown(end: Ending, broken: Sequence[str], why: str) -> Visual:
-    """Nobody knows which files changed."""
-    return Visual(
-        needed="unknown",
-        outcome=_outcome((why,), broken, None),
-        commit=end.commit,
-        problems=(why,),
-        broken_surfaces=tuple(broken),
-    )
+        surfaces = _to_look_at(check, brief, found)
+        _collect(check, surfaces, found)
+        with noting(found.problems, Step.JUDGE):
+            _judge(brief, surfaces, found)
 
 
 def look(check: VisualCheck, brief: Brief, end: Ending) -> JsonObject:
+    found = _Found(end, _broken(check, end))
     if end.commit is None:
-        # No picture can be of files that are no commit.
-        why = "its files cannot be committed, so nobody knows what changed"
-        return _unknown(end, (), why).as_json()
-    broken = _broken(check, end)
-    try:
-        changed = check.sort_out(_changed(end, end.commit))
-    except (GitError, OSError) as err:
-        return _unknown(end, broken, _said(f"nobody knows what changed: {err}")).as_json()
-    if not changed.visible and not changed.unclassified:
-        # What is broken there cannot be from this change. It is on record all the same.
-        return Visual(
-            needed=False, outcome=None, commit=end.commit, broken_surfaces=tuple(broken)
-        ).as_json()
-    found = _Found(end.desk, broken, _not_on_a_list(check, changed))
-    return _looked(check, brief, end, changed, found).as_json()
+        # No picture can be of files that are no commit, and ``end`` says why they are none.
+        return _record(found).as_json()
+    with noting(found.problems, Step.CHANGED):
+        found.changed = check.sort_out(_changed(end, end.commit))
+        found.problems += _not_on_a_list(check, found.changed)
+    if found.changed is None or found.changed.visible or found.changed.unclassified:
+        with noting(found.problems, Step.LOOK):
+            _look(check, brief, found)
+    return _record(found).as_json()
 
 
 def shows_only(check: VisualCheck | None) -> tuple[str, str]:
