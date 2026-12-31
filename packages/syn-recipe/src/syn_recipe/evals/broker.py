@@ -16,16 +16,18 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.sockets import answering, install_client
-from syn_recipe.evals.trees import BadFilesError, GitError, commit_tree, git, printable
+from syn_recipe.evals.sockets import answering, holding, install_client
+from syn_recipe.evals.trees import BadFilesError, GitError, check_out, commit_tree, printable
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import InvalidCallError, ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
+    from syn_recipe.evals.trees import Exact
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -75,7 +77,7 @@ class Builder:
         """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
             started = time.monotonic()
-            git("checkout", "-q", "--force", "--detach", commit, cwd=self.checkout)
+            check_out(commit, self.checkout)
             inputs = {"repo": self.repo, "sha": commit, "package": package}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
@@ -180,6 +182,11 @@ class Submission:
     package: str
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
+    # Where to read exactly the files to commit, if not in the workspace itself.
+    copied: Callable[[], AbstractContextManager[Exact]] | None = None
+
+    def files(self) -> AbstractContextManager[Path | Exact]:
+        return self.copied() if self.copied else contextlib.nullcontext(self.workspace)
 
 
 _LOG_TAIL = 8000
@@ -366,15 +373,15 @@ def serve(
     On a socket beside the client, not a port: whoever sees that directory may build, and in
     the sandbox that is the agent of this trial alone.
     """
-    client = install_client(client_dir, "build", python)
-    # Its end waits for a build that is still running: it uses the checkout.
-    with answering(
-        client_dir / "build.sock", lambda request: _answer(builder, submission, request)
-    ):
-        try:
-            yield client
-        finally:
-            submission.is_over.set()
+    client_dir.mkdir(parents=True, exist_ok=True)
+    with holding(client_dir) as here:
+        install_client(here, "build", python)
+        # Its end waits for a build that is still running: it uses the checkout.
+        with answering(here, "build.sock", lambda request: _answer(builder, submission, request)):
+            try:
+                yield client_dir / "build"
+            finally:
+                submission.is_over.set()
 
 
 class RequestRefusedError(ValueError):
@@ -384,12 +391,13 @@ class RequestRefusedError(ValueError):
 def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
     """Commit the agent's files as they are now, and build that commit."""
     try:
-        commit = commit_tree(
-            builder.checkout,
-            submission.base,
-            submission.workspace,
-            leave_out=submission.leave_out,
-        )
+        with submission.files() as source:
+            commit = commit_tree(
+                builder.checkout,
+                submission.base,
+                source,
+                leave_out=submission.leave_out,
+            )
         with builder.turn:
             if submission.is_over.is_set():
                 msg = "the trial is over"

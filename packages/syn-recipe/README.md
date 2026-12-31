@@ -104,6 +104,26 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 - **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
   did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
 
+### When something else starts the agent
+
+A platform that runs its agents in containers of its own uses `syn_recipe.jobs.live` instead of
+`run`: `copy_history(...)` right after the checkout, `opened(...)` around the agent. The agent's
+files, the client and its socket are then in a directory that both sides see.
+
+The agent can change that directory at any moment, and the platform sees more than the agent does.
+So **nothing of ours reads those files where they are**. Each build and the end of the job take a
+copy first (`jobs/snapshot.py`): every directory and file is opened from the one above it, never
+through a link, and git works only on the copy. What a `.gitignore` names is not copied, a repository
+inside the project is refused, and so is more than `Limits` allows: 200,000 files, 2 GiB, 100 levels,
+10 GiB for all builds of a job together, and 10 GiB for the checkout of one build, counted at the
+worst that a `.gitattributes` can make of its files. A copy of 16,000 files and 360 MB takes about 4 s.
+
+The agent's own repository is never asked, not even for its index. So an ignored file is left out
+also if the agent added it with `git add -f`, and a submodule stays at the commit of the base.
+`left_out` in `job.json` names both.
+
+`run` does not do this. Its command already runs as you.
+
 What it does not do yet:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
