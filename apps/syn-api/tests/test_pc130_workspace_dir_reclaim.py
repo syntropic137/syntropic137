@@ -20,7 +20,7 @@ import pytest
 
 from syn_adapters.workspace_backends import reclaim_delete, stale_dirs
 from syn_adapters.workspace_backends.orphaned import parse_inspect
-from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME
+from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME, RecipeHooksDir
 from syn_adapters.workspace_backends.reclaim_delete import AUTH_DIRNAME, authorize_and_mark
 from syn_adapters.workspace_backends.remote_refs import GitLsRemote
 from syn_adapters.workspace_backends.stale_dirs import (
@@ -166,14 +166,16 @@ async def test_the_hooks_of_its_recipe_go_with_a_dir_and_no_others(
     """After an API that was killed nobody else knows them (ADR-081 D7)."""
     _workspace(base, "ws-hooks", tmp_path)
     hooks = base / RECIPE_HOOKS_DIRNAME
-    for workspace_id in ("ws-hooks", "ws-other"):
-        (hooks / workspace_id / "bundle").mkdir(parents=True)
+    # The workspace has one name for the platform, and its directory another.
+    for workspace_id, directory in (("id-1", "ws-hooks"), ("id-2", "ws-other")):
+        made = RecipeHooksDir.make(workspace_id, str(base), None)
+        (made.linked_from(str(base / directory)).here / "bundle").mkdir()
     mounted = ContainerMounts("c1", (f"{HOST_BASE}/ws-hooks",))
     await _reclaimer(base, containers=[mounted]).run_once()
-    assert (hooks / "ws-hooks/bundle").is_dir()
+    assert (hooks / "id-1/bundle").is_dir()
     result = await _reclaimer(base).run_once()
     assert result.reclaimed == ("ws-hooks",)
-    assert [path.name for path in hooks.iterdir()] == ["ws-other"]
+    assert sorted(path.name for path in hooks.iterdir()) == ["id-2", "ws-other"]
 
 
 def _marked_with_hooks(base: Path, tmp_path: Path) -> tuple[Path, Path]:
@@ -182,8 +184,8 @@ def _marked_with_hooks(base: Path, tmp_path: Path) -> tuple[Path, Path]:
     found = ws.lstat()
     claimed = claim_workspace_dir(str(ws))
     marked = authorize_and_mark(claimed, "ws-hooks", (found.st_dev, found.st_ino), now=time.time())
-    hooks = base / RECIPE_HOOKS_DIRNAME / "ws-hooks" / "bundle"
-    hooks.mkdir(parents=True)
+    hooks = RecipeHooksDir.make("id-1", str(base), None).linked_from(str(ws)).here / "bundle"
+    hooks.mkdir()
     return Path(marked), hooks
 
 

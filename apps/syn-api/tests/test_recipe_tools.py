@@ -242,6 +242,40 @@ async def test_the_client_may_be_found_under_another_name_of_its_directory(
         assert found.startswith(first)
 
 
+async def test_a_link_to_the_client_reaches_the_tools(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The socket is beside the client, and not beside the link."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/tool").symlink_to(host.workspace.shared / ".tools/tool")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    async with host.serve():
+        listed = host.workspace.run(["tool"])
+        assert listed.exit_code == 0
+        assert "builder" in listed.stdout
+
+
+async def test_the_client_has_to_answer_by_its_bare_name(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A second name of the same file, but in a directory without the socket."""
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    real = host.workspace.run
+
+    def linked_first(command: list[str], limit_s: int = 60) -> _Said:
+        client, other = host.workspace.shared / ".tools/tool", tmp_path / "bin/tool"
+        if client.exists() and not other.exists():
+            os.link(client, other)
+        return real(command, limit_s)
+
+    monkeypatch.setattr(host.workspace, "run", linked_first)
+    with pytest.raises(RecipeUnavailableError, match="cannot reach the tools"):
+        async with host.serve():
+            pytest.fail("the agent started")
+    assert (tmp_path / "bin/tool").exists()
+
+
 async def test_a_workspace_elsewhere_is_refused(host: _Host) -> None:
     host.workspace.isolation_handle = _Isolation(None)
     with pytest.raises(RecipeUnavailableError, match="on this host"):

@@ -164,7 +164,7 @@ environment. Only below `TMPDIR` can it run a file that it wrote, because `/tmp`
 
 The bundle is in `.recipe-hooks` in the workspaces directory while the phase runs, and it is removed with
 the container. If that fails, or the API is killed, it goes when the old workspace directory is
-reclaimed. ADR-081 D7 has the two cases in which it stays and you can delete it.
+reclaimed. ADR-081 D7 has the cases in which it stays and you can delete it.
 
 A phase keeps its own model and allowed tools. Those of the recipe are not applied there.
 

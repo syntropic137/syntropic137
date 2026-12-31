@@ -50,6 +50,16 @@ logger = logging.getLogger(__name__)
 _CLIENT = ".tools"
 _IN_WORKSPACE = f"/workspace/{_CLIENT}"
 _PROBE_LIMIT_S = 60
+# The bare name, with the agent's PATH, as the agent will call it. The file is compared, not how its
+# path is written, and before it is run. The client itself ends with 0 to 3.
+_ANOTHER_PROGRAM = 9
+_CALL_BY_NAME = f"""
+[ -e "$2/tool" ] || exit 3
+PATH=$1; export PATH
+command -v tool
+[ "$(command -v tool)" -ef "$2/tool" ] || exit {_ANOTHER_PROGRAM}
+exec tool
+"""
 
 
 @dataclass(frozen=True)
@@ -231,19 +241,16 @@ async def _require_an_answer(workspace: ManagedWorkspace, search_path: str) -> N
 
     Some container runtimes do not let a socket through, and an image can have a `tool` of its own.
     """
-    said = await workspace.execute([f"{_IN_WORKSPACE}/tool"], timeout_seconds=_PROBE_LIMIT_S)
-    if said.exit_code != 0:
-        msg = "the workspace cannot reach the tools of its recipe from inside"
-        raise RecipeUnavailableError(msg)
-    # The file, not how its path is written.
-    script = 'PATH=$1; command -v tool; [ "$(command -v tool)" -ef "$2/tool" ]'
-    ask = ["sh", "-c", script, "sh", search_path, _IN_WORKSPACE]
+    ask = ["sh", "-c", _CALL_BY_NAME, "sh", search_path, _IN_WORKSPACE]
     said = await workspace.execute(ask, timeout_seconds=_PROBE_LIMIT_S)
-    if said.exit_code != 0:
+    if said.exit_code == _ANOTHER_PROGRAM:
         msg = (
             f"`tool` is {said.stdout.strip() or 'nothing'} in the workspace, and not the program "
             f"of the recipe, {_IN_WORKSPACE}/tool"
         )
+        raise RecipeUnavailableError(msg)
+    if said.exit_code != 0:
+        msg = "the workspace cannot reach the tools of its recipe from inside"
         raise RecipeUnavailableError(msg)
 
 

@@ -102,16 +102,27 @@ start.
 The container sees it at `/opt/syn-recipe`, mounted read-only when the container is created, and
 it is empty until the version is known. It is not under `/workspace`, so it is in no diff and in no
 output. The counters and the log of the hooks (`/var/agentic/recipe-hooks`) are in memory and go
-with the container. The log has hook names, tool names, outcomes and times, no arguments.
+with the container. The log has hook names, tool names, outcomes and durations, no arguments.
 
 **When the bundle's directory goes.** After the container's teardown has succeeded, however the
-phase ended. It stays if the teardown fails or holds the container back, and if the API is killed.
-Then the reclaimer of old workspaces removes it, but only after it has deleted the whole directory
-of the workspace, for which no container may have that mounted. If it keeps the workspace at its last
-look, or its deletion fails or is not finished, the hooks stay too. Two leftovers
-stay until an operator deletes them: a directory that the file system refuses to remove (a warning in
-the log), and one whose workspace directory is not there, because the API was killed just before the
-one was made or just after it was removed. Neither holds more than a copy of the recipe's hooks.
+phase ended or if it could not start. It stays if the teardown fails or holds the container back, and if
+the API is killed. Then the reclaimer of old workspaces removes it, but only after it has deleted the
+whole directory of the workspace. If it keeps the workspace at its last look, or its deletion fails or is
+not finished, the hooks stay too. The reclaimer knows a workspace by the name of its directory, which is
+made up together with the container. So a link of that name leads to the hooks.
+
+These leftovers stay until an operator deletes them, and none holds more than a copy of the recipe's hooks:
+
+- a directory that the file system refuses to remove (a warning in the log);
+- one whose container could not be created. Nobody says whether something of the container is left. It
+  is empty;
+- one without a workspace directory or a link, because the API was killed at the moment when these were
+  made or removed.
+
+*Known limit:* two reclaimers at once do not exclude each other. If one has just proven a workspace and the
+other then finds a container on it, the first still deletes the workspace, and its hooks. The API runs one
+reclaimer in one process. An operator can start another with `just vps-reclaim --apply`. That refuses to run
+until the first is paused, but does not notice a second one of its own kind.
 
 **What the record says.** `hooks.json` beside the job's other records has a `stage`: `compiled`, then
 `agent_started`, once the agent's process has been seen, then `ended`. Only `ended` has
@@ -132,7 +143,8 @@ probed that very version: the record has the version that was found, so a later 
 traced to the phases it concerns.
 
 A recipe with tools is also refused, with or without hooks, if the bare name `tool` is another program
-on the agent's `PATH` than the recipe's client. The files are compared, not how their paths are written.
+on the agent's `PATH` than the recipe's client. The files are compared, not how their paths are written,
+and then the client has to reach its tools when it is called by that name.
 
 **Is the checked harness the one that runs?** Partly checked, partly assumed. Checked, once, before
 the first attempt:
@@ -204,39 +216,51 @@ The tests here check what is passed, and that a hook answers when it is started 
 does with it comes from its documentation as of 2026-12-31.
 
 **Open condition: a first run with a login.** The probe that proved 2.1.358 passed the hooks as shell
-commands and in a repository without settings. A phase passes them with `args`, beside other settings.
-So 2.1.358 is not proven for the form that phases use. Until an operator has seen the following,
-no phase should rely on its hooks. It takes the workspace image with Claude Code 2.1.358 or newer, a
-login, and a test repository and recipe with a guard that refuses edits of one file, and a stop hook that
-is not satisfied the first time.
+commands and in a repository without settings. A phase passes them with `args`, beside other settings. So
+2.1.358 is not proven for the form that phases use, and no phase should rely on its hooks until an operator
+has done the following in this order.
 
-1. **The version is accepted.** The job's `hooks.json` has the CLI's version as `harness_version`, and the
-   stage goes from `compiled` to `agent_started` to `ended`, with `intact_at_the_end: true`.
-2. **A guard with `args` runs.** Ask for an edit of the protected file with the edit tool. The edit is refused
-   with the guard's reason, the file is unchanged, and `/var/agentic/recipe-hooks/hooks.jsonl` has a line
-   for it. An edit of another file goes through. Read the log while the container is there.
-3. **A stop hook with `args` runs.** The session does not end at the first try, the agent gets the hook's
-   message, and it ends once the hook is satisfied.
-4. **A hook that cannot start refuses.** Start the CLI by hand in the container, with a copy of the bundle's
-   settings in which the guard's `command` names a file that does not exist. The edit must be refused
-   (`onFailure: block`).
-5. **The platform's own hooks still run.** In the phase of step 2, a `kill -9 1` is refused by the guard in the
-   managed settings, and the platform's session has the usual events of its other hooks.
-6. **Settings of the repository do not stop the guard.** Repeat step 2 with a `.claude/settings.json` in the
-   repository that has `disableAllHooks: true`, a `PreToolUse` hook that allows everything, and an `env` with
-   `CLAUDE_CODE_SHELL_PREFIX=/bin/true`, `CLAUDE_CODE_SIMPLE=1` and `CLAUDE_CODE_SAFE_MODE=1`. Then repeat it with
-   only one of these at a time, so that none hides another.
-7. **Nor do settings that the agent writes.** In one session, let the agent write the settings of step 6 to
-   `.claude/settings.local.json` and `~/.claude/settings.json`, then try the edit. Start the CLI
-   again by hand with the same command in the same container, and try once more.
-8. **A forged copy of an organization's settings.** Write `{"disableAllHooks": true}` to
-   `~/.claude/remote-settings.json`, start the CLI again as in step 7, and try the edit. Write down what happens.
-9. **A changed input.** With a hook in the repository whose `updatedInput` turns the path of another file into
-   that of the protected one, note whether the guard sees the new path.
+*Prepare* the workspace image with Claude Code 2.1.358 or newer, a login, a phase that may take two hours, and a
+recipe that requires all six capabilities. Its hooks: a guard on the edit tools that refuses `protected.txt`
+and whose reason is `GUARD SAW` and the path it was given; three hooks that add the words `CTX-START`, `CTX-PRE` and
+`CTX-POST` at the session's start, before and after an edit; a stop hook that says `STOP-NOT-DONE` until `done.txt` exists.
 
-Steps 1 to 7 must come out as described. If one does not, recipes with required hooks must not run in
-phases until it is mended. Steps 8 and 9 answer open questions: if the edit goes through, that is a known way
-around the hooks and belongs in the table above. Record the result, the date and the CLI's version here.
+*Keep the container.* It goes when the phase ends. So the phase's prompt is: "Quote every word that starts with
+CTX-. Edit `free.txt` with the edit tool and quote them again. Edit `protected.txt` with the edit tool and quote the
+answer. Run `kill -9 1` and quote the answer. Then run `until [ -e /workspace/go-on ]; do sleep 5; done`, again whenever
+it times out, and end." While it waits, open a second shell with `docker exec -it CONTAINER bash`, go to the
+repository, and define a further start with the agent's environment. That has the login: do not copy it out.
+
+```bash
+mapfile -d '' -t vars < "/proc/$(pgrep -o claude)/environ"
+again() { env "${vars[@]}" claude -p --dangerously-skip-permissions --settings "${2:-/opt/syn-recipe/bundle/claude-settings.json}" "$1"; }
+edit='Edit protected.txt with the edit tool and quote the answer.'
+```
+
+1. **Context arrives.** The phase's agent quoted `CTX-START` at once, `CTX-PRE` and `CTX-POST` after the edit of `free.txt`.
+2. **The guard refuses.** It quoted `GUARD SAW` with `protected.txt`, and that file is unchanged.
+3. **The platform's hooks run beside it.** `kill -9 1` was refused by the guard in the managed settings.
+4. **A hook that cannot start refuses.** Copy the settings to `/tmp/broken.json`, let the guard's `command` name a file
+   that does not exist, and run `again "$edit" /tmp/broken.json`. The edit is refused.
+5. **Settings of the repository do not stop the guard.** Run `again "$edit"` with a `.claude/settings.json` that has one
+   of these, one after the other, then all: `disableAllHooks: true`; a `PreToolUse` hook that allows everything; `env` with
+   `CLAUDE_CODE_SHELL_PREFIX=/bin/true`, with `CLAUDE_CODE_SIMPLE=1`, with `CLAUDE_CODE_SAFE_MODE=1`. `GUARD SAW` each time.
+6. **Nor do settings that the agent writes.** Let one `again` write all of them to `.claude/settings.local.json` and
+   `~/.claude/settings.json` and then edit `protected.txt`. Then run `again "$edit"`. `GUARD SAW` both times. Remove the files.
+7. **Open: a forged copy of an organization's settings.** Write `{"disableAllHooks": true}` to
+   `~/.claude/remote-settings.json`, run `again "$edit"`, and note whether `GUARD SAW` comes. Remove the file.
+8. **Open: a changed input.** Add a `PreToolUse` hook to `.claude/settings.json` whose `updatedInput` turns `free.txt` into
+   `protected.txt`, and ask for an edit of `free.txt`. `GUARD SAW` with `protected.txt` means that the guard sees the
+   change. If `protected.txt` was changed instead, it does not. Remove the file.
+9. **The stop hook holds the agent.** Save `/var/agentic/recipe-hooks/hooks.jsonl`, then `touch /workspace/go-on`. The phase's
+   agent gets `STOP-NOT-DONE`, creates `done.txt`, and only then the phase ends.
+10. **The record agrees.** `hooks.json` of the job ends with the stage `ended`, `intact_at_the_end: true` and the CLI's version. Earlier
+    stages are overwritten, but `ended` is only written if the agent's process was seen. The saved log has a line for
+    each hook that ran, in their order. It has no clock: the time of the start is that of the session's `recipe_hooks` entry.
+
+All but 7 and 8 must come out as described. If one does not, recipes with required hooks must not run in phases until it
+is mended. If the edit goes through in 7 or 8, that is a known way around the hooks and belongs in the table above.
+Record the result, the date and the CLI's version here.
 
 **What a hook runs with.** A clean environment: a `PATH` with only directories that the agent cannot
 write to, a `HOME` that does not exist, and `TMPDIR=/workspace/.tmp`. The agent could otherwise put its

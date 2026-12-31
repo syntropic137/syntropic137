@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 import subprocess
 from typing import TYPE_CHECKING, cast
@@ -13,6 +14,7 @@ from agentic_isolation.providers.base import ExecuteResult
 from syn_adapters.workspace_backends import backend_kit
 from syn_adapters.workspace_backends.agentic.adapter import AgenticIsolationAdapter
 from syn_adapters.workspace_backends.backend_kit import BackendKit
+from syn_adapters.workspace_backends.errors import WorkspaceProvisionError
 from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME
 from syn_adapters.workspace_backends.service import WorkspaceService
 from syn_adapters.workspace_backends.service.workspace_service import WorkspaceServiceConfig
@@ -30,7 +32,8 @@ if TYPE_CHECKING:
 
     from syn_adapters.workspace_backends.agentic.credentials import WorkspaceCredentials
 
-CONFIG = IsolationConfig(execution_id="e", workspace_id="ws-1", recipe_hooks=True)
+# The platform's name for the workspace. The provider gives its directory another, `ws-1` here.
+CONFIG = IsolationConfig(execution_id="e", workspace_id="id-1", recipe_hooks=True)
 
 
 class _Backend:
@@ -63,7 +66,7 @@ class _Backend:
         return cast("list[MountConfig]", config.mounts)
 
     def left(self) -> list[str]:
-        return [p.name for p in self.base.glob(f"{RECIPE_HOOKS_DIRNAME}/*")]
+        return sorted(p.name for p in self.base.glob(f"{RECIPE_HOOKS_DIRNAME}/*"))
 
 
 @pytest.fixture(autouse=True)
@@ -78,16 +81,17 @@ def unverified_image(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_the_container_sees_it_read_only_beside_the_workspace(tmp_path: Path) -> None:
     backend = _Backend(tmp_path)
     handle = await backend.adapter.create(CONFIG)
-    here = tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1"
+    here = tmp_path / RECIPE_HOOKS_DIRNAME / "id-1"
     assert handle.recipe_hooks_dir == str(here)
     assert here.stat().st_mode & 0o777 == 0o755
     assert not list(here.iterdir())
     # The Docker host has another name for the same directory.
     assert [mount.to_docker_run_arg() for mount in backend.mounts()] == [
-        f"type=bind,source=/srv/workspaces/{RECIPE_HOOKS_DIRNAME}/ws-1,"
+        f"type=bind,source=/srv/workspaces/{RECIPE_HOOKS_DIRNAME}/id-1,"
         "target=/opt/syn-recipe,readonly"
     ]
     (here / "bundle").mkdir()
+    assert (here.parent / "ws-1").resolve() == here.resolve()
     await backend.adapter.destroy(handle)
     assert backend.left() == []
 
@@ -133,12 +137,82 @@ async def test_a_backend_somewhere_else_says_that_it_has_none(tmp_path: Path) ->
 
 
 @pytest.mark.unit
-async def test_a_workspace_that_is_not_made_leaves_none(tmp_path: Path) -> None:
+async def test_a_refused_image_leaves_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend_kit, "verify_image_async", AsyncMock(side_effect=OSError("no")))
+    backend = _Backend(tmp_path)
+    with pytest.raises(OSError, match="no"):
+        await backend.adapter.create(CONFIG)
+    backend.provider.create.assert_not_called()
+    assert backend.left() == []
+
+
+@pytest.mark.unit
+async def test_it_stays_if_nobody_knows_whether_there_is_a_container(tmp_path: Path) -> None:
+    """The provider tries to remove what it began, and does not say whether it could."""
     backend = _Backend(tmp_path)
     backend.provider.create.side_effect = OSError("no")
-    with pytest.raises(Exception, match="no"):
+    with pytest.raises(WorkspaceProvisionError, match="no"):
         await backend.adapter.create(CONFIG)
-    assert backend.left() == []
+    assert backend.left() == ["id-1"]
+
+
+def _ends(state: str) -> MagicMock:
+    return MagicMock(usage=None, finalization=MagicMock(state=state))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("teardown", "left"),
+    [
+        (AsyncMock(return_value=_ends("completed")), []),
+        (AsyncMock(return_value=_ends("failed")), ["id-1", "ws-1"]),
+        (AsyncMock(return_value=_ends("retained")), ["id-1", "ws-1"]),
+        (AsyncMock(side_effect=OSError("no daemon")), ["id-1", "ws-1"]),
+    ],
+    ids=["completed", "failed", "retained", "raised"],
+)
+async def test_after_a_failed_start_it_goes_only_with_the_container(
+    tmp_path: Path, teardown: AsyncMock, left: list[str]
+) -> None:
+    backend = _Backend(tmp_path)
+    backend.provider.execute.return_value = ExecuteResult(exit_code=1, stdout="", stderr="full")
+    backend.provider.teardown = teardown
+    with pytest.raises(WorkspaceProvisionError, match="could not create TMPDIR"):
+        await backend.adapter.create(CONFIG)
+    teardown.assert_awaited_once()
+    assert backend.left() == left
+
+
+@pytest.mark.unit
+async def test_a_second_cancellation_does_not_remove_it_before_the_container(
+    tmp_path: Path,
+) -> None:
+    backend = _Backend(tmp_path)
+    is_making, is_ending, may_end = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def never_made(*_: object) -> None:
+        is_making.set()
+        await asyncio.Event().wait()
+
+    async def slowly(*, target: object) -> MagicMock:
+        is_ending.set()
+        await may_end.wait()
+        return _ends("completed")
+
+    backend.provider.execute = never_made
+    backend.provider.teardown = slowly
+    creating = asyncio.create_task(backend.adapter.create(CONFIG))
+    await is_making.wait()
+    creating.cancel()
+    await is_ending.wait()
+    creating.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creating
+    assert backend.left() == ["id-1", "ws-1"]
+    may_end.set()
+    async with asyncio.timeout(10):
+        while backend.left():
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.unit
@@ -153,7 +227,7 @@ async def test_the_service_asks_for_it_and_nothing_takes_it_for_a_workspace(tmp_
     )
     async with service.create_workspace("e", with_sidecar=False, recipe_hooks=True) as workspace:
         assert workspace.isolation_handle.recipe_hooks_dir is not None
-        assert backend.left() == [workspace.workspace_id]
+        assert backend.left() == sorted([workspace.workspace_id, "ws-1"])
         assert scan_workspace_dirs(str(tmp_path)) == []
     assert backend.left() == []
     async with service.create_workspace("e", with_sidecar=False) as workspace:
@@ -178,7 +252,10 @@ async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it
 
     try:
         assert handle.recipe_hooks_dir is not None
-        mounted = tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1"
+        mounted = tmp_path / RECIPE_HOOKS_DIRNAME / "id-1"
+        # By the name that the provider gave the workspace's directory, which is all a reclaimer has.
+        (workspace,) = scan_workspace_dirs(str(tmp_path))
+        assert (mounted.parent / workspace.workspace_id).resolve() == mounted.resolve()
         # Renamed into its place, as the real bundle is.
         (mounted / "draft").mkdir()
         (mounted / "draft/guard").write_text("guard\n")
@@ -206,4 +283,4 @@ async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it
         # The container's root made these, and we may not be root.
         await sh("chmod -R a+rwX /workspace")
         await adapter.destroy(handle)
-    assert not (tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1").exists()
+    assert not list((tmp_path / RECIPE_HOOKS_DIRNAME).iterdir())

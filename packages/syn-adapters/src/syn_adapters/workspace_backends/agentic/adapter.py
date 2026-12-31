@@ -391,24 +391,6 @@ class AgenticIsolationAdapter:
         Returns:
             IsolationHandle for subsequent operations
         """
-        # Only where a mount of this host's directories means something. Elsewhere the
-        # handle has none, and who needs one refuses.
-        if not (config.recipe_hooks and self._kit.shares_host_kernel):
-            return await self._create(config, None)
-        hooks = RecipeHooksDir.make(
-            config.workspace_id, self._container_base_dir, self._host_base_dir
-        )
-        try:
-            handle = await self._create(config, hooks)
-        except BaseException:
-            hooks.remove()
-            raise
-        self._recipe_hooks[handle.isolation_id] = hooks
-        return dataclasses.replace(handle, recipe_hooks_dir=str(hooks.here))
-
-    async def _create(
-        self, config: IsolationConfig, hooks: RecipeHooksDir | None
-    ) -> IsolationHandle:
         from agentic_isolation import ResourceLimits, WorkspaceConfig
 
         from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
@@ -444,6 +426,17 @@ class AgenticIsolationAdapter:
         # local image ID, so Docker cannot pull or retag something else in
         # between. See image_verification for the full policy.
         image = await self._kit.resolve_image(config.image)
+
+        # Only where a mount of this host's directories means something. Elsewhere the
+        # handle has none, and who needs one refuses.
+        #
+        # From here on it goes only with a teardown that has succeeded. A container that
+        # could not be made or removed may still have it mounted.
+        hooks = (
+            RecipeHooksDir.make(config.workspace_id, self._container_base_dir, self._host_base_dir)
+            if config.recipe_hooks and self._kit.shares_host_kernel
+            else None
+        )
 
         ws_config = WorkspaceConfig(
             provider=self._kit.isolation_type,
@@ -485,16 +478,14 @@ class AgenticIsolationAdapter:
                 f"Workspace provisioning failed for execution {config.execution_id}: {exc}"
             ) from exc
 
-        # Hooks have theirs, whatever the agent's is.
-        await self._ensure_tmpdir(
-            workspace_obj,
-            environment,
-            config.execution_id,
-            also=() if hooks is None else (_EXECUTABLE_TMPDIR,),
-        )
+        if hooks is not None:
+            hooks = hooks.linked_from(workspace_obj.metadata.get("workspace_dir", ""))
+        await self._ensure_tmpdir(workspace_obj, environment, config.execution_id, hooks)
 
         # Store for later operations
         self._workspaces[workspace_obj.id] = workspace_obj  # type: ignore[arg-type]  # Workspace vs AgenticWorkspace adapter boundary
+        if hooks is not None:
+            self._recipe_hooks[workspace_obj.id] = hooks
 
         logger.info(
             "Created workspace (id=%s, execution=%s)",
@@ -509,6 +500,7 @@ class AgenticIsolationAdapter:
             workspace_path="/workspace",
             host_workspace_path=workspace_obj.metadata.get("workspace_dir", ""),
             runtime=isolation_runtime_from_metadata(workspace_obj.metadata),
+            recipe_hooks_dir=str(hooks.here) if hooks is not None else None,
         )
 
     async def _ensure_tmpdir(
@@ -516,7 +508,7 @@ class AgenticIsolationAdapter:
         workspace: object,
         environment: Mapping[str, str],
         execution_id: str,
-        also: tuple[str, ...] = (),
+        hooks: RecipeHooksDir | None,
     ) -> None:
         """Create the workspace's TMPDIR before anything runs in it (PC-120).
 
@@ -534,8 +526,9 @@ class AgenticIsolationAdapter:
         a provisioning failure: a workspace whose TMPDIR cannot be made would
         fail later, with a far worse message.
         """
-        # Each once, in this order.
-        wanted = tuple(dict.fromkeys(d for d in (environment.get("TMPDIR"), *also) if d))
+        # Hooks have theirs, whatever the agent's is. Each once, in this order.
+        for_hooks = _EXECUTABLE_TMPDIR if hooks is not None else None
+        wanted = tuple(dict.fromkeys(d for d in (environment.get("TMPDIR"), for_hooks) if d))
         if not wanted:
             return
         # The container exists and no caller holds a handle to it yet, so
@@ -547,23 +540,28 @@ class AgenticIsolationAdapter:
                 shlex.join(["mkdir", "-p", *wanted]),
             )
         except BaseException:
-            await self._reap_unregistered(workspace, execution_id)
+            await self._reap_unregistered(workspace, execution_id, hooks)
             raise
         if result.exit_code != 0:
-            await self._reap_unregistered(workspace, execution_id)
+            await self._reap_unregistered(workspace, execution_id, hooks)
             raise WorkspaceProvisionError(
                 f"Workspace provisioning failed for execution {execution_id}: "
                 f"could not create TMPDIR {' '.join(wanted)} (exit {result.exit_code}): "
                 f"{(result.stderr or result.stdout or '').strip()[:300] or 'no output'}"
             )
 
-    async def _reap_unregistered(self, workspace: object, execution_id: str) -> None:
+    async def _reap_unregistered(
+        self, workspace: object, execution_id: str, hooks: RecipeHooksDir | None = None
+    ) -> None:
         """Destroy a container no handle was returned for, whatever happens meanwhile.
 
         Shielded: a second cancellation (the provision being torn down while
         it reaps) must not stop the reap, or the container leaks exactly as if
         there had been no reap. A reap that itself fails is logged, not raised,
         so the caller's original error is the one that propagates.
+
+        Its recipe's hooks go only once the container is gone, and in the same
+        task: a caller that is cancelled again must not remove them earlier.
         """
         provider = self._provider
 
@@ -589,6 +587,8 @@ class AgenticIsolationAdapter:
                     failure.kind,
                     failure.message,
                 )
+            elif hooks is not None:
+                await asyncio.to_thread(hooks.remove)
 
         reap = asyncio.create_task(reap_and_log())
         # The event loop holds tasks weakly: keep the reap alive even when the
