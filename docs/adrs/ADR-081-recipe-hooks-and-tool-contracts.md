@@ -25,7 +25,6 @@ outage as a failed test run.
 ## Decision
 
 Add `packages/syn-recipe`, which reads two recipe files and compiles them for one harness.
-Nothing in the platform imports it yet.
 
 ### D1. One neutral hook file, one adapter per harness
 
@@ -87,6 +86,83 @@ example recipe. The platform names no deployment's tool.
 `recipe.yaml` for one purpose: to refuse a recipe that hides `hooks` in `extra_paths`, which an
 older loader would silently ignore.
 
+### D7. In a workflow phase, the platform compiles and the container only reads
+
+A phase that names a recipe (`recipe: NAME`, ADR-082) gets that recipe's hooks, or it does not
+start.
+
+| What | Where it runs | As whom |
+|---|---|---|
+| Measure the harness version (`claude --version`) | In the phase's own container, before the agent | The container's user |
+| Decide, compile, fingerprint the bundle | The platform's API process | The API's user |
+| Run a hook | In the container, started by the harness | The container's user, the same as the agent |
+| Compare the bundle with its fingerprint, write the record | The API process, after the agent has ended | The API's user |
+
+**Where the bundle is.** In a directory of its own beside the workspace directory, on the host.
+The container sees it at `/opt/syn-recipe`, mounted read-only when the container is created, and
+it is empty until the version is known. It is not under `/workspace`, so it is in no diff and in no
+output. The counters and the log of the hooks (`/var/agentic/recipe-hooks`) are in memory and go
+with the container. The log has hook names, tool names, outcomes and times, no arguments. The
+directory is removed with the workspace, however the phase ends.
+
+**What is refused**, each time before the agent starts and with the reason:
+
+| Situation | Refused |
+|---|---|
+| The harness does not enforce a capability that the recipe requires on any version (Codex today) | When the workflow is started |
+| The version in the container is older than the proven one, or cannot be read | When the workspace is ready |
+| The workspace backend cannot mount the bundle read-only | When the workspace is ready |
+| The phase may delegate to the other CLI, which would run without these hooks | When the workspace is ready |
+
+**Beside the platform's own hooks.** Claude Code takes one `--settings` file, and the platform
+passed none before, so the bundle's file has that place. Its documentation says that hooks of all
+settings levels and plugins are added up, and that `--settings` comes before the user's, the
+project's and the local file. So the platform's hooks (user settings, managed settings, plugins)
+stay, and the bundle's file says `disableAllHooks: false`, because a project could otherwise switch
+the hooks off with a file of its own. The tests here check what is passed. That the CLI adds the
+hooks up this way in the workspace image needs a run with a login.
+
+**What a hook runs with.** A clean environment: a `PATH` with only directories that the agent cannot
+write to, and a `HOME` that does not exist. The agent could otherwise put its own `git` or a
+Python start-up file in the way of a check. The directory of the recipe's client is last on the
+agent's `PATH`, so nothing in it can stand in for `claude` or `sleep`.
+
+**Where a stop hook starts counting.** From the commit that was checked out when the phase began. The
+platform writes it into the bundle, and the hook's event carries it as `base`. In a clone with its
+whole history, the first commit says nothing about what this agent did. In a resumed run, the base
+is the branch as the earlier run left it, so only the new phase's changes count.
+
+**What the agent can still do.** It is the same user as its hooks, and it has a shell. It cannot
+write to the bundle. It can:
+
+- write a protected file with a shell command, which a guard on file tools does not see;
+- start a second `claude` without the bundle, or work in another clone;
+- kill a hook that runs, which a guard answers with a refusal, and a stop hook with silence;
+- delete the counters, which only changes how often it is reminded;
+- rewrite the history of its clone or its git configuration, and so mislead a check that asks git.
+
+The eval runner has the same limits, except that it loads no settings of the user or the project.
+A phase loads them, because the platform's own hooks and instructions are there. That is why
+D4's exit gate, outside of the agent's reach, is what decides.
+
+**Exit gates do not decide a phase yet.** A phase whose recipe has some says so: a warning in the log,
+a `recipe_hooks` observation on its session that lists them under `exit_gates_not_run`, and the
+same in the job's record. What is needed to run them:
+
+1. A step of its own in the execution, between the end of the agent and the collection of its outputs,
+   for which the aggregate asks and on whose answer it decides. An event for each answer
+   (gate, attempt, passed, failed or no verdict), so that a restarted platform does not ask again.
+2. A fresh container from the same image, without credentials and network, with the submitted files
+   on the recorded base, and the recipe's own copy of the tool, read-only. A gate may run the
+   project's code, so it cannot run in the API process.
+3. The rules of the eval runner: "no" fails the phase; no verdict is asked for up to three times and
+   is then the platform's failure, not the agent's.
+4. A result that says "the work was refused", apart from a crash, so that a retry of the platform's own
+   accord does not repeat it. The agent may already have pushed its branch by then, so the message
+   has to name it.
+
+It changes the events of the execution, so it is a change of its own.
+
 ## Consequences
 
 - A rule can be written once and hold on three harnesses, with evidence for each. The Codex
@@ -105,5 +181,5 @@ older loader would silently ignore.
 
 ## Not decided here
 
-Wiring this into workspace provisioning, and moving the two files into the upstream standard.
-Both are tracked in #2453.
+Running exit gates for a phase (D7), a recipe's model and its list of allowed tools in a phase, and
+moving the two files into the upstream standard. All are tracked in #2453.
