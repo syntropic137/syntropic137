@@ -150,14 +150,17 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
 def _is_a_lost_event(line: str) -> bool:
     """Whether an unreadable line held an event the platform has to read.
 
-    One that is not JSON may have been any event. A known event in an unknown
-    shape may have reported a failure, which a later success must not hide.
+    One that is not JSON may have been any event. One that has the name or the
+    payload of a known event may have reported a failure, which a later success
+    must not hide.
     """
     try:
         event = json.loads(line)
     except ValueError:
         return True
-    return isinstance(event, dict) and event.get("event") in list(AntigravityEvent)
+    return isinstance(event, dict) and any(
+        known in event or known == event.get("event") for known in AntigravityEvent
+    )
 
 
 def antigravity_fault_reason(message: str) -> str:

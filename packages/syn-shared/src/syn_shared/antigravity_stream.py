@@ -145,12 +145,13 @@ class AntigravityLine(_Payload):
 
     @model_validator(mode="before")
     @classmethod
-    def _drop_what_the_event_does_not_name(cls, line: object) -> object:
-        """A payload under another event's key is not this event's, and not that event."""
-        if not isinstance(line, dict):
-            return line
-        others = [key for key in AntigravityEvent if key != line.get("event")]
-        return {key: value for key, value in line.items() if key not in others}
+    def _refuse_a_payload_the_event_does_not_name(cls, line: object) -> object:
+        """Which of the two is right, the name or the payload, cannot be known."""
+        if isinstance(line, dict):
+            for key in AntigravityEvent:
+                if key in line and key != line.get("event"):
+                    raise ValueError(f"a {key!r} payload under event {line.get('event')!r}")
+        return line
 
 
 def parse_antigravity_line(line: str) -> AntigravityLine | None:

@@ -34,13 +34,21 @@ from syn_api._wiring_agent_command import (
 )
 from syn_domain.contexts.orchestration import ProviderNotOfferedError
 from syn_domain.contexts.orchestration._shared.offered_providers import NOT_OFFERED_YET
+from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     ExecutablePhase,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers import (
+    test_1376_the_handler_hands_the_limit_to_the_stream as streams,
+)
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
+    AgentExecutionHandler,
+)
 from syn_shared.agents import (
     ANTIGRAVITY_MODEL_SLUGS,
     CODEX_SANDBOX_FLAGS,
+    AgentRunner,
     PhaseModelRequiredError,
     PhaseSandbox,
 )
@@ -180,9 +188,24 @@ def test_behind_the_gate_there_is_no_antigravity_command() -> None:
         _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), "x")
 
 
-def test_a_model_that_is_named_like_a_cli_is_not_that_cli() -> None:
+@pytest.mark.anyio
+async def test_a_model_that_is_named_like_a_cli_is_not_that_cli() -> None:
+    """The gate is about the provider, so an argument of codex's never meets it."""
     launch = _build_agent_command(_phase("codex", model="agy", tools=()), "x")
-    assert _harness(launch)[0] == "codex"
+    assert "agy" in launch.argv
+    workspace = streams._ScriptedWorkspace(streams._codex_turn())
+    result = await AgentExecutionHandler(controller=None).handle(
+        todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="phase-1"),
+        workspace=workspace,  # type: ignore[arg-type]
+        agent_env={},
+        claude_cmd=list(launch.argv),
+        session_id="s",
+        agent_model="agy",
+        timeout_seconds=60,
+        collector=streams._Collector(),  # type: ignore[arg-type]
+        runner=AgentRunner.CODEX,
+    )
+    assert result.stream_result.line_count == len(streams._codex_turn())
 
 
 @pytest.mark.usefixtures("gate_open")

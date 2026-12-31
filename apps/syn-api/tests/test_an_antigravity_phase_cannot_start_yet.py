@@ -262,7 +262,7 @@ def test_the_api_stores_such_a_phase_but_not_what_it_cannot_honour() -> None:
     assert (built.provider, built.model) == (_AGY, _SLUG)
     for permission in ("allow_delegation", "require_delegation"):
         with pytest.raises(DelegationNotSupportedError, match="review"):
-            _build_phase_defs([{**phase, "allow_delegation": True, permission: True}])
+            _build_phase_defs([{**phase, permission: True}])
     with pytest.raises(UnsupportedOnAntigravityError, match="allowed_tools"):
         _build_phase_defs([{**phase, "allowed_tools": ["Read"]}])
     fallback = {"provider": "antigravity", "model": _SLUG}
