@@ -30,6 +30,7 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.loader import load_recipe
 from syn_recipe.manifest import Capability
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
+from syn_shared.agents import CODEX_SANDBOX_FLAGS, DEFAULT_PHASE_SANDBOX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -775,7 +776,7 @@ def _argv(case: Case, launch: tuple[str, ...]) -> list[str]:
     return [
         *("codex", "exec", "--json", "--skip-git-repo-check"),
         # What a phase gets by default. The container is the sandbox.
-        *("--sandbox", "danger-full-access", "--model", case.model),
+        *("--sandbox", CODEX_SANDBOX_FLAGS[DEFAULT_PHASE_SANDBOX], "--model", case.model),
         *("-c", 'model_provider="scripted"', "-c", f"model_providers.scripted={provider}"),
         *(flag for flag in launch if flag != case.no_flag),
         *case.flags,
