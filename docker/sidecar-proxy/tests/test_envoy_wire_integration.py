@@ -836,14 +836,45 @@ with os.fdopen(1, "wb", buffering=0) as out:
 """
 
 
-def _relay_once(server: socket.socket, command: list[str], raw: bytearray) -> None:
-    """Take one connection to ``command``, and keep what comes back as it is."""
-    here, _ = server.accept()
-    with here, subprocess.Popen(command, stdin=here, stdout=subprocess.PIPE) as relay:
-        assert relay.stdout is not None
-        while data := os.read(relay.stdout.fileno(), 65536):
-            raw += data
-            here.sendall(data)
+# For the relay to end after the broker has its answer.
+_RELAY_LIMIT_S = 15.0
+
+
+class _Relay(threading.Thread):
+    """Takes one connection to ``command``, and keeps what comes back as it is."""
+
+    def __init__(self, server: socket.socket, command: list[str]) -> None:
+        super().__init__(daemon=True)
+        self._server, self._command = server, command
+        self._process: subprocess.Popen[bytes] | None = None
+        self._status: int | None = None
+        self._problem: Exception | None = None
+        self.raw = bytearray()
+
+    def run(self) -> None:
+        try:
+            self._pass_on()
+        except Exception as err:  # A thread would only print it.
+            self._problem = err
+
+    def _pass_on(self) -> None:
+        here, _ = self._server.accept()
+        with here, subprocess.Popen(self._command, stdin=here, stdout=subprocess.PIPE) as process:
+            self._process = process
+            assert process.stdout is not None
+            while data := os.read(process.stdout.fileno(), 65536):
+                self.raw += data
+                here.sendall(data)
+            self._status = process.wait()
+
+    def finish(self) -> tuple[bool, int | None, Exception | None]:
+        """If it ended in time, its exit status, and what went wrong here."""
+        self.join(_RELAY_LIMIT_S)
+        is_over = not self.is_alive()
+        if not is_over and self._process is not None:
+            self._process.kill()
+            self.join(_RELAY_LIMIT_S)
+        return is_over, self._status, self._problem
 
 
 @pytest.mark.parametrize(
@@ -886,7 +917,6 @@ def test_the_broker_itself_reads_what_envoy_sends(
     # As the user that the api runs as, who does not own the socket.
     command = ["docker", "exec", "-i", "--user", "1000:1000", str(wire_stack["envoy_ctr"])]
     command += ["python3", "-c", _RELAY]
-    raw = bytearray()
     # Not in tmp_path: the path of a socket has room for about 100 bytes.
     with (
         tempfile.TemporaryDirectory(dir="/tmp") as root,
@@ -895,10 +925,15 @@ def test_the_broker_itself_reads_what_envoy_sends(
         place = Path(root) / "s"
         server.bind(str(place))
         server.listen()
-        threading.Thread(target=_relay_once, args=(server, command, raw), daemon=True).start()
+        relay = _Relay(server, command)
+        relay.start()
         attempt = Attempt(time.monotonic())
         result = call_http(contract, "show", {"ends": ends}, place, nullcontext, attempt)
-    assert (result.outcome.value, result.retry.value) == ("pass", "never"), (result, bytes(raw))
+        ended = relay.finish()
+    # Before anything else: what came through a broken relay shows nothing.
+    assert ended == (True, 0, None), result
+    raw = bytes(relay.raw)
+    assert (result.outcome.value, result.retry.value) == ("pass", "never"), (result, raw)
     # Else this would not show what it is meant to show.
     assert head in raw.partition(b"\r\n\r\n")[0].lower() + b"\r\n"
     assert raw.endswith(last)
