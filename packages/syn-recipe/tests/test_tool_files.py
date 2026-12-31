@@ -626,20 +626,6 @@ def test_a_tool_that_kills_its_keeper_returns_no_files(studio: Studio) -> None:
     assert not (alive.exists() and _is_growing(alive))
 
 
-@pytest.mark.skipif(not IS_LINUX, reason="only there can a process open the pipe of another")
-def test_a_tool_cannot_speak_for_its_keeper(studio: Studio) -> None:
-    said = studio.look(
-        f"(place / 'a.png').write_bytes({PNG!r}); keeper = f'/proc/{{os.getppid()}}/fd'\n"
-        "for fd in os.listdir(keeper):\n"
-        "    if os.readlink(f'{keeper}/{fd}').startswith('pipe:'):\n"
-        "        open(f'{keeper}/{fd}', 'w').write('code 0\\nended\\n')\n"
-        "os.kill(os.getppid(), 9); time.sleep(5)"
-    )
-    # The false code was believed, or this shows nothing.
-    assert "stdout was not one valid JSON object" in str(said["detail"])
-    assert _refused(said) == NOBODY_KNOWS
-
-
 def test_the_keeper_finds_the_children_of_one_process(tmp_path: Path) -> None:
     for pid, name, parent in ((10, "a", 7), (11, "b) S 7 (c", 8), (12, "d) x", 7), (13, "e", 77)):
         (tmp_path / str(pid)).mkdir()

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import FrameType
 
 PR_SET_CHILD_SUBREAPER = 36
 END_LIMIT_S = 10
@@ -67,7 +68,7 @@ def wait_for(tool: int) -> int:
             return os.waitstatus_to_exitcode(status)
 
 
-def stop(*_: object) -> None:
+def stop(_number: int, _frame: FrameType | None) -> None:
     raise SystemExit
 
 
