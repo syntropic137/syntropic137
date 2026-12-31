@@ -26,6 +26,7 @@
     {"name": "the ending of another allowed type", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "a.png", "kind": "file", "hex": "ffd8ffe0"}], "refused": true},
     {"name": "no ending", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "a", "kind": "file", "hex": "89504e470d0a1a0a"}], "refused": true},
     {"name": "Matroska that is not WebM", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "a.webm", "kind": "file", "hex": "1a45dfa38b4282886d6174726f736b61"}], "refused": true},
+    {"name": "a WebM DocType after the first element", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "a.webm", "kind": "file", "hex": "1a45dfa38b4282886d6174726f736b614282847765626d"}], "refused": true},
     {"name": "an empty file", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "a.png", "kind": "file", "hex": ""}], "refused": true},
     {"name": "an upper case name", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": "A.png", "kind": "file", "hex": "89504e470d0a1a0a"}], "refused": true},
     {"name": "a hidden file", "ended": "exited", "class": "pass", "stdout": "json", "all_writers_ended": true, "entries": [{"name": ".a.png", "kind": "file", "hex": "89504e470d0a1a0a"}], "refused": true},
