@@ -27,7 +27,7 @@ def test_a_tool_cannot_speak_for_its_keeper(
         f"(place / 'a.png').write_bytes({PNG!r}); keeper = f'/proc/{{os.getppid()}}/fd'\n"
         "for fd in os.listdir(keeper):\n"
         "    if os.readlink(f'{keeper}/{fd}').startswith('pipe:'):\n"
-        "        open(f'{keeper}/{fd}', 'w').write('code 0\\nended\\n')\n"
+        "        open(f'{keeper}/{fd}', 'w').write('code 0 0\\nended\\n')\n"
         "os.kill(os.getppid(), 9); time.sleep(5)"
     )
     # The false code was believed, or this shows nothing.

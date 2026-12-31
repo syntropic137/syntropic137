@@ -148,7 +148,8 @@ is started by a small program, the keeper (`runtime/tool_keeper.py`). On Linux t
 orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills what is left until it
 has no child any more. Only if it says so, and has itself ended as it should, does the broker take
 files. **On any other system nobody can say this, so no files are returned there, and the outcome
-says why.** A tool that returns no files is started as before.
+says why.** A tool that returns no files is started as before. The keeper also says when the tool ended.
+Only that counts for the timeout, and not when the broker came to look.
 
 **What is given out** is what was checked. The broker copies each file once, never more than one byte
 over the limit, and checks and names only the copy. Before it sends one, it copies it again to a file

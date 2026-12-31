@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from typing import IO
 
 # The one name a tool finds its directory under (APS-V1-0005, section 5.5).
@@ -42,18 +42,31 @@ class Outbox:
     # Why nothing may be taken from it. Empty once the tool, and all that it started, has ended.
     problem: str = "the tool did not run"
 
-    def is_too_full(self) -> bool:
-        """By what it takes on the disk, in subdirectories too. No link is followed."""
-        entries = taken = 0
-        for folder, folders, files in self.place.walk():
-            entries += len(folders) + len(files)
-            if entries > self.most_entries:
+    def is_too_full(self, until: float) -> bool:
+        """By what it takes on the disk, in subdirectories too. When it is ``until``, nobody has to
+        know any more."""
+        taken = 0
+        for seen, entry in enumerate(_entries(self.place), start=1):
+            if time.monotonic() >= until:
+                return False
+            if seen > self.most_entries:
                 return True
-            for name in files:
-                # It can be gone again.
-                with contextlib.suppress(OSError):
-                    taken += (folder / name).lstat().st_blocks * 512
+            # It can be gone again.
+            with contextlib.suppress(OSError):
+                if not entry.is_dir(follow_symlinks=False):
+                    taken += entry.stat(follow_symlinks=False).st_blocks * 512
         return taken > self.most_bytes
+
+
+def _entries(place: Path) -> Iterator[os.DirEntry[str]]:
+    """One at a time, because a directory can be very long. No link is followed."""
+    waiting = [str(place)]
+    while waiting:
+        with contextlib.suppress(OSError), os.scandir(waiting.pop()) as found:
+            for entry in found:
+                yield entry
+                if entry.is_dir(follow_symlinks=False):
+                    waiting.append(entry.path)
 
 
 def environment(given: Mapping[str, str] | None, outbox: Outbox | None) -> dict[str, str]:
@@ -140,7 +153,7 @@ class KeptProgram:
                     return ""
                 self._said += part
         line, _, self._said = self._said.partition(b"\n")
-        return line.decode()
+        return line.decode(errors="replace")
 
     def _end(self) -> None:
         """The keeper ends the tool, and whatever that started, before it ends itself."""
@@ -172,20 +185,31 @@ class KeptProgram:
         return code
 
     def _code(self, timeout_s: float) -> int:
+        """What counts is when the tool ended, and not when we came to look."""
         until = time.monotonic() + timeout_s
         while True:
             left = until - time.monotonic()
             line = self._next(max(0.0, min(_LOOK_EVERY_S, left)))
-            if line:
-                return int(line.removeprefix("code "))
             if line is not None:
-                msg = "nobody saw how it ended"
-                raise StoppedError(msg)
-            if self._outbox.is_too_full():
+                code, ended = _how_it_ended(line)
+                if ended <= until:
+                    return code
+            if line is not None or left <= 0:
+                raise StoppedError(_too_late(timeout_s))
+            if self._outbox.is_too_full(until):
                 msg = "stopped, because it left far more than a call may return"
                 raise StoppedError(msg)
-            if left <= _LOOK_EVERY_S:
-                raise StoppedError(_too_late(timeout_s))
+
+
+def _how_it_ended(line: str) -> tuple[int, float]:
+    """The exit code, and when that was. ``time.monotonic`` is one clock for all processes."""
+    try:
+        _, code, ended = line.split()
+        return int(code), float(ended)
+    except ValueError as err:
+        # Empty if the keeper is gone.
+        msg = "nobody saw how it ended"
+        raise StoppedError(msg) from err
 
 
 def _too_late(timeout_s: float) -> str:

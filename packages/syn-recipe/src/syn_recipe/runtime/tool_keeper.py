@@ -7,7 +7,7 @@ A process can leave its group and its session, but on Linux it cannot leave the 
 orphans. That is this program, and it has nothing else to do. So once it has no child any more, no
 process of the tool is left. No other system offers this, and there it says that it does not know.
 
-It writes one line for each step: ``started PID`` or ``failed WHY``, ``code N``, and at the end
+It writes one line for each step: ``started PID`` or ``failed WHY``, ``code N TIME``, and at the end
 ``ended``, ``left`` (somebody is still there) or ``unknown``.
 """
 
@@ -49,15 +49,23 @@ def end_all() -> bool:
     """Whoever is killed leaves its children to us, so this goes on until there are none."""
     until = time.monotonic() + END_LIMIT_S
     while time.monotonic() < until:
+        if not any_left(until):
+            return True
         for child in children(os.getpid(), Path("/proc")):
             with contextlib.suppress(OSError):
                 os.kill(child, signal.SIGKILL)
-        try:
-            if os.waitpid(-1, os.WNOHANG)[0] == 0:
-                time.sleep(0.01)
-        except ChildProcessError:
-            return True
+        time.sleep(0.01)
     return False
+
+
+def any_left(until: float) -> bool:
+    """Take leave of all who have ended, at once: to look through /proc takes much longer."""
+    try:
+        while time.monotonic() < until and os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        return False
+    return True
 
 
 def wait_for(tool: int) -> int:
@@ -93,7 +101,7 @@ def main() -> None:
     try:
         say(f"started {tool.pid}")
         tool.returncode = wait_for(tool.pid)
-        say(f"code {tool.returncode}")
+        say(f"code {tool.returncode} {time.monotonic()!r}")
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         # macOS says "not permitted" of a group that has only just ended.
