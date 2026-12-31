@@ -127,7 +127,8 @@ def _build(operation: HttpOperation, inputs: Mapping[str, JsonValue]) -> _Sent:
     if http.json_ is None:
         return _Sent(http.method, target, None)
     # Only here does a number stay a number.
-    return _Sent(http.method, target, json.dumps(_filled(http.json_, inputs)).encode())
+    values = {name: kinds[name].as_json(value) for name, value in inputs.items()}
+    return _Sent(http.method, target, json.dumps(_filled(http.json_, values)).encode())
 
 
 def _unknown(detail: str) -> _Outcome:

@@ -1,7 +1,8 @@
 """What an input of an HTTP operation may be. The rules for a program's arguments do not hold here.
 
 A value is a JSON value of the input's own type, and nothing is converted: the text "5" is no
-integer. ``accepts`` says if it is one. ``as_text`` is how it is written in a path or a query.
+integer. ``accepts`` says if it is one. ``as_text`` is how it is written in a path or a query, and
+``as_json`` in a body.
 """
 
 from __future__ import annotations
@@ -44,6 +45,9 @@ def is_text(value: str, but: str = "") -> bool:
 
 
 class _Input(Strict):
+    def as_json(self, value: JsonValue) -> JsonValue:
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def _says_no_null(cls, data: object) -> object:
@@ -108,13 +112,17 @@ class HttpInteger(_Input):
         return self
 
     def accepts(self, value: JsonValue) -> bool:
-        # For Python, True is an int.
-        if not isinstance(value, int) or isinstance(value, bool):
+        # For Python, True is an int. In JSON, 5.0 is the same number as 5, and what counts is the
+        # binary64 value, which is what Python has read.
+        if not isinstance(value, int | float) or isinstance(value, bool):
             return False
-        return self.minimum <= value <= self.maximum
+        return value == value // 1 and self.minimum <= value <= self.maximum
+
+    def as_json(self, value: JsonValue) -> JsonValue:
+        return int(value) if isinstance(value, float) else value
 
     def as_text(self, value: JsonValue) -> str:
-        return str(value)
+        return str(self.as_json(value))
 
 
 class HttpBoolean(_Input):

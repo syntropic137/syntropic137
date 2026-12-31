@@ -166,7 +166,7 @@ for an input, next to `path` and `json`.
   says, and the operator reads that before registering it.
 - **One file is one request.** Such a `tool.yaml` is read by YAML 1.2, as in the standard, so `on`
   and `1:30` are text. A number that two readers of 1.2 may read differently is refused, such as
-  `012` or `0x1F`, and so is a tag: write it in quotes, or as JSON does. The file of a program is read as before.
+  `012` or `0b11`, and so is a tag: write it in quotes, or as a plain number. The file of a program is read as before.
 - **It proves nothing about the files.** Only `binds: none` is allowed.
 - The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`.
 

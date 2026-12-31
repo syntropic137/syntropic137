@@ -41,6 +41,7 @@ YES_NO: JsonObject = {"type": "boolean"}
 TEXT: JsonObject = {"type": "string", "max_length": 100_000}
 WORD: JsonObject = {"type": "string", "pattern": ".+"}
 MOST = 2**53 - 1
+INF, NAN = float("inf"), float("nan")
 
 
 def tool(http: JsonObject, effects: str = "mutating", **inputs: JsonValue) -> JsonObject:
@@ -200,13 +201,17 @@ def test_no_input_beside_the_declared_ones(value: JsonValue) -> None:
 # --- values -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", [0, 7, -5, 100])
-def test_a_number_in_its_bounds_is_accepted(value: int) -> None:
+@pytest.mark.parametrize("value", [0, 7, -5, 100, 5.0, 1e2, -0.0])
+def test_a_number_in_its_bounds_is_accepted(value: float) -> None:
     assert kind(NUMBER).accepts(value)
-    assert kind(NUMBER).as_text(value) == f"{value:d}"
+    assert (
+        kind(NUMBER).as_text(value) == json.dumps(kind(NUMBER).as_json(value)) == f"{value + 0:.0f}"
+    )
 
 
-@pytest.mark.parametrize("value", [-6, 101, "5", "", 5.0, True, False, None, [5], {"a": 5}])
+@pytest.mark.parametrize(
+    "value", [-6, 101, "5", "", 5.5, 1e300, INF, NAN, True, False, None, [5], {"a": 5}]
+)
 def test_nothing_else_is_a_number(value: JsonValue) -> None:
     """Also not True, which is an int for Python, and nothing is converted."""
     assert not kind(NUMBER).accepts(value)
@@ -231,6 +236,29 @@ def test_another_fixed_number_arrives_as_it_is(service: Service, number: float) 
         a="x",
     )
     assert json.loads(service.seen[0].body) == {"x": number}
+
+
+@pytest.mark.parametrize(
+    ("written", "number"),
+    [
+        ("5.0000000000000001", 5),
+        ("1e-400", 0),
+        ("9007199254740990.5", MOST - 1),
+        ("9007199254740991.4", MOST),
+        ("9007199254740991.5", None),
+        ("9007199254740992", None),
+        ("5.000000000000001", None),
+        ("1e400", None),
+    ],
+)
+def test_a_number_is_judged_by_its_binary64_value(
+    setup: HttpSetup, service: Service, written: str, number: int | None
+) -> None:
+    setup.describe(body(n={"type": "integer", "minimum": 0, "maximum": MOST}))
+    setup.sign(allows=["mutating"])
+    _run(setup, service, f"tool issues do n:={written}")
+    sent = [seen.body for seen in service.seen]
+    assert sent == ([] if number is None else [b'{"n": %d}' % number])
 
 
 def test_the_largest_numbers_are_accepted() -> None:
@@ -373,7 +401,7 @@ TYPED: JsonObject = {"n": NUMBER, "b": YES_NO, "w": WORD}
 def test_the_client_says_what_is_no_text(setup: HttpSetup, service: Service) -> None:
     setup.describe(body(**TYPED))
     setup.sign(allows=["mutating"])
-    _run(setup, service, f"tool > {setup.root}/menu; tool issues do n:=-5 b:=true w=5")
+    _run(setup, service, f"tool > {setup.root}/menu; tool issues do n:=-5.0 b:=true w=5")
     assert json.loads(service.seen[0].body) == {"n": -5, "b": True, "w": "5"}
     (record,) = setup.calls()
     assert record["inputs"] == {"n": -5, "b": True, "w": "5"}
@@ -386,7 +414,7 @@ def test_the_client_says_what_is_no_text(setup: HttpSetup, service: Service) -> 
     [
         ("n=5 b:=true w=x", "does not accept that n: write n:=NUMBER"),
         ("n:=true b:=true w=x", "does not accept that n: write n:=NUMBER"),
-        ("n:=5.0 b:=true w=x", "does not accept that n"),
+        ("n:=5.5 b:=true w=x", "does not accept that n"),
         ("n:=5 b=true w=x", "does not accept that b: write b:=true|false"),
         ("n:=5 b:=1 w=x", "does not accept that b"),
         ("n:=5 b:=true w:=5", "does not accept that w"),
@@ -465,6 +493,12 @@ def test_what_only_yaml_1_1_takes_for_a_value_is_text(tmp_path: Path, plain: str
         ("", None),
         ("0", 0),
         ("-12", -12),
+        ("+5", 5),
+        ("0o17", 15),
+        ("0x1F", 31),
+        (".5", 0.5),
+        ("+.5", 0.5),
+        ("5.", 5.0),
         ("1.50", 1.5),
         ("1e3", 1000.0),
         ('"012"', "012"),
@@ -483,7 +517,7 @@ def test_what_every_reader_reads_the_same_is_a_value(
 @pytest.mark.parametrize(
     "plain",
     [
-        *("012", "0o14", "0x1F", "0b11", "+5", "-0", "00", ".5", "5.", "+.5"),
+        *("012", "00", "-012", "01.5", "0b11", "-0x1", "+0o7", "0X1F"),
         *(".nan", ".NaN", ".inf", "-.INF", "+.inf"),
         *("!!str 5", "!!bool yes", "!!int 5", "! 5", "!!binary aGk=", "1e999"),
     ],

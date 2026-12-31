@@ -70,14 +70,16 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-# What a plain text is by the Core Schema of YAML 1.2. A number only if it is written as in JSON.
+# What a plain text is by the Core Schema of YAML 1.2. Its numbers
+# with a zero in front are missing here, see below.
 _PLAIN = {
     "null": re.compile(r"null|Null|NULL|~|"),
     "bool": re.compile(r"true|True|TRUE|false|False|FALSE"),
-    "int": re.compile(r"0|-?[1-9][0-9]{0,999}"),
-    "float": re.compile(r"-?(0|[1-9][0-9]*)(?=[.eE])(\.[0-9]+)?([eE][-+]?[0-9]+)?"),
+    "int": re.compile(r"[-+]?(0|[1-9][0-9]{0,999})|0o[0-7]{1,999}|0x[0-9a-fA-F]{1,999}"),
+    "float": re.compile(r"[-+]?(\.[0-9]+|(0|[1-9][0-9]*)(\.[0-9]*)?)([eE][-+]?[0-9]+)?"),
 }
-# Other numbers of that schema and what looks like one. Some readers of 1.2 take them for text.
+# What an author must not write without quotes, says the standard: some readers of 1.2 take it for
+# a number and others for text.
 _NOT_PLAIN = re.compile(
     r"[-+]?(\.inf|0[box][0-9a-f]+|(\.[0-9]+|[0-9]+(\.[0-9]*)?)(e[-+]?[0-9]+)?)|\.nan",
     re.IGNORECASE,
@@ -100,9 +102,7 @@ class _HttpToolLoader(_UniqueKeyLoader):
                 if looks.fullmatch(value):
                     return f"tag:yaml.org,2002:{name}"
             if _NOT_PLAIN.fullmatch(value):
-                msg = (
-                    f"{value} is not the same for every reader: write it in quotes, or as JSON does"
-                )
+                msg = f"{value} is not the same for every reader: write it in quotes, or as a plain number"
                 raise yaml.YAMLError(msg)
         return "tag:yaml.org,2002:str"
 
