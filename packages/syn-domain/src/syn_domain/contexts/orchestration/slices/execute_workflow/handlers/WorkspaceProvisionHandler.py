@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
@@ -292,33 +292,17 @@ async def _setup_secrets(
     )
 
 
+@dataclass(slots=True, eq=False)
 class ProvisionResult:
     """Result of workspace provisioning."""
 
-    __slots__ = (
-        "agent_env",
-        "claude_cmd",
-        "command",
-        "fallback",
-        "workspace",
-        "workspace_cm",
-    )
-
-    def __init__(
-        self,
-        workspace: ManagedWorkspace,
-        workspace_cm: AbstractAsyncContextManager[object],
-        agent_env: dict[str, str],
-        claude_cmd: list[str],
-        command: ProvisionWorkspaceCompletedCommand,
-        fallback: FallbackLaunch | None = None,
-    ) -> None:
-        self.workspace = workspace
-        self.fallback = fallback
-        self.workspace_cm = workspace_cm  # async context manager for cleanup
-        self.agent_env = agent_env
-        self.claude_cmd = claude_cmd
-        self.command = command
+    workspace: ManagedWorkspace
+    workspace_cm: AbstractAsyncContextManager[object]  # for cleanup
+    agent_env: dict[str, str]
+    claude_cmd: list[str]
+    command: ProvisionWorkspaceCompletedCommand
+    fallback: FallbackLaunch | None = None
+    served: ServedLaunch | None = None  # what the phase's recipe gave it
 
 
 class WorkspaceProvisionHandler:
@@ -420,6 +404,7 @@ class WorkspaceProvisionHandler:
             platform_access=phase.platform_access,
             eval_id=eval_id,
             resources=phase.resources,
+            recipe_hooks=phase.recipe is not None,
         )
 
         # Enter the async context manager; clean up on any exception (P0: container leak fix)
@@ -760,7 +745,7 @@ class WorkspaceProvisionHandler:
             phase, prompt, workspace, session_id, effective_repos
         )
         if served is not None:
-            agent_env.update(served.environment)
+            served.add_to(claude_cmd, agent_env)
         fallback: FallbackLaunch | None = None
         if phase.fallback_agent is not None:
             # The SAME prompt, built once: the fallback re-runs this phase, it
@@ -779,6 +764,7 @@ class WorkspaceProvisionHandler:
             claude_cmd=claude_cmd,
             command=command,
             fallback=fallback,
+            served=served,
         )
 
     async def _launch_for(

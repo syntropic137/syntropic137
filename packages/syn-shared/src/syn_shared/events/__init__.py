@@ -85,6 +85,9 @@ WORKSPACE_RESOURCE_USAGE = "workspace_resource_usage"
 #: The OCI runtime agentic-workspace resolved for one phase workspace (SYN-1),
 #: produced by Syn137 itself from the provider's answer, recorded at launch.
 WORKSPACE_RUNTIME = "workspace_runtime"
+#: The hooks of a phase's recipe that its agent runs under, and the exit gates
+#: that nobody runs yet (ADR-081 D7), recorded at launch.
+RECIPE_HOOKS = "recipe_hooks"
 #: One in-phase retry of a busy upstream (#1882): which provider and model, and
 #: which transient kind earned it. Lane 2: counted for quota pressure, never
 #: replayed for state.
@@ -140,6 +143,7 @@ EventType = Literal[
     "workspace_resource_usage",
     # Workspace runtime telemetry (SYN-1), produced by Syn137 for the same gating reason.
     "workspace_runtime",
+    "recipe_hooks",
     # Upstream retry telemetry (#1882), produced by Syn137 for the same gating reason.
     "upstream_retry",
 ]
@@ -185,6 +189,7 @@ __all__ = [
     "PERMISSION_REQUESTED",
     "PHASE_COMPLETED",
     "PHASE_STARTED",
+    "RECIPE_HOOKS",
     "SECURITY_DECISION",
     "SESSION_COMPLETED",
     "SESSION_ERROR",

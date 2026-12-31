@@ -105,6 +105,11 @@ class ObservationType(StrEnum):
     # and it decides nothing.
     WORKSPACE_RUNTIME = "workspace_runtime"
 
+    # The hooks of the phase's recipe that its agent runs under, and the exit
+    # gates that nobody runs yet (ADR-081 D7). Lane 2: recorded when the agent
+    # launches, and it decides nothing.
+    RECIPE_HOOKS = "recipe_hooks"
+
     # One in-phase retry of a busy upstream (#1882): provider, model, and the
     # transient kind that earned it. Lane 2: it makes quota pressure visible
     # per provider and decides nothing - the retry itself is decided, and

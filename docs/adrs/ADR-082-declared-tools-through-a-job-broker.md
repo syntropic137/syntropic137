@@ -174,8 +174,8 @@ before the start (2, without the connectors), and the call record (4, without th
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
-Its agent gets the recipe's instructions and tools. The recipe's hooks, model and allowed tools are
-not applied there yet: those stay what the phase says.
+Its agent gets the recipe's instructions, tools and hooks (ADR-081 D7). The recipe's model and allowed
+tools are not applied there yet, those stay what the phase says, and its exit gates are not run.
 
 1. General broker over a Unix socket, with the eval runner as its first user. The rules for
    which verdict counts stay as they are. A verdict the broker rejects gets the retry advice of its new

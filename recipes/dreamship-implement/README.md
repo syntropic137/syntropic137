@@ -11,7 +11,7 @@ real build service.
 |---|---|
 | `SYSTEM.md` | How to work, how to read a verdict, when the agent is done |
 | `tools/build-service` | The contract the agent asks for. It uploads the files as they are: no push, no GitHub credential |
-| `tools/off-limits`, `hooks/` | Refuses changes to `.github/workflows/` and `harness/sensors/baseline.json`, also those a shell made. During the session it is a reminder, because an agent can rewrite its own history; the check after it ends is the gate, and `jobs run` does not run that yet |
+| `tools/off-limits`, `hooks/` | Refuses changes to `.github/workflows/` and `harness/sensors/baseline.json`, also those a shell made. During the session it is a reminder, because an agent can rewrite its own history; the check after it ends is the gate, and neither `jobs run` nor a workflow phase runs that yet |
 
 ## Run it
 

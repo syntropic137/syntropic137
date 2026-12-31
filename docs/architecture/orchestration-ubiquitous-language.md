@@ -176,7 +176,11 @@ prompt, and tools: the program `tool` in the workspace, which the platform answe
 from outside. The workflow only names the recipe. What a tool runs comes from the
 operator's registry, and a workflow whose recipe or tools are not there is refused
 before it starts. Such a Phase needs exactly one repository, checked out, and
-cannot have a fallback agent. Its tools end with the Phase. The record says what
+cannot have a fallback agent. The recipe's hooks are applied to the agent, and a Phase
+whose workspace cannot enforce them is refused before the agent starts (ADR-081 D7);
+such a Phase cannot delegate either. The checks that would decide after the agent has
+ended, its **exit gates**, are not run yet, and the Phase says so in its
+`recipe_hooks` observation. Its tools end with the Phase. The record says what
 passed for exactly the last files; nothing gates on that record yet.
 
 ## Workspace Resource Request

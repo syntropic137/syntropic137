@@ -16,7 +16,8 @@ from pathlib import Path
 class Broker(http.client.HTTPConnection):
     def connect(self) -> None:
         # By its bare name, because the path of a socket has room for about 100 bytes.
-        os.chdir(Path(__file__).parent)
+        # The socket is beside the program, not beside a link to it.
+        os.chdir(Path(__file__).resolve().parent)
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.connect("tool.sock")
 

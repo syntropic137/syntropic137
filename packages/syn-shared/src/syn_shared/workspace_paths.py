@@ -65,8 +65,18 @@ WORKSPACE_SETTINGS_FILE = WORKSPACE_CLAUDE_DIR / "settings.json"
 # Container logs directory
 WORKSPACE_LOGS_DIR = WORKSPACE_ROOT / ".logs"
 
+# TMPDIR of every workspace. /tmp is mounted noexec, and this is not.
+WORKSPACE_TMPDIR = WORKSPACE_ROOT / ".tmp"
+
+# Outside of /workspace: the hooks of a phase's recipe, which the agent only reads (ADR-081 D7).
+RECIPE_HOOKS_MOUNT = PurePosixPath("/opt/syn-recipe")
+# Their counters and their log. In memory, and gone with the container.
+RECIPE_HOOKS_STATE_DIR = PurePosixPath("/var/agentic/recipe-hooks")
+
 # All exported constants
 __all__ = [
+    "RECIPE_HOOKS_MOUNT",
+    "RECIPE_HOOKS_STATE_DIR",
     "WORKSPACE_ANALYTICS_DIR",
     "WORKSPACE_ANALYTICS_FILE",
     "WORKSPACE_ARTIFACTS_DIR",
@@ -80,4 +90,5 @@ __all__ = [
     "WORKSPACE_ROOT",
     "WORKSPACE_SETTINGS_FILE",
     "WORKSPACE_TASK_FILE",
+    "WORKSPACE_TMPDIR",
 ]

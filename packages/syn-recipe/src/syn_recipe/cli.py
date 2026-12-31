@@ -50,10 +50,13 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ok: {hooks} hooks, {len(recipe.tools)} tools")
         return 0
     if args.command == "compile":
+        bundle, state, workspace = (
+            str(p.resolve()) for p in (args.bundle, args.state, args.workspace)
+        )
         launch = compile_recipe(
             recipe,
             ADAPTERS[args.harness],
-            Layout(*(str(p.resolve()) for p in (args.bundle, args.state, args.workspace))),
+            Layout(bundle, state, workspace),
             installed_version=args.harness_version,
             bundle_dir=args.bundle,
             workspace_dir=args.workspace,

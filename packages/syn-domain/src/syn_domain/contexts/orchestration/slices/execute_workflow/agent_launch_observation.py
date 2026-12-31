@@ -347,11 +347,26 @@ class SupportsMarkLaunched(Protocol):
     async def mark_launched(self) -> None: ...
 
 
-def observer_for(manager: SupportsMarkLaunched | None) -> AgentLaunchObserver | None:
+class SupportsAgentStarted(Protocol):
+    """What served this phase's agent, and records that there was one. Must not raise."""
+
+    async def agent_started(self) -> None: ...
+
+
+def observer_for(
+    manager: SupportsMarkLaunched | None, served: SupportsAgentStarted | None = None
+) -> AgentLaunchObserver | None:
     """The observer to notify for a phase, or None when there is nobody to tell.
 
     A phase with no session manager has no session to record anything against,
     and that absence is the caller's normal case rather than an error - so it
     is decided here, once, instead of at each call site.
     """
-    return None if manager is None else manager.mark_launched
+    if manager is None or served is None:
+        return None if manager is None else manager.mark_launched
+
+    async def both() -> None:
+        await served.agent_started()
+        await manager.mark_launched()
+
+    return both

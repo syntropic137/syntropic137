@@ -1,4 +1,4 @@
-"""Port for the instructions and tools that an agent recipe gives a phase (ADR-082).
+"""Port for the instructions, tools and hooks that an agent recipe gives a phase (ADR-082).
 
 WHY THIS IS A PORT. A phase only names a recipe. Reading one, deciding whether the operator
 registered its tools, and answering an agent that uses them is the work of ``syn_recipe``, which
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 from syn_domain.contexts._shared.start_refusal import WorkflowNotStartableError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
@@ -29,6 +30,22 @@ class RecipeRequest:
     provider: str
     #: Full URL of the one repository that is checked out.
     repository_url: str
+    #: Whether its agent may start the other CLI, which would run without the recipe's hooks.
+    may_delegate: bool = False
+
+
+@dataclass(frozen=True)
+class AppliedHooks:
+    """The hooks that the agent runs under (ADR-081 D7)."""
+
+    recipe: str
+    #: Of the harness, as it was found in the workspace.
+    harness_version: str
+    #: Identifies the bundle that was made for this phase.
+    digest: str
+    hooks: tuple[str, ...]
+    #: The checks that should decide after the agent has ended. Nothing runs them yet.
+    exit_gates_not_run: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -38,6 +55,12 @@ class ServedRecipe:
     instructions: str
     #: The agent's whole PATH, the directory of its tools included.
     search_path: str
+    #: What the harness's command line needs in addition, for the hooks.
+    arguments: tuple[str, ...] = ()
+    #: None if the recipe has no hooks. Hooks that cannot be applied are a refusal.
+    hooks: AppliedHooks | None = None
+    #: Told each time an agent's process has been seen, so that no record claims one too early.
+    on_launch: Callable[[], Awaitable[None]] | None = None
 
 
 class RecipeUnavailableError(WorkflowNotStartableError):

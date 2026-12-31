@@ -211,6 +211,10 @@ class IsolationConfig:
     # Labels for tracking
     labels: Mapping[str, str] = field(default_factory=dict)
 
+    #: Whether the workspace needs a directory for a recipe's hooks (ADR-081 D7):
+    #: written from outside, read-only inside, at ``RECIPE_HOOKS_MOUNT``.
+    recipe_hooks: bool = False
+
 
 @dataclass(frozen=True)
 class SidecarConfig:
@@ -275,6 +279,10 @@ class IsolationHandle:
     #: The OCI runtime the provider resolved for this container. None when the
     #: backend has no OCI runtime (memory, local) or the provider recorded none.
     runtime: IsolationRuntime | None = None
+    #: Where this process writes what the container sees read-only at
+    #: ``RECIPE_HOOKS_MOUNT``. None unless ``IsolationConfig.recipe_hooks`` asked
+    #: for it and the backend can do it.
+    recipe_hooks_dir: str | None = None
 
 
 @dataclass(frozen=True)

@@ -134,6 +134,15 @@ class TestPlatformShapesPass:
     def test_workspace(self) -> None:
         assert _check(workspace_body()) is None
 
+    def test_workspace_of_a_phase_with_a_recipe(self) -> None:
+        hooks: JsonObject = {
+            "Type": "bind",
+            "Source": f"{ROOT}/.recipe-hooks/hooks/id-1",
+            "Target": "/opt/syn-recipe",
+            "ReadOnly": True,
+        }
+        assert _check(_with(workspace_body(), Mounts=[hooks])) is None
+
     @pytest.mark.parametrize("provider", list(WorkspaceImageProvider))
     def test_every_pinned_workspace_image(self, provider: WorkspaceImageProvider) -> None:
         assert _check(workspace_body(workspace_image_ref(provider))) is None

@@ -73,6 +73,7 @@ from syn_adapters.workspace_backends.exec_status_lost import (
 )
 from syn_adapters.workspace_backends.host_labels import host_labels
 from syn_adapters.workspace_backends.host_security import host_security_failure
+from syn_adapters.workspace_backends.recipe_hooks_dir import RecipeHooksDir
 from syn_domain.contexts.orchestration import (
     FileRefusal,
     FilesRefusedError,
@@ -84,6 +85,7 @@ from syn_shared.env_constants import (
 )
 from syn_shared.settings import get_settings
 from syn_shared.settings.workspace_images import DEFAULT_WORKSPACE_IMAGE
+from syn_shared.workspace_paths import WORKSPACE_TMPDIR
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -128,7 +130,7 @@ __all__ = ["AgenticIsolationAdapter", "WorkspaceProvisionError"]
 #:     SHEBANG_RAN_OK
 #:
 #: `/workspace` is writable and executable; `/var/tmp` and `/dev/shm` are not.
-_EXECUTABLE_TMPDIR = "/workspace/.tmp"
+_EXECUTABLE_TMPDIR = str(WORKSPACE_TMPDIR)
 
 #: Where tool caches go instead of `$HOME`.
 #:
@@ -303,6 +305,7 @@ class AgenticIsolationAdapter:
             )
         )
         self._workspaces: dict[str, AgenticWorkspace] = {}
+        self._recipe_hooks: dict[str, RecipeHooksDir] = {}
 
     @property
     def credential_policy(self) -> WorkspaceCredentialPolicy:
@@ -424,13 +427,24 @@ class AgenticIsolationAdapter:
         # between. See image_verification for the full policy.
         image = await self._kit.resolve_image(config.image)
 
+        # Only where a mount of this host's directories means something. Elsewhere the
+        # handle has none, and who needs one refuses.
+        #
+        # From here on it goes only with a teardown that has succeeded. A container that
+        # could not be made or removed may still have it mounted.
+        hooks = (
+            RecipeHooksDir.make(config.workspace_id, self._container_base_dir, self._host_base_dir)
+            if config.recipe_hooks and self._kit.shares_host_kernel
+            else None
+        )
+
         ws_config = WorkspaceConfig(
             provider=self._kit.isolation_type,
             image=image,
             working_dir="/workspace",
             environment=environment,
             credentials=session_store_credential_bindings(self._session_store),
-            mounts=capture_mounts,
+            mounts=[*capture_mounts, *([hooks.mount] if hooks else [])],
             labels=_container_labels(config),
             # The provider-level policy (image-derived runtime, AppArmor,
             # seccomp) with only this phase's pids limit replaced
@@ -464,10 +478,14 @@ class AgenticIsolationAdapter:
                 f"Workspace provisioning failed for execution {config.execution_id}: {exc}"
             ) from exc
 
-        await self._ensure_tmpdir(workspace_obj, environment, config.execution_id)
+        if hooks is not None:
+            hooks = hooks.linked_from(workspace_obj.metadata.get("workspace_dir", ""))
+        await self._ensure_tmpdir(workspace_obj, environment, config.execution_id, hooks)
 
         # Store for later operations
         self._workspaces[workspace_obj.id] = workspace_obj  # type: ignore[arg-type]  # Workspace vs AgenticWorkspace adapter boundary
+        if hooks is not None:
+            self._recipe_hooks[workspace_obj.id] = hooks
 
         logger.info(
             "Created workspace (id=%s, execution=%s)",
@@ -482,10 +500,15 @@ class AgenticIsolationAdapter:
             workspace_path="/workspace",
             host_workspace_path=workspace_obj.metadata.get("workspace_dir", ""),
             runtime=isolation_runtime_from_metadata(workspace_obj.metadata),
+            recipe_hooks_dir=str(hooks.here) if hooks is not None else None,
         )
 
     async def _ensure_tmpdir(
-        self, workspace: object, environment: Mapping[str, str], execution_id: str
+        self,
+        workspace: object,
+        environment: Mapping[str, str],
+        execution_id: str,
+        hooks: RecipeHooksDir | None,
     ) -> None:
         """Create the workspace's TMPDIR before anything runs in it (PC-120).
 
@@ -503,8 +526,10 @@ class AgenticIsolationAdapter:
         a provisioning failure: a workspace whose TMPDIR cannot be made would
         fail later, with a far worse message.
         """
-        tmpdir = environment.get("TMPDIR")
-        if not tmpdir:
+        # Hooks have theirs, whatever the agent's is. Each once, in this order.
+        for_hooks = _EXECUTABLE_TMPDIR if hooks is not None else None
+        wanted = tuple(dict.fromkeys(d for d in (environment.get("TMPDIR"), for_hooks) if d))
+        if not wanted:
             return
         # The container exists and no caller holds a handle to it yet, so
         # nobody else can reap it: every way out of here but success - a
@@ -512,26 +537,31 @@ class AgenticIsolationAdapter:
         try:
             result = await self._provider.execute(
                 workspace,  # type: ignore[arg-type]  # Workspace vs AgenticWorkspace adapter boundary
-                shlex.join(["mkdir", "-p", tmpdir]),
+                shlex.join(["mkdir", "-p", *wanted]),
             )
         except BaseException:
-            await self._reap_unregistered(workspace, execution_id)
+            await self._reap_unregistered(workspace, execution_id, hooks)
             raise
         if result.exit_code != 0:
-            await self._reap_unregistered(workspace, execution_id)
+            await self._reap_unregistered(workspace, execution_id, hooks)
             raise WorkspaceProvisionError(
                 f"Workspace provisioning failed for execution {execution_id}: "
-                f"could not create TMPDIR {tmpdir} (exit {result.exit_code}): "
+                f"could not create TMPDIR {' '.join(wanted)} (exit {result.exit_code}): "
                 f"{(result.stderr or result.stdout or '').strip()[:300] or 'no output'}"
             )
 
-    async def _reap_unregistered(self, workspace: object, execution_id: str) -> None:
+    async def _reap_unregistered(
+        self, workspace: object, execution_id: str, hooks: RecipeHooksDir | None = None
+    ) -> None:
         """Destroy a container no handle was returned for, whatever happens meanwhile.
 
         Shielded: a second cancellation (the provision being torn down while
         it reaps) must not stop the reap, or the container leaks exactly as if
         there had been no reap. A reap that itself fails is logged, not raised,
         so the caller's original error is the one that propagates.
+
+        Its recipe's hooks go only once the container is gone, and in the same
+        task: a caller that is cancelled again must not remove them earlier.
         """
         provider = self._provider
 
@@ -557,6 +587,8 @@ class AgenticIsolationAdapter:
                     failure.kind,
                     failure.message,
                 )
+            elif hooks is not None:
+                await asyncio.to_thread(hooks.remove)
 
         reap = asyncio.create_task(reap_and_log())
         # The event loop holds tasks weakly: keep the reap alive even when the
@@ -612,6 +644,9 @@ class AgenticIsolationAdapter:
             )
             raise WorkspaceTeardownError(failure, usage)
         self._workspaces.pop(handle.isolation_id, None)
+        hooks = self._recipe_hooks.pop(handle.isolation_id, None)
+        if hooks is not None:
+            await asyncio.to_thread(hooks.remove)
         return usage
 
     async def execute(

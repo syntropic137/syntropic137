@@ -141,7 +141,52 @@ also if the agent added it with `git add -f`, and a submodule stays at the commi
 
 `run` does not do this. Its command already runs as you.
 
-What it does not do yet:
+### In a deployment of the platform
+
+A workflow phase gets a recipe's instructions, tools and hooks with `recipe: NAME`. The API container then
+serves them, so the recipes, the tools' programs and the records have to be in there. For example, in
+a compose file of your own beside the published one:
+
+```yaml
+services:
+  api:
+    volumes:
+      - ./recipes:/recipes:ro            # one folder for each recipe
+      - ./recipe-tools:/recipe-tools:ro  # registry.yaml, the contracts and their programs
+      - ./recipe-records:/recipe-records # belongs to user 1000, and is not in ./workspaces
+```
+
+In `.env`: `SYN_RECIPES_DIR=/recipes`, `SYN_RECIPES_REGISTRY=/recipe-tools/registry.yaml` and
+`SYN_RECIPES_RECORDS_DIR=/recipe-records`. With the run queue on, the `executor` service needs the same
+volumes. Run `python -m syn_recipe.jobs register` in that container, because the entry that it prints
+has the tool's directory in there and the digests of the programs in there. Put it into
+`./recipe-tools/registry.yaml` on the host, since the container cannot write to that mount. Without
+these settings a phase that names a recipe is refused.
+
+**Register only programs here that send the work elsewhere**, for example a small client of a build
+service on another machine. A registered program runs in this container as the platform's own user, so
+it and all that it starts can read the platform's secrets. A program that runs code of the project,
+such as `cargo`, `pytest` or `bun`, would hand them to whatever the agent wrote. Nothing checks this:
+it is up to you. The digest in the registry only proves that a program is still the one you registered.
+
+The hooks are compiled for the harness that is found in the phase's container
+([ADR-081 D7](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md)). Each capability has the
+version it was probed on, and that is the minimum. If the found version is older, the phase ends before
+its agent starts, and the message names the capability, the probed version and the found one. A newer
+version is accepted without a probe of its own. `hooks.json` in the job's record has the found version,
+the hooks, the exit gates that were not run, and how far the job got (`stage`).
+
+A hook program in a phase gets `PATH`, `TMPDIR` and a `HOME` that does not exist, and nothing else of the
+environment. Only below `TMPDIR` can it run a file that it wrote, because `/tmp` is mounted `noexec`.
+
+The bundle is in `.recipe-hooks` in the workspaces directory while the phase runs, and it is removed with
+the container. If that fails, or the API is killed, it goes when the old workspace directory is
+reclaimed. ADR-081 D7 has the cases in which it stays and you can delete it.
+
+A phase keeps its own model and allowed tools. Those of the recipe are not applied there.
+
+What `jobs run` does not do yet. In a phase, the first point does not hold, because the agent runs in a
+container, and of the second one the hooks and the instructions are applied, the model is not:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
   and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in
