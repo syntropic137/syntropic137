@@ -98,6 +98,31 @@ def require_supported_execution_type(
     raise UnsupportedExecutionTypeError(execution_type, phase_id=phase_id)
 
 
+#: A folder in the operator's recipes, so nothing that could lead out of there.
+RECIPE_NAME = r"^[a-z0-9][a-z0-9-]{0,63}$"
+
+
+class UnservableRecipeError(ValueError):
+    """A phase names a recipe beside something that its tools cannot work with."""
+
+
+def require_servable_recipe(phase: PhaseDefinition) -> None:
+    """Refuse what the tools of a recipe cannot work with (ADR-082).
+
+    They build the checked-out repository, and only for the one agent that the recipe describes.
+    Asked of the YAML and again at the execution boundary, like ``require_supported_execution_type``.
+    """
+    if phase.recipe is None:
+        return
+    where = f"Phase '{phase.phase_id}': recipe '{phase.recipe}'"
+    if not phase.clone_repos:
+        msg = f"{where} builds the checked-out repository, so it cannot have clone_repos: false"
+        raise UnservableRecipeError(msg)
+    if phase.fallback_agent is not None:
+        msg = f"{where} describes one agent, so the phase cannot have a fallback_agent"
+        raise UnservableRecipeError(msg)
+
+
 class InputDeclaration(BaseModel):
     """Declaration of an expected workflow input.
 
@@ -234,6 +259,11 @@ class PhaseDefinition(BaseModel):
     deployment default, which is also what every template stored before the
     field existed replays as. Checked against the deployment ceiling at
     install, at start and at provisioning; see ``workspace_resources``."""
+
+    recipe: str | None = Field(default=None, pattern=RECIPE_NAME)
+    """The agent recipe this phase runs with, by its name in the operator's recipes (ADR-082).
+
+    See ``PhaseYamlDefinition.recipe``. None runs the phase without one."""
 
     # Claude Code command extensions (ISS-211)
     argument_hint: str | None = None
@@ -378,4 +408,5 @@ def _agent_only_fields(phase: PhaseDefinition) -> tuple[tuple[str, bool], ...]:
         ("argument_hint", phase.argument_hint is not None),
         ("claude_plugins", bool(phase.claude_plugins)),
         ("skills", bool(phase.skills)),
+        ("recipe", phase.recipe is not None),
     )

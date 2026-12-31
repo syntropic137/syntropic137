@@ -24,7 +24,6 @@ from syn_adapters.maintenance import InMemoryMaintenanceAdapter
 from syn_adapters.projection_stores.memory_store import InMemoryProjectionStore
 from syn_api._wiring_admission import BackgroundWorkflowDispatcher
 from syn_api.execution_budget import ExecutionBudget
-from syn_api.services.skill_preflight import require_resolvable_skills_for
 from syn_domain.contexts._shared import AdmissionGate
 from syn_domain.contexts.github.domain.events.TriggerFiredEvent import TriggerFiredEvent
 from syn_domain.contexts.github.slices.dispatch_triggered_workflow.projection import (
@@ -48,14 +47,16 @@ class _Ref:
 
 
 class _Phase:
-    def __init__(self, phase_id: str, skill_name: str) -> None:
+    def __init__(self, phase_id: str, skill_name: str, recipe: str | None) -> None:
         self.phase_id = phase_id
+        self.recipe = recipe
+        self.provider = None
         self.skills = (_Ref(skill_name),)
 
 
 class _Workflow:
-    def __init__(self, skill_name: str) -> None:
-        self.phases = [_Phase("review", skill_name)]
+    def __init__(self, skill_name: str, recipe: str | None) -> None:
+        self.phases = [_Phase("review", skill_name, recipe)]
         self.skills = ()
 
 
@@ -94,16 +95,15 @@ class _Handler:
 
 
 async def _a_trigger_fires(
-    monkeypatch: pytest.MonkeyPatch, skill_name: str
+    monkeypatch: pytest.MonkeyPatch, skill_name: str, recipe: str | None = None
 ) -> tuple[_Handler, BackgroundWorkflowDispatcher, InMemoryProjectionStore, int]:
-    import syn_adapters.storage as storage
     import syn_api._wiring as wiring
 
     async def _resolver() -> _Resolver:
         return _Resolver()
 
     monkeypatch.setattr(
-        storage, "get_workflow_repository", lambda: _Workflows(_Workflow(skill_name))
+        wiring, "get_workflow_repository", lambda: _Workflows(_Workflow(skill_name, recipe))
     )
     monkeypatch.setattr(wiring, "get_skill_resolution_service", _resolver)
 
@@ -112,7 +112,7 @@ async def _a_trigger_fires(
         handler,  # type: ignore[arg-type]
         maintenance=AdmissionGate(InMemoryMaintenanceAdapter()),
         budget=ExecutionBudget(1),
-        skill_preflight=require_resolvable_skills_for,
+        skill_preflight=wiring.require_startable,
     )
     store = InMemoryProjectionStore()
     projection = WorkflowDispatchProjection(execution_service=dispatcher, store=store)  # type: ignore[arg-type]
@@ -173,5 +173,24 @@ class TestATriggerWhoseSkillResolves:
             assert processed == 1
             assert handler.handled == 1
             assert (await _status(store))[0] == "dispatched"
+        finally:
+            await dispatcher.shutdown()
+
+
+class TestATriggerWhoseRecipeCannotBeHad:
+    async def test_fails_with_the_reason_and_starts_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ADR-082: the same check, for a phase that names a recipe this platform does not have."""
+        monkeypatch.delenv("SYN_RECIPES_DIR", raising=False)
+        handler, dispatcher, store, processed = await _a_trigger_fires(
+            monkeypatch, "registered", recipe="build-it"
+        )
+        try:
+            status, reason = await _status(store)
+            assert status == "failed"
+            assert "phase 'review'" in reason
+            assert "has no recipes" in reason
+            assert (handler.handled, processed) == (0, 0)
         finally:
             await dispatcher.shutdown()

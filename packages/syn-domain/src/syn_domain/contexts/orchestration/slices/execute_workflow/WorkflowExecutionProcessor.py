@@ -110,9 +110,7 @@ if TYPE_CHECKING:
 
     from syn_adapters.control import ExecutionController
     from syn_adapters.conversations import ConversationStoragePort
-    from syn_adapters.workspace_backends.agentic.session_capture_service import (
-        SessionCapturePort,
-    )
+    from syn_adapters.workspace_backends.agentic.session_capture_service import SessionCapturePort
     from syn_adapters.workspace_backends.service import WorkspaceService
     from syn_domain.contexts._shared.maintenance import AdmissionTicket
     from syn_domain.contexts.agent_sessions.delegate_usage import SessionStorePort
@@ -123,9 +121,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.artifacts.domain.services.artifact_query_service import (
         ArtifactQueryServiceProtocol,
     )
-    from syn_domain.contexts.artifacts.ports import (
-        ArtifactContentStoragePort,
-    )
+    from syn_domain.contexts.artifacts.ports import ArtifactContentStoragePort
     from syn_domain.contexts.orchestration._shared.eval_choice import LaunchEval
     from syn_domain.contexts.orchestration._shared.shipped_ledger import ShippedLedger
     from syn_domain.contexts.orchestration._shared.tags import TagSet
@@ -138,6 +134,7 @@ if TYPE_CHECKING:
         DelegationEvidencePort,
         ExecutionRunQueue,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.ports.RemoteBranchPort import RemoteBranchPort
     from syn_domain.contexts.orchestration.ports.RemoteTreePort import RemoteTreePort
     from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProcessor import (
@@ -240,6 +237,7 @@ class WorkflowExecutionProcessor:
         execution_events: ExecutionEventStream | None = None,
         todo_projection_type: TodoProjectionType | None = None,
         evidence_steps: EvidenceStepDriver = UNWIRED_EVIDENCE_STEPS,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         #: Where an admitted run waits for an Executor (ADR-072, #1310 1.3).
         #: None is today's path: `run` starts AND drains in this call. Set,
@@ -302,6 +300,8 @@ class WorkflowExecutionProcessor:
         self._claude_plugin_materializer = claude_plugin_materializer
         # WHY (#772): mirrors claude_plugin_materializer above but for skills; handler hard-fails (no silent skip) on unmatched skills
         self._skill_materializer = skill_materializer
+        #: Answers the tools of a phase that names a recipe (ADR-082). None refuses such a phase.
+        self._recipe_tools = recipe_tools
         # Infrastructure state (not domain state — ephemeral). One object per
         # RUN, not thirteen maps and not one object for the whole processor:
         # see `phase_runtime` for why the maps are only ever correct together,
@@ -349,6 +349,7 @@ class WorkflowExecutionProcessor:
             journal=journal or self._journal,
             inputs=inputs,
             evidence_heads=self._evidence_heads,
+            recipe_tools=self._recipe_tools,
         )
 
     def _journal_of(self, dispatch_ctx: _DispatchContext) -> ExecutionJournal:
@@ -417,7 +418,7 @@ class WorkflowExecutionProcessor:
             workflow_version=workflow_version,
         )
         aggregate.start_execution(start_cmd)
-        return await self._run_started(aggregate, workflow_id, phases, inputs, repos, admitted)
+        return await self._run_started(aggregate, phases, inputs, repos, admitted)
 
     async def run_resume(
         self,
@@ -436,7 +437,6 @@ class WorkflowExecutionProcessor:
         aggregate.start_resume(command)
         return await self._run_started(
             aggregate,
-            command.workflow_id,
             command.pinned_phases,
             dict(command.inputs),
             repos,
@@ -447,7 +447,6 @@ class WorkflowExecutionProcessor:
     async def _run_started(
         self,
         aggregate: WorkflowExecutionAggregate,
-        workflow_id: str,
         phases: list[ExecutablePhase],
         inputs: dict[str, Any],
         repos: list[RepositoryRef] | None,
@@ -460,14 +459,13 @@ class WorkflowExecutionProcessor:
         phase_outputs = await self._start(aggregate, admitted, origin)
         if self._run_queue is not None:
             return WorkflowExecutionResult(
-                workflow_id=workflow_id,
+                workflow_id=aggregate.workflow_id or "",
                 execution_id=aggregate.id or "",
                 status="admitted",
                 started_at=started_at,
             )
         return await self._drain(
             aggregate,
-            workflow_id,
             phases,
             _DispatchContext(inputs=inputs),
             repos,
@@ -532,7 +530,6 @@ class WorkflowExecutionProcessor:
         phase_outputs = await inherited_outputs(self._artifact_query, pins.resumed_from)
         return await self._drain(
             aggregate,
-            aggregate.workflow_id or "",
             pins.pinned_phases,
             _DispatchContext(inputs=dict(pins.inputs), fold=fold),
             repos or None,
@@ -544,7 +541,6 @@ class WorkflowExecutionProcessor:
     async def _drain(
         self,
         aggregate: WorkflowExecutionAggregate,
-        workflow_id: str,
         phases: list[ExecutablePhase],
         dispatch_ctx: _DispatchContext,
         repos: list[RepositoryRef] | None,
@@ -553,7 +549,7 @@ class WorkflowExecutionProcessor:
         started_at: datetime,
     ) -> WorkflowExecutionResult:
         """Drain the to-do list of a started run until it ends."""
-        execution_id = aggregate.id or ""
+        execution_id, workflow_id = aggregate.id or "", aggregate.workflow_id or ""
         journal = self._journal_of(dispatch_ctx)
         phase_map = {p.phase_id: p for p in phases}
 

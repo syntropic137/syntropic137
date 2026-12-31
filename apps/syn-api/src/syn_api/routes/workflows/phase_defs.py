@@ -200,6 +200,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         PhaseExecutionType,
         PhaseKind,
         require_consistent_phase_kind,
+        require_servable_recipe,
         stored_resource_request,
     )
 
@@ -244,6 +245,8 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
                 # Dropping this lets a review phase that names no verdict
                 # advance by order as if it had found something (PC-116).
                 requires_verdict=_as_bool(p.get("requires_verdict", False), "requires_verdict"),
+                # Dropping this would run the agent without its tools (ADR-082).
+                recipe=p.get("recipe"),
                 argument_hint=p.get("argument_hint"),
                 # These four were accepted and discarded (#1011). `provider`
                 # meant every codex phase installed through the API ran as
@@ -278,6 +281,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         # The YAML refuses this too; a phase created here never passes it (#1376).
         for d in defs:
             require_consistent_phase_kind(d)
+            require_servable_recipe(d)
             require_enforceable_cost_limit(d.provider, d.max_cost_usd, phase_id=d.phase_id)
             if d.fallback_agent is not None:
                 require_enforceable_cost_limit(

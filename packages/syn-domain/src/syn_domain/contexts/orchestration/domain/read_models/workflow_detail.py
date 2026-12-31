@@ -189,6 +189,9 @@ class PhaseDefinitionDetail:
     requires_verdict: bool = False
     """Whether this phase fails when it reports no ``review_verdict`` (PC-116)."""
 
+    recipe: str | None = None
+    """The agent recipe this phase runs with (ADR-082). Readable because it gives the agent tools."""
+
     kind: PhaseKind = PhaseKind.AGENT
     """What runs this phase (ADR-078). ``command`` runs ``commands``, no agent."""
 
@@ -333,6 +336,7 @@ class WorkflowDetail:
                 delivers_repo_changes=bool(p.get("delivers_repo_changes", True)),
                 platform_access=stored_platform_access(p.get("platform_access")),
                 requires_verdict=bool(p.get("requires_verdict", False)),
+                recipe=p.get("recipe"),
                 kind=stored_phase_kind(p.get("kind")),
                 commands=stored_command_steps(p.get("commands")),
                 resources=stored_resource_request(p.get("resources")),
@@ -425,6 +429,7 @@ class WorkflowDetail:
                 "delivers_repo_changes": p.delivers_repo_changes,
                 "platform_access": p.platform_access.value,
                 "requires_verdict": p.requires_verdict,
+                "recipe": p.recipe,
                 # ADR-078, written because `from_dict` reads it (#1429 seam).
                 "kind": p.kind.value,
                 "commands": [c.model_dump() for c in p.commands],

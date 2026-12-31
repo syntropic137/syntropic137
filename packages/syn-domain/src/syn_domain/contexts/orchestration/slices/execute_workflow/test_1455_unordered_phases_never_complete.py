@@ -122,7 +122,6 @@ def _processor(projection: ExecutionTodoProjection) -> WorkflowExecutionProcesso
 async def _drain(processor: WorkflowExecutionProcessor, aggregate: WorkflowExecutionAggregate):
     await processor._drain(
         aggregate,
-        "wf-1",
         aggregate.start_pins.pinned_phases,
         _DispatchContext(),
         None,

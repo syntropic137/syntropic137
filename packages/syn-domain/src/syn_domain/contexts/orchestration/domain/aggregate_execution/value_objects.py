@@ -1163,6 +1163,10 @@ class ExecutablePhase:
     # resume runs under the same request. Empty: the deployment default.
     resources: WorkspaceResourceRequest = field(default_factory=WorkspaceResourceRequest)
 
+    # The agent recipe this phase runs with (ADR-082). Pinned with the phase, so a
+    # resume runs with it too. Dropping it would run the agent without its tools.
+    recipe: str | None = None
+
     # Resolved plugins for the workspace materializer (issue #726). PR1 leaves
     # this empty; PR2's resolution service populates it from the workflow- and
     # phase-scope ClaudePluginRefs.

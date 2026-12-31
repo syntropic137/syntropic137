@@ -106,18 +106,3 @@ async def require_resolvable_skills(workflow: WorkflowTemplateAggregate) -> None
     except Exception as exc:
         logger.warning("Skill preflight could not complete", exc_info=True)
         raise SkillPreflightUnavailableError from exc
-
-
-async def require_resolvable_skills_for(workflow_id: str) -> None:
-    """:func:`require_resolvable_skills` for a stored workflow, by id.
-
-    For the trigger dispatcher, which holds an id rather than the aggregate. A
-    missing workflow is not this check's business: `handle()` raises
-    `WorkflowNotFoundError` for it, as `validate_stored_declarations` also
-    leaves it.
-    """
-    from syn_adapters.storage import get_workflow_repository
-
-    workflow = await get_workflow_repository().get_by_id(workflow_id)
-    if workflow is not None:
-        await require_resolvable_skills(workflow)

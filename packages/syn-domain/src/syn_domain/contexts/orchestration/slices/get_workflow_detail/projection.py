@@ -246,6 +246,8 @@ class WorkflowDetailProjection(RecordedTimeProjection):
                 delivers_repo_changes=bool(p.get("delivers_repo_changes", True)),
                 platform_access=stored_platform_access(p.get("platform_access")),
                 requires_verdict=bool(p.get("requires_verdict", False)),
+                # ADR-082. Read in read_models/workflow_detail.py too.
+                recipe=p.get("recipe"),
                 kind=stored_phase_kind(p.get("kind")),
                 commands=stored_command_steps(p.get("commands")),
                 # okrs-51p.30. The sibling site in read_models/workflow_detail.py
