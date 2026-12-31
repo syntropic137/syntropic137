@@ -223,6 +223,8 @@ class Submission:
     copied: Callable[[], AbstractContextManager[Exact]] | None = None
     # Where this one build may leave files.
     outbox: Outbox | None = None
+    # Told of the verdict of this one build as soon as it is checked, see ``Builder.build``.
+    keep: Callable[[ToolResult], None] | None = None
 
     def end(self) -> None:
         self.door.close(RequestRefusedError("the job is over"))
@@ -509,6 +511,7 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
                 operation,
                 submission.inputs,
                 commit,
+                keep=submission.keep,
                 door=submission.door,
                 outbox=submission.outbox,
             )

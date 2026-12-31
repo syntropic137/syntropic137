@@ -29,7 +29,7 @@ from syn_recipe.evals.trees import (
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
-from syn_recipe.jobs.steps import Step, conclude, noting
+from syn_recipe.jobs.steps import Closing, Step, conclude, noting
 from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 from syn_recipe.loader import RecipeError
 
@@ -90,19 +90,26 @@ def checked_out(clone: Path, out: Path) -> Iterator[Path]:
             raise GitError(msg) from err
 
 
-def _run(order: Order, workspace: Path, client: Path) -> int | None:
-    """How the command ended, or None if it took too long."""
+@contextlib.contextmanager
+def _started(order: Order, workspace: Path, client: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """The command, until nothing of it runs any more."""
     env = os.environ | {"PATH": f"{client.parent}{os.pathsep}{os.environ['PATH']}"}
     process = subprocess.Popen(order.command, cwd=workspace, env=env, start_new_session=True)
     try:
-        return process.wait(timeout=order.wall_limit_s)
-    except subprocess.TimeoutExpired:
-        return None
+        yield process
     finally:
         # Also what it left behind, which could go on writing while the files are committed.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+
+
+def _exit_code(process: subprocess.Popen[bytes], limit_s: float) -> int | None:
+    """How the command ended, or None if it took too long."""
+    try:
+        return process.wait(timeout=limit_s)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def builders_for(
@@ -142,9 +149,8 @@ def run(order: Order) -> JsonObject:
     order.out.mkdir(mode=0o700, parents=True)
     job, workspace = uuid.uuid4().hex, order.out / "workspace"
     export_base(order.clone, base, workspace)
-    problems = list[str]()
-    with contextlib.ExitStack() as serving:
-        checkout = serving.enter_context(checked_out(order.clone, order.out))
+    with Closing() as serving:
+        checkout = serving.enter(checked_out(order.clone, order.out))
         builders = builders_for(grants, repo=order.repo, checkout=checkout, out=order.out, job=job)
         desk = Desk(
             job,
@@ -157,12 +163,11 @@ def run(order: Order) -> JsonObject:
         desk.record.touch()
         client = order.out / "bin/tool"
         client.parent.mkdir()
-        place = serving.enter_context(holding(client.parent))
-        serving.enter_context(desk.open(place, order.client_python))
-        code = _run(order, workspace, client)
-        with noting(problems, Step.CLOSE):
-            serving.close()
-    done = _finished(order, brief, desk, code, problems)
+        place = serving.enter(holding(client.parent))
+        serving.enter(desk.open(place, order.client_python))
+        command = serving.enter(_started(order, workspace, client))
+        code = _exit_code(command, order.wall_limit_s)
+    done = _finished(order, brief, desk, code, serving.problems)
     if desk.broken:
         raise desk.broken
     return done

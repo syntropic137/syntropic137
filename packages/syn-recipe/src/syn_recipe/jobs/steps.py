@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import traceback
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from syn_recipe.evals.broker import clean
 from syn_recipe.evals.trees import write_whole
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
@@ -44,6 +46,62 @@ def noting(problems: list[str], step: Step, about: str = "") -> Iterator[None]:
         yield
     except Exception as err:
         problems.append(clean(f"{about}{step}: {err}", ()))
+
+
+class Closing:
+    """What has to be closed, each for itself, and what is raised when all of it is.
+
+    An error while something closes is a problem of the job. An interrupt, or a phase that was
+    cancelled, is held back until the rest is closed too. No plain error ever takes its place.
+    """
+
+    def __init__(self, problems: list[str] | None = None, step: Step = Step.CLOSE) -> None:
+        self.problems = list[str]() if problems is None else problems
+        self._step = step
+        self._open: list[AbstractContextManager[object]] = []
+        self._raised: BaseException | None = None
+
+    def enter[T](self, context: AbstractContextManager[T]) -> T:
+        value = context.__enter__()
+        self._open.append(context)
+        return value
+
+    def hold(self, err: BaseException) -> None:
+        """Raise it at the end. The first one counts, but an interrupt before any plain error."""
+        first, later = self._raised, err
+        if first is later:
+            return
+        if first is None or (isinstance(first, Exception) and not isinstance(later, Exception)):
+            first, later = later, first
+        self._raised = first
+        if later:
+            first.add_note("Also: " + "".join(traceback.format_exception_only(later)))
+
+    def close(self) -> None:
+        """The last one first. What is closed by now stays so, however often this is called."""
+        while self._open:
+            context = self._open.pop()
+            try:
+                with noting(self.problems, self._step):
+                    context.__exit__(None, None, None)
+            except BaseException as err:
+                # Nobody knows how far it got, so that is a problem as well.
+                self.problems.append(f"{self._step}: {type(err).__name__}")
+                self.hold(err)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, _: object, err: BaseException | None, __: object) -> None:
+        if err:
+            self.hold(err)
+        self.close()
+        if self._raised is None:
+            return
+        if self.problems:
+            self._raised.add_note("At the end of the job: " + "; ".join(self.problems))
+        if self._raised is not err:
+            raise self._raised
 
 
 def conclude(out: Path, done: JsonObject, problems: list[str]) -> JsonObject:

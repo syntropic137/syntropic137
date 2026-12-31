@@ -28,7 +28,7 @@ from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
 from syn_recipe.jobs.snapshot import Start, start_from
-from syn_recipe.jobs.steps import Step, conclude, noting
+from syn_recipe.jobs.steps import Closing, Step, conclude, noting
 from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 
 if TYPE_CHECKING:
@@ -96,12 +96,12 @@ def copy_history(checkout: Path, url: str, clone: Path) -> str:
 def opened(live: Live) -> Iterator[Open]:
     """Answer the agent until the block ends, and then say what passed for its last files."""
     # First: this is the last moment at which nobody else can have changed what is there.
-    with holding(live.client.parent.resolve()) as above, _opened(live, above) as job:
-        yield job
+    with Closing() as ours:
+        above = ours.enter(holding(live.client.parent.resolve()))
+        yield from _opened(live, above, ours)
 
 
-@contextlib.contextmanager
-def _opened(live: Live, above: int) -> Iterator[Open]:
+def _opened(live: Live, above: int, ours: Closing) -> Iterator[Open]:
     check_python(live.client_python)
     grants = settle(live.recipe, live.agent, live.registry)
     live = replace(live, brief=ready(live.brief, live.recipe, live.agent))
@@ -128,29 +128,28 @@ def _opened(live: Live, above: int) -> Iterator[Open]:
             with live.files.copied(live.clone, start, live.out) as copy:
                 yield copy.files
 
-    problems = list[str]()
-    with contextlib.ExitStack() as ours:
-        checkout = ours.enter_context(checked_out(live.clone, live.out))
-        start = start_from(checkout, base)
-        submission = Submission(
-            *(checkout, base, (), (), ()), is_over=is_over, copied=partial(copied, start)
-        )
-        desk = _desk(live, grants, checkout, submission)
-        job = Open(live.client / "tool")
-        try:
-            with contextlib.ExitStack() as serving:
-                place = serving.enter_context(holding(Path(live.client.name), above))
-                serving.enter_context(desk.open(place, live.client_python))
-                yield job
-                with noting(problems, Step.CLOSE):
-                    serving.close()
-        finally:
-            # No request is running any more. Also if the caller failed: the agent may have worked.
-            with noting(problems, Step.CLOSE):
-                ours.close()
-            job.done = _finished(live, start, desk, problems)
+    checkout = ours.enter(checked_out(live.clone, live.out))
+    start = start_from(checkout, base)
+    submission = Submission(
+        *(checkout, base, (), (), ()), is_over=is_over, copied=partial(copied, start)
+    )
+    desk = _desk(live, grants, checkout, submission)
+    job = Open(live.client / "tool")
+    try:
+        place = ours.enter(holding(Path(live.client.name), above))
+        ours.enter(desk.open(place, live.client_python))
+        yield job
+    except BaseException as err:
+        # The agent may have worked all the same. ``ours`` raises it when the record is made.
+        ours.hold(err)
+    # The one way to the record, however the caller ended. First, so that no request runs any more.
+    ours.close()
+    try:
+        job.done = _finished(live, start, desk, ours.problems)
+    except BaseException as err:
+        ours.hold(err)
     if desk.broken:
-        raise desk.broken
+        ours.hold(desk.broken)
 
 
 def _stored(clone: Path) -> int:
@@ -189,15 +188,12 @@ def _finished(live: Live, start: Start, desk: Desk, problems: list[str]) -> Json
     }
     if desk.broken:
         problems.append("the broker failed")
-    with contextlib.ExitStack() as copying:
-        with noting(problems, Step.COMMIT):
-            copy = copying.enter_context(live.files.copied(live.clone, start, live.out))
-            commit = commit_tree(live.clone, start.commit, copy.files)
-            done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
-            done["left_out"] = [printable(name) for name in copy.left_out[:MOST_NAMED]]
-            done["left_out_in_all"] = len(copy.left_out)
-        with noting(problems, Step.COPY):
-            copying.close()
+    with Closing(problems, Step.COPY) as copying, noting(problems, Step.COMMIT):
+        copy = copying.enter(live.files.copied(live.clone, start, live.out))
+        commit = commit_tree(live.clone, start.commit, copy.files)
+        done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
+        done["left_out"] = [printable(name) for name in copy.left_out[:MOST_NAMED]]
+        done["left_out_in_all"] = len(copy.left_out)
     if commit:
         with noting(problems, Step.REF):
             git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)

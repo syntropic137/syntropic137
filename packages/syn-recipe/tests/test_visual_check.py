@@ -23,9 +23,10 @@ from test_tool_files import WEBM
 
 from syn_recipe import tool_files
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.broker import Builder
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs import __main__ as command
-from syn_recipe.jobs import live, pictures, visual, visual_judge
+from syn_recipe.jobs import live, pictures, steps, visual, visual_judge
 from syn_recipe.jobs import run as job_run
 from syn_recipe.jobs.live import opened
 from syn_recipe.jobs.registry import NotSettledError, file_digest
@@ -630,7 +631,7 @@ def _live_ends(root: Path, code: int, which: str) -> JsonObject:
 
 
 ENDS = [(_run_ends, RUN | CHECKS), (_live_ends, LIVE | CHECKS)]
-EACH = [(ends, step, breaks) for ends, steps in ENDS for step, breaks in steps.items()]
+EACH = [(ends, *entry) for ends, of_the_job in ENDS for entry in of_the_job.items()]
 
 
 @pytest.fixture
@@ -641,12 +642,12 @@ def operator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize(("ends", "steps"), ENDS)
+@pytest.mark.parametrize(("ends", "of_the_job"), ENDS)
 def test_every_step_after_the_commit_is_in_the_lists_of_these_tests(
     operator: Path,
     monkeypatch: pytest.MonkeyPatch,
     ends: Callable[[Path, int, str], JsonObject],
-    steps: dict[Step, Break],
+    of_the_job: dict[Step, Break],
 ) -> None:
     taken = set[Step]()
 
@@ -654,10 +655,10 @@ def test_every_step_after_the_commit_is_in_the_lists_of_these_tests(
         taken.add(step)
         return noting(problems, step, about)
 
-    for module in (job_run, live, visual):
+    for module in (job_run, live, steps, visual):
         monkeypatch.setattr(module, "noting", seen)
     assert _visual(ends(operator, 0, "good"))["outcome"] == "PASS"
-    assert taken == {*steps, Step.COMMIT}
+    assert taken == {*of_the_job, Step.COMMIT}
 
 
 @pytest.mark.parametrize("code", [0, 1])
@@ -720,6 +721,26 @@ def test_a_broken_broker_loses_nothing_of_what_the_tool_found_broken(site: Site,
     assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
     assert "the broker failed" in seen["problems"]
     assert (done["passed"], done["detail"]) == ([], "the broker failed")
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_checked_failure_counts_also_if_its_build_cannot_be_marked_as_used(
+    site: Site, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    monkeypatch.setattr(Builder, "mark_used", _no_room)
+    site.act(f"code = {code}")
+    with pytest.raises(OSError, match="No space left"):
+        site.done(_page("good", f"{CAPTURE} || true"))
+    seen = _visual(json.loads((site.root / "out/job.json").read_text()))
+    outcome = "FAIL" if code else "UNMEASURED"
+    assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
+    assert "the broker failed" in seen["problems"]
+
+
+def test_a_failure_that_is_about_another_commit_is_none(site: Site) -> None:
+    site.act("code, sha = 1, 'c' * 40; report['commit'] = sha")
+    seen = site.look(_page("good", f"{CAPTURE} || true"))
+    assert (seen["outcome"], seen["broken_surfaces"]) == ("UNMEASURED", [])
 
 
 def test_a_picture_that_cannot_be_kept_does_not_hide_a_defect_on_another(
