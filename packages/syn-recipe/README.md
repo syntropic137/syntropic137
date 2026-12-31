@@ -154,11 +154,29 @@ The workspace needs `/bin/sh`, `sleep` and Python 3.11 or newer. With an older `
 
 1. `compile_recipe(...)`, then keep `bundle_digest(...)` somewhere the agent cannot write.
 2. Mount the bundle read-only and the state directory writable.
-   Codex also writes to its `CODEX_HOME`, so there copy the bundle's `codex-home` to a writable
-   place and point `CODEX_HOME` at the copy.
-3. `verify_bundle(...)`, then start the harness with the printed flags and environment.
+3. `verify_bundle(...)`, then start the harness with the printed flags and environment. For Codex,
+   see below.
 4. After it exits: `verify_bundle(...)` again, then `run_exit_gates(...)`. Those gates, not the
    agent's own word, say whether the work is done.
+
+Codex also writes to its `CODEX_HOME`, and the printed environment points that into the read-only
+bundle. So give every start a new writable copy, and override `CODEX_HOME` after you have applied
+the printed environment. With `$BUNDLE` as the compiled bundle, and the whole `codex` command as the
+arguments of this script:
+
+```sh
+set -e
+CODEX_HOME=$(mktemp -d)
+export CODEX_HOME
+cp "$BUNDLE/codex-home/hooks.json" "$CODEX_HOME/hooks.json"
+# A login goes into the copy here, if the run needs one.
+cmp "$BUNDLE/codex-home/hooks.json" "$CODEX_HOME/hooks.json"
+exec "$@"
+```
+
+Never use a copy twice: the agent of the last run could write to it. `verify_bundle` looks at the
+bundle and not at the copy, so the comparison is what says that the hooks Codex is about to read are
+the compiled ones.
 
 A recipe that requires hooks cannot run with Codex on a machine whose
 `/etc/codex/requirements.toml` says `allow_managed_hooks_only = true`. Codex then drops every hook
@@ -187,12 +205,18 @@ and the versions the tiers rest on, is in
 The Codex probe runs in CI with the other integration tests: on `main`, once a week, on release
 PRs, and by hand (`gh workflow run ci.yml --ref BRANCH`). It starts the Codex of the pinned
 workspace image in a container without a network. It fails, and does not skip, without Docker or
-Codex. It prints one line of JSON per capability, and one per measurement:
+Codex. It prints one line of JSON per capability, and one per measurement. `VERSION` is what the
+Codex in the image says of itself:
 
 ```json
-{"capability": "pre_tool_block", "codex": "0.160.1", "holds": true, "cases": {"deny-shell": true}}
-{"measured": "past-by-shell", "codex": "0.160.1", "saw": {"WALKED PAST the pre-tool guard": true}}
+{"capability": "pre_tool_block", "codex": "VERSION", "holds": true, "cases": {"deny-shell": true}}
+{"measured": "past-by-shell", "codex": "VERSION", "saw": {"walked past the pre-tool guard": "yes"}}
 ```
+
+A capability holds only if it holds on every way to a tool that a recipe can guard: the shell,
+`apply_patch` and MCP, each called directly and from code mode. A measurement says `yes`, `no`, or
+`inconclusive` with a `why`. The scripted model calls only tools that Codex offers it. So when Codex
+renames or drops a tool, its cases are inconclusive, and a capability that needs them does not hold.
 
 To turn a green run into tiers, change these together:
 

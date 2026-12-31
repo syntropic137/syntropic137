@@ -124,8 +124,8 @@ class ClaudeAdapter:
 class CodexAdapter:
     """Advisory until ``tests/test_codex_probe.py`` has run green: README.md, "Prove a harness".
 
-    What is said here about Codex was read in its source at tag rust-v0.160.1, the version in the
-    workspace image.
+    What is said here about Codex was read in its source at tag rust-v0.160.1. The workspace image
+    may have another version: the probe prints it.
     """
 
     harness = Harness.CODEX
@@ -173,8 +173,8 @@ class CodexAdapter:
             files=(NativeFile(Root.BUNDLE, "codex-home/hooks.json", as_json(doc)),),
             # Codex skips hooks nobody has trusted. A fresh CODEX_HOME trusts no project,
             # so with it this flag only reaches the hooks in this bundle, and any in /etc/codex.
-            # Codex also writes to CODEX_HOME, so where the bundle is read-only the caller copies
-            # this folder and points CODEX_HOME at the copy.
+            # Codex also writes to CODEX_HOME, so where the bundle is read-only the caller points it
+            # at a copy, new for each start and compared with this: README.md, "Launch an agent".
             argv=("--dangerously-bypass-hook-trust",),
             env=(("CODEX_HOME", f"{layout.bundle}/codex-home"),),
         )

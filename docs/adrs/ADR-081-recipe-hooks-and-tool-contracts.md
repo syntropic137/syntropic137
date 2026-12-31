@@ -66,18 +66,27 @@ built on run a review-only Codex with hooks switched off, so CI is where it runs
 probed as the real program against a scripted model, since what is being tested is the harness and
 not the model.
 
-| Harness | Tiers rest on | In the workspace image | What a probe run needs |
-|---|---|---|---|
-| Claude Code | 2.1.358, 2026-12-25 | 2.1.293, so a recipe is refused there | a login; it spends quota |
-| Antigravity | 1.6.4, 2026-12-25 | not in it | a login; it spends quota |
-| Pi | 1.11.0, 2026-12-25 | not in it | Pi; no login, no cost |
-| Codex | nothing yet | 0.160.1 | Docker and the image; no login, no cost, runs in CI |
+| Harness | Tiers rest on | What a probe run needs |
+|---|---|---|
+| Claude Code | 2.1.358, 2026-12-25 | a login; it spends quota |
+| Antigravity | 1.6.4, 2026-12-25 | a login; it spends quota |
+| Pi | 1.11.0, 2026-12-25 | Pi; no login, no cost |
+| Codex | nothing yet | Docker and the workspace image; no login, no cost, runs in CI |
 
-What the Codex probe is expected to find was read in the source of Codex 0.160.1:
+The workspace image pins versions of its own, and moves without this table. Where its harness is
+older than the version here, a recipe that requires hooks is refused. The Codex probe prints the
+version it found in the image.
+
+For Codex a capability has to hold on every way to a tool that a recipe can guard: the shell,
+`apply_patch` and MCP, each called directly and from code mode. If one way does not hold, the adapter
+has to refuse a recipe that needs it.
+
+What the Codex probe is expected to find was read in the source of Codex 0.160.1 (tag
+`rust-v0.160.1`). What is true of the version in the image, the probe's own output says:
 
 - Codex lets a call go on when its hook is missing, crashes, hangs or answers nonsense. So
   `pre_tool_fail_closed` rests on the shell guard of D2 alone. Codex 0.179.0 also knows
-  `onFailure: block`. The adapter sets it, and 0.160.1 ignores it.
+  `onFailure: block`. The adapter always sets it, and 0.160.1 ignores it.
 - A `pre-tool` hook sees shell commands, `apply_patch`, MCP tools and calls made from code mode. It
   does not see hosted tools such as web search, nor `write_stdin`: what an agent types into a
   command that already runs is not checked.
