@@ -66,9 +66,12 @@ shown to guards. The list is `_NO_GUARD_NEEDED` in `runtime/hook_dispatch.py`.
 See [`examples/verified-builder/tools/build-service/tool.yaml`](examples/verified-builder/tools/build-service/tool.yaml).
 
 ```bash
-uv run syn-recipe call examples/verified-builder build-service test \
+BS_PLACE=PLACE uv run syn-recipe call examples/verified-builder build-service test \
   repo=OWNER/NAME sha=FULL_COMMIT_SHA package=NAME
 ```
+
+`BS_PLACE` says on which workers this example may build: one of the values that `bs remote --help`
+lists for `--place`. Without it nothing is built.
 
 The outcome is `pass`, `fail`, `refused`, `no-verdict` or `unknown`, with retry advice. The exit
 code is 0, 1 and 2 for the first three, and 3 when there is no answer.
@@ -80,7 +83,7 @@ credential. The recipe's agent lists such a tool, the operator registers it, and
 the sandbox runs it ([ADR-082](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md)).
 
 ```bash
-uv run python -m syn_recipe.jobs register DIRECTORY --program NAME --env HOME > registry.yaml
+uv run python -m syn_recipe.jobs register DIRECTORY --program NAME --env HOME --env BS_PLACE > registry.yaml
 uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yaml \
   --repo OWNER/NAME --clone CLONE --base SHA --out NEW_DIRECTORY -- COMMAND
 ```
@@ -94,6 +97,13 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
   recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
+- **The operator says where builds run.** `--env` passes a variable of the operator on to the tool.
+  For the example build tool that has to include `BS_PLACE`, set where the job is started. The agent
+  and the recipe cannot change what the tool gets. What was asked for is `place` in the lines of
+  `calls.jsonl` about builds.
+- **That binds the tool, not the agent.** `run` starts its command as you, with your whole
+  environment. If `bs` and its login are on that machine, the command can call `bs` itself and build
+  anywhere. The setting holds only where the agent has neither, as in a workspace container.
 - **The agent picks only what the contract leaves open.** For a tool that is registered with
   `binds: workspace-commit`, the broker commits the files as they are and fills in `repo` and
   `sha`. Every other input in the contract is the agent's.

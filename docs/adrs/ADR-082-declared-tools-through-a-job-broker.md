@@ -299,6 +299,21 @@ files are right.
   through an ADR-080 connector of class `tailscale_http`.
 - **Long jobs.** A connector closes a request after at most 120 seconds. The coordinator's API is made
   of short calls, submit and then poll, so a long build is not a long request.
+- **Place.** The operator says on which workers a build may run: the registration passes the
+  variable `BS_PLACE` on, and the adapter gives it to `bs` as `--place`. There is no default, because
+  the service's own could be a host that must get no builds. Without it, with a value that `bs` does
+  not list, or with a `bs` that has no `--place` or cannot say so, the call is refused and nothing is
+  sent. No input of the contract names a place, so nobody can choose one through the tool. What was
+  asked for is `place` in the verdict's data and in the record of a build.
+- **The place binds the tool, not the agent.** `python -m syn_recipe.jobs run` starts its command as
+  the operator, with the operator's whole environment. Where `bs` and its login are available, that
+  command can call `bs` itself, without a place. So the setting holds only where the agent has
+  neither the program nor the login, as in a workspace container.
+- **Comparing the place later.** `place` is what was asked for, not where the job ran. The service
+  names the `worker` of each job, and does not say which workers a place stands for. A check of the
+  record needs either that list from the operator, or the place from the service's own record of the
+  request. A worker outside the place then contradicts the call. A place or worker that is missing
+  or not on the list proves nothing.
 - **Cache.** The workers' target slots and compile cache are reused without the agent doing anything.
   The coordinator's results carry `build_secs` and `crates_compiled` for most jobs. The example
   adapter passes both on, so a run can show whether the cache helped. They go to the call record. The agent does not need them.

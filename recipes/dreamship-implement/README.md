@@ -24,9 +24,10 @@ The operator installs the tool once, outside any workspace, and registers what w
 drives `bs`.
 
 ```bash
-uv run python -m syn_recipe.jobs register /path/to/build-service --program bs --env HOME > registry.yaml
+uv run python -m syn_recipe.jobs register /path/to/build-service --program bs --env HOME --env BS_PLACE \
+  > registry.yaml
 
-uv run python -m syn_recipe.jobs run recipes/dreamship-implement --agent main \
+BS_PLACE=PLACE uv run python -m syn_recipe.jobs run recipes/dreamship-implement --agent main \
   --registry registry.yaml --repo AweHelm/dream-ship-os --clone CLONE --base SHA --out NEW_DIRECTORY \
   -- COMMAND
 ```
@@ -34,6 +35,9 @@ uv run python -m syn_recipe.jobs run recipes/dreamship-implement --agent main \
 For a change that can be seen, add `--visual-criteria FILE`, `--judge PROGRAM` and
 `--judge-maker NAME`. See
 [how a change is looked at](../../packages/syn-recipe/README.md#have-a-change-looked-at).
+
+`PLACE` says on which workers the builds may run: one of the values that `bs remote --help` lists
+for `--place`. Without it every build is refused.
 
 `COMMAND` starts the agent in a copy of the repository, with `tool` on its `PATH`. See
 [the package's README](../../packages/syn-recipe/README.md#give-a-job-its-tools) for what a job
