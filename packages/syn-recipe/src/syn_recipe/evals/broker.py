@@ -54,11 +54,17 @@ class Door:
             pass
 
     @contextlib.contextmanager
-    def held(self) -> Iterator[None]:
-        with self._lock:
+    def held(self, until: float | None = None) -> Iterator[None]:
+        """TimeoutError if others are still starting at ``until``, by the monotonic clock."""
+        left = -1 if until is None else max(0.0, until - time.monotonic())
+        if not self._lock.acquire(timeout=left):
+            raise TimeoutError
+        try:
             if self._why:
                 raise self._why
             yield
+        finally:
+            self._lock.release()
 
 
 @dataclass

@@ -52,11 +52,11 @@ def test_base_envoy_hardening_and_filter_order() -> None:
         "envoy.filters.http.router",
     ]
 
-    # Listener-level header_mutation strips x-forwarded-host and x-syn-tools-generation.
+    # Listener-level header_mutation strips what only Envoy or a broker may say.
     hm_cfg = http_filters[1]["typed_config"]
     assert hm_cfg["most_specific_header_mutations_wins"] is True
     removed = [m["remove"] for m in hm_cfg["mutations"]["request_mutations"] if "remove" in m]
-    assert removed == ["x-forwarded-host", "x-syn-tools-generation"]
+    assert removed == ["x-forwarded-host", "x-syn-tools-generation", "x-syn-tools-delivery"]
 
     # ext_authz must NOT forward x-forwarded-host (G1).
     ext_cfg = http_filters[2]["typed_config"]

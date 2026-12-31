@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from syn_recipe.adapters.base import Root, as_json, of_event
 from syn_recipe.capabilities import refusals
-from syn_recipe.manifest import HookEvent
+from syn_recipe.manifest import HookEvent, ToolManifest
 from syn_recipe.runtime import hook_dispatch
 
 if TYPE_CHECKING:
@@ -57,10 +57,12 @@ class GateResult:
 
 def _hook_argv(recipe: RecipeExtensions, hook: Hook) -> tuple[str, ...]:
     tool = recipe.tool(hook.run.tool)
-    command = tool.manifest.command
+    manifest = tool.manifest
+    assert isinstance(manifest, ToolManifest)  # load_recipe refuses a hook with any other
+    command = manifest.command
     if command.startswith("."):
         command = f"{{bundle}}/tools/{tool.ref}/{command.removeprefix('./')}"
-    return (command, *tool.manifest.args, *hook.run.args)
+    return (command, *manifest.args, *hook.run.args)
 
 
 def _hooks_json(recipe: RecipeExtensions, manifest: HookManifest, workspace: str) -> str:

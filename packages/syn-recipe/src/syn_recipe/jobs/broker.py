@@ -23,9 +23,12 @@ from syn_recipe.evals.broker import (
     own_secrets,
     without,
 )
-from syn_recipe.evals.sockets import answering, install_client
+from syn_recipe.evals.sockets import LONGEST_REQUEST, answering, install_client
+from syn_recipe.http_inputs import HttpBoolean, HttpInteger
+from syn_recipe.http_manifest import HttpContract, HttpOperation
+from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
 from syn_recipe.jobs.registry import BOUND
-from syn_recipe.manifest import ExitClass, Retry
+from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import ToolResult, call
 
@@ -33,7 +36,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from syn_recipe.evals.broker import Builder, Submission
+    from syn_recipe.http_inputs import HttpInput
     from syn_recipe.jobs.registry import Grant
+    from syn_recipe.manifest import Operation
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 # What a build says about its own cost. For the record, not for the agent.
@@ -43,6 +48,27 @@ _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
 _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
+
+
+def _accepts(kind: ToolInput | HttpInput, value: JsonValue) -> bool:
+    if isinstance(kind, ToolInput):
+        text = as_text(value)
+        # Whatever the pattern says: no program can be given half a character or a null.
+        return text.isprintable() and kind.accepts(text)
+    return kind.accepts(value)
+
+
+def _free(operation: Operation | HttpOperation) -> dict[str, ToolInput | HttpInput]:
+    """The inputs that the agent chooses."""
+    bound = frozenset[str]() if isinstance(operation, HttpOperation) else BOUND
+    return {name: i for name, i in operation.input.properties.items() if name not in bound}
+
+
+def _how_to_say(name: str, kind: ToolInput | HttpInput) -> str:
+    """For the list of what an operation takes. Text needs no more than its name."""
+    if isinstance(kind, HttpInteger):
+        return f"{name}:=NUMBER"
+    return f"{name}:=true|false" if isinstance(kind, HttpBoolean) else name
 
 
 def _worst(how: JsonValue) -> int:
@@ -120,15 +146,24 @@ class Ask:
 
     ref: str
     operation: str
+    # As text, for a program. What is no text is empty here, and so refused.
     inputs: tuple[tuple[str, str], ...]
+    # As they came, for a request: there a number is not the same as its digits.
+    values: JsonObject = field(default_factory=dict)
+    # False if there was something else than an object. That is not the same as no inputs.
+    has_inputs: bool = True
 
     @classmethod
     def read(cls, request: JsonObject) -> Ask:
-        inputs = as_object(request.get("inputs")).items()
+        given = request.get("inputs", {})
+        values = as_object(given)
+        inputs = values.items()
         return cls(
             as_text(request.get("tool")),
             as_text(request.get("operation")),
             tuple((name, as_text(value)) for name, value in inputs),
+            values,
+            isinstance(given, dict),
         )
 
     def in_words(self) -> str:
@@ -156,6 +191,8 @@ class Desk:
     passed: dict[str, list[str]] = field(default_factory=dict)
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
+    # The socket on which the connectors listen that only a broker reaches.
+    connectors: Path = CONNECTORS
     _writing: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -180,19 +217,16 @@ class Desk:
             raise self.broken
 
     def answer(self, request: JsonObject) -> tuple[int, JsonObject]:
+        # Before anything else: all that follows counts.
+        attempt = Attempt(time.monotonic())
         if not request:
             return 200, {"tools": self._menu()}
         ask = Ask.read(request)
-        started = time.monotonic()
-        if problem := self._problem(ask):
-            result = self._refused(ask, problem)
-            # Such a request may hold anything the agent likes, so it is only counted.
-            asked: JsonObject = {}
-        else:
-            result = self._carry_out(ask)
-            asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
+        problem = self._problem(ask)
+        result = self._refused(ask, problem) if problem else self._carry_out(ask, attempt)
+        asked = self._kept(ask, is_accepted=not problem, is_sent=attempt.is_sent)
         try:
-            self._write(asked, result, time.monotonic() - started)
+            self._write(asked, result, time.monotonic() - attempt.started)
         except OSError as err:
             # A verdict that is not on record does not count.
             self._stop(err)
@@ -202,12 +236,31 @@ class Desk:
             self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
         return 200, self._shown(ask.ref, result)
 
+    def _kept(self, ask: Ask, *, is_accepted: bool, is_sent: bool) -> JsonObject:
+        """What goes on record of a request, whatever became of it. Nothing else decides that."""
+        grant = self.grants.get(ask.ref)
+        if grant and isinstance(grant.contract, HttpContract):
+            # A name that the contract does not have is only the agent's text.
+            is_known = any(o.name == ask.operation for o in grant.contract.operations)
+            kept: JsonObject = {"tool": ask.ref}
+            if is_known:
+                kept["operation"] = ask.operation
+            if is_sent:
+                # Whoever has to look what became of it needs them.
+                kept["inputs"] = ask.values
+            return kept
+        if not is_accepted:
+            # Such a request may hold anything the agent likes, so it is only counted.
+            return {}
+        return {"tool": ask.ref, "operation": ask.operation, "inputs": {**dict(ask.inputs)}}
+
     def _menu(self) -> JsonObject:
         menu: JsonObject = {}
         for ref, grant in self.grants.items():
             operations: JsonObject = {}
-            for op in grant.contract.operations:
-                takes: list[JsonValue] = [*sorted({*op.input.properties} - BOUND)]
+            for op in grant.operations:
+                free = sorted(_free(op).items())
+                takes: list[JsonValue] = [_how_to_say(name, kind) for name, kind in free]
                 operations[op.name] = {"takes": takes, "about": op.description}
             menu[ref] = operations
         return menu
@@ -219,13 +272,51 @@ class Desk:
             return f"this job has these tools: {', '.join(sorted(self.grants))}"
         operation = next((o for o in grant.contract.operations if o.name == ask.operation), None)
         if operation is None:
-            return f"{ask.ref} can: {', '.join(op.name for op in grant.contract.operations)}"
-        free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
-        if {name for name, _ in ask.inputs} != set(free):
-            return f"{operation.name} takes exactly: {', '.join(sorted(free))}"
-        # Whatever the pattern says: no program can be given half a character or a null.
-        bad = [n for n, v in ask.inputs if not (v.isprintable() and free[n].accepts(v))]
-        return f"{operation.name} does not accept that {bad[0]}" if bad else ""
+            return f"{ask.ref} can: {', '.join(op.name for op in grant.operations)}"
+        if grant.withholds(operation):
+            return (
+                f"{operation.name} is {operation.effects.value}, which the operator does not allow"
+            )
+        return self._misfit(operation, ask)
+
+    def _misfit(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        name, free = operation.name, _free(operation)
+        if not ask.has_inputs:
+            return f"{name}: inputs has to be a JSON object"
+        if {*ask.values} != set(free):
+            takes = [_how_to_say(n, free[n]) for n in sorted(free)]
+            return f"{name} takes exactly: {', '.join(takes) or 'nothing'}"
+        return self._bad_value(operation, ask) or self._bad_request(operation, ask)
+
+    def _bad_value(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        """An input that is not what the contract says about it."""
+        free = _free(operation)
+        bad = [n for n, v in ask.values.items() if not _accepts(free[n], v)]
+        if bad:
+            how = _how_to_say(bad[0], free[bad[0]])
+            hint = "" if how == bad[0] else f": write {how}"
+            return f"{operation.name} does not accept that {bad[0]}{hint}"
+        return ""
+
+    def _bad_request(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        """Inputs that are fine by themselves, and cannot be used like this."""
+        if isinstance(operation, HttpOperation):
+            part = operation.misfit_in_path(ask.values)
+            why = "is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
+            return f"{part} {why}" if part else ""
+        # The socket may take more than this for the sake of another tool.
+        is_long = len(json.dumps(dict(ask.inputs))) > LONGEST_REQUEST
+        return f"{operation.name} does not accept that much" if is_long else ""
+
+    def _longest_request(self) -> int:
+        """Room for the free text that an operation of this job takes, however it is escaped."""
+        texts = (
+            sum(kind.most_bytes for kind in operation.input.properties.values())
+            for grant in self.grants.values()
+            if isinstance(grant.contract, HttpContract)
+            for operation in grant.contract.operations
+        )
+        return LONGEST_REQUEST + max(texts, default=0)
 
     def _refused(self, ask: Ask, why: str) -> ToolResult:
         grant = self.grants.get(ask.ref)
@@ -233,13 +324,13 @@ class Desk:
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _carry_out(self, ask: Ask) -> ToolResult:
+    def _carry_out(self, ask: Ask, attempt: Attempt) -> ToolResult:
         if self.broken:
             # What the operator installed cannot be trusted any more, and that is not only one tool.
             return self._failed(ask)
         try:
             if ask.ref not in self.builders:
-                return self._call(ask)
+                return self._call(ask, attempt)
             submission = replace(self.submission, inputs=ask.inputs)
             return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
@@ -248,9 +339,11 @@ class Desk:
             self._stop(err)
             return self._failed(ask)
 
-    def _call(self, ask: Ask) -> ToolResult:
+    def _call(self, ask: Ask, attempt: Attempt) -> ToolResult:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
         grant = self.grants[ask.ref]
+        if isinstance(grant.contract, HttpContract):
+            return self._request(grant, grant.contract, ask, attempt)
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
             self._still_good(grant.check)
             result = call(
@@ -262,6 +355,16 @@ class Desk:
                 starting=self.submission.door.held(),
             )
             self._still_good(grant.check)
+        return result
+
+    def _request(
+        self, grant: Grant, contract: HttpContract, ask: Ask, attempt: Attempt
+    ) -> ToolResult:
+        """Send what the operator's description says. No program runs, so it needs no directory."""
+        self._still_good(grant.check)
+        door = self.submission.door.held
+        result = call_http(contract, ask.operation, ask.values, self.connectors, door, attempt)
+        self._still_good(grant.check)
         return result
 
     def _failed(self, ask: Ask) -> ToolResult:
@@ -294,6 +397,9 @@ class Desk:
             "build_job": said.get("job_id"),
         }
         line |= asked | {key: said.get(key) for key in _COST}
+        grant = self.grants.get(as_text(asked.get("tool")))
+        if grant and isinstance(grant.contract, HttpContract):
+            line["status"] = result.status
         with self._writing, self.record.open("a") as record:
             record.write(json.dumps(line) + "\n")
 
@@ -301,7 +407,7 @@ class Desk:
     def open(self, place: int, python: str) -> Iterator[None]:
         """Answer until the block ends, for whoever runs ``tool`` in this directory."""
         install_client(place, "tool", python)
-        with answering(place, "tool.sock", self.answer):
+        with answering(place, "tool.sock", self.answer, self._longest_request()):
             try:
                 yield
             finally:

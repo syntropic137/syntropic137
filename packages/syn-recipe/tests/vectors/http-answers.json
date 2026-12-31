@@ -1,0 +1,44 @@
+{
+  "schema": "apss.http-answer-vectors/v1",
+  "statuses": [
+    {
+      "status": 200,
+      "class": "pass",
+      "retry": "never"
+    },
+    {
+      "status": 204,
+      "class": "pass",
+      "retry": "never"
+    },
+    {
+      "status": 404,
+      "class": "fail",
+      "retry": "after-change"
+    }
+  ],
+  "cases": [
+    {"name": "an object", "status": 200, "body": "{\"a\": 1}", "class": "pass"},
+    {"name": "an array", "status": 200, "body": "[]", "class": "pass"},
+    {"name": "a text", "status": 200, "body": "\"ok\"", "class": "pass"},
+    {"name": "null is a value", "status": 200, "body": "null", "class": "pass"},
+    {"name": "white space around the value", "status": 200, "body": " \r\n{}\n", "class": "pass"},
+    {"name": "a listed failure", "status": 404, "body": "{\"error\": \"none\"}", "class": "fail"},
+    {"name": "a listed failure without JSON", "status": 404, "body": "<html></html>", "class": "unknown"},
+    {"name": "a listed failure without a body", "status": 404, "body": "", "class": "unknown"},
+    {"name": "204 without a body", "status": 204, "body": "", "class": "pass"},
+    {"name": "204 with a body", "status": 204, "body": "{}", "class": "unknown"},
+    {"name": "204 with white space", "status": 204, "body": "\n", "class": "unknown"},
+    {"name": "an empty body", "status": 200, "body": "", "class": "unknown"},
+    {"name": "only white space", "status": 200, "body": " ", "class": "unknown"},
+    {"name": "two values", "status": 200, "body": "{} {}", "class": "unknown"},
+    {"name": "an answer that was cut off", "status": 200, "body": "{\"a\": ", "class": "unknown"},
+    {"name": "NaN is not JSON", "status": 200, "body": "NaN", "class": "unknown"},
+    {"name": "Infinity is not JSON", "status": 200, "body": "{\"a\": Infinity}", "class": "unknown"},
+    {"name": "a status that is not listed", "status": 500, "body": "{}", "class": "unknown"},
+    {"name": "a success that is not listed", "status": 202, "body": "{}", "class": "unknown"},
+    {"name": "a redirect is an answer, and is not followed", "status": 302, "body": "{}", "class": "unknown"},
+    {"name": "no whole answer", "status": null, "body": null, "class": "unknown"},
+    {"name": "not UTF-8", "status": 200, "body_hex": "22ff22", "class": "unknown"}
+  ]
+}

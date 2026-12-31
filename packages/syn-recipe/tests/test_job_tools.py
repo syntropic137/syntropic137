@@ -24,10 +24,12 @@ import pytest
 import yaml
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals import broker as evals_broker
 from syn_recipe.evals import trees
 from syn_recipe.evals.broker import Door, RequestRefusedError, Submission, clean, without
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
+from syn_recipe.jobs import run as jobs_run
 from syn_recipe.jobs.broker import Ask, Desk, _Cleaning
 from syn_recipe.jobs.registry import Grant, NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
@@ -36,8 +38,10 @@ from syn_recipe.tools import call
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
     from syn_recipe.evals.broker import Builder
+    from syn_recipe.jobs.http_call import Attempt
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tools import ToolResult
 
@@ -368,6 +372,19 @@ print(json.dumps({
 """
 
 
+def _watch_commits(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Which module committed the workspace, each time that one does."""
+    made: list[str] = []
+    for module in (evals_broker, jobs_run):
+
+        def commit(*args: object, _module: ModuleType = module, **kwargs: object) -> str:
+            made.append(_module.__name__)
+            return trees.commit_tree(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(module, "commit_tree", commit)
+    return made
+
+
 def test_a_tool_without_a_binding_answers_and_proves_nothing(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -378,6 +395,7 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(
         real(desk, asked, result, seconds)
 
     monkeypatch.setattr(Desk, "_write", write)
+    commits = _watch_commits(monkeypatch)
     operation = _takes(["find", "{query}", "{limit}"], "query", "limit")
     _install(setup, operation, "none", LOOKUP)
     done = run(setup.order(f"tool builder test query=a/b limit=5 > {setup.root}/said"))
@@ -393,6 +411,8 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(
     assert data["found"] == [{"link": "https://[removed]@example.org/x", "n": 3, "ok": None}]
     # Its pass is about no files, whatever commit it names.
     assert (done["exit_code"], done["passed"], desks[0].passed) == (0, [], {})
+    # None was made for the call, only the one that every job ends with.
+    assert commits == ["syn_recipe.jobs.run"]
     (record,) = setup.calls()
     assert (record["outcome"], record["inputs"]) == ("pass", {"query": "a/b", "limit": "5"})
     assert (record["commit"], record["build_job"], record["build_secs"]) == (None, None, None)
@@ -579,9 +599,9 @@ def test_nothing_starts_if_the_job_ends_during_the_check(
     _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds, tool)
     order, real = setup.order(f"tool builder test query=a > {setup.root}/said"), Desk._carry_out
 
-    def carry_out(desk: Desk, ask: Ask) -> ToolResult:
+    def carry_out(desk: Desk, ask: Ask, attempt: Attempt) -> ToolResult:
         monkeypatch.setattr(Grant, "check", lambda _: desk.submission.end())
-        return real(desk, ask)
+        return real(desk, ask, attempt)
 
     monkeypatch.setattr(Desk, "_carry_out", carry_out)
     run(order)
@@ -693,7 +713,12 @@ def test_a_build_takes_the_inputs_of_its_contract(setup: Setup) -> None:
     names = ("repo", "sha", "package", "filter")
     operation = _takes(["test", "{repo}@{sha}", "{package}", "{filter}"], *names)
     script = BUILDER.format(python=sys.executable).partition("\n")[2]
-    script = script.replace("target, package = ", "target, package, _ = ")
+    given = "operation, target, package = sys.argv[1:]\n"
+    assert given in script
+    # Any other filter ends without a report, and so without a pass.
+    checked = "operation, target, package, chosen = sys.argv[1:]\n"
+    checked += "if chosen != 'a': sys.exit(f'the filter is {chosen}')\n"
+    script = script.replace(given, checked)
     _install(setup, operation, "workspace-commit", script)
     listed = f"tool > {setup.root}/menu; tool builder test package=core; "
     build = f"echo good > value.txt; tool builder test package=core filter=a > {setup.root}/said"
