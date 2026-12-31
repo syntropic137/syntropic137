@@ -244,7 +244,11 @@ class KeptProgram:
         return True
 
     def _stop(self) -> None:
-        """The keeper ends the tool, and whatever that started, before it ends itself."""
+        """The keeper ends the tool, and whatever that started, before it ends itself.
+
+        If the keeper was killed, the tool is not our child, so we can kill it and not wait for its
+        end. It may need a moment more. That is enough, because this call has no verdict and no file.
+        """
         if not self._has_gone(0):
             self._keeper.terminate()
         if not self._has_gone(_KEEPER_LIMIT_S):

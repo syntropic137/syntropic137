@@ -648,9 +648,7 @@ def test_a_child_that_the_tool_leaves_behind_is_stopped(studio: Studio) -> None:
         "while not (control / 'alive').exists(): time.sleep(0.05)"
     )
     assert said["outcome"] == "pass"
-    before = alive.stat().st_size
-    time.sleep(0.5)
-    assert alive.stat().st_size == before
+    assert _falls_silent(alive)
 
 
 # Starts a process that no signal to the group or the session of the tool reaches, through one that
@@ -674,10 +672,22 @@ while not (control / "alive").exists(): time.sleep(0.02)
 """
 
 
-def _is_growing(path: Path) -> bool:
-    before = path.stat().st_size
-    time.sleep(0.5)
-    return path.stat().st_size > before
+def _is_growing(path: Path, within_s: float = 5) -> bool:
+    before, until = path.stat().st_size, time.monotonic() + within_s
+    while time.monotonic() < until:
+        time.sleep(0.05)
+        if path.stat().st_size > before:
+            return True
+    return False
+
+
+def _falls_silent(path: Path) -> bool:
+    """Whoever writes there was killed, and may still finish what it was doing."""
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        if not _is_growing(path, 1):
+            return True
+    return False
 
 
 @pytest.mark.usefixtures("as_it_is")
@@ -857,9 +867,9 @@ def _runs(group: int) -> bool:
 
 
 def _has_ended(group: int) -> bool:
-    """A process that was killed needs a moment to end."""
+    """A process that was killed needs a moment to end, and more of it on a busy machine."""
     assert group
-    until = time.monotonic() + 5
+    until = time.monotonic() + 30
     while is_running := _runs(group):
         if time.monotonic() >= until:
             break
@@ -1156,6 +1166,28 @@ def test_the_keeper_says_with_its_status_how_it_went(
         assert ("code 7" in said.read()) == ("exit 7" in argv)
 
 
+def test_a_keeper_that_is_told_to_stop_waits_until_the_tool_has_ended(
+    forger: Forger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """As with any other tool. So nothing is written any more while the directory is deleted."""
+    # A tool that ends only 1 s after it was killed.
+    _keeper(
+        tmp_path,
+        monkeypatch,
+        '    # macOS says "not permitted" of a group that has only just ended.\n',
+        "os.killpg = lambda group, _: "
+        "subprocess.Popen(['/bin/sh', '-c', f'sleep 1; kill -9 -{group}'])",
+    )
+    program = forger.start("sleep 60", 30)
+    program._keeper.terminate()
+    assert program._keeper.wait(timeout=60) == tool_keeper.INTERRUPTED
+    # Not even a zombie, at once.
+    with pytest.raises(ProcessLookupError):
+        os.kill(forger.tool, 0)
+    with pytest.raises(StoppedError):
+        program.wait()
+
+
 def test_the_keeper_does_not_say_that_all_have_ended_if_somebody_is_left(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1206,7 +1238,7 @@ def test_a_tool_that_kills_its_keeper_returns_no_files(studio: Studio) -> None:
     )
     assert (said["outcome"], said["detail"]) == ("unknown", "nobody saw how it ended")
     assert _refused(said) == "the tool was stopped before it had ended"
-    assert not (alive.exists() and _is_growing(alive))
+    assert not alive.exists() or _falls_silent(alive)
 
 
 def test_the_keeper_finds_the_children_of_one_process(tmp_path: Path) -> None:

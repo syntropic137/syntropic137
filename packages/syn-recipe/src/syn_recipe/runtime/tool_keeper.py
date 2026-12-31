@@ -138,6 +138,9 @@ def main() -> int:
         os.killpg(tool.pid, signal.SIGKILL)
     is_empty = is_adopting and end_all()
     if not has_seen_it_end:
+        # Killed is not yet ended, and only its parent can wait for that. ``end_all`` did already.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            tool.wait(timeout=0 if is_adopting else END_LIMIT_S)
         return INTERRUPTED
     if not is_adopting:
         return CANNOT_KNOW
