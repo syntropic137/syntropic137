@@ -4,22 +4,28 @@ from __future__ import annotations
 
 import contextlib
 import json
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.broker import RequestRefusedError, build_workspace, for_the_agent
+from syn_recipe.evals.broker import (
+    RequestRefusedError,
+    build_workspace,
+    clean,
+    for_the_agent,
+)
 from syn_recipe.evals.sockets import answering, install_client
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
-from syn_recipe.tools import ToolResult
+from syn_recipe.tools import ToolResult, call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
-    from pathlib import Path
 
     from syn_recipe.evals.broker import Builder, Submission
     from syn_recipe.jobs.registry import Grant
@@ -27,6 +33,8 @@ if TYPE_CHECKING:
 
 # What a build says about its own cost. For the record, not for the agent.
 _COST = ("build_secs", "crates_compiled")
+# An answer that is nested deeper than this is cut there.
+_DEEPEST = 32
 
 
 def _worst(how: JsonValue) -> int:
@@ -43,6 +51,19 @@ def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     if "unfinished_tests" in data:
         listed["unfinished_tests"] = [clean(name) for name in as_texts(data["unfinished_tests"])]
     return listed
+
+
+def _cleaned(value: JsonValue, depth: int = 0) -> JsonValue:
+    """The same answer, without what looks like a secret."""
+    if isinstance(value, str):
+        return clean(value, ())
+    if not isinstance(value, dict | list):
+        return value
+    if depth == _DEEPEST:
+        return "[nested too deep]"
+    if isinstance(value, list):
+        return [_cleaned(item, depth + 1) for item in value]
+    return {clean(name, ()): _cleaned(item, depth + 1) for name, item in value.items()}
 
 
 @dataclass(frozen=True)
@@ -62,6 +83,15 @@ class Ask:
             tuple((name, as_text(value)) for name, value in inputs),
         )
 
+    def in_words(self) -> str:
+        """For the list of what passed. A lone package needs no name."""
+        inputs = dict(self.inputs)
+        if [*inputs] == ["package"]:
+            said = [inputs["package"]]
+        else:
+            said = [f"{name}={value}" for name, value in sorted(inputs.items())]
+        return " ".join((self.ref, self.operation, *said))
+
 
 @dataclass
 class Desk:
@@ -69,7 +99,7 @@ class Desk:
 
     job: str
     grants: Mapping[str, Grant]
-    # One for each tool, all with the same checkout and turn.
+    # One for each tool that builds the workspace, all with the same checkout and turn.
     builders: Mapping[str, Builder]
     submission: Submission
     # One line of JSON for each call (D5).
@@ -90,7 +120,7 @@ class Desk:
             # Such a request may hold anything the agent likes, so it is only counted.
             asked: JsonObject = {}
         else:
-            result = self._build(ask)
+            result = self._carry_out(ask)
             asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
         try:
             self._write(asked, result, time.monotonic() - started)
@@ -98,8 +128,8 @@ class Desk:
             # A verdict that is not on record does not count.
             self.broken = err
             result = self._failed(ask)
-        if result.outcome is ExitClass.PASS:
-            about = f"{ask.ref} {ask.operation} {dict(ask.inputs)['package']}"
+        if result.outcome is ExitClass.PASS and ask.ref in self.builders:
+            about = ask.in_words()
             self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
         return 200, self._shown(ask.ref, result)
 
@@ -134,15 +164,32 @@ class Desk:
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _build(self, ask: Ask) -> ToolResult:
-        submission = replace(self.submission, package=dict(ask.inputs)["package"])
+    def _carry_out(self, ask: Ask) -> ToolResult:
         try:
+            if ask.ref not in self.builders:
+                return self._call(ask)
+            submission = replace(self.submission, inputs=ask.inputs)
             return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
             return self._refused(ask, str(err))
         except Exception as err:
             self.broken = err
             return self._failed(ask)
+
+    def _call(self, ask: Ask) -> ToolResult:
+        """Run a tool that has nothing to do with the workspace, in an empty directory."""
+        if self.submission.is_over.is_set():
+            msg = "the job is over"
+            raise RequestRefusedError(msg)
+        grant = self.grants[ask.ref]
+        with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
+            # Right before it runs, and again before its answer counts.
+            grant.check()
+            result = call(
+                grant.tool, ask.operation, dict(ask.inputs), cwd=Path(empty), env=grant.env()
+            )
+            grant.check()
+        return result
 
     def _failed(self, ask: Ask) -> ToolResult:
         """The operator's side failed. The job is stopped for it, and the agent told nothing."""
@@ -152,11 +199,17 @@ class Desk:
     def _shown(self, ref: str, result: ToolResult) -> JsonObject:
         if not result.data:
             return result.as_json()
-        clean = self.builders[ref].clean
-        data = for_the_agent(result.data, clean) | _tests_in(result.data, clean)
-        return result.as_json() | {"detail": clean(result.detail), "data": data}
+        builder = self.builders.get(ref)
+        if builder is None:
+            data = _cleaned(result.data)
+        else:
+            data = for_the_agent(result.data, builder.clean)
+            data |= _tests_in(result.data, builder.clean)
+        return result.as_json() | {"detail": clean(result.detail, ()), "data": data}
 
     def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> None:
+        # Another kind of tool may use the same names for something else.
+        said = result.data if asked.get("tool") in self.builders else {}
         line: JsonObject = {
             "schema": "syn137.tool-call/v1",
             "job": self.job,
@@ -166,10 +219,10 @@ class Desk:
             # Why something is refused can name a file, and so say whatever the agent likes.
             "detail": "" if result.outcome is ExitClass.REFUSED else result.detail,
             "seconds": round(seconds, 1),
-            "commit": result.data.get("commit"),
-            "build_job": result.data.get("job_id"),
+            "commit": said.get("commit"),
+            "build_job": said.get("job_id"),
         }
-        line |= asked | {key: result.data.get(key) for key in _COST}
+        line |= asked | {key: said.get(key) for key in _COST}
         with self._writing, self.record.open("a") as record:
             record.write(json.dumps(line) + "\n")
 

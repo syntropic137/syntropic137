@@ -3192,7 +3192,7 @@ def test_the_broker_answers_on_a_socket_that_ends_with_the_trial(
     place = tmp_path / ("a" * 120) / "bin"
     (tmp_path / ("t" * 120)).mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / ("t" * 120)))
-    submission = Submission(tmp_path, "base", (), "pkg", ("test",))
+    submission = Submission(tmp_path, "base", (), (), ("test",))
     # The broker refuses this operation before it needs a builder.
     builder = cast("Builder", None)
     with serve(builder, submission, place, sys.executable) as client:

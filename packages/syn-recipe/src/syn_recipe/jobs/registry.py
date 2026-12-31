@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")]
 
-# What the broker fills in, and what is left for the agent (D3).
+# What the broker fills in (D3). The agent never chooses an input with one of these names, and
+# every other input is its own.
 BOUND = frozenset({"repo", "sha"})
-FREE = frozenset({"package"})
 
 
 class NotSettledError(RecipeError):
@@ -47,8 +47,9 @@ class Registration(Strict):
     digest: Sha256
     # Programs on PATH that it starts, and the digest of each file.
     programs: dict[Name, Sha256] = Field(default_factory=dict)
-    # The only kind so far: the broker commits the workspace, and binds repo and sha to that.
-    binds: Literal["workspace-commit"]
+    # workspace-commit: the broker commits the workspace, and binds repo and sha to that. A pass
+    # is proof for that commit. none: a call is only that, and proves nothing about the files.
+    binds: Literal["none", "workspace-commit"]
     # Names of variables of the operator that the tool gets, besides PATH.
     env: tuple[Name, ...] = ()
 
@@ -75,6 +76,10 @@ class Grant:
     tool: Tool
     contract: ToolContract
     registration: Registration
+
+    @property
+    def builds(self) -> bool:
+        return self.registration.binds == "workspace-commit"
 
     def env(self) -> dict[str, str]:
         names = ("PATH", *self.registration.env)
@@ -166,16 +171,24 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
             else f"the recipe and the registry disagree on what {wanted.id} {wanted.version} is"
         )
         raise NotSettledError(msg)
-    _check_runnable(tool, contract)
+    _check_runnable(tool, contract, registration)
     return Grant(asked.ref, tool, contract, registration)
 
 
-def _check_runnable(tool: Tool, contract: ToolContract) -> None:
+def _check_runnable(tool: Tool, contract: ToolContract, registration: Registration) -> None:
     if not tool.manifest.command.startswith("./"):
         # It runs among the agent's files, and an interpreter could load a module from there.
         msg = f"{contract.id}: the command of a registered tool has to be a file in its folder"
         raise NotSettledError(msg)
     for operation in contract.operations:
-        if set(operation.input.properties) != BOUND | FREE:
-            msg = f"{contract.id} {operation.name}: has to take exactly repo, sha and package"
+        bound = BOUND & {*operation.input.properties}
+        if registration.binds == "workspace-commit" and bound != BOUND:
+            msg = f"{contract.id} {operation.name}: has to take repo and sha"
+            raise NotSettledError(msg)
+        if registration.binds == "none" and bound:
+            # Most likely a build tool. The agent could name a commit that is not its own.
+            msg = (
+                f"{contract.id} {operation.name}: takes {min(bound)}, which only the "
+                "broker may fill in; register it with binds: workspace-commit"
+            )
             raise NotSettledError(msg)

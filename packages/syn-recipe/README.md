@@ -94,8 +94,13 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
   recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
-- **The agent picks only what the contract leaves open.** The broker commits the files as they are
-  and fills in the repository and that commit.
+- **The agent picks only what the contract leaves open.** For a tool that is registered with
+  `binds: workspace-commit`, the broker commits the files as they are and fills in `repo` and
+  `sha`. Every other input in the contract is the agent's.
+- **A tool that builds nothing** is registered with `--binds none`: a search, a ticket, a status.
+  It runs in an empty directory and the agent gets its whole answer, cleaned of what looks like a
+  secret. Its `pass` means that the call worked, so it never appears under `passed`. Its contract
+  may not have an input named `repo` or `sha`: that would let an agent name a commit of others.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
   could not be read, with what the build cost. **`job.json`** has the
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,

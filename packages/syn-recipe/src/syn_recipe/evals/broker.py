@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
+# Names and values that go into a call, without what the broker fills in itself.
+type Inputs = tuple[tuple[str, str], ...]
 
 _GIT_ESCAPES = {
     ord(char): f"\\{name}" for char, name in zip('\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True)
@@ -70,7 +72,7 @@ class Builder:
     def build(
         self,
         operation: str,
-        package: str,
+        inputs: Inputs,
         commit: str,
         keep: Callable[[ToolResult], None] | None = None,
     ) -> ToolResult:
@@ -78,13 +80,13 @@ class Builder:
         with self.turn:
             started = time.monotonic()
             check_out(commit, self.checkout)
-            inputs = {"repo": self.repo, "sha": commit, "package": package}
+            asked = dict(inputs) | {"repo": self.repo, "sha": commit}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
-            result = call(self.tool, operation, inputs, cwd=self.checkout, env=self.env)
+            result = call(self.tool, operation, asked, cwd=self.checkout, env=self.env)
             self.times.append((started, time.monotonic()))
             self.unchanged()
-            checked = self._checked(result, commit, package, keep)
+            checked = self._checked(result, commit, inputs, keep)
             # The runner chose every input, whichever side refuses them.
             is_refused = checked.outcome is ExitClass.REFUSED
             self.refused += is_refused
@@ -113,7 +115,7 @@ class Builder:
         self,
         result: ToolResult,
         commit: str,
-        package: str,
+        inputs: Inputs,
         keep: Callable[[ToolResult], None] | None,
     ) -> ToolResult:
         """A verdict counts only if it is about this commit and comes from a job of its own."""
@@ -122,7 +124,7 @@ class Builder:
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
             checked = replace(result, data=self._kept(result, commit, "outcome", "reason", *_SPENT))
-        elif problem := self._problem(result, commit, package, job if is_plain else ""):
+        elif problem := self._problem(result, commit, inputs, job if is_plain else ""):
             checked = replace(
                 result,
                 outcome=ExitClass.NO_VERDICT,
@@ -153,10 +155,11 @@ class Builder:
         sent: JsonObject = {"commit": commit}
         return sent | {key: result.data[key] for key in keys if key in result.data}
 
-    def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
+    def _problem(self, result: ToolResult, commit: str, inputs: Inputs, job: str) -> str:
         data = result.data
-        subject = (data.get("repo"), data.get("commit"), data.get("packages"))
-        if subject != (self.repo, commit, [package]):
+        packages = [value for name, value in inputs if name == "package"]
+        is_other = bool(packages) and data.get("packages") != packages
+        if is_other or (data.get("repo"), data.get("commit")) != (self.repo, commit):
             return "the report does not name the commit it was asked for"
         # Both spellings are in use, and a tool may pass on what its service says.
         if any(data.get(key, result.operation) != result.operation for key in ("operation", "op")):
@@ -179,7 +182,7 @@ class Submission:
     workspace: Path
     base: str
     leave_out: tuple[str, ...]
-    package: str
+    inputs: Inputs
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
     # Where to read exactly the files to commit, if not in the workspace itself.
@@ -402,7 +405,7 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
             if submission.is_over.is_set():
                 msg = "the trial is over"
                 raise RequestRefusedError(msg)
-            return builder.build(operation, submission.package, commit)
+            return builder.build(operation, submission.inputs, commit)
     except BadFilesError as err:
         raise RequestRefusedError(builder.clean(str(err))) from err
     except InvalidCallError as err:

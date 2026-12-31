@@ -329,6 +329,115 @@ def test_a_job_that_does_not_fit_the_registry_never_starts(
     assert not (setup.root / "out").exists()
 
 
+def _takes(argv: list[str], *names: str) -> dict[str, object]:
+    word = {"type": "string", "pattern": "[A-Za-z0-9/=-]+"}
+    inputs = INPUT | {"required": [*names], "properties": dict.fromkeys(names, word)}
+    return CONTRACT["operations"][0] | {"argv": argv, "input": inputs}  # type: ignore[index]
+
+
+def _install(setup: Setup, operation: dict[str, object], binds: str, script: str = "") -> None:
+    """Both the recipe and the operator have a tool with this operation."""
+    (setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", operations=[operation]))
+    setup.ask(operations=[operation])
+    if script:
+        (setup.installed / "build.py").write_text(f"#!{sys.executable}\n{script}")
+    setup.register(binds=binds)
+
+
+# A tool that has nothing to do with the workspace. It says what it was given and where it ran.
+LOOKUP = """
+import json, os, sys
+print(json.dumps({
+    "asked": sys.argv[1:], "files": os.listdir(), "env": sorted(os.environ),
+    "commit": "c" * 40, "job_id": "job-7", "build_secs": 9,
+    "found": [{"link": "https://me:hunter2@example.org/x", "n": 3, "ok": None}],
+}))
+"""
+
+
+def test_a_tool_without_a_binding_answers_and_proves_nothing(setup: Setup) -> None:
+    operation = _takes(["find", "{query}", "{limit}"], "query", "limit")
+    _install(setup, operation, "none", LOOKUP)
+    done = run(setup.order(f"tool builder test query=a/b limit=5 > {setup.root}/said"))
+    said = setup.said()
+    data = said["data"]
+    assert isinstance(data, dict)
+    assert (said["outcome"], data["asked"]) == ("pass", ["find", "a/b", "5"])
+    # It runs in a place of its own, which does not stay.
+    assert data["files"] == []
+    assert not [path.name for path in (setup.root / "out").iterdir() if "call-" in path.name]
+    assert "PRIVATE_THING" not in data["env"]
+    # The whole answer is shown, but for what looks like a secret.
+    assert data["found"] == [{"link": "https://[removed]@example.org/x", "n": 3, "ok": None}]
+    # Its pass is about no files, whatever commit it names.
+    assert (done["exit_code"], done["passed"]) == (0, [])
+    (record,) = setup.calls()
+    assert (record["outcome"], record["inputs"]) == ("pass", {"query": "a/b", "limit": "5"})
+    assert (record["commit"], record["build_job"], record["build_secs"]) == (None, None, None)
+
+
+def test_a_tool_without_a_binding_that_changes_ends_the_job(setup: Setup) -> None:
+    _install(setup, _takes(["{query}"], "query"), "none", LOOKUP)
+    script = f"echo x > {setup.installed}/more; tool builder test query=a > {setup.root}/said"
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(script))
+    assert setup.said()["detail"] == "the broker failed"
+
+
+def test_an_answer_that_is_nested_too_deep_is_cut(setup: Setup) -> None:
+    script = "print('{\"a\": ' + '[' * 200 + '\"bottom\"' + ']' * 200 + '}')"
+    _install(setup, _takes(["{query}"], "query"), "none", script)
+    run(setup.order(f"tool builder test query=a > {setup.root}/said"))
+    said = json.dumps(setup.said())
+    assert "nested too deep" in said
+    assert "bottom" not in said
+
+
+def test_a_build_takes_the_inputs_of_its_contract(setup: Setup) -> None:
+    names = ("repo", "sha", "package", "filter")
+    operation = _takes(["test", "{repo}@{sha}", "{package}", "{filter}"], *names)
+    script = BUILDER.format(python=sys.executable).partition("\n")[2]
+    script = script.replace("target, package = ", "target, package, _ = ")
+    _install(setup, operation, "workspace-commit", script)
+    listed = f"tool > {setup.root}/menu; tool builder test package=core; "
+    build = f"echo good > value.txt; tool builder test package=core filter=a > {setup.root}/said"
+    done = run(setup.order(listed + build))
+    assert '"takes": ["filter", "package"]' in json.dumps(setup.said("menu"))
+    assert setup.calls()[0]["outcome"] == "refused"
+    # A build of only some tests proves less, so the list says what was asked for.
+    assert done["passed"] == ["builder test filter=a package=core"]
+
+
+def test_a_build_without_a_package_still_has_to_name_its_commit(setup: Setup) -> None:
+    operation = _takes(["test", "{repo}@{sha}", "{suite}"], "repo", "sha", "suite")
+    _install(setup, operation, "workspace-commit")
+    build = f"echo good > value.txt; tool builder test suite=all > {setup.root}/said; true"
+    assert run(setup.order(build))["passed"] == ["builder test suite=all"]
+    shutil.rmtree(setup.root / "out")
+    script = (setup.installed / "build.py").read_text().replace('"commit": sha', '"commit": "x"')
+    (setup.installed / "build.py").write_text(script)
+    setup.register()
+    assert run(setup.order(build))["passed"] == []
+    assert "does not name the commit" in str(setup.said()["detail"])
+
+
+@pytest.mark.parametrize(
+    ("binds", "names", "says"),
+    [
+        ("workspace-commit", ("package",), "has to take repo and sha"),
+        ("workspace-commit", ("sha", "package"), "has to take repo and sha"),
+        ("none", ("repo", "query"), "takes repo, which only the broker may fill in"),
+        ("none", ("sha",), "takes sha, which only the broker may fill in"),
+    ],
+)
+def test_a_binding_that_does_not_fit_the_inputs_is_refused(
+    setup: Setup, binds: str, names: tuple[str, ...], says: str
+) -> None:
+    _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds)
+    with pytest.raises(NotSettledError, match=says):
+        run(setup.order("true"))
+
+
 def test_the_program_behind_a_contract_may_be_a_newer_one(setup: Setup) -> None:
     setup.ask(implementation={"version": "0.9.0"})
     setup.register(programs={"git": file_digest(Path(str(shutil.which("git"))))})
@@ -685,6 +794,9 @@ def test_register_prints_a_registry_that_works(setup: Setup) -> None:
     setup.registry.write_text(ran.stdout)
     grants = settle(load_recipe(setup.recipe), "main", setup.registry)
     assert [*grants] == ["builder"]
+    assert grants["builder"].builds
+    ran = subprocess.run([*command, "--binds", "none"], capture_output=True, text=True, check=True)
+    assert '"binds": "none"' in ran.stdout
 
 
 def test_the_platform_names_no_tool() -> None:
