@@ -123,8 +123,53 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.
-- **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
-  did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+- **Exit code:** 0 if the command succeeded, something passed for the final files, and the visual
+  check below is not in the way. 3 if one of the last two is not so, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+
+### Have a change looked at
+
+A recipe with a `visual-check.yaml` says which changes can be seen. The file has to be in `extra_paths`
+of `recipe.yaml`, and [the DreamShip recipe](../../recipes/dreamship-implement/visual-check.yaml) is an
+example. After the agent has ended, code compares that list with the changed files. If one of them can
+be seen, the job counts as done only after a judge has looked at pictures of exactly the final files
+([ADR-082](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md), D8).
+
+```bash
+uv run python -m syn_recipe.jobs run ... --visual-criteria WANTED.txt --judge PROGRAM -- COMMAND
+```
+
+`WANTED.txt` has what the task wants to be seen, one thing in each line, at most 20. `job.json` has the
+result under `visual`:
+
+```json
+{
+  "schema": "syn137.visual/v1", "needed": true, "outcome": "FAIL", "commit": "<the final files>",
+  "because": ["site/page.css"], "because_in_all": 1, "problems": [], "broken_surfaces": [],
+  "pictures": [{"label": "P01", "surface": "site", "kind": "still", "names": ["home.png"],
+                "sha256": "...", "shows": "...", "defects": ["the title is cut off"]}],
+  "videos": [{"surface": "site", "name": "tour.mp4", "sha256": "...", "frames": 3}],
+  "criteria": [{"criterion": "...", "met": "yes", "reason": "...", "pictures": ["<sha256>"]}],
+  "passed_over": 0, "judged_by": {"program": "ask-a-model", "sha256": "...", "tries": 1}
+}
+```
+
+- `outcome` is `PASS`, `FAIL` or `UNMEASURED`, and `null` only if `needed` is false. `UNMEASURED` is
+  never a pass, and `problems` says what was missing. `judged_by` is `null` if no judge was asked, or
+  if it gave no answer that counts. `NEW_DIRECTORY/files` has the bytes of each picture under its
+  SHA-256.
+- **The capture tool** returns for each surface at least one screenshot (PNG, 8 bits, RGB or RGBA, not
+  interlaced, at most 4,000,000 points), a video (`NAME.mp4` or `NAME.webm`), and at least 3 frames of
+  each video, named `NAME-frame-01.png`, `NAME-frame-02.png` and so on. It is registered with
+  `workspace-commit` and `--may-return-files`, so its report has to name the repository, the commit and
+  a new job id, like that of a build.
+- **The judge** is a program of yours. It gets one JSON object on stdin, with `instructions`, `material`
+  and `pictures` (each with `name` and `path`), shows all of that to a model, and prints the model's
+  answer and nothing else. It has `PATH`, `HOME` and the locale, and no other variable. It has 15
+  minutes. An answer in the wrong form is asked for again, twice at most. An answer that you do not like
+  is not. **There is no such program for a real model here yet.**
+- A judge can be wrong, and nobody has tried yet how often. It is not checked that it comes from another
+  maker than the agent.
+- On macOS no tool returns files, so there every change that can be seen is `UNMEASURED`.
 
 ### When something else starts the agent
 

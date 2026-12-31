@@ -181,6 +181,62 @@ agent gains nothing, because its own code made the picture. For a judge it is un
 the diff. Whoever opens a video uses a decoder on bytes that an agent's code made. A page that shows
 these files has to send them with a fixed type and `nosniff`, and never from the platform's own origin.
 
+### D8. A change that can be seen is looked at before it counts
+
+Tests do not see that a text is cut off. So a recipe can declare a **visual check**, in
+`visual-check.yaml`: which changed files can be seen, which operation shows them (D7), and what always
+has to be true of them. The check is at the end of the job, in the code around the agent
+(`jobs/visual.py`, for `run` and for `live`), for one reason: only there are the final files known,
+and nothing the agent says is read.
+
+| Place | Why not there |
+|---|---|
+| A prompt, also one of its own phase | Then an agent decides whether it happened |
+| A command phase in `workflow.yaml` (ADR-078) | It is code, but it has a new workspace, and neither the calls nor the bytes that the broker kept. And a recipe has to work without the platform |
+| A stop hook of the recipe | It runs beside the agent, which can change its history, and it cannot reach the broker. `jobs run` runs no hooks yet |
+| **The end of the job** | The broker already knows the commit, each call about it and the bytes that were returned |
+
+**1. Code decides that it is needed.** It compares the paths that differ between the base and the final
+commit with the recipe's list. A file that can be seen and that no surface shows is `UNMEASURED`.
+
+**2. The pictures are those the agent was given.** The agent calls the operation itself, so that it can
+look and correct its work. At the end only calls count that are about exactly the final commit, whose
+files were taken, and all of whose files the agent fetched. The alternative was a call of our own after
+the agent has ended. It costs a second remote build for each job, and an agent that never looked would
+get through. The price is that an agent that forgets to look has to be run again.
+
+**3. Asking again does not help.** For each surface the last call about the commit has to be complete.
+Every other complete call counts too, with all its pictures. So nobody can repeat a call until a defect
+that comes and goes is gone. Calls that were not complete are counted in the record.
+
+**4. What there has to be:** for each surface a screenshot, a video, and at least three frames of each
+video, as `NAME-frame-01.png` and so on beside `NAME.mp4`. The capture tool makes the frames. It has a
+video encoder anyway, and neither the workspace nor the platform needs one. That the frames are from
+that video is the tool's word. Pictures have to be PNG as browsers write it, because code reads every
+point to find out whether it is blank, and there is no decoder for JPEG here.
+
+**5. A judge says what it sees, code works out what follows.** The operator names a program that brings
+one request to a model. It gets the criteria of the task and the recipe and the pictures, under names
+of ours. It gets no diff, no report and no word of the agent or the tool. It has to speak about every
+picture and every criterion exactly once. **It also has to read a number from a picture that is made
+for this one request.** A harness that cannot look at pictures cannot do that, whatever it claims. This
+is how the rule holds for every harness, without a list of which can see.
+
+| Outcome | When |
+|---|---|
+| `PASS` | Everything was there, every criterion is met, and no picture shows a defect |
+| `FAIL` | The judge saw a defect or a criterion that is not met, or the tool says that the surface broke |
+| `UNMEASURED` | Anything is missing: the tool, the criteria, the judge, a picture, its bytes, an answer in the right form, or an answer to "is this met?" |
+
+The outcome is in `job.json` under `visual`, with the commit and the SHA-256 of each picture and video.
+`jobs run` ends with 0 only if it is `PASS` or the check is not needed.
+
+**The tool may be missing.** D2 refuses a job whose tool is not registered. The tool of the visual check
+is the one exception, or no job of the recipe could run before that tool exists. If it is not registered,
+the agent does not see it, and every change that can be seen is `UNMEASURED`. If it is registered, the
+agent gets it without listing it, and all rules of D2 hold. Its `pass` never counts as proof that the
+files are right.
+
 ## The first tool: a build service and its cache
 
 | Operation | Runs | The agent supplies | Bound by the broker |
@@ -235,7 +291,7 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
 before the start (2, without the connectors), the call record (4, without the scorecard), and files
-from a tool (D7). The eval runner refuses an operation that returns files. A
+from a tool (D7), and the visual check (D8), without a real capture tool or judge. The eval runner refuses an operation that returns files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
@@ -257,3 +313,6 @@ not applied there yet: those stay what the phase says.
   client that fetches is acceptable as the only way in, whether the types and limits are right, and
   whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
   today, if the operator says so.
+- The platform does not act on `visual` in `job.json` yet, just as it does not act on `passed`. It also
+  has no setting for a judge or the criteria of a task. So a phase that changes something visible is
+  recorded as `UNMEASURED`, and ends as before.
