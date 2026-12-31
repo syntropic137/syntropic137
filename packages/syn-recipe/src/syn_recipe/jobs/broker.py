@@ -75,8 +75,13 @@ class _Cleaning:
         if isinstance(value, float) and not math.isfinite(value):
             # 1e400 is one for Python, and JSON has no way to write it.
             return str(value)
-        if not isinstance(value, dict | list):
+        if value is None or isinstance(value, bool):
             return value
+        if isinstance(value, int | float):
+            # A secret can be a number. Any other number stays one.
+            plain = json.dumps(value)
+            shown = self.clean(plain)
+            return value if shown == plain else shown
         if depth == _DEEPEST:
             return "[nested too deep]"
         return self._list(value, depth) if isinstance(value, list) else self._dict(value, depth)
@@ -93,15 +98,20 @@ class _Cleaning:
     def _dict(self, value: JsonObject, depth: int) -> JsonValue:
         kept: JsonObject = {}
         times: dict[str, int] = {}
-        for name, item in value.items():
-            if self.left <= 0:
-                kept[_CUT] = None
-                break
-            # Two names can be the same once they are clean. Both are shown.
-            shown = plain = self.clean(name)
+
+        def free(plain: str) -> str:
+            """Two names can be the same once they are clean. Both are shown."""
+            shown = plain
             while shown in kept:
                 times[plain] = times.get(plain, 1) + 1
                 shown = f"{plain} ({times[plain]})"
+            return shown
+
+        for name, item in value.items():
+            if self.left <= 0:
+                kept[free(_CUT)] = None
+                break
+            shown = free(self.clean(name))
             kept[shown] = self.of(item, depth + 1)
         return kept
 

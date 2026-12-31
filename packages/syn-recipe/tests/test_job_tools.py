@@ -14,6 +14,7 @@ import threading
 import time
 import tracemalloc
 from dataclasses import replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,10 +25,10 @@ import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
-from syn_recipe.evals.broker import Door, RequestRefusedError, Submission, clean
+from syn_recipe.evals.broker import Door, RequestRefusedError, Submission, clean, without
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
-from syn_recipe.jobs.broker import Ask, Desk
+from syn_recipe.jobs.broker import Ask, Desk, _Cleaning
 from syn_recipe.jobs.registry import Grant, NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
@@ -636,6 +637,18 @@ print(odd if sys.argv[1] == "wide" else '{"a": "' + "?" * 3000000 + '"}')
     assert (data["many"][-1], len(data["many"]) < 51_000) == ("[cut: too many values]", True)
     long = setup.said("long")["data"]
     assert long == {"a": "?" * 3000000}
+
+
+def test_a_secret_that_is_a_number_is_removed_too() -> None:
+    cleaning = _Cleaning(partial(without, {"827391"}))
+    answer: JsonObject = {"a": [827391, "827391", 5, 0.5, True, None]}
+    assert cleaning.of(answer) == {"a": ["[removed]", "[removed]", 5, 0.5, True, None]}
+
+
+def test_the_mark_of_a_cut_replaces_nothing() -> None:
+    mark = "[cut: too many values]"
+    cleaning = _Cleaning(partial(without, set()), left=2)
+    assert cleaning.of({mark: "theirs", "b": 1}) == {mark: "theirs", f"{mark} (2)": None}
 
 
 def test_what_passed_is_named_without_doubt() -> None:
