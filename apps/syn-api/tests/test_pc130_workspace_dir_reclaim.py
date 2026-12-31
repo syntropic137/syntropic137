@@ -20,6 +20,7 @@ import pytest
 
 from syn_adapters.workspace_backends import reclaim_delete, stale_dirs
 from syn_adapters.workspace_backends.orphaned import parse_inspect
+from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME
 from syn_adapters.workspace_backends.reclaim_delete import AUTH_DIRNAME, authorize_and_mark
 from syn_adapters.workspace_backends.remote_refs import GitLsRemote
 from syn_adapters.workspace_backends.stale_dirs import (
@@ -157,6 +158,22 @@ async def test_clean_pushed_settled_dir_is_reclaimed_and_logged_with_size(
     assert list(base.iterdir()) == []  # A rename alone is not reclamation.
     assert f"WorkspaceReclaimed workspace_id=ws-clean host_dir={ws} size_bytes=" in caplog.text
     assert "WorkspaceReclaimOutcome workspace_id=ws-clean" in caplog.text
+
+
+async def test_the_hooks_of_its_recipe_go_with_a_dir_and_no_others(
+    base: Path, tmp_path: Path
+) -> None:
+    """After an API that was killed nobody else knows them (ADR-081 D7)."""
+    _workspace(base, "ws-hooks", tmp_path)
+    hooks = base / RECIPE_HOOKS_DIRNAME
+    for workspace_id in ("ws-hooks", "ws-other"):
+        (hooks / workspace_id / "bundle").mkdir(parents=True)
+    mounted = ContainerMounts("c1", (f"{HOST_BASE}/ws-hooks",))
+    await _reclaimer(base, containers=[mounted]).run_once()
+    assert (hooks / "ws-hooks/bundle").is_dir()
+    result = await _reclaimer(base).run_once()
+    assert result.reclaimed == ("ws-hooks",)
+    assert [path.name for path in hooks.iterdir()] == ["ws-other"]
 
 
 async def test_a_fresh_mtime_does_not_hold_a_settled_dir(base: Path, tmp_path: Path) -> None:

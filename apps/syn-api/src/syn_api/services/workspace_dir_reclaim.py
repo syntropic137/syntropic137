@@ -556,8 +556,11 @@ def _judge_on_disk(listing: WorkspaceDirListing) -> Retained | None:
 
 
 def _forget(base: str, workspace_id: str) -> None:
+    from syn_adapters.workspace_backends.recipe_hooks_dir import remove_recipe_hooks
     from syn_adapters.workspace_backends.reclaim_delete import forget_authorization
 
+    # Only the container that is proven gone had them mounted.
+    remove_recipe_hooks(base, workspace_id)
     try:
         forget_authorization(base, workspace_id)
     except OSError:

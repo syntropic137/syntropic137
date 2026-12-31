@@ -7,6 +7,7 @@ later. It is empty then: what goes in depends on what is found in the container.
 
 from __future__ import annotations
 
+import logging
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,8 @@ from pathlib import Path
 from agentic_isolation import MountConfig
 
 from syn_shared.workspace_paths import RECIPE_HOOKS_MOUNT
+
+logger = logging.getLogger(__name__)
 
 #: Under the workspaces root, which is the only place the create guard lets a mount come from.
 RECIPE_HOOKS_DIRNAME = ".recipe-hooks"
@@ -41,4 +44,12 @@ class RecipeHooksDir:
         return MountConfig(self.on_host, str(RECIPE_HOOKS_MOUNT), read_only=True)
 
     def remove(self) -> None:
-        shutil.rmtree(self.here, ignore_errors=True)
+        remove_recipe_hooks(str(self.here.parent.parent), self.here.name)
+
+
+def remove_recipe_hooks(base: str, workspace_id: str) -> None:
+    """For a workspace whose container is gone. Nothing in there is anybody's work."""
+    here = Path(base) / RECIPE_HOOKS_DIRNAME / workspace_id
+    shutil.rmtree(here, ignore_errors=True)
+    if here.exists():
+        logger.warning("The hooks of a recipe are left in %s, which can be deleted", here)
