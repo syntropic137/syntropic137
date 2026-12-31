@@ -67,8 +67,11 @@ COMMAND_LIMIT_S = 300.0
 _GIT_LIMIT_S = 20.0
 # How far the clocks of the broker and of a worker may be apart. Both also cut off fractions.
 CLOCK_SLACK_S = 5.0
-# Of a sum of times that were rounded one by one.
+# The worker takes all its times from one clock, and its overhead is what the others leave of the
+# whole. So only the rounding of a sum can make them too long, or the overhead negative.
 _ROUNDING_S = 0.01
+# The broker writes the length of a call with one decimal.
+_CALL_ROUNDING_S = 0.05 + _ROUNDING_S
 
 # What the service calls an operation of the contract.
 _KINDS = {
@@ -196,8 +199,8 @@ class Evidence:
     left: Callable[[], float] = lambda: math.inf
 
 
-def _proven(field: str) -> Check:
-    return Check(field=field, verdict=Verdict.PROVEN)
+def _proven(field: str, why: str = "") -> Check:
+    return Check(field=field, verdict=Verdict.PROVEN, why=why)
 
 
 def _unproven(field: str, why: str) -> Check:
@@ -384,15 +387,35 @@ def _commit(claim: Claim, job: BuildJob, result: BuildResult, evidence: Evidence
         return _unproven("commit", "the service does not name a whole commit")
     if len(said) > 1:
         return _contradicted("commit", "a worker built another commit than it was asked for")
-    is_the_same = said == {claim.commit}
+    built = said.pop()
     try:
         wanted = evidence.tree(claim.commit)
+        real = wanted if built == claim.commit else evidence.tree(str(built))
     except NoAnswerError as err:
         return _unproven("commit", str(err))
+    return _files(wanted, real, result.source.tree, is_the_same=built == claim.commit)
+
+
+def _files(
+    wanted: str | None, real: str | None, reported: str | None, *, is_the_same: bool
+) -> Check:
+    """The trees of the claimed and of the built commit, if they are here, and the worker's word."""
+    known = {tree for tree in (wanted, real) if tree}
+    if len(known) > 1:
+        return _contradicted("commit", "the service built a commit with other files")
+    for tree in known:
+        compared = _compare("commit", tree, reported)
+        if compared.verdict is not Verdict.PROVEN:
+            return compared
+    if is_the_same:
+        return _proven("commit")
     if wanted is None:
         why = "the service built another commit, and nobody here can say if it has the same files"
-        return _proven("commit") if is_the_same else _unproven("commit", why)
-    return _compare("commit", wanted, result.source.tree)
+        return _unproven("commit", why)
+    if real is None:
+        why = "built as another commit that is not in the clone: only the worker says it has these files"
+        return _proven("commit", why)
+    return _proven("commit")
 
 
 def possible(kind: str, exit_class: ExitClass) -> tuple[str, ...]:
@@ -449,9 +472,14 @@ def _cost(claim: Claim, result: BuildResult) -> Check:
 def _time(claim: Claim, result: BuildResult) -> Check:
     if result.finished_unix is None or result.wall_secs is None:
         return _unproven("time", _NOT_SAID)
-    parts = (result.build_secs, result.test_secs, result.overhead_secs)
-    if sum(part or 0 for part in parts) > result.wall_secs + _ROUNDING_S:
-        return _unproven("time", "the parts of the job took longer than all of it")
+    overhead = result.overhead_secs or 0
+    # Never less than nothing: it must not make room for the others.
+    parts = (result.build_secs or 0, result.test_secs or 0, max(0, overhead))
+    if overhead < -_ROUNDING_S or sum(parts) > result.wall_secs + _ROUNDING_S:
+        return _unproven("time", "the parts of the job do not fit into the whole")
+    # Two clocks can be apart, and still a call is as long on one as on the other.
+    if result.wall_secs > claim.seconds + _CALL_ROUNDING_S:
+        return _contradicted("time", "the service ran the job for longer than the call took")
     ended = claim.at.timestamp()
     earliest, latest = ended - claim.seconds - CLOCK_SLACK_S, ended + CLOCK_SLACK_S
     began = result.finished_unix - result.wall_secs
@@ -564,11 +592,7 @@ def in_words(proof: JobProof) -> str:
         claim = call.claim
         about = f"{claim.operation} {claim.inputs.package}: {claim.outcome}" if claim else ""
         said.append(f"  line {call.line}: {call.verdict}  {about}".rstrip())
-        said += [
-            f"    {one.field}: {one.verdict}, {one.why}"
-            for one in call.checks
-            if one.verdict is not Verdict.PROVEN
-        ]
+        said += [f"    {one.field}: {one.verdict}, {one.why}" for one in call.checks if one.why]
     return "\n".join(said)
 
 

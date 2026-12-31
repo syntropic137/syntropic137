@@ -139,8 +139,9 @@ It ends with 2 if nothing was checked: no usable record, address or credential. 
 | `build_secs` and `crates_compiled` | the same; the broker took its numbers from there too |
 
 Commits have to be 40 lower-case hex digits on both sides. If the service and the worker both name
-the attempt and the worker, those have to agree, and so have the worker's times with each other. A
-line with a field that the broker does not write is `UNPROVEN`.
+the attempt and the worker, those have to agree, and so have the worker's times with each other. The
+job may not have run for longer than the call took. A line with a field that the broker does not
+write is `UNPROVEN`.
 
 **Whom it trusts.** The record is trusted in nothing: anybody may have written it. The service's own
 part of an answer is trusted if it is well formed. The worker's part can be wrong, because the tested
@@ -163,8 +164,9 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
   package, no arguments and no time. Such a call is `UNPROVEN` at best, and so is its job.
 - **Files that nobody has pushed.** The build tool may send them under a commit of its own, with the
   same files. `--clone CLONE`, a clone that has the job's commits, lets the check compare the trees.
-  Without it such a call is `UNPROVEN`. If the commit is the same, the tree is only compared with
-  `--clone`.
+  Without it such a call is `UNPROVEN`. If the commit that was built is in the clone too, its real
+  tree is compared as well. If not, the tree is the worker's word, and the output says so. A commit
+  that is the same is also compared by its tree only with `--clone`.
 - **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.

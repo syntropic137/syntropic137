@@ -243,6 +243,25 @@ def test_a_build_that_ran_is_proven(service: Service, checker: Checker) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "times",
+    [
+        # What rounding can do: to the parts of the job, and to the length of the call.
+        {"test_secs": 2.755, "overhead_secs": -0.005},
+        {"wall_secs": 90.545, "finished_unix": ENDED + 4},
+        # A clock that is behind or ahead, for the whole of a job.
+        {"wall_secs": 90.5, "finished_unix": ENDED - 5},
+        {"wall_secs": 90.5, "finished_unix": ENDED + 5},
+    ],
+    ids=str,
+)
+def test_rounding_and_two_clocks_contradict_nothing(
+    service: Service, checker: Checker, times: JsonObject
+) -> None:
+    service.knows(tested(times))
+    assert checker.on(call())[0] == 0
+
+
 def test_a_failure_that_the_service_saw_is_proven_too(service: Service, checker: Checker) -> None:
     failed: JsonObject = {"outcome": "TEST_FAIL", "failed": ["cart::two"]}
     failed["counts"] = {"passed": 3, "failed": 1, "ignored": 0}
@@ -281,6 +300,8 @@ def test_a_failure_that_the_service_saw_is_proven_too(service: Service, checker:
         (tested({"finished_unix": ENDED - 200}), "time"),
         (tested({"wall_secs": 120.0}), "time"),
         (tested({"finished_unix": ENDED + 60}), "time"),
+        # Within the tolerance of the clocks at both ends, and still longer than the call.
+        (tested({"finished_unix": ENDED + 4, "wall_secs": 90.7}), "time"),
         # A second word on how it ended, and the result of another try.
         (tested({"outcome": "TEST_FAIL"}), "outcome"),
         (tested({"state": "cancelled"}), "outcome"),
@@ -324,7 +345,13 @@ def test_a_mismatch_contradicts_and_names_the_field(
         (tested(sha="", commit=""), "commit"),
         (tested({"source": {"commit": "bogus", "dirty": False}}, sha="bogus"), "commit"),
         (tested({"source": {"commit": "C" * 40, "dirty": False}}, sha="C" * 40), "commit"),
-        # Longer than the whole.
+        # Longer than the whole, whatever the overhead says.
+        (tested({"test_secs": 800.0, "overhead_secs": -798.0}), "time"),
+        (tested({"overhead_secs": -100.0}), "time"),
+        (tested({"overhead_secs": -0.02}), "time"),
+        (tested({"overhead_secs": 0.27}), "time"),
+        (tested({"test_secs": 2.77, "overhead_secs": 0.0}), "time"),
+        (tested({"test_secs": 2.765, "overhead_secs": -0.009}), "time"),
         (tested({"test_secs": 800.0}), "time"),
         (tested({"wall_secs": 0.0}), "time"),
         (tested({"counts": None}), "outcome"),
@@ -904,6 +931,9 @@ def test_a_commit_of_the_build_tool_counts_if_it_has_the_same_files(
 
     built(tree)
     assert checker.on(call(commit=mine), options=named)[0] == 0
+    # Proven, and it says on whose word.
+    assert "commit: PROVEN" in checker.text
+    assert "only the worker says" in checker.text
     # Without the clone, or if it does not have the commit, nobody can say.
     for line, options in ((call(commit=mine), ()), (call(), named)):
         code, out = checker.on(line, options=options)
@@ -924,6 +954,41 @@ def test_a_commit_of_the_build_tool_counts_if_it_has_the_same_files(
     code, out = checker.on(call(commit=mine), options=named)
     assert (code, bad_fields(out)) == (4, {"commit": "CONTRADICTED"})
     assert checker.on(call(), options=("--clone", str(clone / "missing"))) == (2, "")
+
+
+def test_a_built_commit_that_is_in_the_clone_is_compared_itself(
+    service: Service, checker: Checker, clone: Path
+) -> None:
+    def commit(content: str) -> tuple[str, str]:
+        (clone / "file").write_text(content)
+        git("add", "-A", cwd=clone)
+        git("commit", "-q", "--allow-empty", "-m", "next", cwd=clone)
+        said = git("rev-parse", "HEAD", "HEAD^{tree}", cwd=clone).split()
+        return said[0], said[1]
+
+    (mine, tree), (same, _), (other, other_tree) = commit("a"), commit("a"), commit("b")
+    assert mine != same
+
+    def verdict(claimed: str, built: str, reported: str | None) -> tuple[int, dict[str, str]]:
+        source: JsonObject = {"commit": built, "tree": reported, "dirty": False}
+        service.knows(tested({"source": source}, sha=built))
+        code, out = checker.on(call(commit=claimed), options=("--clone", str(clone)))
+        return code, bad_fields(out)
+
+    contradicted = (4, {"commit": "CONTRADICTED"})
+    assert verdict(mine, same, tree) == (0, {})
+    # Nobody has to take the worker's word for it.
+    assert "only the worker says" not in checker.text
+    # The worker reports the files of the claim, and the commit has others.
+    assert verdict(mine, other, tree) == contradicted
+    assert verdict(mine, other, other_tree) == contradicted
+    assert verdict(mine, same, other_tree) == contradicted
+    assert verdict(mine, mine, other_tree) == contradicted
+    # That needs no word of the worker.
+    assert verdict(mine, other, None) == contradicted
+    # The claimed commit is not here, and the built one is.
+    assert verdict(COMMIT, other, tree) == contradicted
+    assert verdict(COMMIT, other, other_tree) == (3, {"commit": "UNPROVEN"})
 
 
 # --- answers that do not end well ---------------------------------------------
