@@ -333,7 +333,8 @@ class Desk:
 
     def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> None:
         # Another kind of tool may use the same names for something else.
-        said = result.data if asked.get("tool") in self.builders else {}
+        is_build = asked.get("tool") in self.builders
+        said = result.data if is_build else {}
         line: JsonObject = {
             "schema": "syn137.tool-call/v1",
             "job": self.job,
@@ -347,6 +348,9 @@ class Desk:
             "build_job": said.get("job_id"),
         }
         line |= asked | {key: said.get(key) for key in _COST}
+        if is_build:
+            # Where the operator let it run. Also for the record alone.
+            line["place"] = said.get("place")
         with self._writing, self.record.open("a") as record:
             record.write(json.dumps(line) + "\n")
 

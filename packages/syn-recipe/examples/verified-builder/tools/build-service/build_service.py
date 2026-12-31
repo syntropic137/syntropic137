@@ -4,16 +4,25 @@
 `bs remote` prints progress as text and writes its result to a store directory. This
 keeps its exit code and prints what the result proves. If the result cannot be read, or is
 about anything but what was asked, the answer is "no verdict", never a pass or a fail.
+
+The operator says where a build may run, in the variable BS_PLACE. It has no default: without
+it nothing is built. The values are those that `bs remote --help` lists for `--place`.
 """
 
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
 
+REFUSED = 2
 NO_VERDICT = 3
+# `bs` answers a question for help at once, and asks nobody for that.
+HELP_LIMIT_S = 60
+SET_IT = "set BS_PLACE to one of the values that `bs remote --help` lists for --place"
 # What `bs remote --help` says each exit code with a verdict stands for.
 VERDICTS = {0: ("PASS",), 1: ("TEST_FAIL", "BUILD_FAIL", "CRASH", "VOID")}
 
@@ -24,6 +33,10 @@ COUNTED_AS = {"ok": "passed", "failed": "failed", "ignored": "ignored"}
 
 class NoVerdict(Exception):
     """There is no usable evidence. The message says why."""
+
+
+class Refused(Exception):
+    """Nothing was sent to the pool. The message says why."""
 
 
 def unique(pairs):
@@ -159,10 +172,71 @@ def clean_tree(sha):
     return git("rev-parse", sha + "^{tree}")
 
 
-def run_bs(operation, target, package, store):
+def help_of_bs():
+    """What `bs remote --help` says. Nothing has been sent if that fails, so it is a refusal."""
+    advice = "install or repair bs, and register the tool again"
+    try:
+        done = subprocess.run(
+            ["bs", "remote", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=HELP_LIMIT_S,
+        )
+    except FileNotFoundError:
+        raise Refused(f"no bs on PATH can be started: {advice}") from None
+    except subprocess.TimeoutExpired:
+        raise Refused(f"bs remote --help did not end in {HELP_LIMIT_S} s: {advice}") from None
+    except OSError as err:
+        raise Refused(f"bs cannot be started ({type(err).__name__}): {advice}") from None
+    # It ends with 2 after its help, as after a wrong call.
+    if done.returncode not in (0, 2):
+        print(done.stdout, file=sys.stderr)
+        raise Refused(f"bs remote --help failed with exit code {done.returncode}: {advice}")
+    return done.stdout
+
+
+def places_in(text):
+    """Every place that the help lists, or None if any part of a list is not understood."""
+    # Not the end of another option, and up to the space or bracket after the list, or the beginning
+    # of a name could pass for one.
+    found = re.findall(r"(?<![\w-])--place[ \t]+([^\s\]]+)", text)
+    # Without a bar it is a sentence about the option.
+    lists = [one for one in found if "|" in one]
+    name = r"[a-z0-9][a-z0-9_-]*"
+    if not lists or not all(re.fullmatch(rf"{name}(\|{name})+", one) for one in lists):
+        return None
+    places = lists[0].split("|")
+    return places if all(set(one.split("|")) == set(places) for one in lists) else None
+
+
+def place_to_ask_for():
+    """Where the operator lets a build run, if this `bs` can be told so."""
+    place = os.environ.get("BS_PLACE", "")
+    if not place:
+        raise Refused(
+            "the operator has not said where builds may run: register this tool with "
+            f"--env BS_PLACE, and where the job is started {SET_IT}"
+        )
+    listed = places_in(help_of_bs())
+    if not listed:
+        raise Refused(
+            "this bs cannot be told where to build, because its help has no --place with a list "
+            "of plain names: update bs, and register the tool again"
+        )
+    if place not in listed:
+        # For the operator alone: the names can be those of machines.
+        print(f"BS_PLACE has to be one of {', '.join(listed)}", file=sys.stderr)
+        raise Refused(f"BS_PLACE is no place that this bs knows: where the job is started {SET_IT}")
+    return place
+
+
+def run_bs(operation, place, target, package, store):
     """How `bs` ended, and its result."""
     done = subprocess.run(
-        ["bs", "remote", operation, "--store", store, target, package],
+        ["bs", "remote", operation, "--place", place, "--store", store, target, package],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -187,13 +261,13 @@ def spent(result):
     return {key: result.get(key) for key in ("job_id", "build_secs", "crates_compiled")}
 
 
-def run(operation, target, package, *, list_tests):
+def run(operation, target, package, *, place, list_tests):
     repo, _, sha = target.rpartition("@")
     # `bs` stages a commit nobody has pushed only when it is asked for HEAD, and may wrap it
     # in a commit of its own. So for the commit checked out here, the tree has to match.
     tree = clean_tree(sha)
     with tempfile.TemporaryDirectory() as store:
-        done, result = run_bs(operation, f"{repo}@HEAD" if tree else target, package, store)
+        done, result = run_bs(operation, place, f"{repo}@HEAD" if tree else target, package, store)
         code, listed = done.returncode, None
         # Only for a verdict: a damaged list must not hide how anything else ended.
         if code in VERDICTS:
@@ -223,16 +297,22 @@ def run(operation, target, package, *, list_tests):
 
 
 def main():
+    asked = {}
     try:
-        code, answer = run(*sys.argv[1:4], list_tests="--list-tests" in sys.argv[4:])
+        asked["place"] = place_to_ask_for()
+        list_tests = "--list-tests" in sys.argv[4:]
+        code, answer = run(*sys.argv[1:4], place=asked["place"], list_tests=list_tests)
+    except Refused as err:
+        print(f"refused: {err}", file=sys.stderr)
+        code, answer = REFUSED, {"reason": str(err)}
     # Everything: an uncaught error would exit 1, which means "the commit failed".
     except Exception as err:
         code, answer = NO_VERDICT, {"reason": f"{type(err).__name__}: {err}"}
-    said = json.dumps(answer)
+    said = json.dumps(answer | asked)
     if len(said) > LONGEST_ANSWER:
         # Nobody would read it. What it cost still has to arrive.
         reason = f"the report has {len(said)} bytes, and only {LONGEST_ANSWER} are read"
-        said = json.dumps({"reason": reason} | spent(answer))
+        said = json.dumps({"reason": reason} | spent(answer) | asked)
         # A verdict needs its report. Anything else, such as a job that may still run, stays.
         code = NO_VERDICT if code in VERDICTS else code
     print(said)

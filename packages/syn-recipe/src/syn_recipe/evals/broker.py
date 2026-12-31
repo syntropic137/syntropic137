@@ -233,7 +233,7 @@ class Submission:
 
 
 _LOG_TAIL = 8000
-_SPENT = ("job_id", "build_secs", "crates_compiled")
+_SPENT = ("job_id", "build_secs", "crates_compiled", "place")
 # What a report may say for each exit class. Anything else contradicts itself.
 _REPORTED = {
     ExitClass.PASS: ("PASS",),
