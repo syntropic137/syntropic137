@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from syn_domain.contexts.agent_sessions import ObservationType
-from syn_domain.contexts.orchestration.ports.RecipeToolsPort import AppliedHooks
+from syn_domain.contexts.orchestration.ports.RecipeToolsPort import AppliedHooks, ServedRecipe
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_runtime import PhaseRuntime
+from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import ServedLaunch
 from syn_shared.events import RECIPE_HOOKS, VALID_EVENT_TYPES
 
 if TYPE_CHECKING:
@@ -34,7 +35,7 @@ async def _launch(record: AsyncMock, hooks: AppliedHooks | None) -> None:
         agent_env={},
         claude_cmd=[],
         delivers_repo_changes=False,
-        hooks=hooks,
+        served=ServedLaunch(ServedRecipe("Work.", "/usr/bin", hooks=hooks)),
     )
     runtime.launch("p", session_id="s")
     await runtime.record_launch("p")

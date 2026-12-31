@@ -20,7 +20,6 @@ if TYPE_CHECKING:
         ExecutablePhase,
     )
     from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
-        AppliedHooks,
         RecipeToolsPort,
         ServedRecipe,
     )
@@ -43,9 +42,9 @@ class ServedLaunch:
 
     recipe: ServedRecipe
 
-    @property
-    def environment(self) -> dict[str, str]:
-        return {"PATH": self.recipe.search_path}
+    def add_to(self, argv: list[str], environment: dict[str, str]) -> None:
+        argv.extend(self.recipe.arguments)
+        environment["PATH"] = self.recipe.search_path
 
     def prompt(self, task: str) -> str:
         return f"{self.recipe.instructions.strip()}\n\n---\n\n{_THE_PHASE_COUNTS}\n\n{task}"
@@ -93,7 +92,7 @@ async def serve_recipe(
 async def record_applied_hooks(
     writer: ObservabilityRecorder | None,
     workspace: ManagedWorkspace | None,
-    hooks: AppliedHooks | None,
+    served: ServedLaunch | None,
     *,
     session_id: str,
     phase_id: str,
@@ -102,6 +101,7 @@ async def record_applied_hooks(
 
     Lane 2 and best-effort: a failed write is logged, and the phase goes on under its hooks.
     """
+    hooks = served.recipe.hooks if served is not None else None
     if writer is None or workspace is None or hooks is None or not session_id:
         return
     try:

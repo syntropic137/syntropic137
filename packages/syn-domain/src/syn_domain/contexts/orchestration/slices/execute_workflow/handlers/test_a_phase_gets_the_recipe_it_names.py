@@ -219,7 +219,8 @@ async def test_the_phase_says_which_exit_gates_nobody_runs(
     tools.hooks = HOOKS
     lines = ("recipe: build-it", "agent: {provider: claude, allow_delegation: true}")
     result = await _provision(await _phase(*lines), happened, tools)
-    assert result.hooks == HOOKS
+    assert result.served is not None
+    assert result.served.recipe.hooks == HOOKS
     assert tools.asked[0].may_delegate
     assert "its exit gates are not run: finish" in caplog.text
 
@@ -228,7 +229,7 @@ async def test_a_phase_without_a_recipe_is_as_it_was(happened: list[str]) -> Non
     tools = _Tools(happened)
     result = await _provision(await _phase(), happened, tools)
     assert (result.claude_cmd, result.agent_env) == (["the task"], {"SESSION": "s"})
-    assert result.hooks is None
+    assert result.served is None
     await result.workspace_cm.__aexit__(None, None, None)
     assert happened == ["workspace opened", "workspace closed"]
 

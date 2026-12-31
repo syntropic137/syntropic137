@@ -61,6 +61,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.phase_delegate_im
     remember_leader_native_id,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import (
+    ServedLaunch,
     record_applied_hooks,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.unpushed_work_guard import (
@@ -82,7 +83,6 @@ if TYPE_CHECKING:
     from syn_domain.contexts.agent_sessions.ports.TranscriptUsageReaderPort import (
         TranscriptUsageReader,
     )
-    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import AppliedHooks
     from syn_domain.contexts.orchestration.slices.execute_workflow.errors import ObservedBranches
     from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProcessor import (
         ObservabilityRecorder,
@@ -290,7 +290,7 @@ class PhaseRuntime:
         self._envs: dict[str, dict[str, str]] = {}
         self._cmds: dict[str, list[str]] = {}
         self._fallbacks: dict[str, FallbackLaunch | None] = {}
-        self._hooks: dict[str, AppliedHooks | None] = {}
+        self._served: dict[str, ServedLaunch | None] = {}
         self._session_managers: dict[str, SessionLifecycleManager] = {}
         # Per-phase so `finalize` can attribute the capture.
         self._session_ids: dict[str, str] = {}
@@ -390,7 +390,7 @@ class PhaseRuntime:
         claude_cmd: list[str],
         delivers_repo_changes: bool,
         fallback: FallbackLaunch | None = None,
-        hooks: AppliedHooks | None = None,
+        served: ServedLaunch | None = None,
     ) -> None:
         """Hold the container this phase will run in, and how to close it again.
 
@@ -412,7 +412,7 @@ class PhaseRuntime:
         self._envs[phase_id] = agent_env
         self._cmds[phase_id] = claude_cmd
         self._fallbacks[phase_id] = fallback
-        self._hooks[phase_id] = hooks
+        self._served[phase_id] = served
         self._delivers_repo_changes[phase_id] = delivers_repo_changes
 
     async def record_starting_point(self, phase_id: str) -> None:
@@ -481,7 +481,7 @@ class PhaseRuntime:
         await record_applied_hooks(
             self._writer,
             self._workspaces.get(phase_id),
-            self._hooks.get(phase_id),
+            self._served.get(phase_id),
             session_id=self._session_ids.get(phase_id, ""),
             phase_id=phase_id,
         )
@@ -633,7 +633,7 @@ class PhaseRuntime:
         self._envs.pop(phase_id, None)
         self._cmds.pop(phase_id, None)
         self._fallbacks.pop(phase_id, None)
-        self._hooks.pop(phase_id, None)
+        self._served.pop(phase_id, None)
         self._announced_models.pop(phase_id, None)
         workspace_cm = self._workspace_cms.pop(phase_id, None)
 
@@ -671,7 +671,7 @@ class PhaseRuntime:
         self._envs.pop(phase_id, None)
         self._cmds.pop(phase_id, None)
         self._fallbacks.pop(phase_id, None)
-        self._hooks.pop(phase_id, None)
+        self._served.pop(phase_id, None)
         self._announced_models.pop(phase_id, None)
         self._tokens.pop(phase_id, None)
         self._artifact_ids.pop(phase_id, None)
@@ -821,7 +821,7 @@ class PhaseRuntime:
         self._envs.clear()
         self._cmds.clear()
         self._fallbacks.clear()
-        self._hooks.clear()
+        self._served.clear()
         self._delivers_repo_changes.clear()
 
     @property
