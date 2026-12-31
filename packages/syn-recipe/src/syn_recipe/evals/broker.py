@@ -236,21 +236,23 @@ _REPORTED = {
 }
 _COUNTS = ("passed", "failed", "ignored", "skipped", "total")
 _SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH", re.IGNORECASE)
-# What a secret looks like. If a rule has a group, only what follows the group is one.
+# What a secret looks like. A rule with groups finds what is after the first and up to the last.
 _SECRET_TEXT = tuple(
     re.compile(rule, re.IGNORECASE)
     for rule in (
         r"(?<=://)[^/\s@]+(?=@)",
         r"(?<=bearer )\S+",
         r"(?<=basic )\S+",
-        r"authorization: ?\S+(?: \S+)?",
-        r"\bpassword ?[:=] ?\S+",
-        r"-(?:key|token): ?\S+",
+        # If what follows a name ends with the same name, the secret is what follows that.
+        r"authorization: ?(?:(?:\S+ )?\S*authorization: )*\S+(?: \S+)?",
+        r"\bpassword ?[:=] ?(?:\S*password ?[:=] )*\S+",
+        r"-(?:key|token): ?(?:\S*-(?:key|token): )*\S+",
         r"\b[a-z0-9_]*(?:_token|_secret|_password|_key)=\S+",
         # In the query of a URL: from the start of the name on, which is after "&" or the first "?".
         # Looked for once in each word, or a long run of "?" would be read again for each of them.
+        # The value is only looked at: another URL can begin in it, right after a quote.
         r"((?<=&)|(?<![^=&\s])[^=&?\s]*\?)"
-        r"[^=&\s]*(?:token|key|secret|sig|signature|password|credential)=[^&\s\"']+",
+        r"[^=&\s]*(?:token|key|secret|sig|signature|password|credential)=(?=([^&\s\"']+))",
     )
 )
 
@@ -395,7 +397,7 @@ def without(values: set[str], text: str) -> str:
 
 def _matches(text: str, rule: re.Pattern[str]) -> Iterator[tuple[int, int]]:
     for match in rule.finditer(text):
-        yield match.end(1) if rule.groups else match.start(), match.end()
+        yield match.end(1) if rule.groups else match.start(), match.end(rule.groups)
 
 
 def _places(text: str, value: str) -> Iterator[tuple[int, int]]:

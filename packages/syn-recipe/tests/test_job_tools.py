@@ -505,15 +505,19 @@ def test_who_waits_at_the_door_does_not_start_once_it_closes() -> None:
             came.append("started")
 
     with door.held():
-        waiting = threading.Thread(target=start)
-        closing = threading.Thread(target=door.close, args=(RequestRefusedError("too late"),))
-        waiting.start()
-        time.sleep(0.2)
-        # It is behind the other one in the line for the lock.
-        closing.start()
-        time.sleep(0.2)
-    waiting.join()
-    closing.join()
+        # Both now wait for the lock, and either of them can get it first.
+        threads = [
+            threading.Thread(target=start),
+            threading.Thread(target=door.close, args=(RequestRefusedError("too late"),)),
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 30
+        while door._why is None:
+            assert time.monotonic() < deadline, "it says so only once it has the lock"
+            time.sleep(0.01)
+    for thread in threads:
+        thread.join()
     assert came == []
 
 
@@ -586,6 +590,13 @@ def test_nothing_starts_if_the_job_ends_during_the_check(
         ("https://h/p?a=1&my?key=abc&b=2", "https://h/p?a=1&[removed]&b=2"),
         ("https://me:pw@h/p?token=abc", "https://[removed]@h/p?[removed]"),
         ("p?a=1&b=2 token=c", "p?a=1&b=2 token=c"),
+        ("password: password: pw1 rest", "[removed] rest"),
+        ("Authorization: x Authorization: Bearer pw1 rest", "[removed] rest"),
+        (
+            '["https://a/p?token=first","https://b/p?signature=second"]',
+            '["https://a/p?[removed]","https://b/p?[removed]"]',
+        ),
+        ("'?key=a','?my?key=b'&sig=c", "'?[removed]','?[removed]'&[removed]"),
         # What one rule removes still tells another one where a secret starts.
         ("?token=abasic pw rest", "?[removed] [removed] rest"),
     ],
