@@ -285,10 +285,10 @@ def _unsupported_provider_message(provider: object, phase_id: str | None) -> str
             f"'{AgentProvider.CLAUDE}' (claude -p) or '{AgentProvider.CODEX}' (codex exec) and "
             "re-upload the workflow YAML, then execute again."
         )
-    supported = ", ".join(f"'{member}'" for member in AgentProvider)
+    known = ", ".join(f"'{member}'" for member in AgentProvider)
     return (
         f"{where} declares agent.provider={provider!r}, which is not an executable provider. "
-        f"Supported providers: {supported}."
+        f"Known providers: {known}. One that cannot be started yet says so when it is started."
     )
 
 

@@ -13,9 +13,10 @@ marked "recorded" were read off real runs on 2026-12-28 and are not in that page
 
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class AntigravityEvent(StrEnum):
@@ -154,11 +155,24 @@ class AntigravityLine(_Payload):
         return line
 
 
+def _no_key_twice(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """JSON lets the last of two equal keys win, which would lose what the first said."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("a key is there twice")
+    return fields
+
+
+def load_antigravity_json(line: str) -> object:
+    """The JSON on ``line``. ValueError if it is not JSON, or an object names a key twice."""
+    return json.loads(line, object_pairs_hook=_no_key_twice)
+
+
 def parse_antigravity_line(line: str) -> AntigravityLine | None:
     """The event on ``line``, or None: stdout also carries text that is not one."""
     if not line.lstrip().startswith("{"):
         return None
     try:
-        return AntigravityLine.model_validate_json(line)
-    except ValidationError:
+        return AntigravityLine.model_validate(load_antigravity_json(line))
+    except ValueError:
         return None

@@ -23,7 +23,6 @@ What the real recordings under ``tests/fixtures/antigravity`` establish:
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import re
 import time
@@ -68,6 +67,7 @@ from syn_shared.antigravity_stream import (
     AntigravityToolInfo,
     AntigravityToolParameters,
     AntigravityUsage,
+    load_antigravity_json,
     parse_antigravity_line,
 )
 from syn_shared.observed_model import RecordedModel
@@ -150,12 +150,12 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
 def _is_a_lost_event(line: str) -> bool:
     """Whether an unreadable line held an event the platform has to read.
 
-    One that is not JSON may have been any event. One that has the name or the
+    One that is not proper JSON may have been any event. One that has the name or the
     payload of a known event may have reported a failure, which a later success
     must not hide.
     """
     try:
-        event = json.loads(line)
+        event = load_antigravity_json(line)
     except ValueError:
         return True
     return isinstance(event, dict) and any(
