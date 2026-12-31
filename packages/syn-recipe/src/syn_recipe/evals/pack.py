@@ -222,6 +222,11 @@ class Outcome(StrEnum):
 SCORED = frozenset({Outcome.RESOLVED, Outcome.UNRESOLVED, Outcome.REGRESSED, Outcome.LIMIT})
 
 
+Login = Literal["plan checked", "unknown"]
+# Antigravity is missing: `agy login --status` says only whether there is a login, not which kind.
+_SAYS_ITS_LOGIN = frozenset({Harness.CLAUDE, Harness.CODEX})
+
+
 class Effective(Strict):
     harness: Harness
     harness_version: str
@@ -236,19 +241,8 @@ class Effective(Strict):
     # The digest of the sandbox, tools and settings that the agent had.
     environment_sha: str
     hooks_enforced: tuple[str, ...]
-    # Whether a coding plan paid: the harness said so before and after, or only the operator does.
-    login: Literal["plan checked", "plan stated", "unknown"] = "unknown"
-    # The operator's name for it.
-    stated_plan: str = ""
-    # The version of the rules by which the login and the model were checked, see `evidence`.
-    rules: int = 0
-
-    @model_validator(mode="after")
-    def _only_a_stated_plan_has_a_name(self) -> Self:
-        if (self.login == "plan stated") != bool(self.stated_plan):
-            msg = "a stated plan has a name, and no other has one"
-            raise ValueError(msg)
-        return self
+    # Whether the harness said before and after the session that a coding plan pays.
+    login: Login
 
 
 class Usage(Strict):
@@ -288,7 +282,8 @@ class Quality(Strict):
 class Row(Strict):
     """One trial of one task by one arm. Scorecards are computed from rows, never typed in."""
 
-    schema_: Literal["apss.scorecard-run/v1"] = Field(alias="schema")
+    # Rows of any other version are refused. A change to what makes one trustworthy is a new one.
+    schema_: Literal["apss.scorecard-run/v2"] = Field(alias="schema")
     # The id of the output directory. Only runs from one of them had the same conditions.
     experiment: str
     # The name of its directory. A second row with it is a copy, not another session.
@@ -318,6 +313,20 @@ class Row(Strict):
     # it may be an honest update, or a weaker test.
     changed_tests: tuple[str, ...] = ()
     detail: str = ""
+
+    @property
+    def may_be_scored(self) -> bool:
+        """For the runner, the reader of rows and the scorecard alike. The type checks the version."""
+        used = self.effective
+        return used.harness in _SAYS_ITS_LOGIN and used.login == "plan checked"
+
+    @model_validator(mode="after")
+    def _only_a_plan_is_scored(self) -> Self:
+        # A loss or a wait for the verdict counts too.
+        if self.outcome is not Outcome.INVALID and not self.may_be_scored:
+            msg = f"{self.outcome} on a login that nobody knows to be a plan's"
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _outcome_follows_from_quality(self) -> Self:

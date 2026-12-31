@@ -15,13 +15,9 @@ import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from syn_recipe.bundle import tree_digest
-from syn_recipe.evals import homes
-
-if TYPE_CHECKING:
-    from syn_recipe.capabilities import Harness
 
 # Programs, their libraries, and what name lookup and TLS read.
 _SYSTEM = (
@@ -34,6 +30,12 @@ _MOUNTS = Path("/proc/self/mountinfo")
 _VARIABLES = ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER")
 # For the build tool. It runs on the runner's side, so it has the runner's home too.
 _TOOL_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER")
+
+# The values of these would be kept as a digest that can be checked by guessing, and a renewed
+# login would stop the experiment.
+_LOGIN = re.compile(
+    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY)\w*TOKEN", re.IGNORECASE
+)
 
 
 class SandboxError(RuntimeError):
@@ -185,16 +187,14 @@ class Host:
     pass_env: tuple[str, ...] = ()
     # The same for credentials. They may be renewed, so only their names have to stay.
     pass_secrets: tuple[str, ...] = ()
-    # Copied into every agent's otherwise empty home, for a harness that logs in with files.
-    home: Path | None = None
+    # Codex's own login file. A copy of it is all that ever comes into an agent's empty home.
+    codex_login: Path | None = None
     # Names of other variables whose values are removed from what the build tool says.
     redact: tuple[str, ...] = ()
     # Names of other variables for the build tool. Every build has to get the same values.
     build_env: tuple[str, ...] = ()
     # The same for credentials, which are hidden too. They may be renewed, but not come or go.
     build_secrets: tuple[str, ...] = ()
-    # The plan of a harness that cannot say itself which login it has. Only the operator's word.
-    stated_plans: tuple[tuple[Harness, str], ...] = ()
 
     def __post_init__(self) -> None:
         """Names are kept and shown. What is none is not repeated, because it may be NAME=SECRET."""
@@ -209,6 +209,13 @@ class Host:
             if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
                 msg = f"{option} takes the name of a variable alone, without its value"
                 raise SandboxError(msg)
+        if logins := [name for name in self.pass_env if _LOGIN.fullmatch(name)]:
+            msg = f"{logins[0]} is a login; hand it over with --agent-secret, not --agent-env"
+            raise SandboxError(msg)
+        login = self.codex_login
+        if login and (login.is_symlink() or not login.is_file()):
+            msg = f"--codex-login takes a regular file and no link, which {login} is not"
+            raise SandboxError(msg)
 
     @property
     def hidden_names(self) -> tuple[str, ...]:
@@ -219,16 +226,14 @@ class Host:
         """The names of the variables that every agent gets besides the usual ones."""
         return (*self.pass_env, *self.pass_secrets)
 
-    def plan_of(self, harness: Harness) -> str:
-        return dict(self.stated_plans).get(harness, "")
-
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
-        home = homes.describe(self.home) if self.home else None
+        # Only whether there is one, because it may be renewed.
+        login = self.codex_login is not None
         env = sorted(map(_setting, {*_VARIABLES, *self.pass_env} - {*self.pass_secrets}))
         secrets = _credentials(self.pass_secrets)
-        parts = {"env": env, "secrets": secrets, "home": home, "shows": self.sandbox.describe()}
-        return json.dumps(parts, sort_keys=True)
+        parts = {"env": env, "secrets": secrets, "codex login": login}
+        return json.dumps(parts | {"shows": self.sandbox.describe()}, sort_keys=True)
 
     def tool_env(self) -> dict[str, str]:
         names = (*_TOOL_VARIABLES, *self.build_env, *self.build_secrets)
@@ -238,14 +243,6 @@ class Host:
         """What can change how something is built, and no secret."""
         env = sorted(map(_setting, {*_TOOL_VARIABLES, *self.build_env} - {*self.build_secrets}))
         return json.dumps({"env": env, "secrets": _credentials(self.build_secrets)})
-
-    def make_home(self, target: Path, hidden: tuple[Path, ...]) -> None:
-        if self.home is None:
-            target.mkdir(mode=0o700)
-        else:
-            keep_apart((self.home.resolve(),), hidden)
-            shutil.copytree(self.home, target, symlinks=True)
-            target.chmod(0o700)
 
     def env(self, home: Path) -> dict[str, str]:
         names = (*_VARIABLES, *self.pass_env, *self.pass_secrets)

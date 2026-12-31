@@ -22,8 +22,11 @@ if sys.argv[1:] == ["--version"]:
     sys.exit()
 # On stderr, as cli/src/login.rs does. It reads no login: the tests say what it is, one line for
 # each time it is asked, of which the last one stays.
-if sys.argv[1:] == ["login", "status"]:
+if sys.argv[1:3] == ["login", "status"]:
+    assert sys.argv[3:] == ["-c", 'forced_login_method="chatgpt"']
     assert Path(os.environ["CODEX_HOME"]).is_dir()
+    places = Path(__file__).parent / "asked-in"
+    places.open("a").write(json.dumps([os.getcwd(), dict(os.environ)]) + "\\n")
     kinds = Path(__file__).parent / "codex-login"
     said = kinds.read_text().splitlines() if kinds.exists() else ["Logged in using ChatGPT"]
     if said[1:]:

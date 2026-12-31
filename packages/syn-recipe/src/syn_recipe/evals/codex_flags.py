@@ -113,3 +113,8 @@ def for_a_judge(model: str, instructions: str) -> list[str]:
         *_set({**_JUDGE, "instructions": instructions}),
         "-",
     ]
+
+
+def for_the_login() -> tuple[str, ...]:
+    """Asks which login there is. It has no --ignore-user-config, and `-c` is for every command."""
+    return ("login", "status", *_set(_ON_A_PLAN))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -29,11 +30,10 @@ def ready(launch: Launch, host: Host, view: View, home: Path, client: Path) -> t
     trial's home, with the hooks read-only in it.
     """
     own, env = home / _OWN, dict(launch.env)
-    if own.is_symlink() or (own.exists() and {path.name for path in own.iterdir()} - {_LOGIN}):
-        # Rules, skills or settings would help this arm alone, and old sessions would count as its own.
-        msg = f"{_OWN} in --agent-home may hold {_LOGIN} and nothing else"
-        raise SandboxError(msg)
-    own.mkdir(mode=0o700, exist_ok=True)
+    own.mkdir(mode=0o700)
+    if host.codex_login:
+        shutil.copyfile(host.codex_login, own / _LOGIN, follow_symlinks=False)
+        (own / _LOGIN).chmod(0o600)
     (own / _HOOKS).write_bytes(_compiled(Path(env["CODEX_HOME"])))
     launch = replace(launch, env=tuple((env | {"CODEX_HOME": str(own)}).items()))
     view = replace(view, read_only=(*view.read_only, own / _HOOKS))

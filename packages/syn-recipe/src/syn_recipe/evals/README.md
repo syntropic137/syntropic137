@@ -22,27 +22,28 @@ python -m syn_recipe.evals score pack.yaml --out OUT
 `run` starts agent sessions, which use up the allowance of a coding plan. **Only the login of a plan is meant to be used.** `run` does not start if a
 variable for a key that is billed by use is set, such as `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`, or if `--agent-env` or
 `--agent-secret` names one. That counts for the build tool's variables too, because they are set in the same place.
-These options take the name of a variable, never its value.
+These options take the name of a variable, never its value. The variable of a login belongs in `--agent-secret`; `--agent-env` refuses it.
 
-A login that is stored in a file can be of another kind too. The runner never opens such a file. It asks the harness's own program right before each session and
-again right after it, in the environment of that session. The answer counts only if the program ends without an error, its answer is complete, and it names the login of a plan. **Any other
-login, and one that is not known, is refused before the start.** If the answer after the session is another one, the run is `invalid`, or there is no judgement. That also goes for a session that the clock stopped.
-An agent that breaks the login in its own home gets an `invalid` run in place of a loss, so look at an arm that has many of them.
+**A home starts empty**, that of a trial and that of a judge. Nothing of yours is copied into it: no settings, no instructions, no other files. The login comes alone:
 
-| Harness | Who says what login it is | The row and the scorecard say |
+| Harness | How the login gets there | Who says that it is a plan's |
 |---|---|---|
-| Claude Code | `claude auth status`: logged in, with a claude.ai login or the token in `CLAUDE_CODE_OAUTH_TOKEN` | plan checked |
-| Codex | `codex login status`: logged in with ChatGPT or an access token. Codex also gets `forced_login_method="chatgpt"`, so it ends by itself on any other login | plan checked |
-| Antigravity | **only you**, with `--stated-plan 'antigravity=NAME OF THE PLAN'`, because `agy login --status` does not say which kind of login there is. Without that option `run` refuses the arm | plan stated by the operator, with the name |
+| Claude Code | `CLAUDE_CODE_OAUTH_TOKEN`: for arms with `--agent-secret`, for a judge from your environment. Make it with `claude setup-token`. **It is the login of your account's plan, so treat it as a secret** | `claude auth status` |
+| Codex | for arms `--agent-secret CODEX_ACCESS_TOKEN`, or `--codex-login FILE`, a regular file and no link, which is copied to `.codex/auth.json` of Codex arms alone; for a judge a link to your `~/.codex/auth.json` | `codex login status` |
+| Antigravity | **unknown, so `run` refuses the arm.** Somebody has to find out first how the official program logs in in an empty Linux home, without a system keyring and without the login passing through this software. It would also have to say which kind of login it has, which `agy login --status` does not | nobody |
 
+The runner opens no login. It asks the harness's own program right before each session and again right after it, in the same home and working directory and with the same variables as the session. The answer counts only if the program ends without an error,
+its answer is complete, and it names the login of a plan. **Any other login, and one that is not known, is refused before the start.** If the answer after the session is another one, the run is `invalid`, or there is no judgement.
+That also goes for a session that the clock stopped. No other run is ever scored. One difference between the question and the session is left for each program:
+
+- `claude auth status` documents no options, so it may read a `.claude/settings.json` in the workspace, which the session ignores (`--setting-sources ""`). If that file names another login, the arm is refused, or the run is `invalid` if the agent wrote it.
+- `codex login status` gets the session's `forced_login_method="chatgpt"`, but has no `--ignore-user-config`. The runner writes no `config.toml`; one that the agent wrote into its home counts for the question after the session and not for the session.
+
+An agent that breaks the login in its own home gets an `invalid` run in place of a loss, so look at an arm that has many of them.
 Only the kind of login is compared. A change from one plan's account to another of the same kind is not noticed.
 
-The plan's login for Claude Code is `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`.
-
-**Login files.** Which files in `--agent-home` hold a login is in one list, `LOGINS` in `homes.py`. Their contents are in no fingerprint, only their names, so a login may be renewed. Antigravity's
-documentation names no file, so everything in `.gemini` counts as a login there, except its `settings.json` and `GEMINI.md`. **A change to anything else in `.gemini` is therefore not noticed.**
-Every trial gets a copy of that home, which is deleted as a whole after the trial, and with it the harness's own session files. The home of a trial that was interrupted is deleted after the next one. A login that a harness renewed in its copy is lost
-too, so prefer a token with `--agent-secret`. The agent can still have written its login into its workspace or its output: search them before you show them to anybody.
+The home is deleted after the trial, and with it the harness's own session files; that of an interrupted trial goes after the next one. What cannot be deleted is named in the result of the run, or beside the error that stopped it. A login that Codex
+renewed in its copy is lost too, and may have ended the original, so prefer a token. The agent can still have written its login into its workspace or its output: search them before you show them to anybody.
 
 **For the security review.** A Codex judge gets a link to your real `~/.codex/auth.json` and may renew the login through it, because a copy would end the original at the next renewal; the link is in a throwaway home that only this one session uses.
 No real login is used, for an arm or a judge, before security-lead has approved this.
@@ -57,8 +58,8 @@ running, or whose verdict was not written yet, is repeated, and so are exit gate
 For that, start it with the same options as before. A credential named with `--redact` or `--build-secret` has to be named again
 every time; you can add more. Two runs cannot use one `OUT` at the same time.
 `OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
-own output is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code,
-Antigravity and, once its hooks are proven, [Codex](#a-codex-arm).
+own output is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Rows and judgements that another version
+wrote in another form are refused, not converted. Runner support today: Claude Code and, once its hooks are proven, [Codex](#a-codex-arm).
 
 ## What the agent can see
 
@@ -69,7 +70,7 @@ tests and earlier results belong to the same user, so only a separate view of th
 |---|---|
 | its workspace: one commit, no history, no remote | read and write |
 | the compiled guards and the build client | read only |
-| an empty home, or a copy of `--agent-home` | for harnesses that log in with files; deleted after the trial |
+| an empty home | read and write; a Codex arm finds its hooks and its login there; deleted after the trial |
 | `PATH`, language, time zone, and what `--agent-env` and `--agent-secret` name | no other variable of the runner; a changed value stops the experiment, except for `--agent-secret`, which may be renewed |
 | system programs, the harness's own file, Python, and `--expose PATH` | read only, and the same for every arm except for the harness itself; refused if it holds the answers, the pack or the clone's history; the recipe may not overlap with any of them, so keep it outside the repository |
 
@@ -116,7 +117,7 @@ tasks:
 ```
 
 Claude Code uses a small model for jobs of its own. Name it in `helper_models`; a run that used any other
-model, did not write most of its output with the arm's own model, or has no positive count of what that model wrote, is `invalid`. So is one whose counts by model do not cover all output.
+model, did not write most of its output with the arm's own model, or has no positive count of what that model wrote, is `invalid`. So is one whose counts by model do not cover the total, if there is one. A session that was stopped before its first answer counts as one that names no model.
 
 `cost_limit_usd` is allowed only when every arm is Claude Code. No other harness here has such a
 switch, and an arm must not lose at a limit that another never meets. Otherwise the clock stops
@@ -141,13 +142,11 @@ It gets the same workspace, request, clock, hidden tests and exit gates as the o
 - **Less to work with.** No web search, helper agents, apps or plugins. A hook cannot see the first, and Codex does not report the model and the tokens of a helper. So `helper_models` is refused too.
 - **The model is what Codex asked for**, from its own session files. If the provider names another one, Codex says so, and the run is `invalid`.
   If the provider names none, nobody knows: what Codex asked for was not confirmed by anybody else. A run without any model is `invalid`, and so is one with
-  a line or a session file that cannot be read or holds a kind of record that 0.179.0 does not have, because another model could be named there. Each session file is checked by itself: an answer in it needs a model and a count of its tokens there. There is one exception: a session that the clock stopped may not have got to its model, or may end in the
+  a line or a session file that cannot be read or holds a kind of record that 0.179.0 does not have, because another model could be named there. Each session file is checked by itself: any record in it that holds an answer needs a model and a count of its tokens there. There is one exception: a session that the clock stopped may not have got to its model, or may end in the
   middle of a line. It counts as a `limit`, which is a loss, unless it did name another model.
 - **Hooks.** If one breaks, the shell guard around it stops the call. Whether Codex would also do that by itself depends on its version. No hook sees what the
   agent types into a command that already runs.
 - **No price**, so no value per $, and no `cost_limit_usd` for the whole pack.
-
-Its login comes as `--agent-secret CODEX_ACCESS_TOKEN`, or as `.codex/auth.json` in `--agent-home`, where `.codex` may hold nothing else.
 
 ## The project's own instructions
 
@@ -159,7 +158,7 @@ Every arm gets the `AGENTS.md` at the root of the project, as it is at `base`. W
 | Codex | reads it by itself, or an `AGENTS.override.md` in its place | 32,768 bytes, the rest is cut off |
 | Antigravity | reads it by itself, and also a `GEMINI.md`, which no other arm gets | 24,000 bytes, the rest is cut off; it may get only a pointer to the file if all its rules together have more than 20,000 tokens |
 
-**A task is refused if the `AGENTS.md` at its `base` has more than 24,000 bytes**, before anything is built or started. Keep to projects that have none of the other files; the runner does not check that. No arm gets a `CLAUDE.md`, unless `AGENTS.md` is a link to it.
+**A task is refused if the `AGENTS.md` at its `base` has more bytes than one of the pack's harnesses reads**, before anything is built or started. Keep to projects that have none of the other files; the runner does not check that. No arm gets a `CLAUDE.md`, unless `AGENTS.md` is a link to it.
 
 ## What the build tool returns
 
@@ -257,8 +256,6 @@ time; its result then names that test. **A change that fixes nothing can still b
   nothing checks that.
 - **Two arms are compared** on the tasks both have run, and every task counts the same. Below five
   shared tasks, or before both arms have done every run of the pack, there is no conclusion.
-- **Rules have a version**, `RULES` in `evidence.py`: it says how the login, the model and its tokens were checked. Runs under different ones are not compared, and the page names those that were
-  checked under older ones. A new version of this package needs a new `OUT` anyway.
 - The scorecard also says what the arms of different harnesses could not be given alike. Rows from another pack, recipe, version or effort are
   refused, not averaged.
 
@@ -299,16 +296,16 @@ models that were asked in the same words and had the same controls, and says so 
 - **Logins.** An agent can write its login into a file. `--scan` names a program that reads a diff on stdin and ends with 0 if
   there is no login in it, and with 1 if there is. It gets the very bytes that the judge would
   read. Without it, no real run is judged.
-- **Money.** Only the vendor's own program, with the login of a coding plan in your `HOME`. If a variable such as
+- **Money.** Only the vendor's own program, with the login of a coding plan. If a variable such as
   `ANTHROPIC_API_KEY` is set, `judge` does not start. The login is checked as for an arm: before and after each request.
 - **Which model it was.** For Claude Code the rule is that of an arm: the model has to have written something, and more than all others together. Its report does not say which
   model wrote the final answer. For Codex it is the one model that Codex wrote down for the session, and nobody else confirms it. The scorecard says both.
 
-**Claude Code and Codex can judge**, so together they can judge arms of every maker. How each is started is in the table `CLIS` in
+**Claude Code and Codex can judge.** Neither may judge its own maker, so an arm of one of these two has one judge at most, and two judges can only differ about an arm of a third maker, of which none can run today. How each is started is in the table `CLIS` in
 `judge_clis.py`: the flags of `claude` are from its `--help`, those of `codex exec` from its source for version 0.179.0. `agy --help` names no switch that takes the tools away.
 Codex has no single switch for that either. The tools that have one are off, and the rest can write nothing. **An answer of Codex after the use of any tool is no judgement**,
 and neither is one that is not the only final answer in the only turn.
-Codex judges in a throwaway home, which the runner reads and then deletes. Of your own `~/.codex` there is only a link to `auth.json` in it, so Codex has to be logged in with that file. If it renews the login,
+The runner reads what Codex wrote into its home and then deletes that. Of your own `~/.codex` there is only a link to `auth.json` in it, so Codex has to be logged in with that file. If it renews the login,
 the new one gets into your file, as always. If it refuses the login, only the link is gone.
 Give the full name of the model: an alias such as `opus` is not what the program says it ran.
 
@@ -333,7 +330,7 @@ The scorecard says how many of the controls were asked. Without any, it says tha
 becomes invalid by that, but every judge then starts again.
 
 Judgements are in `OUT/judgements`, one directory for each judge. The harness, its version and flags, the model, the wording of the
-request, the controls and the version of the rules in `evidence.py` make a judge: if one of them changes, it is another one, and the two are never mixed. So a judgement from under older rules is asked for again, and the page says of the old one that today's rules were not checked. If the program is
+request and the controls make a judge: if one of them changes, it is another one, and the two are never mixed. If the program is
 updated while `judge` runs, it stops, and keeps nothing that came after the update.
 
 ## What it does not do

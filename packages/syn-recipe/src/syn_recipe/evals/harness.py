@@ -18,6 +18,7 @@ from syn_recipe.bundle import LaunchRefusedError, refuse_unproven
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import claude_models, codex_arm, codex_flags, logins
 from syn_recipe.evals.counts import count
+from syn_recipe.evals.logins import Login, NoPlanError
 from syn_recipe.evals.pack import Usage
 from syn_recipe.evals.plan_only import refuse_for_arms
 from syn_recipe.evals.prompts import project_instructions
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from syn_recipe.bundle import Launch
+    from syn_recipe.evals import pack
     from syn_recipe.evals.pack import Arm
     from syn_recipe.evals.sandbox import Host, View
     from syn_recipe.loader import RecipeExtensions
@@ -50,16 +52,15 @@ class Session:
     # As the harness reported them. Empty when it does not say.
     models: tuple[str, ...]
     usage: Usage
-    login: logins.State = "unknown"
-    # As the operator stated it.
-    stated_plan: str = ""
+    login: pack.Login = "unknown"
 
 
 _BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.CODEX: "codex"}
 
 
 def program(harness: Harness) -> Path:
-    """The file that the sandbox starts."""
+    """The file that the sandbox starts. Not even looked for if it could not log in."""
+    logins.refuse_unusable(harness)
     binary = _BINARIES.get(harness)
     if binary is None:
         msg = f"the eval runner cannot start {harness} yet"
@@ -87,7 +88,7 @@ def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, host: Host | Non
     """What would stop an arm anyway, before the sessions of the other arms are paid for."""
     refuse_for_arms(host.handed if host else ())
     for arm in arms:
-        logins.refuse_unknown(arm.harness, host.plan_of(arm.harness) if host else "")
+        logins.refuse_unusable(arm.harness)
     if any(arm.harness is Harness.CODEX for arm in arms):
         version = installed_version(Harness.CODEX)
         if why := codex_flags.too_old(version):
@@ -148,14 +149,13 @@ def run(
 ) -> Session:
     """``note(True)`` is called before the harness starts, and ``note(False)`` if it cannot."""
     refuse_for_arms(host.handed)
-    logins.refuse_unknown(arm.harness, host.plan_of(arm.harness))
     if arm.harness is Harness.CODEX:
         launch, view = codex_arm.ready(launch, host, view, home, client)
     env = host.env(home) | dict(launch.env)
     instructions = project_instructions(view.workspace)
     argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv, instructions), view)
-    # Not in the workspace: the agent can close that, and its files are not the session's settings.
-    login = _login(arm.harness, host, replace(view, workspace=_empty(home)), env)
+    status = host.sandbox.wrap(logins.command(arm.harness, _BINARIES[arm.harness]), view)
+    login = Login(arm.harness, status, env, view.workspace)
     before = _kind(login)
     started = time.monotonic()
     with log.open("wb") as out, log.with_suffix(".stderr").open("wb") as err:
@@ -184,40 +184,25 @@ def run(
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
     wall_s = time.monotonic() - started
-    session = _session(arm, log, home, wall_s, timed_out)
-    session = _on_a_plan(session, login, before, host.plan_of(arm.harness))
+    # The agent may have taken away the rights that asking and reading need.
+    for place in (view.workspace, home):
+        place.chmod(0o700)
+    session = _on_a_plan(_session(arm, log, home, wall_s, timed_out), login, before)
     if process.returncode and not (session.problem or timed_out or session.over_budget):
         # Whatever its report says.
         return replace(session, problem=f"{arm.harness} exited with {process.returncode}")
     return session
 
 
-def _empty(home: Path) -> Path:
-    """Beside the agent's home, where it does not see it."""
-    place = home.with_name("login-check")
-    place.mkdir()
-    return place
-
-
-def _login(which: Harness, host: Host, view: View, env: dict[str, str]) -> logins.Login | None:
-    """None if only the operator can say what it is."""
-    argv = logins.command(which, _BINARIES[which])
-    return logins.Login(which, host.sandbox.wrap(argv, view), env, view.workspace) if argv else None
-
-
-def _kind(login: logins.Login | None) -> str:
+def _kind(login: Login) -> str:
     try:
-        return login.kind() if login else ""
-    except logins.NoPlanError as err:
+        return login.kind()
+    except NoPlanError as err:
         raise SandboxError(str(err)) from err
 
 
-def _on_a_plan(
-    session: Session, login: logins.Login | None, before: str, stated_plan: str
-) -> Session:
+def _on_a_plan(session: Session, login: Login, before: str) -> Session:
     """Whatever stopped the session: a loss on another login is no loss."""
-    if login is None:
-        return replace(session, login="plan stated", stated_plan=stated_plan)
     if why := login.objection(before):
         return replace(session, problem=session.problem or why)
     return replace(session, login="plan checked")
@@ -285,6 +270,11 @@ def _problem(arm: Arm, report: JsonObject, models: JsonObject, *, was_stopped: b
 def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
     usage, models = as_object(report.get("usage")), as_object(report.get("modelUsage"))
     over_budget = as_text(report.get("subtype")) == "error_max_budget_usd"
+    was_stopped = timed_out or over_budget
+    # It can be stopped before its first answer, and then it is like one that says nothing.
+    is_silent = was_stopped and not claude_models.has_output(models, usage)
+    is_silent = is_silent and models.keys() <= {arm.model, *arm.helper_models}
+    ran = {} if is_silent else models
     # Claude Code prices each model itself and says on what basis.
     listed = bool(models) and all(
         as_object(used).get("costBasis") == "list" for used in models.values()
@@ -294,8 +284,8 @@ def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -
         wall_s=wall_s,
         timed_out=timed_out,
         over_budget=over_budget,
-        problem=_problem(arm, report, models, was_stopped=timed_out or over_budget),
-        models=tuple(sorted(models)),
+        problem=_problem(arm, report, ran, was_stopped=was_stopped),
+        models=tuple(sorted(ran)),
         usage=Usage(
             input_tokens=count(usage.get("input_tokens")),
             cache_read_tokens=count(usage.get("cache_read_input_tokens")),

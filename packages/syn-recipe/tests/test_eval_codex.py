@@ -6,6 +6,7 @@ import io
 import json
 import sys
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -28,8 +29,6 @@ from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.evals.scorecard import render
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from syn_recipe.evals.runner import Runner
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -59,13 +58,12 @@ class Trial:
         self.monkeypatch.setenv("REPORT", json.dumps(report))
         return self.runner.run_trial(self.runner.pack.tasks[0], self.arm, 1)
 
-    def with_home(self, *names: str) -> Trial:
-        home = self.root / "agent-home"
-        (home / ".codex").mkdir(parents=True)
-        for name in names:
-            (home / ".codex" / name).write_text("{}")
+    def with_login(self) -> Trial:
+        login = self.root / "auth.json"
+        login.write_text("a login")
         assert self.runner.host
-        return replace(self, runner=replace(self.runner, host=replace(self.runner.host, home=home)))
+        host = replace(self.runner.host, codex_login=login)
+        return replace(self, runner=replace(self.runner, host=host))
 
     @property
     def seen(self) -> JsonObject:
@@ -190,6 +188,19 @@ def run_main(trial: Trial, *more: str) -> str:
     return str(ended.value.code)
 
 
+def test_antigravity_is_refused_before_any_session(trial: Trial) -> None:
+    about = trial.runner.pack.model_dump(mode="json", by_alias=True)
+    about["arms"] = [*about["arms"], {"id": "gem", "harness": "antigravity", "model": "gemini-x"}]
+    gem = replace(trial, runner=replace(trial.runner, pack=Pack.model_validate(about)))
+    assert "antigravity cannot run yet: nobody has found out how" in run_main(gem)
+    assert not (gem.runner.out / "trials").exists()
+    # Whoever starts it, and before its program is looked for.
+    install(trial.root / "bin/agy", f"open({str(trial.root / 'asked')!r}, 'w')")
+    with pytest.raises(SandboxError, match="cannot run yet"):
+        gem.runner.run_trial(gem.runner.pack.tasks[0], gem.runner.pack.arms[2], 1)
+    assert not (trial.root / "asked").exists()
+
+
 def test_no_session_starts_while_the_hooks_of_codex_are_unproven(unproven: Trial) -> None:
     # Not even one of the other arm, which comes first.
     said = run_main(unproven)
@@ -274,17 +285,31 @@ def test_codex_without_its_own_sandbox_is_not_a_bad_model(trial: Trial) -> None:
     assert trial.run().outcome is Outcome.RESOLVED
 
 
-@pytest.mark.parametrize("extra", ["AGENTS.md", "config.toml", "hooks.json"])
-def test_only_a_login_comes_with_the_home(trial: Trial, extra: str) -> None:
-    with pytest.raises(SandboxError, match=r"may hold auth\.json and nothing else"):
-        trial.with_home("auth.json", extra).run()
-    assert not trial.was_started
+def test_only_codex_gets_its_login_and_the_home_is_otherwise_empty(trial: Trial) -> None:
+    look = "[os.path.join(at, n) for at, _, names in os.walk(os.environ['HOME']) for n in names]"
+    keep = f"open(os.environ['CONTROL'] + '/homes', 'a').write(json.dumps({look}) + '\\n')"
+    mine = trial.with_login()
+    rows = [
+        mine.run(f"{keep}\n{SOLVE}"),
+        mine.runner.run_trial(mine.runner.pack.tasks[0], mine.runner.pack.arms[0], 1),
+    ]
+    assert [row.outcome for row in rows] == [Outcome.RESOLVED] * 2
+    codex, claude = map(json.loads, (trial.root / "control/homes").read_text().splitlines())
+    own = [Path(name) for name in codex if "/sessions/" not in name]
+    assert sorted(path.name for path in own) == ["auth.json", "hooks.json"]
+    assert {path.parent.name for path in own} == {".codex"}
+    assert claude == []
 
 
-def test_a_login_in_the_home_is_there(trial: Trial) -> None:
-    row = trial.with_home("auth.json").run()
-    assert row.outcome is Outcome.RESOLVED, row.detail
-    assert trial.seen["home"] == ["auth.json", "hooks.json"]
+@pytest.mark.parametrize("kind", ["link", "directory", "nothing"])
+def test_the_login_of_codex_is_a_regular_file(trial: Trial, kind: str) -> None:
+    given = trial.root / "given"
+    if kind == "link":
+        given.symlink_to(trial.root / "bin/codex")
+    elif kind == "directory":
+        given.mkdir()
+    assert "takes a regular file and no link" in run_main(trial, "--codex-login", str(given))
+    assert not (trial.runner.out / "trials").exists()
 
 
 # --- What a session was -----------------------------------------------------------------
@@ -461,6 +486,21 @@ def by(kind: str, **more: JsonValue) -> JsonObject:
     return {"type": "response_item", "payload": {"type": kind, **more}}
 
 
+def event(kind: str, **more: JsonValue) -> JsonObject:
+    return {"type": "event_msg", "payload": {"type": kind, **more}}
+
+
+OTHER_ANSWERS: tuple[JsonObject, ...] = (
+    {"type": "compacted", "payload": {"message": "what we did"}},
+    {"type": "retained_context", "payload": {}},
+    by("compaction"),
+    event("agent_message", message="done"),
+    event("agent_reasoning", text="hm"),
+    event("item_completed", item={"type": "AgentMessage"}),
+    event("task_complete", last_agent_message="done"),
+)
+
+
 @pytest.mark.parametrize(
     ("lines", "unreadable", "cut"),
     [
@@ -471,8 +511,17 @@ def by(kind: str, **more: JsonValue) -> JsonObject:
         ((by("function_call"),), 1, 1),
         ((CONTEXT, by("message", role="assistant")), 0, 1),
         ((CONTEXT, by("message", role="assistant"), tokens(0)), 0, 1),
+        # A kind that nobody knows, at each level.
         ((CONTEXT, {"type": "response.item"}), 1, 0),
         ((CONTEXT, {}), 1, 0),
+        ((CONTEXT, by("a_new_answer")), 1, 0),
+        ((CONTEXT, by("message", role="somebody")), 1, 0),
+        ((CONTEXT, event("model_reroute")), 1, 0),
+        # What holds an answer without being called one.
+        *(((CONTEXT, kind), 0, 1) for kind in OTHER_ANSWERS),
+        *(((kind, tokens(5)), 2, 0) for kind in OTHER_ANSWERS),
+        ((CONTEXT, event("task_complete", last_agent_message=None)), 0, 0),
+        ((event("task_started"), event("user_message"), by("function_call_output")), 0, 0),
     ],
 )
 def test_each_session_has_to_prove_its_own_answer(

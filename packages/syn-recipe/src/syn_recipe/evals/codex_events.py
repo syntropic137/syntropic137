@@ -36,15 +36,48 @@ _PRINTED = frozenset(
     {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}
     | {"item.started", "item.updated", "item.completed"}
 )
-_KEPT = frozenset(
-    {"session_meta", "dynamic_tools_updated", "response_item", "compacted", "turn_context"}
-    | {"inter_agent_communication", "inter_agent_communication_metadata", "token_usage_record"}
-    | {"world_state", "retained_context", "security_risk_score", "event_msg", "realtime_item"}
+# What it can keep, by the names in `_kind_of`: ``rollout/src/policy.rs`` says what that is. These
+# hold no text that a model wrote as an answer.
+_QUIET = frozenset(
+    {"session_meta", "dynamic_tools_updated", "turn_context", "token_usage_record", "world_state"}
+    | {"security_risk_score", "inter_agent_communication_metadata"}
+    | {
+        f"response_item/{name}"
+        for name in (
+            *("message/user", "message/developer", "message/system", "additional_tools"),
+            *("function_call_output", "custom_tool_call_output", "tool_search_output"),
+            "configuration_update",
+        )
+    }
+    | {
+        f"event_msg/{name}"
+        for name in (
+            *("task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted"),
+            *("token_count", "raw_response_completed", "user_message", "thread_goal_updated"),
+            *("thread_rolled_back", "thread_settings_applied", "context_compacted"),
+            *("entered_review_mode", "patch_apply_end", "mcp_tool_call_end", "web_search_end"),
+            "sub_agent_activity",
+        )
+    }
 )
-# Kinds of ``response_item`` that only a model makes. A message is one if its role says so.
-_MADE = frozenset(
-    {"agent_message", "reasoning", "local_shell_call", "function_call", "custom_tool_call"}
-    | {"tool_search_call", "web_search_call", "image_generation_call"}
+# And these do, or only a model makes them. The session has to say which one, and its tokens.
+_ANSWERS = frozenset(
+    {"compacted", "inter_agent_communication", "retained_context", "realtime_item"}
+    | {
+        f"response_item/{name}"
+        for name in (
+            *("message/assistant", "agent_message", "reasoning", "local_shell_call"),
+            *("function_call", "custom_tool_call", "tool_search_call", "web_search_call"),
+            *("image_generation_call", "compaction", "context_compaction"),
+        )
+    }
+    | {
+        f"event_msg/{name}"
+        for name in (
+            *("agent_message", "agent_reasoning", "agent_reasoning_raw_content"),
+            *("exited_review_mode", "item_completed", "image_generation_end"),
+        )
+    }
 )
 # What a session holds that only says something. Every other kind of item is something it did.
 _TALK = ("agent_message", "reasoning", "error")
@@ -291,16 +324,17 @@ class _Session:
     written: int = 0
 
     def note(self, kind: str, said: JsonObject) -> None:
-        self.found.unreadable += kind not in _KEPT
+        name = _kind_of(kind, said)
+        self.found.unreadable += name not in _QUIET | _ANSWERS
+        if name in _ANSWERS or as_text(said.get("last_agent_message")):
+            self.has_answer = True
+            self.found.unreadable += not self.has_model
         if kind == "turn_context":
             self.has_model = self._name(said)
             self.found.unreadable += not self.has_model
         elif kind == "token_usage_record":
             # It may leave the model out.
             self._name(said)
-        elif kind == "response_item" and _is_made(said):
-            self.has_answer = True
-            self.found.unreadable += not self.has_model
         elif kind == "event_msg" and (now := _total(said)):
             self._count(now)
 
@@ -317,9 +351,13 @@ class _Session:
         self.found.unreadable += not self.has_model
 
 
-def _is_made(item: JsonObject) -> bool:
-    kind = as_text(item.get("type"))
-    return kind in _MADE or (kind == "message" and item.get("role") == "assistant")
+def _kind_of(kind: str, said: JsonObject) -> str:
+    """A message has a role, and who wrote it depends on that."""
+    if kind not in ("response_item", "event_msg"):
+        return kind
+    inner = as_text(said.get("type"))
+    role = f"/{as_text(said.get('role'))}" if inner == "message" else ""
+    return f"{kind}/{inner}{role}"
 
 
 def _total(said: JsonObject) -> Tokens | None:

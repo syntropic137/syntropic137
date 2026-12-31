@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.bundle import LaunchRefusedError
-from syn_recipe.evals import harness, logins
+from syn_recipe.evals import harness
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
 from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import opinion, read_judgements
@@ -71,13 +71,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--build-secret", action="append", default=[], help="same, for a credential"
     )
-    parser.add_argument(
-        "--stated-plan",
-        action="append",
-        default=[],
-        help="HARNESS=PLAN, for a harness that does not say which login it has (repeatable)",
-    )
-    parser.add_argument("--agent-home", type=Path, help="copied into every agent's home")
+    parser.add_argument("--codex-login", type=Path, help="auth.json, copied for Codex arms alone")
     parser.add_argument(
         "--expose", type=Path, action="append", default=[], help="path the agent can read"
     )
@@ -152,11 +146,10 @@ def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
         Bubblewrap(tuple(args.expose)),
         tuple(args.agent_env),
         tuple(args.agent_secret),
-        args.agent_home,
+        args.codex_login,
         tuple(args.redact),
         tuple(args.build_env),
         tuple(args.build_secret),
-        tuple(map(logins.stated, args.stated_plan)),
     )
     return Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
 
@@ -190,7 +183,7 @@ def main() -> None:
     try:
         sys.exit(_run(_parser().parse_args()))
     except _STOPS as err:
-        sys.exit(f"stopped: {err}")
+        sys.exit("\n".join((f"stopped: {err}", *getattr(err, "__notes__", ()))))
 
 
 if __name__ == "__main__":

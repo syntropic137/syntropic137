@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals.differences import differences, unproven
+from syn_recipe.evals.differences import differences
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
@@ -165,6 +165,9 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
     _check_surroundings(scored)
     arms = {arm.id: arm for arm in pack.arms}
     for row in scored:
+        if not row.may_be_scored:
+            msg = f"nobody knows whether a run of {row.arm} was on a coding plan"
+            raise BadRowsError(msg)
         if not _is_as_declared(arms[row.arm], row):
             msg = f"a run of {row.arm} did not use what the pack declares for it"
             raise BadRowsError(msg)
@@ -200,9 +203,6 @@ def _check_surroundings(scored: Sequence[Row]) -> None:
         raise BadRowsError(msg)
     if len({r.effective.environment_sha for r in scored}) > 1:
         msg = "the agents did not all have the same environment"
-        raise BadRowsError(msg)
-    if len({r.effective.rules for r in scored}) > 1:
-        msg = "the runs were not all checked under the same rules"
         raise BadRowsError(msg)
     # Also between arms: an upgrade must not look like a better model.
     for harness in {r.effective.harness for r in scored}:
@@ -474,7 +474,6 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
         *_coverage(pack, rows, scores),
         *itertools.chain.from_iterable(map(_notes, scores)),
         *differences(pack),
-        *unproven(pack, rows),
         *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
         "Mean task resolution is the mean of the tasks' own rates, and the range is about it. Value per $ is the weight of the resolved tasks divided by the list price of all scored "

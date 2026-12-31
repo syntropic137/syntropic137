@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import evidence
+from syn_recipe.evals.kept import ExperimentChangedError, read_whole
 from syn_recipe.evals.pack import SCORED, ControlKind, Sha
-from syn_recipe.evals.runner import ExperimentChangedError, experiment_of
+from syn_recipe.evals.runner import experiment_of
 from syn_recipe.evals.scorecard import one_line
 from syn_recipe.evals.trees import write_whole
 from syn_recipe.manifest import Slug, Strict
@@ -136,14 +136,10 @@ class Judge(Strict):
     controls_sha: str
     # How many there are, because a judge can be stopped before it was asked about all.
     controls: Annotated[int, Field(ge=0)]
-    # The version of the rules by which its login and its model are checked, see `evidence`.
-    rules: int = 0
 
     @property
     def key(self) -> str:
-        # Those from before there was a version keep their place.
-        told = self.model_dump_json(exclude=None if self.rules else {"rules"})
-        return hashlib.sha256(told.encode()).hexdigest()[:16]
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()[:16]
 
     @property
     def name(self) -> str:
@@ -155,16 +151,18 @@ class Judge(Strict):
         return f"{self.name} {self.harness_version}, template {template}, controls {controls}"
 
     def can_be_compared(self, other: Judge) -> bool:
-        """Another model that was asked the same, tried on the same and checked alike.
+        """Another model that was asked the same and tried on the same.
 
         A model that differs from itself after an update is no second opinion.
         """
-        ours, theirs = ((j.template_sha, j.controls_sha, j.rules) for j in (self, other))
-        return self.name != other.name and ours == theirs
+        return self.name != other.name and (self.template_sha, self.controls_sha) == (
+            other.template_sha,
+            other.controls_sha,
+        )
 
 
 class Judgement(Strict):
-    schema_: Literal["apss.judgement/v1"] = Field(alias="schema")
+    schema_: Literal["apss.judgement/v2"] = Field(alias="schema")
     judge: Judge
     experiment: str
     pack: str
@@ -212,7 +210,7 @@ def keep(out: Path, judgement: Judgement) -> None:
 def read_judgements(out: Path, pack: Pack) -> list[Judgement]:
     found: list[Judgement] = []
     for path in (out / _PLACE).glob("*/*.json"):
-        said = Judgement.model_validate_json(path.read_text())
+        said = read_whole(path, Judgement)
         is_in_place = (path.parent.name, path.stem) == (said.judge.key, said.name)
         ours = (experiment_of(out, pack), pack.sha)
         if not is_in_place or (said.experiment, said.pack_sha) != ours:
@@ -351,9 +349,7 @@ def _one_judge(
     judge = said[0].judge
     yield f"### {name}: {one_line(judge.title)}"
     yield ""
-    if old := evidence.older(judge.rules):
-        yield f"- **This judge was {old}**."
-    elif who := _WHO_ANSWERED.get(judge.harness):
+    if who := _WHO_ANSWERED.get(judge.harness):
         yield f"- {who}"
     yield from _calibration(pack, judge, [j for j in said if j.control])
     yield f"- {len(answers)} runs judged, {len(runs) - len(answers)} not judged."
@@ -399,7 +395,7 @@ def _disagreements(
     if not pairs:
         return [
             "- **Nothing to compare**: no run was judged by two models that were asked in the "
-            "same words, had the same controls and were checked under the same rules."
+            "same words and had the same controls."
         ]
     apart = [line for pair in pairs for line in _apart(*pair, names)]
     return apart or [f"- Nowhere, in {len(pairs)} pairs of judgements of the same run."]

@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from syn_recipe.evals import evidence
-from syn_recipe.evals.pack import Effective, Outcome, Pack, Row
+from syn_recipe.evals.pack import Arm, Outcome, Pack, Row
 from syn_recipe.evals.scorecard import BadRowsError, _percent, compare, render, score_arms
 
 if TYPE_CHECKING:
@@ -31,7 +30,7 @@ PACK = Pack.model_validate(
         "protocol": {"trials_per_arm": 3, "wall_limit_s": 60},
         "arms": [
             {"id": "a", "harness": "claude", "model": "m", "effort": "high"},
-            {"id": "b", "harness": "antigravity", "model": "n"},
+            {"id": "b", "harness": "codex", "model": "n", "effort": "high"},
         ],
         "tasks": [
             {
@@ -71,7 +70,7 @@ def row(
     kept = None if outcome in (Outcome.LIMIT, Outcome.INFRA, Outcome.INVALID) else True
     return Row.model_validate(
         {
-            "schema": "apss.scorecard-run/v1",
+            "schema": "apss.scorecard-run/v2",
             "experiment": experiment,
             "attempt": attempt or uuid.uuid4().hex,
             "pack": "demo@1",
@@ -83,13 +82,12 @@ def row(
                 "harness": declared.harness,
                 "harness_version": version,
                 "model": model or declared.model,
-                "observed_models": [observed or declared.model] if arm == "a" else [],
+                "observed_models": [observed or declared.model],
                 "effort": declared.effort,
                 "recipe_sha": recipe,
                 "environment_sha": environment,
                 "harness_sha": "the same",
                 "login": "plan checked",
-                "rules": evidence.RULES,
                 "hooks_enforced": (),
             },
             "started_at": "2026-12-25T00:00:00+00:00",
@@ -383,34 +381,34 @@ def test_a_test_that_was_changed_is_named_outside_of_the_table_too() -> None:
 
 
 def test_what_harnesses_read_by_themselves_is_said() -> None:
-    page = render(PACK, [])
+    gem = Arm.model_validate({"id": "c", "harness": "antigravity", "model": "o"})
+    page = render(PACK.model_copy(update={"arms": (*PACK.arms, gem)}), [])
+    assert "it does not run yet, because no login is known" in page
     assert "it may get only a pointer to that file" in page
     assert "it also reads a `GEMINI.md`, which no other arm gets" in page
     assert "adds the project's `AGENTS.md` to its system prompt, whole" in page
 
 
-def test_a_login_that_nobody_checked_is_said() -> None:
-    effective = row("b", "t1", 1).effective
-    pages = [
-        render(PACK, [row("a", "t1", 1), other.model_copy(update={"effective": e})])
-        for other, e in (
-            (row("b", "t1", 1), effective.model_copy(update={"login": "unknown"})),
-            (
-                row("b", "t1", 1),
-                effective.model_copy(update={"login": "plan stated", "stated_plan": "AI Pro"}),
-            ),
-        )
-    ]
-    assert "**Nobody knows whether b was logged in with a coding plan.**" in pages[0]
-    assert "**Only the operator says that b ran on a coding plan**: AI Pro." in pages[1]
-    assert all("whether a was" not in page and "that a ran" not in page for page in pages)
+GEM: JsonObject = {"harness": "antigravity"}
 
 
-@pytest.mark.parametrize(("login", "plan"), [("plan stated", ""), ("plan checked", "AI Pro")])
-def test_only_a_stated_plan_has_a_name(login: str, plan: str) -> None:
-    about = row("a", "t1", 1).effective.model_dump()
-    with pytest.raises(ValueError, match="a stated plan has a name"):
-        Effective.model_validate(about | {"login": login, "stated_plan": plan})
+@pytest.mark.parametrize("change", [{"login": "unknown"}, GEM], ids=["login", "harness"])
+@pytest.mark.parametrize(
+    "outcome", [Outcome.RESOLVED, Outcome.UNRESOLVED, Outcome.LIMIT, Outcome.INFRA]
+)
+def test_only_a_run_on_a_plan_counts(outcome: Outcome, change: JsonObject) -> None:
+    good = row("a", "t1", 1, outcome)
+    about = good.model_dump(mode="json", by_alias=True)
+    about["effective"] |= change
+    with pytest.raises(ValueError, match="on a login that nobody knows to be a plan's"):
+        Row.model_validate(about)
+    # The scorecard asks too, whoever made the row.
+    used = good.effective.model_copy(update=change)
+    if outcome is not Outcome.INFRA:
+        with pytest.raises(BadRowsError, match="nobody knows whether a run of a was on a coding"):
+            render(PACK, [good.model_copy(update={"effective": used})])
+    # One that is not scored may say so.
+    assert Row.model_validate(about | {"outcome": "invalid"}).outcome is Outcome.INVALID
 
 
 def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
@@ -521,10 +519,3 @@ def test_a_pack_that_treats_arms_differently_is_refused(change: JsonObject, why:
 )
 def test_a_small_gap_is_not_shown_as_none(share: float, shown: str) -> None:
     assert _percent(share, "+") == shown
-
-
-def test_runs_that_were_checked_under_different_rules_are_not_compared() -> None:
-    old = row("a", "t1", 1)
-    old = old.model_copy(update={"effective": old.effective.model_copy(update={"rules": 0})})
-    with pytest.raises(BadRowsError, match="not all checked under the same rules"):
-        render(PACK, [old, row("b", "t1", 1)])

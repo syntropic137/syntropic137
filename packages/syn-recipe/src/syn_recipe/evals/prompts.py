@@ -6,17 +6,24 @@ import re
 import shlex
 from typing import TYPE_CHECKING
 
+from syn_recipe.capabilities import Harness
+from syn_recipe.evals import codex_flags
 from syn_recipe.evals.grading import UnusableTaskError
 from syn_recipe.evals.trees import git
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
-    from syn_recipe.evals.pack import Task
+    from syn_recipe.evals.pack import Pack, Task
 
 
-# Antigravity cuts off what is longer: antigravity.google/docs/rules. The others take more.
-MOST_INSTRUCTIONS = 24_000
+# They cut off what is longer: antigravity.google/docs/rules, and `codex_flags`. For Claude Code no
+# limit is documented.
+MOST_INSTRUCTIONS: Mapping[Harness, int] = {
+    Harness.ANTIGRAVITY: 24_000,
+    Harness.CODEX: codex_flags.MOST_INSTRUCTIONS,
+}
 
 
 def project_instructions(workspace: Path) -> Path | None:
@@ -26,15 +33,16 @@ def project_instructions(workspace: Path) -> Path | None:
     return path if is_inside and path.is_file() and path.stat().st_size else None
 
 
-def refuse_long_instructions(clone: Path, task: Task) -> None:
+def refuse_long_instructions(clone: Path, pack: Pack, task: Task) -> None:
     """Some arms would get less of them than others. A link inside of the project is followed."""
+    limits = [MOST_INSTRUCTIONS[a.harness] for a in pack.arms if a.harness in MOST_INSTRUCTIONS]
     asked = f"{task.base}:AGENTS.md\n"
     said = git("cat-file", "--batch-check", "--follow-symlinks", cwd=clone, told=asked)
     found = re.fullmatch(r"[0-9a-f]+ blob ([0-9]+)\n?", said)
-    if found and int(found[1]) > MOST_INSTRUCTIONS:
+    if found and limits and int(found[1]) > min(limits):
         msg = (
             f"{task.id}: the project's AGENTS.md has {found[1]} bytes, and more than "
-            f"{MOST_INSTRUCTIONS} do not reach every arm"
+            f"{min(limits)} do not reach every arm"
         )
         raise UnusableTaskError(msg)
 

@@ -11,6 +11,7 @@ import sys
 import tracemalloc
 import unicodedata
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,11 +19,13 @@ import yaml
 from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import evidence, judge_clis
 from syn_recipe.evals import judge as judge_module
+from syn_recipe.evals import judge_clis
+from syn_recipe.evals import pack as pack_module
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
+from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
 from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, read_rows
@@ -32,7 +35,6 @@ from syn_recipe.evals.trees import commit_tree, git
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -50,10 +52,12 @@ if sys.argv[1:] == ["--version"]:
 control = Path({control!r})
 if sys.argv[1:] == ["auth", "status"]:
     login = control / "login"
-    said = login.read_text().splitlines() if login.exists() else ['{{"loggedIn": true, "authMethod": "claude.ai"}}']
+    said = login.read_text().splitlines() if login.exists() else ['{{"loggedIn": true, "authMethod": "oauth_token"}}']
     if said[1:]:
         login.write_text("\\n".join(said[1:]))
     print(said[0])
+    with (control / "asked-in").open("a") as asked:
+        print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
     sys.exit()
 model = sys.argv[sys.argv.index("--model") + 1]
 rules = sys.argv[sys.argv.index("--system-prompt") + 1]
@@ -62,7 +66,7 @@ marker = re.search(r'"BEGIN name (\\w+)"', rules)[1]
 def block(name):
     return data.split(f"BEGIN {{name}} {{marker}}\\n")[1].split(f"\\nEND {{name}} {{marker}}")[0]
 change = block("submission")
-seen = {{"argv": sys.argv[1:], "env": dict(os.environ), "files": os.listdir("."), "data": data,
+seen = {{"cwd": os.getcwd(), "argv": sys.argv[1:], "env": dict(os.environ), "files": os.listdir("."), "data": data,
         "marker": marker, "change": change, "model": model}}
 calls = control / "calls"
 number = len(list(calls.iterdir()))
@@ -152,7 +156,7 @@ class World:
         outcome = more.pop("outcome", Outcome.RESOLVED)
         good = outcome is Outcome.RESOLVED
         row = {
-            "schema": "apss.scorecard-run/v1",
+            "schema": "apss.scorecard-run/v2",
             "experiment": "exp-q",
             "attempt": name,
             "pack": self.pack.name,
@@ -170,7 +174,6 @@ class World:
                 "environment_sha": hashlib.sha256(b"e").hexdigest(),
                 "harness_sha": "h",
                 "login": "plan checked",
-                "rules": evidence.RULES,
                 "hooks_enforced": (),
             },
             "started_at": f"2026-12-25T00:00:0{trial}+00:00",
@@ -318,6 +321,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     for name in list(os.environ):
         if PAID_BY_USE.fullmatch(name):
             monkeypatch.delenv(name)
+    monkeypatch.setenv(PLAN_TOKEN, "of-a-plan")
+    # As if its login could be checked. No other arm can have two judges of different makers.
+    monkeypatch.setattr(pack_module, "_SAYS_ITS_LOGIN", frozenset(Harness))
     made = World(tmp_path, clone, out, pack, base)
     made.use()
     return made
@@ -1031,7 +1037,10 @@ def test_the_judge_has_no_tools_no_files_and_none_of_our_variables(
     assert "runner-secret" not in json.dumps(call)
     # Python and macOS add some of their own.
     added = {"LC_CTYPE", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
-    assert set(call["env"]) - added <= set(judge_clis.VARIABLES)
+    assert set(call["env"]) - added <= {*judge_clis.VARIABLES, "HOME", PLAN_TOKEN}
+    # Where it starts and where its home is were made for this, and are gone.
+    assert call["env"]["HOME"] != os.environ.get("HOME")
+    assert not any(Path(place).exists() for place in (call["cwd"], call["env"]["HOME"]))
 
 
 def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:
@@ -1461,29 +1470,14 @@ def test_a_judge_that_is_started_in_another_way_is_another_one(
     assert len({j.judge.key for j in read_judgements(world.out, world.pack)}) == 2
 
 
-def test_a_judgement_under_older_rules_is_not_used_again_and_shown_as_one(world: World) -> None:
+def test_a_judgement_of_another_version_is_refused(world: World) -> None:
     world.submit(SOLVED)
     world.judge()
     (path,) = world.out.glob("judgements/*/*.json")
-    said = json.loads(path.read_text())
-    assert said["judge"].pop("rules") == evidence.RULES
-    # Where it was kept before there was a version.
-    as_kept = json.dumps(said["judge"], separators=(",", ":"))
-    old = path.parent.with_name(hashlib.sha256(as_kept.encode()).hexdigest()[:16]) / path.name
-    old.parent.mkdir()
-    old.write_text(json.dumps(said))
-    path.unlink()
-    today = "This model wrote most of what each session wrote"
-    assert "**This judge was checked under older rules (version 0" in world.shown
-    assert today not in world.shown
-    # Another model of today has nothing in common with it.
-    world.judge(SONNET)
-    assert "**Nothing to compare**" in world.shown
-    assert len(world.calls) == 2
-    world.judge()
-    assert len(world.calls) == 3
-    assert path.exists()
-    assert (world.shown.count(today), world.shown.count("older rules")) == (2, 1)
+    path.write_text(path.read_text().replace("apss.judgement/v2", "apss.judgement/v1"))
+    for use in (world.judge, lambda: world.shown):
+        with pytest.raises(ExperimentChangedError, match="is not what this version writes"):
+            use()
 
 
 def test_the_same_model_is_asked_again_with_another_template(

@@ -31,7 +31,7 @@ from syn_recipe.bundle import (
     tree_digest,
     verify_bundle,
 )
-from syn_recipe.evals import codex_arm, evidence, harness, homes
+from syn_recipe.evals import codex_arm, harness, homes
 from syn_recipe.evals.broker import Builder, Submission, clean, serve
 from syn_recipe.evals.grading import (
     Grade,
@@ -44,6 +44,7 @@ from syn_recipe.evals.grading import (
     make_reference,
     submit,
 )
+from syn_recipe.evals.kept import ExperimentChangedError, keep_row, read_whole
 from syn_recipe.evals.pack import (
     SCORED,
     Effective,
@@ -115,10 +116,6 @@ _JOBS = "used-jobs"
 _REDACTED = "bound/redacted names"
 # In a session's directory: its owner has seen that it has no result, and goes on without.
 _GIVEN_UP = "given-up"
-
-
-class ExperimentChangedError(RuntimeError):
-    """The pack or the recipe is not the one this output directory was started with."""
 
 
 def _set_umask() -> None:
@@ -199,7 +196,7 @@ def _check_sessions(out: Path) -> None:
 
 def _attempts(out: Path) -> list[tuple[Path, Row]]:
     """Every finished attempt, oldest first. Each is one file, whole or absent."""
-    found = [(p, Row.model_validate_json(p.read_text())) for p in out.glob("trials/*/row.json")]
+    found = [(p, read_whole(p, Row)) for p in out.glob("trials/*/row.json")]
     claim = out / "experiment.json"
     started_with = _started_with(out)
     bound = out / "bound" / _ENVIRONMENT
@@ -237,11 +234,15 @@ class Runner:
     # The pack's own file: it names the fix and the hidden tests.
     pack_file: Path | None = None
 
+    def __post_init__(self) -> None:
+        # Once, so that nothing depends on where the process is later.
+        object.__setattr__(self, "out", self.out.resolve())
+
     def claim(self) -> None:
         """Bind the output directory to this exact pack and recipe, or refuse."""
         _set_umask()
         check_path()
-        if self.out.resolve().is_relative_to(self.recipe.root.resolve()):
+        if self.out.is_relative_to(self.recipe.root.resolve()):
             msg = f"{self.out} is inside the recipe, which must not change during a run"
             raise ExperimentChangedError(msg)
         self._refuse_links()
@@ -330,7 +331,7 @@ class Runner:
                 raise SandboxError(msg)
         recipe = self.recipe.root.resolve()
         answers = (
-            *(self.clone.resolve(), self.out.resolve()),
+            *(self.clone.resolve(), self.out),
             *repository_dirs(self.clone),
             *((self.pack_file.resolve(),) if self.pack_file else ()),
         )
@@ -361,7 +362,7 @@ class Runner:
             self.pack.repo,
             checkout,
             self._owner(what),
-            self.out.resolve() / _JOBS,
+            self.out / _JOBS,
             self.claim,
             self._clean,
             self._host_for_builds().tool_env(),
@@ -395,7 +396,7 @@ class Runner:
         self._refuse_foreign(task)
         self._keep_redacting()
         path = self.out / "references" / f"{task.id}.json"
-        refuse_long_instructions(self.clone, task)
+        refuse_long_instructions(self.clone, self.pack, task)
         self._try_operations(task)
         if path.exists():
             kept = Reference.model_validate_json(path.read_text())
@@ -439,7 +440,7 @@ class Runner:
     def _gate_on_the_fix(
         self, hook: Hook, hidden: tuple[Path, ...], task: Task, tries: int = _GATE_TRIES
     ) -> GateResult:
-        trials = self.out.resolve() / "trials"
+        trials = self.out / "trials"
         trials.mkdir(exist_ok=True)
         # As long a path as a submission gets, because a socket's path may have only 107 bytes.
         # A trial has a name of 16 characters, and tempfile adds 8 to the prefix.
@@ -487,12 +488,8 @@ class Runner:
         for path, row in _attempts(self.out):
             is_this = (row.task, row.arm, row.trial) == (task.id, arm.id, trial)
             if is_this and row.outcome is Outcome.INFRA:
-                return self._grade(path.parent.resolve(), row, task)
-        try:
-            return self._new_trial(task, arm, trial)
-        finally:
-            # Also those of trials that were interrupted. They hold a login.
-            homes.clear(self.out)
+                return self._grade(path.parent, row, task)
+        return homes.removed_after(self.out, lambda: self._new_trial(task, arm, trial))
 
     def _grade(self, home: Path, row: Row, task: Task) -> Row:
         """The agent is done and paid for, and its work is fixed. Only the verdict is missing."""
@@ -518,7 +515,7 @@ class Runner:
         }
         row = Row.model_validate(done)
         # The row first: whatever stops the rest, the result is kept.
-        write_whole(home / "row.json", row.model_dump_json(by_alias=True, indent=2))
+        keep_row(self.out, row)
         self._discard(builder)
         return row
 
@@ -592,7 +589,7 @@ class Runner:
         started = datetime.now(UTC)
         # The agent sees its own path. That must not say which arm or trial it is.
         name = secrets.token_hex(8)
-        home = (self.out / "trials" / name).resolve()
+        home = self.out / "trials" / name
         workspace, bundle, state = home / "workspace", home / "bundle", home / "state"
         export_base(self.clone, task.base, workspace)
         adapter = ADAPTERS[arm.harness]
@@ -610,7 +607,7 @@ class Runner:
         ours = self._our_files(adapter, layout)
         recipe_sha = tree_digest(self.recipe.root)
         state.mkdir()
-        self.host.make_home(home / "home", hidden)
+        (home / "home").mkdir(mode=0o700)
         view = View(
             workspace=workspace,
             writable=(state, home / "home"),
@@ -662,7 +659,7 @@ class Runner:
         )
         row = Row.model_validate(
             {
-                "schema": "apss.scorecard-run/v1",
+                "schema": "apss.scorecard-run/v2",
                 "experiment": self._experiment(),
                 "attempt": name,
                 "pack": self.pack.name,
@@ -684,8 +681,6 @@ class Runner:
                     harness_sha=harness_sha,
                     hooks_enforced=tuple(h.id for h in hooks),
                     login=session.login,
-                    stated_plan=session.stated_plan,
-                    rules=evidence.RULES,
                 ),
                 "started_at": started.isoformat(),
                 "wall_s": round(session.wall_s, 1),
@@ -707,7 +702,7 @@ class Runner:
             }
         )
         # Before the exit gates: from here on, nothing that stops the runner costs a session.
-        write_whole(home / "row.json", row.model_dump_json(by_alias=True, indent=2))
+        keep_row(self.out, row)
         self._discard(builder)
         return self._grade(home, row, task) if row.outcome is Outcome.INFRA else row
 
@@ -726,9 +721,9 @@ class Runner:
                 gate = self._gate(hook, place, hidden, task, str(row.submission))
                 self.claim()
                 row = _after_gate(row, gate)
-                write_whole(home / "row.json", row.model_dump_json(by_alias=True, indent=2))
+                keep_row(self.out, row)
         row = row.model_copy(update={"gates_pending": False})
-        write_whole(home / "row.json", row.model_dump_json(by_alias=True, indent=2))
+        keep_row(self.out, row)
         return row
 
     def _gate(

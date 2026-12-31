@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import evidence
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Mapping
 
-    from syn_recipe.evals.pack import Pack, Row
+    from syn_recipe.evals.pack import Pack
 
 DIFFERENCES: Mapping[Harness, tuple[str, ...]] = {
     # code.claude.com/docs/en/cli-reference, and "When Claude Code reads AGENTS.md" in memory.
@@ -20,6 +19,7 @@ DIFFERENCES: Mapping[Harness, tuple[str, ...]] = {
     ),
     # antigravity.google/docs/rules and cli-reference.
     Harness.ANTIGRAVITY: (
+        "it does not run yet, because no login is known that works in an empty home",
         "it reads the project's `AGENTS.md` by itself. If all its rules together have more than "
         "20,000 tokens, it may get only a pointer to that file, and nobody sees whether it did",
         "it also reads a `GEMINI.md`, which no other arm gets",
@@ -51,18 +51,3 @@ def differences(pack: Pack) -> Iterator[str]:
     for which, names in arms.items():
         yield f"- **{', '.join(names)} did not run in quite the same way**, because of {which}:"
         yield from (f"  - {difference}." for difference in DIFFERENCES.get(which, ()))
-
-
-def unproven(pack: Pack, rows: Sequence[Row]) -> Iterator[str]:
-    """Also for a pack with one harness: a scorecard may not promise what nobody checked."""
-    for arm in pack.arms:
-        mine = [row.effective for row in rows if row.arm == arm.id]
-        for old in sorted({evidence.older(e.rules) for e in mine} - {""}):
-            yield f"- **{arm.id} was {old}**."
-        for plan in sorted({e.stated_plan for e in mine} - {""}):
-            yield (
-                f"- **Only the operator says that {arm.id} ran on a coding plan**: {plan}. "
-                f"{arm.harness} does not say which kind of login it has, so nobody checked."
-            )
-        if any(e.login == "unknown" for e in mine):
-            yield f"- **Nobody knows whether {arm.id} was logged in with a coding plan.**"

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
+from syn_recipe.evals import codex_flags
 from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.runtime.hook_dispatch import HookFailure, as_text, parse_object
 
@@ -16,9 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
-State = Literal["plan checked", "plan stated", "unknown"]
-
-_PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 _LIMIT_S = 60
 _MOST_BYTES = 64 * 1024
 _UNKNOWN = "nothing that is known here"
@@ -30,8 +28,9 @@ class NoPlanError(Exception):
 
 # --- What the programs say ----------------------------------------------------------------
 
-_CLAUDE_PLANS = ("claude.ai", "oauth_token")
-_CLAUDE_OTHERS = ("none", "api_key", "api_key_helper", "third_party")
+# Of `claude setup-token`. A login in a file or a keychain is not in the empty home.
+_CLAUDE_PLAN = "oauth_token"
+_CLAUDE_OTHERS = ("none", "claude.ai", "api_key", "api_key_helper", "third_party")
 
 
 def _claude_kind(out: bytes, _: bytes) -> str:
@@ -41,7 +40,7 @@ def _claude_kind(out: bytes, _: bytes) -> str:
     except HookFailure:
         return "nothing that can be read"
     kind = as_text(said.get("authMethod"))
-    if kind not in (*_CLAUDE_PLANS, *_CLAUDE_OTHERS):
+    if kind not in (_CLAUDE_PLAN, *_CLAUDE_OTHERS):
         return _UNKNOWN
     return kind if said.get("loggedIn") is True or kind in _CLAUDE_OTHERS else "not logged in"
 
@@ -75,22 +74,31 @@ class _Status:
 
 # Antigravity is missing: `agy login --status` says only whether there is a login, not which kind.
 _STATUS = {
-    Harness.CLAUDE: _Status(("auth", "status"), _claude_kind, _CLAUDE_PLANS),
-    Harness.CODEX: _Status(("login", "status"), _codex_kind, _CODEX_PLANS),
+    Harness.CLAUDE: _Status(("auth", "status"), _claude_kind, (_CLAUDE_PLAN,)),
+    Harness.CODEX: _Status(codex_flags.for_the_login(), _codex_kind, _CODEX_PLANS),
 }
 
 
 # --- Around a session ---------------------------------------------------------------------
 
 
-def command(which: Harness, program: str) -> list[str] | None:
-    """None if the program cannot say which kind of login it has."""
-    return [program, *_STATUS[which].argv] if which in _STATUS else None
+def refuse_unusable(which: Harness) -> None:
+    if which not in _STATUS:
+        msg = (
+            f"{which} cannot run yet: nobody has found out how its official program logs in to a "
+            "coding plan in an empty Linux home, without a system keyring and without the login "
+            "passing through this software"
+        )
+        raise SandboxError(msg)
+
+
+def command(which: Harness, program: str) -> list[str]:
+    return [program, *_STATUS[which].argv]
 
 
 @dataclass(frozen=True)
 class Login:
-    """That of one session. ``argv`` is `command`, started just as the session is."""
+    """That of one session. ``argv`` is `command`, started just as and where the session is."""
 
     which: Harness
     argv: list[str]
@@ -103,12 +111,12 @@ class Login:
         kind = self._said(status)
         # With that variable it is the token of `claude setup-token`. Without it, nothing says that
         # the token is not from an account that is billed by use.
-        is_plan = kind != "oauth_token" or bool(self.env.get(_PLAN_TOKEN))
+        is_plan = kind != "oauth_token" or bool(self.env.get(PLAN_TOKEN))
         if kind in status.plans and is_plan:
             return kind
         msg = (
             f"{self.which} has to be logged in with a coding plan, and its "
-            f"`{' '.join(status.argv)}` says: {kind}"
+            f"`{' '.join(status.argv[:2])}` says: {kind}"
         )
         raise NoPlanError(msg)
 
@@ -143,28 +151,3 @@ class Login:
         kind = status.kind(*texts)
         # Then there is no login, whatever else it says.
         return f"{kind}, and ends with {done.returncode}" if done.returncode else kind
-
-
-# --- What the operator says ---------------------------------------------------------------
-
-
-def stated(text: str) -> tuple[Harness, str]:
-    """HARNESS=NAME OF THE PLAN. What is wrong is not repeated, because it may hold a login."""
-    which, _, plan = text.partition("=")
-    if which not in [*Harness] or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 .+-]{0,29}", plan):
-        msg = "--stated-plan takes HARNESS=PLAN, and the name of a plan has at most 30 characters"
-        raise SandboxError(msg)
-    if Harness(which) in _STATUS:
-        msg = f"{which} says itself which login it has, so nobody can state its plan"
-        raise SandboxError(msg)
-    return Harness(which), plan
-
-
-def refuse_unknown(which: Harness, plan: str) -> None:
-    """``plan`` is what the operator stated for it, or empty."""
-    if which not in _STATUS and not plan:
-        msg = (
-            f"{which} does not say which kind of login it has, and an arm runs on a coding plan "
-            f"only. If it is one, say which: --stated-plan '{which}=NAME OF THE PLAN'"
-        )
-        raise SandboxError(msg)

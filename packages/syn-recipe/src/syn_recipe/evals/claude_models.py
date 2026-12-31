@@ -18,10 +18,17 @@ def is_from(model: str, models: JsonObject, usage: JsonObject) -> bool:
     """Whether ``model`` wrote more than all others together. The same for an arm and a judge.
 
     Without full counts nobody knows how much a helper did, or whether anything was written at all.
-    The counts per model include everything in `usage`, and may include more.
+    The counts per model include everything in `usage`, and may include more. It need not be there.
     """
     written = {name: as_object(used).get("outputTokens") for name, used in models.items()}
-    if not all(map(is_count, (*written.values(), usage.get("output_tokens")))):
+    if not all(map(is_count, (*written.values(), usage.get("output_tokens", 0)))):
         return False
     total, mine = sum(map(count, written.values())), count(written.get(model))
     return total >= count(usage.get("output_tokens")) and mine > total - mine
+
+
+def has_output(models: JsonObject, usage: JsonObject) -> bool:
+    """False only if every count is there and is zero."""
+    written = [as_object(used).get("outputTokens") for used in models.values()]
+    counts = (*written, usage.get("output_tokens", 0))
+    return not all(is_count(value) and not count(value) for value in counts)

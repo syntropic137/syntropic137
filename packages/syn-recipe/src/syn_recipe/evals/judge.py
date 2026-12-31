@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import evidence, harness
+from syn_recipe.evals import harness
 from syn_recipe.evals.judge_clis import CLIS, NoJudgementError, place
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
@@ -115,6 +115,7 @@ def _refuse_another_version(judge: Judge) -> None:
 class _Start:
     argv: Sequence[str]
     env: Mapping[str, str]
+    cwd: Path
     data: str
 
 
@@ -124,7 +125,7 @@ def _ask(judge: Judge, request: _Request) -> str:
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
     with place(judge.harness) as its:
         before = _plan(its.login)
-        raw, code = _printed(_Start(argv, its.env, request.data))
+        raw, code = _printed(_Start(argv, its.env, its.work, request.data))
         if why := its.login.objection(before):
             raise NoJudgementError(why)
         try:
@@ -145,9 +146,8 @@ def _plan(login: Login) -> str:
 
 
 def _printed(start: _Start) -> tuple[bytes, int]:
-    """All that it printed in an empty directory, and how it ended."""
+    """All that it printed, and how it ended."""
     with (
-        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty,
         tempfile.TemporaryFile() as given,
         tempfile.TemporaryFile() as said,
     ):
@@ -155,7 +155,7 @@ def _printed(start: _Start) -> tuple[bytes, int]:
         given.seek(0)
         process = subprocess.Popen(
             start.argv,
-            cwd=empty,
+            cwd=start.cwd,
             env=start.env,
             stdin=given,
             stdout=said,
@@ -503,7 +503,7 @@ class _Judging:
         problem = _shortened(one_line(printable(problem)), _LONGEST_PROBLEM)
         judgement = Judgement.model_validate(
             {
-                "schema": "apss.judgement/v1",
+                "schema": "apss.judgement/v2",
                 "judge": judge,
                 "experiment": self.experiment,
                 "pack": self.pack.name,
@@ -562,7 +562,7 @@ def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | No
     try:
         answer = _read(_ask(judge, request), material)
     except NoJudgementError as err:
-        problem = str(err)
+        problem = "; ".join((str(err), *getattr(err, "__notes__", ())))
     except OSError as err:
         msg = f"{judge.harness} could not be started: {err}"
         raise JudgeRefusedError(msg) from err
@@ -604,10 +604,12 @@ def _judge(which: Harness, model: str, pack: Pack) -> Judge:
     version = _version(which)
     if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
-    with place(which) as its:
-        _plan(its.login)
+    try:
+        with place(which) as its:
+            _plan(its.login)
+    except NoJudgementError as err:
+        raise JudgeRefusedError(str(err)) from err
     return Judge(
-        rules=evidence.RULES,
         harness=which,
         harness_version=version,
         model=model,

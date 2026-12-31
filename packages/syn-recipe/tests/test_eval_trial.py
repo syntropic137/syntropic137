@@ -22,6 +22,7 @@ from syn_recipe.bundle import GateResult, tree_digest
 from syn_recipe.evals import broker, grading, harness
 from syn_recipe.evals.broker import Submission, clean, serve
 from syn_recipe.evals.grading import NoVerdictError, UnusableTaskError
+from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack
 from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, Runner, exclusive, read_rows, unfinished
@@ -150,7 +151,11 @@ if sys.argv[1] == "--version":
     print("2.1.358 (Claude Code)")
     sys.exit()
 if sys.argv[1:] == ["auth", "status"]:
-    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "someone"}))
+    has_login = "CLAUDE_CODE_OAUTH_TOKEN" in os.environ
+    kind = "oauth_token" if has_login else "none"
+    with open(os.environ["CONTROL"] + "/asked-in", "a") as asked:
+        print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
+    print(json.dumps({"loggedIn": has_login, "authMethod": kind, "email": "someone"}))
     sys.exit()
 prompt = sys.argv[2]
 exec(os.environ["AGENT"])
@@ -252,8 +257,12 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
             ],
         }
     )
+    monkeypatch.setenv(PLAN_TOKEN, "of-a-plan")
     host = Host(
-        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"), build_env=("CONTROL",)
+        Unprotected(),
+        pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"),
+        pass_secrets=(PLAN_TOKEN,),
+        build_env=("CONTROL",),
     )
     return Runner(pack, load_recipe(root), clone, tmp_path / "out", host)
 
@@ -460,7 +469,9 @@ assert build().returncode == 0
     probe.write_text(f"{first}\n{blind}\n{alone}\n{rest}")
     # The first trial leaves results behind that the second must not see.
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    host = Host(Bubblewrap(), pass_env=("AGENT",), build_env=("CONTROL",))
+    host = Host(
+        Bubblewrap(), pass_env=("AGENT",), pass_secrets=(PLAN_TOKEN,), build_env=("CONTROL",)
+    )
     for trial in (1, 2):
         row = replace(runner, host=host).run_trial(task, arm, trial)
         assert row.outcome is Outcome.RESOLVED, row.detail
@@ -480,8 +491,6 @@ def test_a_path_that_would_show_the_answers_is_refused(
     for path in (tmp_path, out, out / "references"):
         with pytest.raises(SandboxError, match="would see"):
             Bubblewrap(expose=(path,)).wrap(["claude"], view)
-        with pytest.raises(SandboxError, match="would see"):
-            Host(Bubblewrap(), home=path).make_home(tmp_path / "home", view.hidden)
 
 
 @pytest.mark.parametrize(
@@ -696,7 +705,10 @@ def test_every_run_gives_the_agent_the_same_environment(
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
     runner.run_trial(task, arm, 1)
     host = Host(
-        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"), build_env=("CONTROL",)
+        Unprotected(),
+        pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"),
+        pass_secrets=(PLAN_TOKEN,),
+        build_env=("CONTROL",),
     )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
         replace(runner, host=host).run_trial(task, arm, 2)
@@ -1148,7 +1160,7 @@ def test_a_secret_in_a_model_name_is_not_stored(
 ) -> None:
     monkeypatch.setenv("MODEL_LOGIN", "runner-secret")
     monkeypatch.setenv("REPORT", json.dumps({"modelUsage": {"x-runner-secret": {}}}))
-    host = replace(runner.host or Host(Unprotected()), pass_secrets=("MODEL_LOGIN",))
+    host = replace(runner.host or Host(Unprotected()), pass_secrets=("MODEL_LOGIN", PLAN_TOKEN))
     row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.INVALID
     assert "runner-secret" not in row.model_dump_json()
@@ -2085,6 +2097,7 @@ def test_gates_are_resumed_only_with_the_same_tools(
     host = Host(
         Unprotected(),
         pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT", "EXTRA"),
+        pass_secrets=(PLAN_TOKEN,),
         build_env=("CONTROL",),
     )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
@@ -3119,6 +3132,52 @@ def test_a_run_that_did_not_happen_as_asked_is_not_graded(
     row = runner.run_trial(task, arm, 1)
     assert row.outcome is outcome
     assert detail in row.detail
+
+
+STOPS = {"subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 1.5}
+NOTHING = {"costBasis": "list", "outputTokens": 0}
+
+
+@pytest.mark.parametrize(
+    ("report", "outcome", "models"),
+    [
+        # Stopped before its first answer: like one that names no model.
+        ({"modelUsage": {}}, Outcome.INVALID, ()),
+        ({"modelUsage": {"claude-opus-5-6": NOTHING}, "usage": {}}, Outcome.LIMIT, ()),
+        # Another model is another model, and a missing or a wrong count is not zero.
+        ({"modelUsage": {"other": NOTHING}, "usage": {}}, Outcome.INVALID, ("other",)),
+        (
+            {"modelUsage": {"claude-opus-5-6": {"costBasis": "list"}}, "usage": {}},
+            Outcome.INVALID,
+            None,
+        ),
+        (
+            {"modelUsage": {"claude-opus-5-6": NOTHING}, "usage": {"output_tokens": 5}},
+            Outcome.INVALID,
+            None,
+        ),
+        # The total is compared only if it is there.
+        (
+            {
+                "modelUsage": {"claude-opus-5-6": {"costBasis": "list", "outputTokens": 9}},
+                "usage": {},
+            },
+            Outcome.LIMIT,
+            ("claude-opus-5-6",),
+        ),
+    ],
+)
+def test_a_stopped_session_without_output_is_like_a_silent_one(
+    runner: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    report: dict[str, object],
+    outcome: Outcome,
+    models: tuple[str, ...] | None,
+) -> None:
+    monkeypatch.setenv("REPORT", json.dumps(STOPS | report))
+    row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
+    assert row.outcome is outcome, row.detail
+    assert models is None or row.effective.observed_models == models
 
 
 def test_the_clock_stops_a_run(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
