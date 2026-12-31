@@ -318,6 +318,8 @@ async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
         '{"event": "result", "step_update": {}}',
         '{"event": "step_update", "step_update": {"usage": "invalid"}}',
         '{"event": "step_update"}',
+        '{"event": "init"}',
+        '{"event": "init", "init": null}',
     ],
 )
 async def test_a_known_event_in_an_unknown_shape_is_not_hidden_by_a_later_success(
@@ -342,7 +344,7 @@ async def test_a_later_success_does_not_take_back_a_failed_result() -> None:
 
 
 async def test_other_text_on_stdout_is_ignored() -> None:
-    noise = ["", "warning: something", "[]", '{"event": 3}', '{"event": "init"}']
+    noise = ["", "warning: something", "[]", '{"event": 3}', '{"event": "other"}']
     result, _, _ = await _run([*noise, *_recorded("tools_and_failures"), *noise])
     assert result.error_reason is None
     assert result.announced_model == "gemini-4-neon-low"

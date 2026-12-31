@@ -21,7 +21,6 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -34,13 +33,10 @@ from syn_api._wiring_agent_command import (
     _build_codex_command,
 )
 from syn_domain.contexts.orchestration import ProviderNotOfferedError
-from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
+from syn_domain.contexts.orchestration._shared.offered_providers import NOT_OFFERED_YET
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     ExecutablePhase,
-)
-from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
-    AgentExecutionHandler,
 )
 from syn_shared.agents import (
     ANTIGRAVITY_MODEL_SLUGS,
@@ -164,6 +160,12 @@ def test_agent_command_dispatches_on_provider_string() -> None:
 _AGY_SLUG = next(iter(ANTIGRAVITY_MODEL_SLUGS))
 
 
+@pytest.fixture
+def gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(NOT_OFFERED_YET, "antigravity")
+
+
+@pytest.mark.usefixtures("gate_open")
 def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
     launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), 'say "hi"')
 
@@ -173,24 +175,17 @@ def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
     assert 'say "hi"' in message["message"]["content"]
 
 
-@pytest.mark.anyio
-async def test_the_gate_knows_the_antigravity_launch_whatever_runner_is_named() -> None:
-    launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), "x")
-    workspace = MagicMock()
-    with pytest.raises(ProviderNotOfferedError):
-        await AgentExecutionHandler(controller=None).handle(
-            todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="phase-1"),
-            workspace=workspace,
-            agent_env={},
-            claude_cmd=list(launch.argv),
-            session_id="s",
-            agent_model=_AGY_SLUG,
-            timeout_seconds=60,
-            collector=MagicMock(),
-        )
-    assert workspace.mock_calls == []
+def test_behind_the_gate_there_is_no_antigravity_command() -> None:
+    with pytest.raises(ProviderNotOfferedError, match="phase-1"):
+        _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), "x")
 
 
+def test_a_model_that_is_named_like_a_cli_is_not_that_cli() -> None:
+    launch = _build_agent_command(_phase("codex", model="agy", tools=()), "x")
+    assert _harness(launch)[0] == "codex"
+
+
+@pytest.mark.usefixtures("gate_open")
 def test_antigravity_refuses_a_tool_list_and_a_missing_model() -> None:
     with pytest.raises(UnsupportedToolPolicyError, match="antigravity"):
         _build_agent_command(_phase("antigravity", model=_AGY_SLUG), "x")

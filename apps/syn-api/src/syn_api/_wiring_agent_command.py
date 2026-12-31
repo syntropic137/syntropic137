@@ -17,7 +17,7 @@ from syn_api._codex_command import (
     _resolve_sandbox,
     apply_tool_policy_to_prompt,
 )
-from syn_domain.contexts.orchestration import AgentLaunch
+from syn_domain.contexts.orchestration import AgentLaunch, require_offered_providers
 from syn_shared.agents import (
     PROVIDERS_WITHOUT_TOOL_LIST,
     AgentProvider,
@@ -92,7 +92,11 @@ def _build_claude_command(phase: ExecutablePhase) -> list[str]:
 
 
 def _build_antigravity_command(phase: ExecutablePhase) -> list[str]:
-    """The ``agy`` argv. Without a model it would run whatever ``agy`` picks, so that raises."""
+    """The ``agy`` argv. Without a model it would run whatever ``agy`` picks, so that raises.
+
+    The only place that makes one, so behind the gate there is none to launch.
+    """
+    require_offered_providers([phase])
     model = phase.agent_config.model
     if model is None:
         raise PhaseModelRequiredError(AgentProvider.ANTIGRAVITY, None, phase_id=phase.phase_id)

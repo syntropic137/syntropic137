@@ -137,6 +137,14 @@ async def test_a_trigger_records_why_and_starts_nothing(monkeypatch: pytest.Monk
         await dispatcher.shutdown()
 
 
+async def test_a_stored_phase_without_a_model_is_refused_for_the_provider() -> None:
+    """The refusal a trigger can record; a missing model alone it records as an exception."""
+    handler = ExecuteWorkflowHandler.__new__(ExecuteWorkflowHandler)
+    handler._workflow_repo = triggers._Workflows(_rehydrate(_AGY))  # type: ignore[assignment]
+    with pytest.raises(ProviderNotOfferedError):
+        await handler.validate_stored_declarations(WORKFLOW_ID)
+
+
 @pytest.mark.usefixtures("on_antigravity", "gate_open")
 async def test_past_the_gate_a_trigger_starts(monkeypatch: pytest.MonkeyPatch) -> None:
     handler, dispatcher, _, processed = await triggers._a_trigger_fires(monkeypatch, "registered")

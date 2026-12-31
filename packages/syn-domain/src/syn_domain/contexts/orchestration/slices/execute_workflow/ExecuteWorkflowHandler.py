@@ -709,8 +709,8 @@ class ExecuteWorkflowHandler:
         """
         workflow = await self._workflow_repo.get_by_id(workflow_id)
         if workflow is not None:
-            validate_phase_declarations(workflow)
             require_offered_providers(workflow.phases)
+            validate_phase_declarations(workflow)
 
     async def _get_executable_phases(
         self,

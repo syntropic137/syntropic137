@@ -60,7 +60,7 @@ from syn_shared.antigravity_stream import (
     ANTIGRAVITY_STATUS_SUCCESS,
     ANTIGRAVITY_TOOL_NAMES,
     AntigravityEvent,
-    AntigravityLine,
+    AntigravityInit,
     AntigravityResult,
     AntigravityStep,
     AntigravityStepState,
@@ -306,8 +306,8 @@ class AntigravityStreamProcessor:
         if not line.lstrip().startswith("{"):
             return
         event = parse_antigravity_line(line)
-        if event is not None and event.event == AntigravityEvent.INIT:
-            self._note_init(event)
+        if event is not None and event.init is not None:
+            self._note_init(event.conversation_id, event.init)
         elif event is not None and event.result is not None:
             self._handle_result(event.result)
         elif event is not None and event.step_update is not None:
@@ -319,10 +319,10 @@ class AntigravityStreamProcessor:
             self._broken |= _is_a_lost_event(line)
             logger.warning("Unreadable antigravity line: %s", line[:100])
 
-    def _note_init(self, event: AntigravityLine) -> None:
-        self._note_leader(event.conversation_id)
-        if self._announced_model is None and event.init is not None:
-            self._announced_model = announced_model_from(event.init.model)
+    def _note_init(self, conversation_id: str | None, init: AntigravityInit) -> None:
+        self._note_leader(conversation_id)
+        if self._announced_model is None:
+            self._announced_model = announced_model_from(init.model)
             self._collector.note_observed_model(self._announced_model)
 
     def _note_leader(self, conversation_id: str | None) -> None:
