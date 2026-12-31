@@ -24,6 +24,7 @@ from syn_recipe.evals.broker import (
     without,
 )
 from syn_recipe.evals.sockets import LONGEST_REQUEST, answering, install_client
+from syn_recipe.http_inputs import HttpBoolean, HttpInteger
 from syn_recipe.http_manifest import HttpContract
 from syn_recipe.jobs.http_call import CONNECTORS, call_http
 from syn_recipe.jobs.registry import BOUND
@@ -48,11 +49,19 @@ _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
 
 
-def _accepts(kind: ToolInput | HttpInput, value: str) -> bool:
+def _accepts(kind: ToolInput | HttpInput, value: JsonValue) -> bool:
     if isinstance(kind, ToolInput):
+        text = as_text(value)
         # Whatever the pattern says: no program can be given half a character or a null.
-        return value.isprintable() and kind.accepts(value)
+        return text.isprintable() and kind.accepts(text)
     return kind.accepts(value)
+
+
+def _how_to_say(name: str, kind: ToolInput | HttpInput) -> str:
+    """For the list of what an operation takes. Text needs no more than its name."""
+    if isinstance(kind, HttpInteger):
+        return f"{name}:=NUMBER"
+    return f"{name}:=true|false" if isinstance(kind, HttpBoolean) else name
 
 
 def _worst(how: JsonValue) -> int:
@@ -130,15 +139,20 @@ class Ask:
 
     ref: str
     operation: str
+    # As text, for a program. What is no text is empty here, and so refused.
     inputs: tuple[tuple[str, str], ...]
+    # As they came, for a request: there a number is not the same as its digits.
+    values: JsonObject = field(default_factory=dict)
 
     @classmethod
     def read(cls, request: JsonObject) -> Ask:
-        inputs = as_object(request.get("inputs")).items()
+        values = as_object(request.get("inputs"))
+        inputs = values.items()
         return cls(
             as_text(request.get("tool")),
             as_text(request.get("operation")),
             tuple((name, as_text(value)) for name, value in inputs),
+            values,
         )
 
     def in_words(self) -> str:
@@ -202,7 +216,9 @@ class Desk:
             asked: JsonObject = {}
         else:
             result = self._carry_out(ask)
-            asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
+            is_http = isinstance(self.grants[ask.ref].contract, HttpContract)
+            inputs: JsonObject = ask.values if is_http else {**dict(ask.inputs)}
+            asked = {"tool": ask.ref, "operation": ask.operation, "inputs": inputs}
         try:
             self._write(asked, result, time.monotonic() - started)
         except OSError as err:
@@ -219,7 +235,9 @@ class Desk:
         for ref, grant in self.grants.items():
             operations: JsonObject = {}
             for op in grant.operations:
-                takes: list[JsonValue] = [*sorted({*op.input.properties} - BOUND)]
+                kinds = op.input.properties
+                free = sorted({*kinds} - BOUND)
+                takes: list[JsonValue] = [_how_to_say(name, kinds[name]) for name in free]
                 operations[op.name] = {"takes": takes, "about": op.description}
             menu[ref] = operations
         return menu
@@ -240,11 +258,14 @@ class Desk:
         return self._misfit(operation.name, free, ask)
 
     def _misfit(self, name: str, free: Mapping[str, ToolInput | HttpInput], ask: Ask) -> str:
-        if {given for given, _ in ask.inputs} != set(free):
-            return f"{name} takes exactly: {', '.join(sorted(free)) or 'nothing'}"
-        bad = [n for n, v in ask.inputs if not _accepts(free[n], v)]
+        if {*ask.values} != set(free):
+            takes = [_how_to_say(n, free[n]) for n in sorted(free)]
+            return f"{name} takes exactly: {', '.join(takes) or 'nothing'}"
+        bad = [n for n, v in ask.values.items() if not _accepts(free[n], v)]
         if bad:
-            return f"{name} does not accept that {bad[0]}"
+            how = _how_to_say(bad[0], free[bad[0]])
+            hint = "" if how == bad[0] else f": write {how}"
+            return f"{name} does not accept that {bad[0]}{hint}"
         # The socket may take more than this for the sake of another tool.
         is_program = any(isinstance(kind, ToolInput) for kind in free.values())
         is_long = is_program and len(json.dumps(dict(ask.inputs))) > LONGEST_REQUEST
@@ -303,7 +324,7 @@ class Desk:
         """Send what the operator's description says. No program runs, so it needs no directory."""
         self._still_good(grant.check)
         door = self.submission.door.held()
-        result = call_http(contract, ask.operation, dict(ask.inputs), self.connectors, door)
+        result = call_http(contract, ask.operation, ask.values, self.connectors, door)
         self._still_good(grant.check)
         return result
 

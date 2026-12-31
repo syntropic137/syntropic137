@@ -91,6 +91,7 @@ uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yam
 tool                                    # what this job may use
 tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3 no verdict
 tool issues comment id=7 text@note.md   # a value from a file, exactly as it is; @- is the input
+tool issues list page:=2 closed:=true   # := for a number, true or false; = is always text
 ```
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the

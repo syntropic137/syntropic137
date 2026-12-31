@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 from pydantic import Field, JsonValue, StringConstraints, field_validator, model_validator
 
 from syn_recipe.http_inputs import (
+    LARGEST,
     HttpBoolean,
     HttpOperationInput,
     HttpString,
     fits_in_a_path,
     is_text,
+    refuse_null,
 )
 from syn_recipe.manifest import (
     Credential,
@@ -64,22 +66,24 @@ def _check_name(name: str) -> None:
         raise ValueError(msg)
 
 
-def _strings(value: JsonValue, depth: int = 0) -> Iterator[str]:
+def _strings(value: JsonValue) -> Iterator[str]:
     """Every string that can be an input. A name cannot."""
-    if isinstance(value, str):
-        yield value
-        return
+    return (plain for plain in _plain_values(value) if isinstance(plain, str))
+
+
+def _plain_values(value: JsonValue, depth: int = 0) -> Iterator[str | int | float | None]:
     if not isinstance(value, list | dict):
+        yield value
         return
     if depth == _DEEPEST:
         msg = f"json is more than {_DEEPEST} levels deep"
         raise ValueError(msg)
     for item in value.values() if isinstance(value, dict) else value:
-        yield from _strings(item, depth + 1)
+        yield from _plain_values(item, depth + 1)
 
 
 def _names(value: JsonValue) -> Iterator[str]:
-    """Every name of a member. ``_strings`` has seen how deep it is."""
+    """Every name of a member. ``_plain_values`` has seen how deep it is."""
     if isinstance(value, dict):
         yield from value
     if isinstance(value, list | dict):
@@ -94,6 +98,12 @@ class HttpRequest(Strict):
     path: str
     query: dict[str, str] = Field(default_factory=dict)
     json_: dict[str, JsonValue] | None = Field(default=None, alias="json")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _says_no_null(cls, data: object) -> object:
+        # Only in the body itself is null a value.
+        return refuse_null(data)
 
     @field_validator("path")
     @classmethod
@@ -130,6 +140,9 @@ class HttpRequest(Strict):
             _check_whole(text)
         for name in _names(self.json_):
             _check_name(name)
+        if any(isinstance(n, int) and abs(n) > LARGEST for n in _plain_values(self.json_)):
+            msg = f"json has a whole number beyond {LARGEST}: not every reader keeps it as it is"
+            raise ValueError(msg)
         # NaN is a number for YAML and none for JSON.
         json.dumps(self.json_, allow_nan=False)
         return self
@@ -193,7 +206,7 @@ class HttpOperation(Strict):
 class HttpStatus(Strict):
     """What an answer with this status means, if its body is one JSON value (none with a 204)."""
 
-    status: Annotated[int, Field(ge=200, le=599)]
+    status: Annotated[int, Field(strict=True, ge=200, le=599)]
     class_: ExitClass = Field(alias="class")
     retry: Retry
     meaning: str = ""
@@ -205,7 +218,7 @@ class HttpContract(Strict):
     implementation: Implementation
     # Not optional as for a program: it names the connector, and with it the host.
     credential: Credential
-    timeout_s: Annotated[int, Field(ge=1, le=14_400)]
+    timeout_s: Annotated[int, Field(strict=True, ge=1, le=14_400)]
     operations: Annotated[tuple[HttpOperation, ...], Field(min_length=1)]
     statuses: Annotated[tuple[HttpStatus, ...], Field(min_length=1)]
 

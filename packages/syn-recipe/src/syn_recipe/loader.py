@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -69,20 +70,70 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def read_yaml[M: BaseModel](path: Path, model: type[M]) -> M:
+# What a plain text is by the Core Schema of YAML 1.2. A number only if it is written as in JSON.
+_PLAIN = {
+    "null": re.compile(r"null|Null|NULL|~|"),
+    "bool": re.compile(r"true|True|TRUE|false|False|FALSE"),
+    "int": re.compile(r"0|-?[1-9][0-9]{0,999}"),
+    "float": re.compile(r"-?(0|[1-9][0-9]*)(?=[.eE])(\.[0-9]+)?([eE][-+]?[0-9]+)?"),
+}
+# Other numbers of that schema and what looks like one. Some readers of 1.2 take them for text.
+_NOT_PLAIN = re.compile(
+    r"[-+]?(\.inf|0[box][0-9a-f]+|(\.[0-9]+|[0-9]+(\.[0-9]*)?)(e[-+]?[0-9]+)?)|\.nan",
+    re.IGNORECASE,
+)
+
+
+class _HttpToolLoader(_UniqueKeyLoader):
+    """As the standard reads a tool with ``protocol: http``: by YAML 1.2, and PyYAML knows 1.1.
+
+    So ``on`` and ``1:30`` are text. A number that two readers of 1.2 may not read the same way,
+    such as ``012``, is refused: one file must never be two different requests.
+    """
+
+    def resolve(self, kind: type[yaml.Node], value: str, implicit: object) -> str:
+        if kind is not yaml.ScalarNode:
+            return super().resolve(kind, value, implicit)  # type: ignore[no-any-return]
+        is_plain = isinstance(implicit, tuple) and implicit[0]
+        if is_plain:
+            for name, looks in _PLAIN.items():
+                if looks.fullmatch(value):
+                    return f"tag:yaml.org,2002:{name}"
+            if _NOT_PLAIN.fullmatch(value):
+                msg = (
+                    f"{value} is not the same for every reader: write it in quotes, or as JSON does"
+                )
+                raise yaml.YAMLError(msg)
+        return "tag:yaml.org,2002:str"
+
+    def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
+        event = self.peek_event()
+        if getattr(event, "tag", None) is not None:
+            msg = f"a tag such as !!str is not allowed, on line {event.start_mark.line + 1}"
+            raise yaml.YAMLError(msg)
+        return super().compose_node(parent, index)
+
+
+def _is_http(path: Path) -> bool:
+    """Only which of the two manifests the file has to be. Whoever reads it says what is wrong."""
+    try:
+        root = yaml.compose(path.read_text(), Loader=yaml.SafeLoader)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    pairs = root.value if isinstance(root, yaml.MappingNode) else []
+    return any(key.value == "protocol" and value.value == "http" for key, value in pairs)
+
+
+def read_yaml[M: BaseModel](
+    path: Path, model: type[M], loader: type[yaml.SafeLoader] = _UniqueKeyLoader
+) -> M:
     try:
         return model.model_validate(
-            yaml.load(path.read_text(), Loader=_UniqueKeyLoader)
+            yaml.load(path.read_text(), Loader=loader)
         )  # SafeLoader subclass
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValidationError) as err:
         msg = f"{path}: {err}"
         raise RecipeError(msg) from err
-
-
-class _Protocol(BaseModel):
-    # Only what says which of the two manifests the file has to be.
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    protocol: object = None
 
 
 def _names_a_program(command: str) -> bool:
@@ -108,8 +159,9 @@ def load_tool(directory: Path) -> Tool:
         msg = f"{directory}: everything in tools/ has to be a folder with a tool.yaml"
         raise RecipeError(msg)
     file = directory / "tool.yaml"
-    if read_yaml(file, _Protocol).protocol == "http":
-        return Tool(directory.name, directory, read_yaml(file, HttpToolManifest))
+    if _is_http(file):
+        about = read_yaml(file, HttpToolManifest, _HttpToolLoader)
+        return Tool(directory.name, directory, about)
     manifest = read_yaml(file, ToolManifest)
     if not _names_a_program(manifest.command):
         msg = (

@@ -140,13 +140,15 @@ for an input, next to `path` and `json`.
 
 - **The contract names no host.** `credential.ref` is the name of the connector in `tools.json`.
   The operator decides there which service it is, and that it has `"access": "broker"` (ADR-080
-  D9). A contract cannot set a header either.
+  D9). A contract cannot set a header either. A connector has a host and a port and no path of its
+  own, so a contract writes the whole path.
 - **An input fills one whole value**: a segment of the path, a value of the query or a value in
   the JSON. It is always encoded, so it adds no parameter, no key and no second segment. In a path,
   `.`, `..`, `/`, `\` and `%` are refused.
 - **An input has a type.** `string` with one of `pattern`, `enum` and `max_length`, `integer` with
-  `minimum` and `maximum`, or `boolean`. The agent writes each as text. In the JSON an integer and
-  a boolean are what they are, not strings. `max_length` is for free text: it may have line feeds
+  `minimum` and `maximum`, or `boolean`. The broker converts nothing: the text `5` is no
+  integer, so an agent writes `page:=5` for a number and `page=5` for text. In the JSON an integer
+  and a boolean are what they are, not strings. `max_length` is for free text: it may have line feeds
   and tabs, and goes only into the JSON. A leading `-` is allowed, since there is no command line.
   An operation may also take nothing.
 - **What the contract does not list is no verdict.** Another status, or an answer that is not one
@@ -162,6 +164,9 @@ for an input, next to `path` and `json`.
   refused if it is asked for. If nothing is left, the job is refused before it starts. `PUT`,
   `PATCH` and `DELETE` cannot be declared `read-only`. The effects of a `POST` are what the contract
   says, and the operator reads that before registering it.
+- **One file is one request.** Such a `tool.yaml` is read by YAML 1.2, as in the standard, so `on`
+  and `1:30` are text. A number that two readers of 1.2 may read differently is refused, such as
+  `012` or `0x1F`, and so is a tag: write it in quotes, or as JSON does. The file of a program is read as before.
 - **It proves nothing about the files.** Only `binds: none` is allowed.
 - The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`.
 
@@ -238,5 +243,9 @@ not applied there yet: those stay what the phase says.
 
 - Whether an operator should have to allow effects other than `read-only` (D7) is a provisional yes.
   A tool that is a program has no such rule yet.
+- A service that repeats its own credential in an answer would show it to the agent and put it in
+  the job's files. The broker does not know the credential, so `clean` finds it only by its form.
+- A connector of the class `tailscale_http` sends plain HTTP inside the private network. The standard
+  asks for https on every hop but the one to the proxy.
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.

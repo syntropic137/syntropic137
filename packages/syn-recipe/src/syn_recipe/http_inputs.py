@@ -1,24 +1,23 @@
 """What an input of an HTTP operation may be. The rules for a program's arguments do not hold here.
 
-An agent's client sends every value as text. ``accepts`` says if the text is a value, and
-``as_json`` is that value.
+A value is a JSON value of the input's own type, and nothing is converted: the text "5" is no
+integer. ``accepts`` says if it is one. ``as_text`` is how it is written in a path or a query.
 """
 
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Annotated, ClassVar, Literal, Self
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, StrictBool, field_validator, model_validator
 
 from syn_recipe.manifest import FieldName, Strict, ToolInput
 
 # What every JSON implementation reads as the same number.
-_LARGEST = 2**53 - 1
-_Whole = Annotated[int, Field(strict=True, ge=-_LARGEST, le=_LARGEST)]
-# One spelling for each number. At most 16 digits, so nobody makes a number of a megabyte.
-_DECIMAL = re.compile(r"0|-?[1-9][0-9]{0,15}")
+LARGEST = 2**53 - 1
+_Whole = Annotated[int, Field(strict=True, ge=-LARGEST, le=LARGEST)]
+_CONTROL = re.compile("[\x00-\x1f\x7f]")
+_HALF = re.compile("[\ud800-\udfff]")
 _NOT_IN_A_PATH = frozenset("/\\%")
 
 
@@ -27,14 +26,31 @@ def fits_in_a_path(value: str) -> bool:
     return value not in ("", ".", "..") and not _NOT_IN_A_PATH & set(value)
 
 
+def refuse_null(data: object) -> object:
+    """A field that is there and empty is a mistake, and not the same as no field."""
+    if isinstance(data, dict):
+        for name, value in data.items():
+            if value is None:
+                msg = f"{name} is null: leave it out"
+                raise ValueError(msg)
+    return data
+
+
 def is_text(value: str, but: str = "") -> bool:
     """Not empty, no control character ``but`` these, and no half of a character."""
-    return value != "" and all(
-        c in but or unicodedata.category(c) not in ("Cc", "Cs") for c in value
+    return bool(value) and not (
+        any(c not in but for c in _CONTROL.findall(value)) or _HALF.search(value)
     )
 
 
-class HttpString(Strict):
+class _Input(Strict):
+    @model_validator(mode="before")
+    @classmethod
+    def _says_no_null(cls, data: object) -> object:
+        return refuse_null(data)
+
+
+class HttpString(_Input):
     """Text of a known form, or free text up to a length. A leading ``-`` is only a character."""
 
     type: Literal["string"]
@@ -62,7 +78,9 @@ class HttpString(Strict):
             raise ValueError(msg)
         return self
 
-    def accepts(self, value: str) -> bool:
+    def accepts(self, value: JsonValue) -> bool:
+        if not isinstance(value, str):
+            return False
         if self.max_length is not None:
             return len(value) <= self.max_length and is_text(value, but="\n\t")
         if not is_text(value):
@@ -71,11 +89,11 @@ class HttpString(Strict):
             return value in self.enum
         return self.pattern is not None and re.fullmatch(self.pattern, value) is not None
 
-    def as_json(self, value: str) -> JsonValue:
-        return value
+    def as_text(self, value: JsonValue) -> str:
+        return str(value)
 
 
-class HttpInteger(Strict):
+class HttpInteger(_Input):
     most_bytes: ClassVar[int] = 0
     type: Literal["integer"]
     minimum: _Whole
@@ -89,24 +107,26 @@ class HttpInteger(Strict):
             raise ValueError(msg)
         return self
 
-    def accepts(self, value: str) -> bool:
-        is_whole = _DECIMAL.fullmatch(value) is not None
-        return is_whole and self.minimum <= int(value) <= self.maximum
+    def accepts(self, value: JsonValue) -> bool:
+        # For Python, True is an int.
+        if not isinstance(value, int) or isinstance(value, bool):
+            return False
+        return self.minimum <= value <= self.maximum
 
-    def as_json(self, value: str) -> JsonValue:
-        return int(value)
+    def as_text(self, value: JsonValue) -> str:
+        return str(value)
 
 
-class HttpBoolean(Strict):
+class HttpBoolean(_Input):
     most_bytes: ClassVar[int] = 0
     type: Literal["boolean"]
     description: str = ""
 
-    def accepts(self, value: str) -> bool:
-        return value in ("true", "false")
+    def accepts(self, value: JsonValue) -> bool:
+        return isinstance(value, bool)
 
-    def as_json(self, value: str) -> JsonValue:
-        return value == "true"
+    def as_text(self, value: JsonValue) -> str:
+        return "true" if value else "false"
 
 
 HttpInput = Annotated[HttpString | HttpInteger | HttpBoolean, Field(discriminator="type")]
@@ -116,6 +136,14 @@ class HttpOperationInput(Strict):
     """As for a program, and an operation may also take nothing."""
 
     type: Literal["object"]
-    additionalProperties: Literal[False]  # JSON Schema's own spelling
+    additionalProperties: StrictBool  # JSON Schema's own spelling
     required: tuple[FieldName, ...]
     properties: dict[FieldName, HttpInput]
+
+    @field_validator("additionalProperties")
+    @classmethod
+    def _is_closed(cls, value: bool) -> bool:
+        if value:
+            msg = "has to be false"
+            raise ValueError(msg)
+        return value

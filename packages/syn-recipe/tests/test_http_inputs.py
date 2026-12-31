@@ -8,16 +8,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import pytest
+import yaml
+from pydantic import ValidationError
 from test_http_contract import described, read
 from test_http_tools import HttpSetup, answer, send, service, setup
 from test_job_tools import Setup
 
 from syn_recipe.evals.sockets import LONGEST_REQUEST
 from syn_recipe.http_inputs import HttpOperationInput
+from syn_recipe.http_manifest import HttpToolManifest
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import run
-from syn_recipe.loader import RecipeError, load_recipe
+from syn_recipe.loader import RecipeError, load_recipe, load_tool
+from syn_recipe.manifest import ToolManifest
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -86,7 +90,10 @@ def kind(about: JsonObject) -> HttpInput:
         ({"type": "integer", "minimum": -MOST - 1, "maximum": 0}, "minimum"),
         ({"type": "integer", "minimum": 0, "maximum": 1.5}, "maximum"),
         ({"type": "integer", "minimum": False, "maximum": 5}, "minimum"),
+        ({"type": "integer", "minimum": 1.0, "maximum": 5}, "minimum"),
+        ({"type": "string", "max_length": 5.0}, "max_length"),
         ({"type": "boolean", "enum": ["true"]}, "enum"),
+        ({"type": "string", "pattern": "a", "enum": None}, "enum is null"),
         ({"type": "number", "minimum": 0, "maximum": 1}, "type|tag"),
     ],
 )
@@ -118,6 +125,14 @@ def test_an_input_has_one_clear_type(tmp_path: Path, about: JsonObject, says: st
         ),
         ({"method": "POST", "path": "/", "json": {"q": "{a}", "": 1}}, WORD, "cannot be a name"),
         ({"method": "POST", "path": "/", "json": ["{a}"]}, WORD, "json"),
+        ({"method": "POST", "path": "/", "json": {"q": ["{a}", {"b": {"": 1}}]}}, WORD, "a name"),
+        ({"method": "POST", "path": "/", "json": {"q": ["{a}", {"b{c}": 1}]}}, WORD, "a name"),
+        ({"method": "POST", "path": "/", "json": {"q": ["{a}", {"b\x7f": 1}]}}, WORD, "a name"),
+        ({"method": "GET", "path": "/{a}", "query": {"page": 5}}, WORD, "query"),
+        ({"method": "GET", "path": "/{a}", "query": {"open": True}}, WORD, "query"),
+        ({"method": "GET", "path": "/{a}", "query": {"q": None}}, WORD, "query"),
+        ({"method": "GET", "path": "/{a}", "query": None}, WORD, "query is null"),
+        ({"method": "POST", "path": "/{a}", "json": None}, WORD, "json is null"),
     ],
 )
 def test_an_input_and_a_text_fit_their_place(
@@ -125,6 +140,16 @@ def test_an_input_and_a_text_fit_their_place(
 ) -> None:
     with pytest.raises(RecipeError, match=says):
         read(tmp_path, tool(http, a=about))
+
+
+@pytest.mark.parametrize("is_list", [True, False])
+def test_a_plain_value_is_no_level(tmp_path: Path, is_list: bool) -> None:
+    deep = "[" * 7 + ("1, null" if is_list else '"{a}"') + "]" * 7
+    extra = ', "b": "{a}"' if is_list else ""
+    fine = tool(
+        {"method": "POST", "path": "/", "json": json.loads(f'{{"x": {deep}{extra}}}')}, a=WORD
+    )
+    read(tmp_path, fine)
 
 
 @pytest.mark.parametrize("is_list", [True, False])
@@ -164,40 +189,69 @@ def test_a_program_still_takes_only_strings_of_a_known_form(tmp_path: Path, name
         read(tmp_path, program)
 
 
+@pytest.mark.parametrize("value", [True, 0, "false", None])
+def test_no_input_beside_the_declared_ones(value: JsonValue) -> None:
+    whole = {"type": "object", "additionalProperties": value, "required": [], "properties": {}}
+    with pytest.raises(ValidationError, match="additionalProperties"):
+        HttpOperationInput.model_validate(whole)
+    assert HttpOperationInput.model_validate(whole | {"additionalProperties": False})
+
+
 # --- values -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["0", "7", "-5", "100"])
-def test_a_number_has_one_spelling(value: str) -> None:
+@pytest.mark.parametrize("value", [0, 7, -5, 100])
+def test_a_number_in_its_bounds_is_accepted(value: int) -> None:
     assert kind(NUMBER).accepts(value)
-    assert kind(NUMBER).as_json(value) == int(value)
+    assert kind(NUMBER).as_text(value) == f"{value:d}"
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["", "-6", "101", "1.0", "1e1", "+7", "07", "-0", " 7", "7\n", "\u0667", "0x7", "9" * 5000],
-)
-def test_any_other_number_is_refused(value: str) -> None:
+@pytest.mark.parametrize("value", [-6, 101, "5", "", 5.0, True, False, None, [5], {"a": 5}])
+def test_nothing_else_is_a_number(value: JsonValue) -> None:
+    """Also not True, which is an int for Python, and nothing is converted."""
     assert not kind(NUMBER).accepts(value)
+
+
+@pytest.mark.parametrize("number", [MOST, -MOST])
+def test_a_fixed_whole_number_is_one_that_every_reader_keeps(tmp_path: Path, number: int) -> None:
+    def fixed(value: int) -> JsonObject:
+        return tool({"method": "POST", "path": "/{a}", "json": {"x": [{"y": value}]}}, a=WORD)
+
+    read(tmp_path, fixed(number))
+    with pytest.raises(RecipeError, match="whole number beyond"):
+        read(tmp_path, fixed(number + (1 if number > 0 else -1)))
+
+
+@pytest.mark.parametrize("number", [0.1, 1e-300, 1.7976931348623157e308, 5e-324, 1e16, -0.5])
+def test_another_fixed_number_arrives_as_it_is(service: Service, number: float) -> None:
+    send(
+        service,
+        "do",
+        tool({"method": "POST", "path": "/{a}", "json": {"x": number}}, a=WORD),
+        a="x",
+    )
+    assert json.loads(service.seen[0].body) == {"x": number}
 
 
 def test_the_largest_numbers_are_accepted() -> None:
     whole = kind({"type": "integer", "minimum": -MOST, "maximum": MOST})
-    assert [whole.accepts(str(n)) for n in (-MOST - 1, -MOST, MOST, MOST + 1)] == [
-        False,
-        True,
-        True,
-        False,
-    ]
+    accepted = [whole.accepts(n) for n in (-MOST - 1, -MOST, MOST, MOST + 1)]
+    assert accepted == [False, True, True, False]
+    assert whole.as_text(-MOST) == "-9007199254740991"
 
 
-@pytest.mark.parametrize("value", ["", "True", "1", "yes", "null"])
-def test_a_boolean_is_true_or_false(value: str) -> None:
+@pytest.mark.parametrize("value", ["true", "", 1, 0, None, []])
+def test_a_boolean_is_nothing_else(value: JsonValue) -> None:
     assert not kind(YES_NO).accepts(value)
-    assert [kind(YES_NO).as_json(v) for v in ("true", "false")] == [True, False]
+    assert [kind(YES_NO).as_text(v) for v in (True, False)] == ["true", "false"]
 
 
-@pytest.mark.parametrize("bad", ["", "a\r\nb", "\0", "\x1b[1m", "\x7f", "\x85", "\udc80", "x" * 6])
+@pytest.mark.parametrize("about", [WORD, TEXT, {"type": "string", "enum": ["5", "true"]}])
+def test_text_is_nothing_else(about: JsonObject) -> None:
+    assert [kind(about).accepts(v) for v in ("5", 5, True, None, ["5"])] == [True] + [False] * 4
+
+
+@pytest.mark.parametrize("bad", ["", "a\r\nb", "\0", "\x1b[1m", "\x7f", "\udc80", "x" * 6])
 def test_free_text_has_no_other_control_character(bad: str) -> None:
     text = kind({"type": "string", "max_length": 5})
     assert not text.accepts(bad)
@@ -210,7 +264,7 @@ def test_a_dash_can_come_first() -> None:
         assert kind(about).accepts("-x")
 
 
-@pytest.mark.parametrize("bad", ["", "a\nb", "a\tb", "\0", "\x85", "\udc80"])
+@pytest.mark.parametrize("bad", ["", "a\nb", "a\tb", "\0", "\x7f", "\udc80"])
 def test_other_text_is_one_line(bad: str) -> None:
     # The pattern is not asked: this one would take any of them but the first two.
     assert not kind({"type": "string", "pattern": "[^x]*"}).accepts(bad)
@@ -225,7 +279,7 @@ def test_a_type_is_kept_in_json_and_is_text_elsewhere(service: Service) -> None:
         "json": {"n": "{n}", "b": ["{b}", {"w": "{w}"}], "fixed": [1, 2.5, None, True, "5"]},
     }
     manifest = tool(http, n=NUMBER, b=YES_NO, w=WORD)
-    send(service, "do", manifest, n="-5", b="false", w="5")
+    send(service, "do", manifest, n=-5, b=False, w="5")
     (seen,) = service.seen
     assert seen.target == "/v1/-5?n=-5&b=false&filter%5Bx%5D=5"
     assert seen.body == (b'{"n": -5, "b": [false, {"w": "5"}], "fixed": [1, 2.5, null, true, "5"]}')
@@ -311,6 +365,146 @@ def test_a_text_that_is_not_accepted_is_not_sent(
     _run(setup, service, f"tool issues do a@{setup.root}/text > {setup.root}/said")
     assert setup.said()["outcome"] == "refused"
     assert service.seen == []
+
+
+TYPED: JsonObject = {"n": NUMBER, "b": YES_NO, "w": WORD}
+
+
+def test_the_client_says_what_is_no_text(setup: HttpSetup, service: Service) -> None:
+    setup.describe(body(**TYPED))
+    setup.sign(allows=["mutating"])
+    _run(setup, service, f"tool > {setup.root}/menu; tool issues do n:=-5 b:=true w=5")
+    assert json.loads(service.seen[0].body) == {"n": -5, "b": True, "w": "5"}
+    (record,) = setup.calls()
+    assert record["inputs"] == {"n": -5, "b": True, "w": "5"}
+    menu = json.loads((setup.root / "menu").read_text())["tools"]["issues"]["do"]
+    assert menu["takes"] == ["b:=true|false", "n:=NUMBER", "w"]
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        ("n=5 b:=true w=x", "does not accept that n: write n:=NUMBER"),
+        ("n:=true b:=true w=x", "does not accept that n: write n:=NUMBER"),
+        ("n:=5.0 b:=true w=x", "does not accept that n"),
+        ("n:=5 b=true w=x", "does not accept that b: write b:=true|false"),
+        ("n:=5 b:=1 w=x", "does not accept that b"),
+        ("n:=5 b:=true w:=5", "does not accept that w"),
+        ("n:=5 b:=true w:=null", "does not accept that w"),
+        ("n:=5 b:=true", "takes exactly: b:=true|false, n:=NUMBER, w"),
+        ("n:=05 b:=true w=x", "n:=05"),
+    ],
+)
+def test_no_input_is_converted(setup: HttpSetup, service: Service, given: str, says: str) -> None:
+    setup.describe(body(**TYPED))
+    setup.sign(allows=["mutating"])
+    _run(setup, service, f"tool issues do {given} > {setup.root}/said")
+    assert setup.said()["outcome"] == "refused"
+    assert says in str(setup.said()["detail"])
+    assert service.seen == []
+
+
+def test_a_program_takes_no_number(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+    run(setup.order(f"tool builder test package:=5 > {tmp_path}/said; true"))
+    assert setup.said()["detail"] == "test does not accept that package"
+
+
+# --- YAML 1.2 -----------------------------------------------------------------
+
+
+def _with_value(tmp_path: Path, plain: str) -> JsonValue:
+    """What a plain text in the body of a request is read as."""
+    folder = tmp_path / "issues"
+    folder.mkdir(exist_ok=True)
+    http: JsonObject = {"method": "POST", "path": "/{a}", "json": {"x": "HERE"}}
+    text = yaml.safe_dump(tool(http, a=WORD))
+    assert text.count("x: HERE") == 1
+    (folder / "tool.yaml").write_text(text.replace("x: HERE", f"x: {plain}"))
+    manifest = load_tool(folder).manifest
+    assert isinstance(manifest, HttpToolManifest)
+    request = manifest.contract.operations[0].http
+    assert request.json_ is not None
+    return request.json_["x"]
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        "yes",
+        "no",
+        "on",
+        "off",
+        "Yes",
+        "ON",
+        "y",
+        "1:30",
+        "1_000",
+        "2026-12-31",
+        "1.2.3",
+        "=",
+        "<<",
+        "1E+",
+    ],
+)
+def test_what_only_yaml_1_1_takes_for_a_value_is_text(tmp_path: Path, plain: str) -> None:
+    assert _with_value(tmp_path, plain) == plain
+
+
+@pytest.mark.parametrize(
+    ("plain", "value"),
+    [
+        ("true", True),
+        ("True", True),
+        ("TRUE", True),
+        ("FALSE", False),
+        ("NULL", None),
+        ("false", False),
+        ("null", None),
+        ("~", None),
+        ("", None),
+        ("0", 0),
+        ("-12", -12),
+        ("1.50", 1.5),
+        ("1e3", 1000.0),
+        ('"012"', "012"),
+        ("'true'", "true"),
+        ("[on, 1]", ["on", 1]),
+        ("{on: off}", {"on": "off"}),
+    ],
+)
+def test_what_every_reader_reads_the_same_is_a_value(
+    tmp_path: Path, plain: str, value: JsonValue
+) -> None:
+    found = _with_value(tmp_path, plain)
+    assert (found, type(found)) == (value, type(value))
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        *("012", "0o14", "0x1F", "0b11", "+5", "-0", "00", ".5", "5.", "+.5"),
+        *(".nan", ".NaN", ".inf", "-.INF", "+.inf"),
+        *("!!str 5", "!!bool yes", "!!int 5", "! 5", "!!binary aGk=", "1e999"),
+    ],
+)
+def test_what_readers_read_differently_is_refused(tmp_path: Path, plain: str) -> None:
+    with pytest.raises(RecipeError, match=r"not the same for every reader|a tag such|JSON"):
+        _with_value(tmp_path, plain)
+
+
+def test_a_program_is_read_as_ever(tmp_path: Path) -> None:
+    folder = tmp_path / "x"
+    folder.mkdir()
+    file = folder / "tool.yaml"
+    file.write_text("name: x\ncommand: git\nprotocol: subprocess\nargs: [!!str 5, 'on']\n")
+    manifest = load_tool(folder).manifest
+    assert isinstance(manifest, ToolManifest)
+    assert manifest.args == ("5", "on")
+    # By YAML 1.1 this is a boolean, and no text.
+    file.write_text("name: x\ncommand: git\nprotocol: subprocess\nargs: [on]\n")
+    with pytest.raises(RecipeError, match="args"):
+        load_tool(folder)
 
 
 def test_an_operation_may_take_nothing(setup: HttpSetup, service: Service) -> None:

@@ -115,19 +115,19 @@ def _filled(value: JsonValue, inputs: Mapping[str, JsonValue]) -> JsonValue:
     return value
 
 
-def _build(operation: HttpOperation, inputs: Mapping[str, str]) -> _Sent:
+def _build(operation: HttpOperation, inputs: Mapping[str, JsonValue]) -> _Sent:
     http = operation.http
-    target = "/" + "/".join(_segment(text, inputs) if text else "" for text in http.segments)
+    kinds = operation.input.properties
+    texts = {name: kinds[name].as_text(value) for name, value in inputs.items()}
+    target = "/" + "/".join(_segment(text, texts) if text else "" for text in http.segments)
     if http.query:
         # Each value is filled by itself, so none can add a second parameter.
-        pairs = [(key, _filled(value, inputs)) for key, value in http.query.items()]
+        pairs = [(key, _filled(value, texts)) for key, value in http.query.items()]
         target += "?" + urlencode(pairs, quote_via=quote, safe="")
     if http.json_ is None:
         return _Sent(http.method, target, None)
-    # Only here is a number more than its digits.
-    kinds = operation.input.properties
-    values = {name: kinds[name].as_json(text) for name, text in inputs.items()}
-    return _Sent(http.method, target, json.dumps(_filled(http.json_, values)).encode())
+    # Only here does a number stay a number.
+    return _Sent(http.method, target, json.dumps(_filled(http.json_, inputs)).encode())
 
 
 def _unknown(detail: str) -> _Outcome:
@@ -145,7 +145,7 @@ def _meaning(contract: HttpContract, status: int) -> _Outcome:
 def call_http(
     contract: HttpContract,
     operation: str,
-    inputs: Mapping[str, str],
+    inputs: Mapping[str, JsonValue],
     connectors: Path,
     starting: AbstractContextManager[object],
 ) -> ToolResult:

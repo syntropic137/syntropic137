@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from syn_recipe.jobs.broker import Ask
-    from syn_recipe.runtime.hook_dispatch import JsonObject
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tools import ToolResult
 
 pytestmark = pytest.mark.unit
@@ -106,10 +106,13 @@ def service() -> Iterator[Service]:
 
 
 def send(
-    service: Service, operation: str = "search", manifest: JsonObject = ISSUES, **inputs: str
+    service: Service,
+    operation: str = "search",
+    manifest: JsonObject = ISSUES,
+    **inputs: JsonValue,
 ) -> ToolResult:
     contract = HttpContract.model_validate(manifest["contract"])
-    given = inputs or {"text": "a", "limit": "5"}
+    given: JsonObject = inputs or {"text": "a", "limit": "5"}
     return call_http(contract, operation, given, service.place, nullcontext())
 
 

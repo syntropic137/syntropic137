@@ -2,6 +2,7 @@
 
 Without arguments it lists the tools, their operations and what each one takes. A build tool
 sees the files of this workspace exactly as they are now, committed or not.
+INPUT:=VALUE is for a number, true or false, where INPUT=VALUE is always text.
 INPUT@FILE takes the value from a file and INPUT@- from the standard input, exactly as it is
 there. Use it for text that is long or has more than one line.
 Prints one JSON object. Exit code: 0 pass, 1 fail, 2 refused, 3 no verdict or no answer.
@@ -23,12 +24,15 @@ class Broker(http.client.HTTPConnection):
         self.sock.connect("tool.sock")
 
 
-def pair(word: str) -> tuple[str, str, str]:
+def pair(word: str) -> tuple[str, str, object]:
     """INPUT=VALUE in three parts, as from ``partition``."""
-    if "=" in word or "@" not in word:
-        return word.partition("=")
-    name, _, place = word.partition("@")
+    name, is_set, value = word.partition("=")
+    if (is_set or "@" not in word) and not name.endswith(":"):
+        return name, is_set, value
     try:
+        if is_set:
+            return name[:-1], is_set, json.loads(value)
+        name, _, place = word.partition("@")
         raw = sys.stdin.buffer.read() if place == "-" else Path(place).read_bytes()
         return name, "@", raw.decode("utf-8")
     except (OSError, ValueError) as err:
