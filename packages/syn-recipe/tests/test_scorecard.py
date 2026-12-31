@@ -253,9 +253,9 @@ def test_a_pack_that_cannot_be_scored_is_refused() -> None:
     copies = [whole["tasks"][0] | {"id": f"copy{n}"} for n in range(5)]
     with pytest.raises(ValueError, match="the same merged change"):
         Pack.model_validate(whole | {"tasks": copies})
-    codex = {"id": "c", "harness": "codex", "model": "n"}
-    with pytest.raises(ValueError, match="cannot start codex"):
-        Pack.model_validate(whole | {"arms": [codex]})
+    pi = {"id": "c", "harness": "pi", "model": "n"}
+    with pytest.raises(ValueError, match="cannot start pi"):
+        Pack.model_validate(whole | {"arms": [pi]})
     own_helper = whole["arms"][0] | {"helper_models": ["m"]}
     with pytest.raises(ValueError, match="its own helper"):
         Pack.model_validate(whole | {"arms": [own_helper]})
@@ -366,6 +366,18 @@ def test_a_row_cannot_claim_more_than_its_tests() -> None:
             "cost_limit_usd cannot stop b",
         ),
         ({"arms": [{"id": "a", "harness": "claude", "model": "m"}]}, "needs an effort"),
+        ({"arms": [{"id": "c", "harness": "codex", "model": "m"}]}, "needs an effort"),
+        (
+            {
+                "arms": [
+                    {
+                        **{"id": "c", "harness": "codex", "model": "m", "effort": "high"},
+                        "helper_models": ["n"],
+                    }
+                ]
+            },
+            "how much a helper model did",
+        ),
         (
             {"arms": [{"id": "b", "harness": "antigravity", "model": "n", "effort": "low"}]},
             "takes no effort",

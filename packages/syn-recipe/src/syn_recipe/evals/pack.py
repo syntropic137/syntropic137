@@ -88,15 +88,19 @@ class Arm(Strict):
 
     @model_validator(mode="after")
     def _the_runner_can_start_it(self) -> Self:
-        if self.harness not in (Harness.CLAUDE, Harness.ANTIGRAVITY):
+        if self.harness not in (Harness.CLAUDE, Harness.CODEX, Harness.ANTIGRAVITY):
             msg = f"{self.id}: the eval runner cannot start {self.harness} yet"
             raise ValueError(msg)
-        if (self.effort is not None) != (self.harness is Harness.CLAUDE):
-            need = "needs an effort" if self.harness is Harness.CLAUDE else "takes no effort"
+        takes_effort = self.harness in (Harness.CLAUDE, Harness.CODEX)
+        if (self.effort is not None) != takes_effort:
+            need = "needs an effort" if takes_effort else "takes no effort"
             msg = f"{self.id}: {self.harness} {need}"
             raise ValueError(msg)
         if self.model in self.helper_models:
             msg = f"{self.id}: {self.model} cannot be its own helper"
+            raise ValueError(msg)
+        if self.helper_models and self.harness is Harness.CODEX:
+            msg = f"{self.id}: codex does not say how much a helper model did, so it gets none"
             raise ValueError(msg)
         return self
 

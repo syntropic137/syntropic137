@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from syn_recipe.bundle import LaunchRefusedError
+from syn_recipe.evals import harness
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
 from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import opinion, read_judgements
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 
 _STOPS = (
     KeptReportError,
+    LaunchRefusedError,
     *(RecipeError, BadRowsError, UnusableTaskError, NoVerdictError),
     *(ExperimentChangedError, SandboxError, GitError, JudgeRefusedError),
 )
@@ -164,6 +167,7 @@ def _check(runner: Runner, tasks: list[Task]) -> int:
 
 
 def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int) -> None:
+    harness.refuse_early(arms, runner.recipe)
     # All of them first: a task that cannot be used should not show up between paid sessions.
     for task in tasks:
         if not all(runner.is_done(task, arm, n + 1) for arm in arms for n in range(trials)):

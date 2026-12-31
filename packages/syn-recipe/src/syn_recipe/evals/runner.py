@@ -10,7 +10,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import stat
 import tempfile
 import time
@@ -32,7 +31,7 @@ from syn_recipe.bundle import (
     tree_digest,
     verify_bundle,
 )
-from syn_recipe.evals import harness
+from syn_recipe.evals import codex_arm, harness
 from syn_recipe.evals.broker import Builder, Submission, clean, serve
 from syn_recipe.evals.grading import (
     Grade,
@@ -53,6 +52,7 @@ from syn_recipe.evals.pack import (
     Row,
     is_named_like_a_test,
 )
+from syn_recipe.evals.prompts import prompt_for
 from syn_recipe.evals.sandbox import (
     Bubblewrap,
     Host,
@@ -623,11 +623,12 @@ class Runner:
         with serve(builder, submission, home / "bin", python()) as client:
             session = harness.run(
                 arm,
-                _prompt(task, client, self.pack.agent_operations),
+                prompt_for(task, client, self.pack.agent_operations),
                 launch,
                 self.host,
                 view,
                 home=home / "home",
+                client=client,
                 wall_limit_s=self.pack.protocol.wall_limit_s,
                 budget_usd=self.pack.protocol.cost_limit_usd,
                 log=home / "harness.json",
@@ -650,7 +651,10 @@ class Runner:
                 changed = _changed_tests(task, commit, self.clone)
             except BadFilesError as err:
                 outcome, detail = Outcome.UNRESOLVED, str(err)
-        broken = tuple(_tampering(home / "bundle", workspace, digest))
+        broken = (
+            *_tampering(home / "bundle", workspace, digest),
+            *codex_arm.changed_guards(home / "home", home / "bundle"),
+        )
         row = Row.model_validate(
             {
                 "schema": "apss.scorecard-run/v1",
@@ -843,17 +847,3 @@ def exclusive(out: Path) -> Iterator[None]:
 def unfinished(out: Path) -> int:
     """Sessions that were interrupted, so that not even their cost is known."""
     return sum(not (out / "trials" / name / "row.json").exists() for name in _sessions(out))
-
-
-def _prompt(task: Task, client: Path, operations: tuple[str, ...]) -> str:
-    parts = [task.prompt.strip()]
-    if task.interface:
-        parts.append("Keep to these names:\n" + "\n".join(f"- {line}" for line in task.interface))
-    test, *others = operations
-    more = f"; {', '.join(f'`{name}`' for name in others)} work the same way" if others else ""
-    parts.append(
-        f"The change belongs in the package `{task.package}`. Do not compile here. To test the "
-        f"files as they are now, run `{shlex.join([str(client), test])}`{more}. A build can take several minutes. "
-        "Add or update tests for your change. You are done when the package's tests pass."
-    )
-    return "\n\n".join(parts)

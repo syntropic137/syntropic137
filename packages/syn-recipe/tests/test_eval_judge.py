@@ -23,6 +23,7 @@ from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
+from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, read_rows
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.scorecard import render, score_arms
@@ -305,7 +306,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     for name in list(os.environ):
-        if judge_module._PAID_BY_USE.fullmatch(name):
+        if PAID_BY_USE.fullmatch(name):
             monkeypatch.delenv(name)
     made = World(tmp_path, clone, out, pack, base)
     made.use()
@@ -456,7 +457,7 @@ def test_the_model_counts_and_not_only_its_harness(world: World, model: str, why
 
 
 @pytest.mark.parametrize(
-    "judge", ["codex:gpt-9", "antigravity:gemini-9", "claude", "claude:", "claude:--tools", "x:y"]
+    "judge", ["pi:gpt-9", "antigravity:gemini-9", "claude", "claude:", "claude:--tools", "x:y"]
 )
 def test_only_a_known_judge_is_started(world: World, judge: str) -> None:
     world.submit(SOLVED)
@@ -1218,7 +1219,7 @@ def test_a_scan_that_breaks_stops_the_judge(world: World) -> None:
 
 
 def test_only_harnesses_with_known_flags_are_offered() -> None:
-    assert set(CLIS) == {Harness.CLAUDE}
+    assert set(CLIS) == {Harness.CLAUDE, Harness.CODEX}
 
 
 # --- 9: calibration ------------------------------------------------------------------------------------

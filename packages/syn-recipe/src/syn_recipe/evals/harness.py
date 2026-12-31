@@ -13,7 +13,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from syn_recipe.adapters import ADAPTERS
+from syn_recipe.bundle import refuse_unproven
 from syn_recipe.capabilities import Harness
+from syn_recipe.evals import codex_arm, codex_flags
+from syn_recipe.evals.counts import count, is_count
 from syn_recipe.evals.pack import Usage
 from syn_recipe.runtime.hook_dispatch import (
     HookFailure,
@@ -25,11 +29,12 @@ from syn_recipe.runtime.hook_dispatch import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from syn_recipe.bundle import Launch
     from syn_recipe.evals.pack import Arm
     from syn_recipe.evals.sandbox import Host, View
+    from syn_recipe.loader import RecipeExtensions
 
 
 @dataclass(frozen=True)
@@ -44,7 +49,7 @@ class Session:
     usage: Usage
 
 
-_BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy"}
+_BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.CODEX: "codex"}
 
 
 def program(harness: Harness) -> Path:
@@ -68,10 +73,21 @@ def installed_version(harness: Harness) -> str:
     if said != meant:
         msg = f"{binary} is only a link to {real}; put its own program first in PATH"
         raise ValueError(msg)
-    return meant.split()[0]
+    # "codex-cli 0.179.0", where the others begin with the number.
+    return meant.split()[1 if harness is Harness.CODEX else 0]
 
 
-def _argv(arm: Arm, prompt: str, budget_usd: float | None) -> list[str]:
+def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions) -> None:
+    """What would stop a Codex arm anyway, before the sessions of the other arms are paid for."""
+    if any(arm.harness is Harness.CODEX for arm in arms):
+        codex_arm.refuse_api_keys()
+        refuse_unproven(recipe, ADAPTERS[Harness.CODEX], installed_version(Harness.CODEX))
+
+
+def _argv(arm: Arm, prompt: str, budget_usd: float | None, recipe: tuple[str, ...]) -> list[str]:
+    """``recipe`` is what the compiled recipe adds."""
+    if arm.harness is Harness.CODEX:
+        return codex_flags.for_an_arm(arm.model, str(arm.effort), prompt, recipe)
     if arm.harness is Harness.CLAUDE:
         return [
             *("claude", "-p", prompt, "--output-format", "json"),
@@ -79,11 +95,13 @@ def _argv(arm: Arm, prompt: str, budget_usd: float | None) -> list[str]:
             *(() if budget_usd is None else ("--max-budget-usd", str(budget_usd))),
             # Nothing from the machine it runs on: only the recipe may add to the agent.
             *("--setting-sources", "", "--strict-mcp-config", "--dangerously-skip-permissions"),
+            *recipe,
         ]
     if arm.harness is Harness.ANTIGRAVITY:
         return [
             *("agy", "-p", prompt, "--output-format", "json", "--model", arm.model),
             *("--dangerously-skip-permissions", "--no-server"),
+            *recipe,
         ]
     msg = f"the eval runner cannot start {arm.harness} yet"
     raise ValueError(msg)
@@ -97,13 +115,16 @@ def run(
     view: View,
     *,
     home: Path,
+    client: Path,
     wall_limit_s: float,
     budget_usd: float | None,
     log: Path,
     note: Callable[[bool], None],
 ) -> Session:
     """``note(True)`` is called before the harness starts, and ``note(False)`` if it cannot."""
-    argv = host.sandbox.wrap([*_argv(arm, prompt, budget_usd), *launch.argv], view)
+    if arm.harness is Harness.CODEX:
+        launch, view = codex_arm.ready(launch, host, view, home, client)
+    argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv), view)
     env = host.env(home) | dict(launch.env)
     started = time.monotonic()
     with log.open("wb") as out, log.with_suffix(".stderr").open("wb") as err:
@@ -132,24 +153,23 @@ def run(
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
     wall_s = time.monotonic() - started
-    try:
-        report = parse_object(log.read_bytes(), "the report")
-    except HookFailure:
-        report = {}
-    session = _read(arm, report, wall_s, timed_out)
+    session = _session(arm, log, home, wall_s, timed_out)
     if process.returncode and not (session.problem or timed_out or session.over_budget):
         # Whatever its report says.
         return replace(session, problem=f"{arm.harness} exited with {process.returncode}")
     return session
 
 
-def _count(value: JsonValue) -> int:
-    return value if _is_count(value) and isinstance(value, int) else 0
-
-
-def _is_count(value: JsonValue) -> bool:
-    # A bool is an int too.
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) -> Session:
+    if arm.harness is Harness.CODEX:
+        seen = codex_arm.read(arm, log, home, was_stopped=timed_out)
+        # It has no switch for a budget, so it cannot have stopped at one.
+        return Session(wall_s, timed_out, False, seen.problem, seen.models, seen.usage)
+    try:
+        report = parse_object(log.read_bytes(), "the report")
+    except HookFailure:
+        report = {}
+    return _read(arm, report, wall_s, timed_out)
 
 
 def _price(value: JsonValue) -> float | None:
@@ -174,9 +194,9 @@ def _read_antigravity(_: Arm, report: JsonObject, wall_s: float, timed_out: bool
         problem="" if ok or timed_out else f"agy ended with {report.get('status')}",
         models=(),
         usage=Usage(
-            input_tokens=_count(usage.get("input_tokens")),
-            cache_read_tokens=_count(usage.get("cache_read_tokens")),
-            output_tokens=_count(usage.get("output_tokens")),
+            input_tokens=count(usage.get("input_tokens")),
+            cache_read_tokens=count(usage.get("cache_read_tokens")),
+            output_tokens=count(usage.get("output_tokens")),
         ),
     )
 
@@ -184,11 +204,11 @@ def _read_antigravity(_: Arm, report: JsonObject, wall_s: float, timed_out: bool
 def _wrote_alone(used: JsonObject, usage: JsonObject) -> bool:
     """Nobody else to credit, so it may leave the count out. A wrong one is still wrong."""
     total = usage.get("output_tokens", 0)
-    if not _is_count(total):
+    if not is_count(total):
         return False
     if "outputTokens" not in used:
         return bool(used)
-    return _is_count(used["outputTokens"]) and _count(used["outputTokens"]) >= _count(total)
+    return is_count(used["outputTokens"]) and count(used["outputTokens"]) >= count(total)
 
 
 def _wrote_most(model: str, models: JsonObject, usage: JsonObject) -> bool:
@@ -197,10 +217,10 @@ def _wrote_most(model: str, models: JsonObject, usage: JsonObject) -> bool:
     The counts per model include everything in `usage`, and may include more.
     """
     written = {name: as_object(used).get("outputTokens") for name, used in models.items()}
-    if not all(map(_is_count, (*written.values(), usage.get("output_tokens")))):
+    if not all(map(is_count, (*written.values(), usage.get("output_tokens")))):
         return False
-    total, mine = sum(map(_count, written.values())), _count(written.get(model))
-    return total >= _count(usage.get("output_tokens")) and mine > total - mine
+    total, mine = sum(map(count, written.values())), count(written.get(model))
+    return total >= count(usage.get("output_tokens")) and mine > total - mine
 
 
 def _did_the_work(arm: Arm, models: JsonObject, usage: JsonObject) -> bool:
@@ -239,10 +259,10 @@ def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -
         problem=_problem(arm, report, models, was_stopped=timed_out or over_budget),
         models=tuple(sorted(models)),
         usage=Usage(
-            input_tokens=_count(usage.get("input_tokens")),
-            cache_read_tokens=_count(usage.get("cache_read_input_tokens")),
-            cache_write_tokens=_count(usage.get("cache_creation_input_tokens")),
-            output_tokens=_count(usage.get("output_tokens")),
+            input_tokens=count(usage.get("input_tokens")),
+            cache_read_tokens=count(usage.get("cache_read_input_tokens")),
+            cache_write_tokens=count(usage.get("cache_creation_input_tokens")),
+            output_tokens=count(usage.get("output_tokens")),
             cost_usd=cost,
             price_source=None if cost is None else "list price",
         ),

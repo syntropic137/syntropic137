@@ -167,6 +167,16 @@ def tree_digest(root: Path, *, but_not: str = "") -> str:
     return total.hexdigest()
 
 
+def refuse_unproven(
+    recipe: RecipeExtensions, adapter: HarnessAdapter, installed_version: str
+) -> None:
+    refused = refusals(recipe.hooks, adapter.support, installed_version) if recipe.hooks else ()
+    if refused:
+        why = "; ".join(f"{r.capability}: {r.why}" for r in refused)
+        msg = f"{adapter.harness} {installed_version} may not run {recipe.root.name}: {why}"
+        raise LaunchRefusedError(msg)
+
+
 def compile_recipe(
     recipe: RecipeExtensions,
     adapter: HarnessAdapter,
@@ -186,12 +196,7 @@ def compile_recipe(
     if manifest is None:
         msg = f"{recipe.root} has no hooks/hooks.yaml"
         raise ValueError(msg)
-    refused = refusals(manifest, adapter.support, installed_version)
-    if refused:
-        why = "; ".join(f"{r.capability}: {r.why}" for r in refused)
-        msg = f"{adapter.harness} {installed_version} may not run {recipe.root.name}: {why}"
-        raise LaunchRefusedError(msg)
-
+    refuse_unproven(recipe, adapter, installed_version)
     native = adapter.compile(manifest.hooks, layout)
     if bundle_dir.exists() and any(bundle_dir.iterdir()):
         msg = f"{bundle_dir} is not empty"

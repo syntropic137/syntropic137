@@ -29,8 +29,8 @@ running, or whose verdict was not written yet, is repeated, and so are exit gate
 For that, start it with the same options as before. A credential named with `--redact` or `--build-secret` has to be named again
 every time; you can add more. Two runs cannot use one `OUT` at the same time.
 `OUT` has to be new or empty at the start, and closed to other users (`chmod 700`), because the harness's
-own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code
-and Antigravity.
+own log is kept as it is. It belongs to one pack, one recipe and one version of this package: after a change to any, to where the recipe is, or to what the agent or the build tool is given, use a new directory. Runner support today: Claude Code,
+Antigravity and, once its hooks are proven, [Codex](#a-codex-arm).
 
 ## What the agent can see
 
@@ -49,7 +49,7 @@ The build command in its prompt holds a random path of fixed length, so prompts 
 The runner knows the clone, its worktrees and the pack. It also finds them behind a link or a
 bind mount. **It does not know other copies of the repository or of single
 files from it, hard links included**, so keep none in a system directory such as `/opt` or under an exposed path.
-`claude` and `agy` have to lead to the program itself. A launcher such as a `mise` shim is refused, because the
+`claude`, `agy` and `codex` have to lead to the program itself. A launcher such as a `mise` shim is refused, because the
 sandbox could not start the right program through it. If a harness needs more than its own file, name that
 with `--expose`. A change to the harness's own file, to Python, to this package or to an exposed path stops the experiment. A change to the system directories
 is not noticed, so install nothing there between runs.
@@ -95,6 +95,29 @@ switch, and an arm must not lose at a limit that another never meets. Otherwise 
 everyone. A session that ends by itself but cost more than the limit is a `limit` too.
 If the clock ends it, that counts as a loss even when the harness has not reported a price, unless a build gave no verdict.
 For other sessions under a cost cap, a missing list price makes the session `invalid`, also if the harness stopped it at the limit.
+
+## A Codex arm
+
+```yaml
+  - { id: astra, harness: codex, model: gpt-6.3-astra, effort: high }
+```
+
+**It is refused until somebody has seen Codex keep to the hooks.** `run` says so before it starts any session, also of
+another arm. The proof is `conformance/probe.py codex --model MODEL`, on a host where Codex may run hooks. It starts paid sessions, and needs the
+plan's token in `CODEX_ACCESS_TOKEN`. What it proves goes into `CodexAdapter.support`, with the version (ADR-081).
+
+It gets the same workspace, request, clock, hidden tests and exit gates as the others. The scorecard names what is not the same:
+
+- **Two sandboxes.** Its shell commands also run in Codex's own, which lets them write only to the workspace and to temporary
+  directories. Before each session the runner asks the build broker something from in there. If no answer comes, `run` stops, because the arm could not test its work.
+- **Less to work with.** No web search, helper agents, apps or plugins. A hook cannot see the first, and Codex does not report the model and the tokens of a helper. So `helper_models` is refused too.
+- **The model is what Codex asked for**, from its own session files. If the provider names another one, Codex says so, and the run is `invalid`.
+  If the provider names none, nobody knows. A run without any model is `invalid`.
+- **A hook that breaks.** Codex then goes on with the call. Only the shell guard around each hook stops it.
+- **No price**, so no value per $, and no `cost_limit_usd` for the whole pack.
+
+A plan's login only: with a variable such as `OPENAI_API_KEY` set, `run` does not start. It comes as `--agent-secret CODEX_ACCESS_TOKEN`, or as
+`.codex/auth.json` in `--agent-home`, where `.codex` may hold nothing else.
 
 ## What the build tool returns
 
@@ -229,9 +252,10 @@ models that were asked in the same words and had the same controls, and says so 
 - **Money.** Only the vendor's own program, with the login of a coding plan in your `HOME`. If a variable such as
   `ANTHROPIC_API_KEY` is set, `judge` does not start. It cannot see how the program itself was logged in, so check that first.
 
-**Today only Claude Code can judge**, so Claude arms cannot be judged yet. The flags of each program are in the table `CLIS` in
-`judge.py`, each one from its `--help`. `agy --help` names no switch that takes the tools away, and the help of
-`codex exec` still has to be read. Give the full name of the model: an alias such as `opus` is not what the program says it ran.
+**Claude Code and Codex can judge**, so together they can judge arms of every maker. How each is started is in the table `CLIS` in
+`judge_clis.py`: the flags of `claude` are from its `--help`, those of `codex exec` from its source for version 0.179.0. `agy --help` names no switch that takes the tools away.
+Codex has no single switch for that either. The tools that have one are off, and the rest can write nothing. **An answer of Codex after the use of any tool is no judgement.**
+It would also read an `AGENTS.md` in your `~/.codex`, so it does not judge while there is one. Give the full name of the model: an alias such as `opus` is not what the program says it ran.
 
 ### Controls
 
@@ -271,4 +295,5 @@ updated while `judge` runs, it stops, and keeps nothing that came after the upda
   of one `OUT` and then join them. Somebody who edits it by hand can still change any result.
 - It runs the recipe where it lies, and checks it after every build. Do not edit it during a run.
 - It does not apply the recipe's `agents/*.yaml`. Every arm gets the harness's own system prompt.
+- It does not compare the rows of the table on the same tasks if a run is missing. Only the lines below it, about two arms, do that.
 - Antigravity does not report which model ran, so `observed_models` is empty in its rows.

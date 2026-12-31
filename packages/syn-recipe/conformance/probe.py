@@ -7,6 +7,9 @@
 This starts real agent sessions, which cost money or quota. Never run it from CI. Its
 result is the only thing that may turn an adapter's tier into ENFORCED.
 
+Codex needs a coding plan's `CODEX_ACCESS_TOKEN`, because each case has a `CODEX_HOME` of its own.
+It gets the flags of an eval arm, so what is proven here is what an arm relies on.
+
 Pi runs for real too, but against `scripted_model.py`: every capability is something
 the harness does, so a model that always makes the call is the stricter test.
 
@@ -19,6 +22,7 @@ shows what the harness does by itself when a hook command is missing.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -38,6 +42,8 @@ from syn_recipe.adapters import ADAPTERS
 from syn_recipe.adapters.base import HarnessAdapter, Layout, NativeConfig
 from syn_recipe.bundle import compile_recipe
 from syn_recipe.capabilities import Harness, Support, Tier
+from syn_recipe.evals import codex_events, codex_flags
+from syn_recipe.evals.plan_only import api_keys
 from syn_recipe.loader import load_recipe
 from syn_recipe.manifest import EVENT_EFFECTS, Capability, Effect, Hook, HookEvent
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
@@ -294,22 +300,42 @@ class Outcome:
     log: str
 
 
-def harness_argv(harness: Harness, model: str | None, prompt: str) -> list[str]:
+def harness_argv(
+    harness: Harness, model: str | None, prompt: str, recipe: tuple[str, ...]
+) -> list[str]:
+    """``recipe`` is what the compiled recipe adds."""
     chosen = ["--model", model] if model else []
     if harness is Harness.CLAUDE:
         flags = ["--strict-mcp-config", "--dangerously-skip-permissions", "--max-turns", "8"]
-        return ["claude", "-p", prompt, *flags, *chosen]
+        return ["claude", "-p", prompt, *flags, *chosen, *recipe]
     if harness is Harness.ANTIGRAVITY:
-        return ["agy", "-p", prompt, "--dangerously-skip-permissions", "--no-server", *chosen]
+        return [
+            "agy",
+            "-p",
+            prompt,
+            "--dangerously-skip-permissions",
+            "--no-server",
+            *chosen,
+            *recipe,
+        ]
     if harness is Harness.PI:
-        return ["pi", "-p", prompt, "--no-session", "--model", "scripted/scripted"]
-    sys.exit("codex is not probed here: run it where codex hooks are allowed to run")
+        return ["pi", "-p", prompt, "--no-session", "--model", "scripted/scripted", *recipe]
+    return codex_flags.for_an_arm(model or "", "low", prompt, recipe)
+
+
+def refuse_codex(model: str | None) -> None:
+    """Run it only where codex hooks are allowed to run. Such a host has a login for it."""
+    if not model or not os.environ.get("CODEX_ACCESS_TOKEN"):
+        sys.exit("codex is probed only with --model, and with a plan's CODEX_ACCESS_TOKEN set")
+    if found := api_keys():
+        sys.exit(f"codex is probed on a coding plan, never on an API key; unset {', '.join(found)}")
 
 
 def installed_version(harness: Harness) -> str:
-    binary = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.PI: "pi"}[harness]
+    binary = {Harness.ANTIGRAVITY: "agy"}.get(harness, str(harness))
     out = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True)
-    return (out.stdout or out.stderr).split()[0]
+    # "codex-cli 0.179.0", where the others begin with the number.
+    return (out.stdout or out.stderr).split()[1 if harness is Harness.CODEX else 0]
 
 
 def write_recipe(root: Path, case: Case) -> None:
@@ -361,6 +387,7 @@ def run_case(
         # The same hook without the shell guard, pointed at a command that is not there.
         for file in (
             bundle / "claude-settings.json",
+            bundle / "codex-home/hooks.json",
             workspace / ".agents/hooks.json",
             bundle / "pi/handlers.json",
         ):
@@ -371,7 +398,7 @@ def run_case(
         env["PI_CODING_AGENT_DIR"] = str(home / "pi-home")
         scripted_model.write_pi_home(home / "pi-home", model_url)
     result = subprocess.run(
-        [*harness_argv(harness, model, case.prompt), *launch.argv],
+        harness_argv(harness, model, case.prompt, launch.argv),
         cwd=workspace,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -384,6 +411,8 @@ def run_case(
     log = log_file.read_text() if log_file.exists() else ""
     # Only what the agent itself said counts. An error message is not a reply.
     reply = result.stdout
+    if harness is Harness.CODEX:
+        reply = codex_events.printed(io.BytesIO(reply.encode())).answer
     outcomes = logged_outcomes(log, str(case.hook["event"]))
     passed = (
         result.returncode == 0 and outcomes is not None and case.check(workspace, reply, outcomes)
@@ -438,6 +467,8 @@ def main() -> None:
         cases = select(args.harness, args.only)
     except ValueError as err:
         parser.error(str(err))
+    if args.harness is Harness.CODEX:
+        refuse_codex(args.model)
     version = installed_version(args.harness)
     keep = args.keep or Path(tempfile.mkdtemp(prefix="hook-probe-"))
     keep.mkdir(parents=True, exist_ok=True)

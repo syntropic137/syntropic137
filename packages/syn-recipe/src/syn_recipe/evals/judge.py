@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import harness
-from syn_recipe.evals.broker import clean
+from syn_recipe.evals.judge_clis import CLIS, NoJudgementError
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
     LONGEST_REASON,
@@ -39,6 +39,7 @@ from syn_recipe.evals.judgements import (
     to_judge,
 )
 from syn_recipe.evals.pack import ControlKind
+from syn_recipe.evals.plan_only import api_keys
 from syn_recipe.evals.runner import experiment_of, read_rows
 from syn_recipe.evals.scorecard import one_line, score_arms
 from syn_recipe.evals.trees import (
@@ -48,14 +49,13 @@ from syn_recipe.evals.trees import (
     git_at_most,
     printable,
 )
-from syn_recipe.runtime.hook_dispatch import HookFailure, as_object, as_text, parse_object
+from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
-    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
     # Whether a login can be read in these bytes. The caller knows the logins; nobody here does.
     Scan = Callable[[bytes], bool]
@@ -77,73 +77,19 @@ class JudgeRefusedError(RuntimeError):
     """This judge may not judge these runs, so nothing was asked."""
 
 
-class NoJudgementError(Exception):
-    """The message says why, the kind of problem first. It is never turned into a score."""
-
-
 def _shortened(text: str, most: int) -> str:
     return text if len(text) <= most else f"{text[:most]} (shortened from {len(text)})"
 
 
 # --- The vendors' programs ----------------------------------------------------------
 
-
-@dataclass(frozen=True)
-class Cli:
-    # The model, and the instructions. What it has to judge comes on stdin.
-    argv: Callable[[str, str], list[str]]
-    # Its report, and the model that had to answer.
-    answer: Callable[[JsonObject, str], str]
-
-
-def _claude_argv(model: str, instructions: str) -> list[str]:
-    return [
-        *("--print", "--output-format", "json", "--model", model),
-        *("--system-prompt", instructions),
-        # No tools: none of its own, none from a server, a browser or a skill.
-        *("--tools", "", "--strict-mcp-config", "--no-chrome", "--disable-slash-commands"),
-        # Nothing from the machine, whose settings could also name an API key.
-        *("--safe-mode", "--setting-sources", "", "--no-session-persistence"),
-    ]
-
-
-def _written(used: JsonValue) -> int:
-    count = as_object(used).get("outputTokens")
-    # For Python, true is a number too.
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise NoJudgementError("claude does not say how much each model wrote")
-    return count
-
-
-def _claude_answer(report: JsonObject, model: str) -> str:
-    said, ended = as_text(report.get("result")), as_text(report.get("subtype"))
-    if ended != "success" or report.get("is_error") is not False:
-        raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
-    written = {name: _written(used) for name, used in as_object(report.get("modelUsage")).items()}
-    # A small helper is normal. The answer itself has to be from the judge, who wrote something.
-    others = max((n for name, n in written.items() if name != model), default=0)
-    if written.get(model, 0) <= others:
-        raise NoJudgementError(f"asked for {model}, ran {', '.join(written) or 'nobody knows'}")
-    return said
-
-
-# The one place that knows a vendor's flags. Each is from the program's own --help: claude 2.1.358.
-# Codex is missing because the help of `codex exec` was not read yet. Antigravity is missing because
-# `agy --help` (1.6.5) names no switch that takes the tools away.
-CLIS: dict[Harness, Cli] = {Harness.CLAUDE: Cli(_claude_argv, _claude_answer)}
-
 # HOME, because the login of the coding plan is there. Every other variable stays here.
 _VARIABLES = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ")
-_PAID_BY_USE = re.compile(
-    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY|AZURE|VERTEX)\w*(API_?KEY|AUTH_TOKEN)"
-    r"|CLAUDE_CODE_USE_\w+|GOOGLE_APPLICATION_CREDENTIALS",
-    re.IGNORECASE,
-)
 
 
 def _refuse_api_keys() -> None:
     """None is handed over anyway. But who has one set may believe that it is used."""
-    if found := sorted(name for name in os.environ if _PAID_BY_USE.fullmatch(name)):
+    if found := api_keys():
         msg = f"a judge runs on a coding plan, never on an API key; unset {', '.join(found)}"
         raise JudgeRefusedError(msg)
 
@@ -201,11 +147,10 @@ def _ask(judge: Judge, request: _Request) -> str:
     if len(raw) > _MOST_BYTES:
         raise NoJudgementError(f"the report is too large: more than {_MOST_BYTES} bytes")
     try:
-        report = parse_object(raw, "the report")
+        answer = cli.answer(raw, judge.model)
     except HookFailure as err:
         msg = f"{judge.harness} exited with {process.returncode} and no report"
         raise NoJudgementError(msg) from err
-    answer = cli.answer(report, judge.model)
     if process.returncode:
         raise NoJudgementError(f"{judge.harness} exited with {process.returncode}")
     return answer
@@ -634,6 +579,8 @@ def _runs(
 
 
 def _judge(which: Harness, model: str, pack: Pack) -> Judge:
+    if why := CLIS[which].objection():
+        raise JudgeRefusedError(why)
     return Judge(
         harness=which,
         harness_version=_version(which),

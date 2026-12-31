@@ -10,6 +10,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
+from syn_recipe.evals.codex_arm import DIFFERENCES
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
@@ -333,6 +334,13 @@ def _notes(s: ArmScore) -> Iterator[str]:
         yield f"- Look at {s.arm} {run}. The agent changed this test."
 
 
+def _differences(pack: Pack) -> Iterator[str]:
+    """What an arm could not be given like the others, so that nobody takes them for equal."""
+    if names := [arm.id for arm in pack.arms if arm.harness is Harness.CODEX]:
+        yield f"- **{', '.join(names)} did not run in quite the same way**, because it is Codex:"
+        yield from (f"  - {difference}." for difference in DIFFERENCES)
+
+
 def _gap(pack: Pack, rows: Sequence[Row], first: str, second: str) -> str:
     d = compare(pack, rows, first, second)
     if d is None:
@@ -356,6 +364,7 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
         *map(_line, scores),
         "",
         *itertools.chain.from_iterable(map(_notes, scores)),
+        *_differences(pack),
         *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
         "Value per $ is the weight of the resolved tasks divided by the list price of all scored "
