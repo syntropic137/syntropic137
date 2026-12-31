@@ -149,9 +149,18 @@ orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills
 has no child any more. **Proof of this is only the keeper's own exit status, which the kernel gives the
 broker.** What comes through the pipe between them is no proof, because the tool could write there: it
 only tells the exit code and the time, and with anything unexpected in it there is no verdict. The
-broker waits until the keeper goes by itself. If it has to stop it, there are no files. **On any other system nobody can say this, so no files are returned there, and the outcome
-says why.** A tool that returns no files is started as before. The keeper also says when the tool ended.
-Only that counts for the timeout, and not when the broker came to look.
+broker waits until the keeper goes by itself. If it has to stop it, there are no files. **On any other
+system nobody can say this, so no files are returned there, and the outcome says why.** A tool that
+returns no files is started as before. The keeper also says when the tool ended.
+Only that counts for the timeout, and not when the broker came to look. The time runs from before the
+keeper starts, so what the keeper needs to start is part of it.
+
+**What may still run.** If the keeper itself had to be killed, or was killed by the tool, the broker
+kills the group of the tool. A process that left this group is then adopted by nobody who ends it, and
+goes on for as long as it likes, also after the job. The same is true where the keeper cannot adopt.
+The files of that call are refused. Such a process is the same user, so it could still write into the
+directory of the job, and spoil the files of another call. What it writes there is not given out: see
+below, what is checked is what is sent.
 
 **What is given out** is what was checked. The broker copies each file once, never more than one byte
 over the limit, and checks and names only the copy. Before it sends one, it copies it again to a file

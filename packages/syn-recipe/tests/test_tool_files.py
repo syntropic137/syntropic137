@@ -648,9 +648,7 @@ def test_a_child_that_the_tool_leaves_behind_is_stopped(studio: Studio) -> None:
         "while not (control / 'alive').exists(): time.sleep(0.05)"
     )
     assert said["outcome"] == "pass"
-    before = alive.stat().st_size
-    time.sleep(0.5)
-    assert alive.stat().st_size == before
+    assert _falls_silent(alive)
 
 
 # Starts a process that no signal to the group or the session of the tool reaches, through one that
@@ -674,10 +672,22 @@ while not (control / "alive").exists(): time.sleep(0.02)
 """
 
 
-def _is_growing(path: Path) -> bool:
-    before = path.stat().st_size
-    time.sleep(0.5)
-    return path.stat().st_size > before
+def _is_growing(path: Path, within_s: float = 5) -> bool:
+    before, until = path.stat().st_size, time.monotonic() + within_s
+    while time.monotonic() < until:
+        time.sleep(0.05)
+        if path.stat().st_size > before:
+            return True
+    return False
+
+
+def _falls_silent(path: Path) -> bool:
+    """Whoever writes there was killed, and may still finish what it was doing."""
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        if not _is_growing(path, 1):
+            return True
+    return False
 
 
 @pytest.mark.usefixtures("as_it_is")
@@ -730,9 +740,9 @@ def _ends_after(
     patch.setattr(Outbox, "is_too_full", slow)
     outbox = Outbox(place, 10**6, 100)
     with tempfile.TemporaryFile() as stdout:
-        program = start(("/bin/sleep", str(seconds)), stdout, None, None, outbox)
+        program = start(("/bin/sleep", str(seconds)), stdout, None, None, outbox, timeout_s)
         try:
-            return program.wait(timeout_s), outbox.problem
+            return program.wait(), outbox.problem
         finally:
             assert len(scans) == 1
 
@@ -740,14 +750,14 @@ def _ends_after(
 def test_a_tool_that_ended_in_time_is_not_punished_for_our_slow_look(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _ends_after(1, 4, 0.5, tmp_path, monkeypatch) == (0, "")
+    assert _ends_after(1, 6, 0.5, tmp_path, monkeypatch) == (0, "")
 
 
 def test_a_tool_that_ended_too_late_does_not_count_though_we_looked_later(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(StoppedError, match="no answer within 1 s"):
-        _ends_after(2, 1, 3, tmp_path, monkeypatch)
+    with pytest.raises(StoppedError, match="no answer within 4 s"):
+        _ends_after(5, 4, 4, tmp_path, monkeypatch)
 
 
 def test_the_look_into_the_directory_ends_when_the_time_is_up(
@@ -832,10 +842,12 @@ class Forger:
 
         self.pipe = pipe
 
-    def start(self, script: str) -> KeptProgram:
+    def start(self, script: str, timeout_s: float) -> KeptProgram:
         with self.patch.context() as patch:
             patch.setattr(tool_files.os, "pipe", self.pipe)
-            program = start(("/bin/sh", "-c", script), self.stdout, None, None, self.outbox)
+            program = start(
+                ("/bin/sh", "-c", script), self.stdout, None, None, self.outbox, timeout_s
+            )
         assert isinstance(program, KeptProgram)
         self.program, self.tool = program, program._tool
         return program
@@ -843,15 +855,26 @@ class Forger:
     def say(self, text: str) -> None:
         os.write(self.ours[0], text.encode())
 
-    def is_tool_alive(self) -> bool:
-        try:
-            os.killpg(self.tool, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # macOS, of a group that has only just ended.
-            return False
-        return True
+
+def _runs(group: int) -> bool:
+    """Whether a process of this group still runs. A zombie does not: it has ended, and only waits
+    for its parent to ask. The new parent of an orphan may take its time for that."""
+    shown = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=True
+    )
+    states = [line.split() for line in shown.stdout.splitlines()]
+    return any(int(pgid) == group and not stat.startswith("Z") for pgid, stat in states)
+
+
+def _has_ended(group: int) -> bool:
+    """A process that was killed needs a moment to end, and more of it on a busy machine."""
+    assert group
+    until = time.monotonic() + 30
+    while is_running := _runs(group):
+        if time.monotonic() >= until:
+            break
+        time.sleep(0.05)
+    return not is_running
 
 
 @pytest.fixture
@@ -869,24 +892,24 @@ def _false(code: int = 0) -> str:
 def test_a_false_report_does_not_end_the_call_while_the_tool_goes_on(
     forger: Forger, tmp_path: Path
 ) -> None:
-    program = forger.start(f"sleep 3; touch {tmp_path}/done")
+    program = forger.start(f"sleep 3; touch {tmp_path}/done", 60)
     forger.say(_false() + "ended\n")
     with pytest.raises(StoppedError, match="nobody saw how it ended"):
-        program.wait(60)
+        program.wait()
     # It could finish, and only then was the call over.
     assert (tmp_path / "done").exists()
     assert forger.outbox.problem
 
 
 def test_a_false_report_gives_a_tool_no_more_time(forger: Forger) -> None:
-    program = forger.start("sleep 60")
-    forger.say(_false() + "ended\n")
     started = time.monotonic()
-    with pytest.raises(StoppedError, match="no answer within 1 s"):
-        program.wait(1)
-    # Less than what the keeper gets once the tool has ended.
-    assert time.monotonic() - started < tool_files._KEEPER_LIMIT_S
-    assert not forger.is_tool_alive()
+    program = forger.start("sleep 60", 4)
+    forger.say(_false() + "ended\n")
+    with pytest.raises(StoppedError, match="no answer within 4 s"):
+        program.wait()
+    # Not also what the keeper gets once the tool has ended.
+    assert time.monotonic() - started < 4 + tool_files._KEEPER_LIMIT_S
+    assert _has_ended(forger.tool)
     assert forger.outbox.problem
 
 
@@ -894,7 +917,7 @@ def test_a_false_report_gives_a_tool_no_more_time(forger: Forger) -> None:
 def test_a_word_after_the_true_report_spoils_it(
     forger: Forger, monkeypatch: pytest.MonkeyPatch, more: str
 ) -> None:
-    program = forger.start("sleep 1; exit 0")
+    program = forger.start("sleep 1; exit 0", 30)
 
     def look(_: Outbox, __: float) -> bool:
         """Once, until the keeper has gone. Nobody waits for it here, so it stays a zombie."""
@@ -904,7 +927,7 @@ def test_a_word_after_the_true_report_spoils_it(
 
     monkeypatch.setattr(Outbox, "is_too_full", look)
     with pytest.raises(StoppedError, match="nobody saw how it ended"):
-        program.wait(30)
+        program.wait()
     assert forger.outbox.problem
 
 
@@ -912,53 +935,181 @@ def test_a_word_after_the_true_report_spoils_it(
 def test_a_false_report_instead_of_the_keeper_is_no_verdict(
     forger: Forger, how: signal.Signals
 ) -> None:
-    program = forger.start("sleep 60")
+    program = forger.start("sleep 60", 30)
     # Just what the keeper would have said, so that only its status tells the difference.
     forger.say(_false())
     program._keeper.send_signal(how)
     with pytest.raises(StoppedError, match="nobody saw how it ended"):
-        program.wait(30)
+        program.wait()
     assert forger.outbox.problem
-    assert not forger.is_tool_alive()
+    assert _has_ended(forger.tool)
 
 
 def test_a_keeper_that_has_to_be_stopped_gives_no_files(
     forger: Forger, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tool_files, "_KEEPER_LIMIT_S", 1)
-    program = forger.start("sleep 60")
+    program = forger.start("sleep 60", 4)
     forger.say(_false() + "ended\n")
+    assert _runs(forger.tool)
     # It cannot go by itself any more.
     program._keeper.send_signal(signal.SIGSTOP)
-    with pytest.raises(StoppedError, match="no answer within 1 s"):
-        program.wait(1)
+    killed: list[tuple[int, int]] = []
+    real = os.killpg
+
+    def killpg(group: int, how: int) -> None:
+        real(group, how)
+        # Only if that raised nothing.
+        killed.append((group, how))
+
+    monkeypatch.setattr(tool_files.os, "killpg", killpg)
+    with pytest.raises(StoppedError, match="no answer within 4 s"):
+        program.wait()
     assert program._keeper.returncode == -signal.SIGKILL
+    # The keeper could not do it, so we did.
+    assert killed == [(forger.tool, signal.SIGKILL)]
     assert forger.outbox.problem
-    assert not forger.is_tool_alive()
+    assert _has_ended(forger.tool)
+
+
+def _keeper(place: Path, patch: pytest.MonkeyPatch, before: str, does: str) -> None:
+    """The real keeper, that does something else as well, before this line of its ``main``."""
+    text = Path(tool_keeper.__file__).read_text()
+    assert text.count(before) == 1
+    changed = place.parent / "changed_keeper.py"
+    changed.write_text(text.replace(before, f"    {does}\n{before}"))
+    patch.setattr(tool_files, "_KEEPER", changed)
+
+
+CLEANS_UP = "    is_empty = is_adopting and end_all()\n"
 
 
 def test_a_keeper_that_is_still_cleaning_up_at_the_deadline_may_finish(
     forger: Forger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    slow = tmp_path / "slow_keeper.py"
-    text = Path(tool_keeper.__file__).read_text()
-    here = "    is_empty = is_adopting and end_all()\n"
-    assert text.count(here) == 1
-    slow.write_text(text.replace(here, f"    time.sleep(4)\n{here}"))
-    monkeypatch.setattr(tool_files, "_KEEPER", slow)
-    # The tool ends in time, and what it left takes until after the timeout.
-    assert forger.start("exit 5").wait(3) == 5
+    """And meanwhile nobody asks all the time, or looks into the directory."""
+    _keeper(tmp_path, monkeypatch, CLEANS_UP, "time.sleep(8)")
+    waits: list[tuple[float, float]] = []
+    looks: list[float] = []
+    real = KeptProgram._has_gone, Outbox.is_too_full
+
+    def has_gone(self: KeptProgram, within_s: float) -> bool:
+        waits.append((time.monotonic(), within_s))
+        return real[0](self, within_s)
+
+    def is_too_full(self: Outbox, until: float) -> bool:
+        looks.append(time.monotonic())
+        return real[1](self, until)
+
+    monkeypatch.setattr(KeptProgram, "_has_gone", has_gone)
+    monkeypatch.setattr(Outbox, "is_too_full", is_too_full)
+    program = forger.start("exit 5", 4)
+    waits.clear()
+    assert program.wait() == 5
     assert forger.outbox.problem == ""
+
+    late = [within for at, within in waits if at >= program._until]
+    # It has gone by then, and is asked once more without a wait when all is put away.
+    *late, _, _ = late
+    assert late
+    assert {*late} == {tool_files._LOOK_EVERY_S}
+    # In 8 s there is time for 16, and before the deadline for 8 more.
+    assert len(waits) < 30
+    assert looks
+    assert max(looks) < program._until
+
+
+def test_a_keeper_that_never_goes_is_given_up(
+    forger: Forger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _keeper(tmp_path, monkeypatch, CLEANS_UP, "time.sleep(60)")
+    monkeypatch.setattr(tool_files, "_KEEPER_LIMIT_S", 2)
+    program = forger.start("exit 0", 4)
+    with pytest.raises(StoppedError, match="no answer within 4 s"):
+        program.wait()
+    assert time.monotonic() - program._started < 30
+    assert program._keeper.returncode == -signal.SIGKILL
+    assert forger.outbox.problem
+
+
+@pytest.mark.parametrize("takes_s", [1, 6])
+def test_the_time_of_a_tool_also_runs_while_we_wait_to_hear_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, takes_s: int
+) -> None:
+    """One that ends in time passes all the same, and one that does not is too late."""
+    real = KeptProgram._line
+
+    def slow(self: KeptProgram) -> str:
+        if self._tool:
+            # It runs already, and we read the word that it does when the time is up.
+            time.sleep(5)
+        return real(self)
+
+    monkeypatch.setattr(KeptProgram, "_line", slow)
+    outbox = Outbox(tmp_path, 10**9, 1000)
+    with tempfile.TemporaryFile() as stdout:
+        program = start(("/bin/sleep", str(takes_s)), stdout, None, None, outbox, 5)
+        if takes_s < 5:
+            assert (program.wait(), outbox.problem) == (0, "")
+            return
+        with pytest.raises(StoppedError, match="no answer within 5 s"):
+            program.wait()
+    assert outbox.problem
+
+
+@pytest.mark.parametrize("size", [10, 1_000_000])
+def test_a_keeper_that_hangs_at_the_start_costs_no_more_than_the_time_of_the_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    # Before it reads. A pipe takes only a part of the larger one.
+    _keeper(tmp_path, monkeypatch, "    asked = json.load(sys.stdin)\n", "time.sleep(60)")
+    outbox = Outbox(tmp_path, 10**9, 1000)
+    argv, env = ("/usr/bin/touch", str(tmp_path / "ran")), {"LONG": "x" * size}
+    with tempfile.TemporaryFile() as stdout:
+        started = time.monotonic()
+        with pytest.raises(StoppedError, match="no answer within 2 s"):
+            start(argv, stdout, None, env, outbox, 2).wait()
+        # A tool with much time does not get all of it to start: others wait for that.
+        monkeypatch.setattr(tool_files, "_START_LIMIT_S", 2)
+        with pytest.raises(OSError, match="nobody could watch it"):
+            start(argv, stdout, None, env, outbox, 3600)
+    assert time.monotonic() - started < 4 + tool_files._KEEPER_LIMIT_S
+    assert not (tmp_path / "ran").exists()
+    assert outbox.problem
+
+
+def test_a_tool_that_we_never_met_is_ended_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The keeper starts it, and hangs before it can end it.
+    _keeper(tmp_path, monkeypatch, "    if has_seen_it_end:\n", "time.sleep(60)")
+    monkeypatch.setattr(tool_files, "_KEEPER_LIMIT_S", 2)
+
+    def nothing(self: KeptProgram) -> str:
+        time.sleep(max(0.0, self._until - time.monotonic()))
+        return ""
+
+    monkeypatch.setattr(KeptProgram, "_line", nothing)
+    outbox = Outbox(tmp_path, 10**9, 1000)
+    with tempfile.TemporaryFile() as stdout:
+        program = start(("/bin/sleep", "60"), stdout, None, None, outbox, 4)
+        assert isinstance(program, KeptProgram)
+        assert not program._tool
+        with pytest.raises(StoppedError, match="no answer within 4 s"):
+            program.wait()
+    assert program._keeper.returncode == -signal.SIGKILL
+    assert program._tool
+    assert _has_ended(program._tool)
 
 
 def test_a_pipe_that_never_ends_is_not_read_for_ever(forger: Forger) -> None:
-    program = forger.start("sleep 60")
+    program = forger.start("sleep 60", 30)
     os.set_blocking(forger.ours[0], False)
     program._said = b"x" * tool_files._MOST_SAID
     forger.say("x")
     with pytest.raises(StoppedError, match="nobody saw how it ended"):
-        program.wait(30)
-    assert not forger.is_tool_alive()
+        program.wait()
+    assert _has_ended(forger.tool)
 
 
 @pytest.mark.parametrize("line", ['failed "a lie"', "started 1", "code 0 1.0"])
@@ -977,13 +1128,12 @@ def test_a_false_line_at_the_start_does_not_hide_that_the_tool_runs(
     monkeypatch.setattr(KeptProgram, "_line", false)
     outbox = Outbox(tmp_path, 10**9, 1000)
     with tempfile.TemporaryFile() as stdout:
-        program = start(("/bin/sleep", "60"), stdout, None, None, outbox)
+        program = start(("/bin/sleep", "60"), stdout, None, None, outbox, 30)
         assert lines[0] == f"tool {program._tool}"  # type: ignore[union-attr]
         with pytest.raises(StoppedError):
-            program.wait(1)
+            program.wait()
     assert outbox.problem
-    with pytest.raises(ProcessLookupError):
-        os.kill(program._tool, 0)  # type: ignore[union-attr]
+    assert _has_ended(program._tool)  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize(
@@ -1014,6 +1164,28 @@ def test_the_keeper_says_with_its_status_how_it_went(
             keeper.send_signal(how)
         assert keeper.wait(timeout=60) == status
         assert ("code 7" in said.read()) == ("exit 7" in argv)
+
+
+def test_a_keeper_that_is_told_to_stop_waits_until_the_tool_has_ended(
+    forger: Forger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """As with any other tool. So nothing is written any more while the directory is deleted."""
+    # A tool that ends only 1 s after it was killed.
+    _keeper(
+        tmp_path,
+        monkeypatch,
+        '    # macOS says "not permitted" of a group that has only just ended.\n',
+        "os.killpg = lambda group, _: "
+        "subprocess.Popen(['/bin/sh', '-c', f'sleep 1; kill -9 -{group}'])",
+    )
+    program = forger.start("sleep 60", 30)
+    program._keeper.terminate()
+    assert program._keeper.wait(timeout=60) == tool_keeper.INTERRUPTED
+    # Not even a zombie, at once.
+    with pytest.raises(ProcessLookupError):
+        os.kill(forger.tool, 0)
+    with pytest.raises(StoppedError):
+        program.wait()
 
 
 def test_the_keeper_does_not_say_that_all_have_ended_if_somebody_is_left(
@@ -1066,7 +1238,7 @@ def test_a_tool_that_kills_its_keeper_returns_no_files(studio: Studio) -> None:
     )
     assert (said["outcome"], said["detail"]) == ("unknown", "nobody saw how it ended")
     assert _refused(said) == "the tool was stopped before it had ended"
-    assert not (alive.exists() and _is_growing(alive))
+    assert not alive.exists() or _falls_silent(alive)
 
 
 def test_the_keeper_finds_the_children_of_one_process(tmp_path: Path) -> None:
