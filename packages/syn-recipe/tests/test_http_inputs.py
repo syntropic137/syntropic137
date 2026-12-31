@@ -364,7 +364,7 @@ def _run(setup: HttpSetup, service: Service, script: str) -> None:
 
 
 @pytest.mark.parametrize("how", ["a@{root}/text", "a@- < {root}/text"])
-@pytest.mark.parametrize("text", [ODD, "👩" * 100_000])
+@pytest.mark.parametrize("text", [ODD, "👩" * 100_000], ids=["odd", "longest"])
 def test_free_text_arrives_unchanged(
     setup: HttpSetup, service: Service, how: str, text: str
 ) -> None:
@@ -385,7 +385,11 @@ def test_a_short_text_can_be_an_argument(setup: HttpSetup, service: Service) -> 
     assert json.loads(service.seen[0].body) == {"a": "- x@y\n\tz "}
 
 
-@pytest.mark.parametrize("raw", [b"a\r\nb", b"\xff", b"", b"x" * 100_001, None])
+@pytest.mark.parametrize(
+    "raw",
+    [b"a\r\nb", b"\xff", b"", b"x" * 100_001, None],
+    ids=["return", "bytes", "empty", "long", "none"],
+)
 def test_a_text_that_is_not_accepted_is_not_sent(
     setup: HttpSetup, service: Service, raw: bytes | None
 ) -> None:
