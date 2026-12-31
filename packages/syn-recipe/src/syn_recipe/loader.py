@@ -27,6 +27,11 @@ class Tool:
     directory: Path
     manifest: ToolManifest | HttpToolManifest
 
+    @property
+    def has_its_own_program(self) -> bool:
+        """Whether it starts a file of its own folder, and nothing from PATH."""
+        return isinstance(self.manifest, ToolManifest) and self.manifest.command.startswith("./")
+
 
 @dataclass(frozen=True)
 class RecipeExtensions:
@@ -81,7 +86,7 @@ _PLAIN = {
 # What an author must not write without quotes, says the standard: some readers of 1.2 take it for
 # a number and others for text.
 _NOT_PLAIN = re.compile(
-    r"[-+]?(\.inf|0[box][0-9a-f]+|(\.[0-9]+|[0-9]+(\.[0-9]*)?)(e[-+]?[0-9]+)?)|\.nan",
+    r"[-+]?(\.inf|0b[01]+|0o[0-7]+|0x[0-9a-f]+|(\.[0-9]+|[0-9]+(\.[0-9]*)?)(e[-+]?[0-9]+)?)|\.nan",
     re.IGNORECASE,
 )
 

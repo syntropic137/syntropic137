@@ -18,15 +18,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
 
-from syn_recipe.http_inputs import fits_in_a_path
 from syn_recipe.http_manifest import PLAIN_IN_PATH, input_in
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_json
-from syn_recipe.tools import MAX_OUTPUT_BYTES, InvalidCallError, ToolResult
+from syn_recipe.tools import MAX_OUTPUT_BYTES, ToolResult
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from contextlib import AbstractContextManager
+    from http.client import HTTPResponse
 
     from _typeshed import ReadableBuffer, WriteableBuffer
     from pydantic import JsonValue
@@ -39,6 +39,14 @@ if TYPE_CHECKING:
 CONNECTORS = Path("/run/syn-tool-broker/broker.sock")
 # On an answer that the connector gave itself, without asking the service.
 _CONNECTOR_REFUSED = "x-syn-tools-refused"
+# Tells the connector what the contract says about the credential. It refuses if that is not so.
+_DELIVERY = "X-Syn-Tools-Delivery"
+# How long to look for something after a 204, which has to be the end.
+_LOOK_S = 0.2
+_LONGEST_HEAD = 64 * 1024
+_END_OF_HEAD = b"\r\n\r\n"
+_LATE = "its time was over before it was its turn, so nothing was sent; it can be asked again"
+_UNREACHED = "the connector cannot be reached, so nothing was sent"
 
 
 @dataclass(frozen=True)
@@ -58,9 +66,16 @@ class _Outcome:
 class _Socket(socket.socket):
     """One deadline for all that is done with it. A timeout alone starts again at every byte."""
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, until: float) -> None:
         super().__init__(socket.AF_UNIX)
-        self._end = time.monotonic() + seconds
+        self._end = until
+        # Before this, nobody can have seen the request.
+        self.is_used = False
+        # What came first, up to a little more than an answer without a body can have.
+        self.start = b""
+
+    def hurry(self, seconds: float) -> None:
+        self._end = min(self._end, time.monotonic() + seconds)
 
     def tick(self) -> None:
         left = self._end - time.monotonic()
@@ -70,38 +85,49 @@ class _Socket(socket.socket):
 
     def sendall(self, data: ReadableBuffer, flags: int = 0, /) -> None:
         self.tick()
+        self.is_used = True
         super().sendall(data, flags)
 
     def recv_into(self, buffer: WriteableBuffer, nbytes: int = 0, flags: int = 0) -> int:
         self.tick()
-        return super().recv_into(buffer, nbytes, flags)
+        count = super().recv_into(buffer, nbytes, flags)
+        if len(self.start) < _LONGEST_HEAD:
+            self.start += memoryview(buffer)[:count]
+        return count
 
 
 class _Connection(HTTPConnection):
     """To the synthetic host of a connector, whatever the name would resolve to."""
 
-    def __init__(self, connector: str, place: Path, seconds: float) -> None:
+    def __init__(self, connector: str, place: Path, until: float) -> None:
         super().__init__(f"{connector}.tool.syn")
-        self._place, self._seconds = place, seconds
-        # Before this, nobody can have seen the request.
-        self.is_reached = False
+        self._place = place
+        self.wire = _Socket(until)
 
     def connect(self) -> None:
-        self.sock = _Socket(self._seconds)
-        self.sock.tick()
-        self.sock.connect(str(self._place))
-        self.is_reached = True
+        self.sock = self.wire
+        self.wire.tick()
+        self.wire.connect(str(self._place))
+
+    def close(self) -> None:
+        super().close()
+        # Also if it was never connected.
+        self.wire.close()
+
+    def has_only_a_head(self, response: HTTPResponse) -> bool:
+        """Python stops reading after a 204, and says nothing of a head that is cut off."""
+        self.wire.hurry(_LOOK_S)
+        with contextlib.suppress(TimeoutError):
+            response.fp.peek(1)
+        start = self.wire.start
+        return start.endswith(_END_OF_HEAD) and start.count(_END_OF_HEAD) == 1
 
 
 def _segment(text: str, inputs: Mapping[str, str]) -> str:
     name = input_in(text)
     if name is None:
         return quote(text, safe=PLAIN_IN_PATH)
-    value = inputs[name]
-    if not fits_in_a_path(value):
-        msg = f"{name} is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
-        raise InvalidCallError(msg)
-    return quote(value, safe="")
+    return quote(inputs[name], safe="")
 
 
 def _filled(value: JsonValue, inputs: Mapping[str, JsonValue]) -> JsonValue:
@@ -149,10 +175,12 @@ def call_http(
     inputs: Mapping[str, JsonValue],
     connectors: Path,
     starting: AbstractContextManager[object],
+    until: float,
 ) -> ToolResult:
     """The caller has checked ``inputs`` against the contract.
 
-    ``starting`` is held until the request is sent, and raises if it may not be.
+    ``starting`` is held until the request is sent, and raises if it may not be. ``until`` is the
+    end of all of it, by the monotonic clock.
     """
 
     def result(
@@ -163,29 +191,26 @@ def call_http(
         return ToolResult(name, operation, *said)
 
     asked = next(o for o in contract.operations if o.name == operation)
-    try:
-        sent = _build(asked, inputs)
-    except InvalidCallError as err:
-        return result(_Outcome(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, str(err)))
-    connection = _Connection(contract.credential.ref, connectors, contract.timeout_s)
+    sent = _build(asked, inputs)
+    connection = _Connection(contract.credential.ref, connectors, until)
     with contextlib.closing(connection):
         try:
             with starting:
-                _send(connection, sent)
+                _send(connection, sent, contract.credential.delivery)
             return result(*_answer(connection, contract))
         except TimeoutError:
             detail = f"no answer within {contract.timeout_s} s"
+            unsent = _Outcome(ExitClass.REFUSED, Retry.AFTER_CHANGE, _LATE)
         except (OSError, HTTPException):
             detail = "the connection ended without a whole answer"
-        if not connection.is_reached:
-            detail = "the connector cannot be reached, so nothing was sent"
-            return result(_Outcome(ExitClass.NO_VERDICT, Retry.INSPECT_FIRST, detail))
-        return result(_unknown(detail))
+            unsent = _Outcome(ExitClass.NO_VERDICT, Retry.INSPECT_FIRST, _UNREACHED)
+        return result(_unknown(detail) if connection.wire.is_used else unsent)
 
 
-def _send(connection: _Connection, sent: _Sent) -> None:
+def _send(connection: _Connection, sent: _Sent, delivery: str) -> None:
     # Asked for as it is: a small compressed answer could become a very long one.
     headers = {"Accept": "application/json", "Accept-Encoding": "identity", "Connection": "close"}
+    headers[_DELIVERY] = delivery
     if sent.body is not None:
         headers["Content-Type"] = "application/json"
     connection.request(sent.method, sent.target, sent.body, headers)
@@ -202,15 +227,20 @@ def _answer(
         return _Outcome(ExitClass.NO_VERDICT, Retry.INSPECT_FIRST, detail), status, None
     if response.getheader("Content-Encoding", "identity").strip().lower() != "identity":
         return _unknown("the answer is compressed, which was not asked for"), status, None
+    # Before it is read, because that closes it.
+    is_only_a_head = status == HTTPStatus.NO_CONTENT and connection.has_only_a_head(response)
     raw = response.read(MAX_OUTPUT_BYTES + 1)
     if len(raw) > MAX_OUTPUT_BYTES:
         return _unknown(f"the answer is longer than {MAX_OUTPUT_BYTES} bytes"), status, None
     meaning = _meaning(contract, status)
     if status == HTTPStatus.NO_CONTENT:
-        # Python does not read a body that comes with it, so the length has to say it.
-        if raw or response.getheader("Content-Length", "0").strip() != "0":
-            return _unknown("a 204 cannot have a body, and this one has"), status, None
+        if response.getheader("Content-Length", "0").strip() != "0" or not is_only_a_head:
+            return _unknown("a 204 has to end after its head, and this one does not"), status, None
         return meaning, status, None
+    # Python raises for chunks that end too early, and not for a length that is not reached. With
+    # neither of them nobody can know if this is all. Envoy adds chunks if there is no length.
+    if not response.chunked and response.length != 0:
+        return _unknown("the answer was cut off, or does not say how long it is"), status, None
     try:
         # Any value can be the answer, and a result needs an object: so always under one name.
         return meaning, status, {"body": parse_json(raw, "the answer")}

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 from pydantic import Field, JsonValue, StringConstraints, field_validator, model_validator
 
 from syn_recipe.http_inputs import (
+    HALF,
     LARGEST,
     HttpBoolean,
     HttpOperationInput,
@@ -33,7 +34,7 @@ from syn_recipe.manifest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from syn_recipe.http_inputs import HttpInput
 
@@ -55,6 +56,9 @@ def _check_whole(text: str) -> str:
     # No brace at all in a text that is meant as it stands: it could be a misspelled input.
     if ("{" in text or "}" in text) and input_in(text) is None:
         msg = f"{text!r}: an input fills a whole segment, value or string, never a part of one"
+        raise ValueError(msg)
+    if HALF.search(text):
+        msg = f"{text!r} has half of a character, which nothing can send"
         raise ValueError(msg)
     return text
 
@@ -190,6 +194,13 @@ class HttpOperation(Strict):
             msg = f"operation {self.name}: a {self.http.method} is not read-only"
             raise ValueError(msg)
         return self
+
+    def misfit_in_path(self, inputs: Mapping[str, JsonValue]) -> str:
+        """The name of an accepted input that still cannot be a part of the path, or nothing."""
+        for name in filter(None, map(input_in, self.http.segments)):
+            if not fits_in_a_path(self.input.properties[name].as_text(inputs[name])):
+                return name
+        return ""
 
     @model_validator(mode="after")
     def _inputs_fit_where_they_are_used(self) -> Self:

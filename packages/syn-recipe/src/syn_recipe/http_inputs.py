@@ -18,7 +18,8 @@ from syn_recipe.manifest import FieldName, Strict, ToolInput
 LARGEST = 2**53 - 1
 _Whole = Annotated[int, Field(strict=True, ge=-LARGEST, le=LARGEST)]
 _CONTROL = re.compile("[\x00-\x1f\x7f]")
-_HALF = re.compile("[\ud800-\udfff]")
+# Of a surrogate pair. It cannot be written as UTF-8.
+HALF = re.compile("[\ud800-\udfff]")
 _NOT_IN_A_PATH = frozenset("/\\%")
 
 
@@ -40,7 +41,7 @@ def refuse_null(data: object) -> object:
 def is_text(value: str, but: str = "") -> bool:
     """Not empty, no control character ``but`` these, and no half of a character."""
     return bool(value) and not (
-        any(c not in but for c in _CONTROL.findall(value)) or _HALF.search(value)
+        any(c not in but for c in _CONTROL.findall(value)) or HALF.search(value)
     )
 
 

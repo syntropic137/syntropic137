@@ -153,12 +153,23 @@ for an input, next to `path` and `json`.
   An operation may also take nothing.
 - **What the contract does not list is no verdict.** Another status, or an answer that is not one
   JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
-  A timeout or a broken connection is `unknown` too, once the connector was reached: the service may
+  A timeout or a broken connection is `unknown` too, once a byte was sent: the service may
   have acted, and the advice is to look first.
+- **An answer has to be whole.** It has a length that is reached, or chunks with an end. Without
+  either nobody can know, so it is `unknown`. Envoy adds chunks to a body without a length. Two
+  limits: an old service that ends its answer by closing the connection looks whole to Envoy even
+  if it was cut off. And bytes after a 204 are seen only if they reach the broker within 0.2
+  seconds, but Envoy reads no body after a 204 and is not expected to pass them on.
 - **The answer is under `data.body`**, whatever JSON value it is. After a 204, `data` is empty.
 - **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
-  proxy variable is read. There is one deadline for the whole call. A compressed answer and one over
-  4 MiB are refused.
+  proxy variable is read. A compressed answer and one over 4 MiB are not accepted.
+- **One deadline for the whole call.** It begins when the broker takes the call, and waiting for
+  other calls to start counts. If it is over before a byte was sent, the call is `refused` with
+  `retry: after-change`: nothing happened, the request is not wrong, and it can be asked again.
+- **The contract says if a credential is added**, and the connector refuses if that is not so
+  (ADR-080 D9). Recipe and registry have to agree on the JSON too: `false` is not `0`, and `1` is
+  not `1.0`.
+- **`repo` and `sha` are names like any other here.** Only a program gets them from the broker.
 - **Reading is the default.** An operation with other effects than `read-only` needs a yes in the
   registration: `allows: [read-only, mutating]`. Without it the operation is not offered, and is
   refused if it is asked for. If nothing is left, the job is refused before it starts. `PUT`,

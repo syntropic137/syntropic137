@@ -103,6 +103,13 @@ def one(
     return described(operations=[operation])
 
 
+def _with_argv() -> JsonObject:
+    """An operation that is a request and a command line."""
+    operation: JsonObject = {"name": "do", "effects": "read-only", "argv": ["x"]}
+    operation |= {"http": {"method": "GET", "path": "/{a}"}, "input": takes("a")}
+    return described(operations=[operation])
+
+
 def read(tmp_path: Path, manifest: JsonObject) -> Tool:
     folder = tmp_path / "issues"
     folder.mkdir(exist_ok=True)
@@ -168,6 +175,10 @@ def test_any_other_path_is_refused(tmp_path: Path, path: str) -> None:
         ({k: v for k, v in ISSUES.items() if k != "contract"}, "contract"),
         (described(credential=None), "credential"),
         (described(exit_codes=[]), "exit_codes"),
+        (described(operations=[]), "operations"),
+        (_with_argv(), "argv"),
+        (described(statuses=[{"status": 199, "class": "pass", "retry": "never"}]), "statuses"),
+        (described(statuses=[{"status": 600, "class": "pass", "retry": "never"}]), "statuses"),
         (described(statuses=[]), "statuses"),
         (described(statuses=[{"status": "200", "class": "pass", "retry": "never"}]), "statuses"),
         (described(statuses=[{"status": 200.0, "class": "pass", "retry": "never"}]), "statuses"),

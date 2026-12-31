@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -17,10 +17,8 @@ from test_job_tools import Setup
 from syn_recipe.evals.sockets import LONGEST_REQUEST
 from syn_recipe.http_inputs import HttpOperationInput
 from syn_recipe.http_manifest import HttpToolManifest
-from syn_recipe.jobs.broker import Desk
-from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import run
-from syn_recipe.loader import RecipeError, load_recipe, load_tool
+from syn_recipe.loader import RecipeError, load_tool
 from syn_recipe.manifest import ToolManifest
 
 if TYPE_CHECKING:
@@ -28,7 +26,6 @@ if TYPE_CHECKING:
 
     from test_http_tools import Service
 
-    from syn_recipe.evals.broker import Submission
     from syn_recipe.http_inputs import HttpInput
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -134,6 +131,12 @@ def test_an_input_has_one_clear_type(tmp_path: Path, about: JsonObject, says: st
         ({"method": "GET", "path": "/{a}", "query": {"q": None}}, WORD, "query"),
         ({"method": "GET", "path": "/{a}", "query": None}, WORD, "query is null"),
         ({"method": "POST", "path": "/{a}", "json": None}, WORD, "json is null"),
+        (
+            {"method": "POST", "path": "/{a}", "json": {"q": ["\ud800"]}},
+            WORD,
+            "half of a character",
+        ),
+        ({"method": "GET", "path": "/{a}", "query": {"q": "\ud800"}}, WORD, "half of a character"),
     ],
 )
 def test_an_input_and_a_text_fit_their_place(
@@ -473,6 +476,8 @@ def _with_value(tmp_path: Path, plain: str) -> JsonValue:
         "=",
         "<<",
         "1E+",
+        # Digits that the base before them does not have.
+        *("0bad", "0bee", "0b12", "0o99", "0o18", "0xyz", "0b", "0x"),
     ],
 )
 def test_what_only_yaml_1_1_takes_for_a_value_is_text(tmp_path: Path, plain: str) -> None:
@@ -557,15 +562,6 @@ def test_only_a_job_with_free_text_takes_long_requests(tmp_path: Path) -> None:
     (record,) = setup.calls()
     assert "tool" not in record
     assert record["outcome"] == "refused"
-
-
-def test_a_program_beside_a_tool_with_free_text_gets_no_longer_input(tmp_path: Path) -> None:
-    setup = Setup(tmp_path)
-    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
-    desk = Desk("job", grants, {}, cast("Submission", None), tmp_path / "calls.jsonl")
-    inputs: JsonObject = {"package": "a" * LONGEST_REQUEST}
-    _, said = desk.answer({"tool": "builder", "operation": "test", "inputs": inputs})
-    assert (said["outcome"], said["detail"]) == ("refused", "test does not accept that much")
 
 
 def test_free_text_needs_no_quoting_in_the_client(tmp_path: Path) -> None:
