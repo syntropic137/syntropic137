@@ -166,7 +166,7 @@ class Visual(Strict):
     pictures: tuple[SeenPicture, ...] = ()
     videos: tuple[ShownVideo, ...] = ()
     criteria: tuple[Judged, ...] = ()
-    # Calls about the same commit that do not count, because a later one was complete.
+    # Calls about the same commit, before the last one, that were not complete.
     passed_over: int = 0
     judged_by: JudgedBy | None = None
 
@@ -188,10 +188,12 @@ def is_in_the_way(visual: object) -> bool:
 class _Found:
     """What there is to look at. ``problems`` says what is missing."""
 
-    place: Path
     desk: Desk
-    problems: list[str] = field(default_factory=list)
-    broken: list[str] = field(default_factory=list)
+    # What the tool said. It is known before anything here can go wrong.
+    broken: list[str]
+    problems: list[str]
+    # For the pictures, as long as somebody looks at them.
+    place: Path = field(init=False)
     videos: list[ShownVideo] = field(default_factory=list)
     passed_over: int = 0
     # By surface and SHA-256: the same picture is looked at once.
@@ -205,8 +207,7 @@ class _Found:
         if not showings or why[-1]:
             reason = why[-1] if why else "the agent took no pictures of the final files"
             self.problems.append(f"{surface}: {reason}")
-            return
-        self.passed_over += len([reason for reason in why if reason])
+        self.passed_over += len([reason for reason in why[:-1] if reason])
         for showing, reason in zip(showings, why, strict=True):
             if not reason:
                 self._take_call(surface, showing)
@@ -274,15 +275,18 @@ class _Found:
         """Puts the picture where the judge finds it. The bytes are checked again on the way."""
         if file.type != "image/png":
             return "is no PNG, and nobody here can check another picture"
-        kept = self.desk.files.find(file.digest)
-        if kept is None:
-            return "is not the file any more that the agent was given"
-        with kept.file as content:
-            data = content.read()
         try:
+            kept = self.desk.files.find(file.digest)
+            if kept is None:
+                return "is not the file any more that the agent was given"
+            with kept.file as content:
+                data = content.read()
             (self.place / f"{label}.png").write_bytes(check_png(data))
         except PictureError as err:
             return str(err)
+        except OSError as err:
+            # The others can still show a defect.
+            return _said(f"could not be checked: {err}")
         return ""
 
     def shown(self) -> list[Picture]:
@@ -351,19 +355,29 @@ def _to_look_at(check: VisualCheck, brief: Brief, visible: Sequence[str]) -> lis
     return [s for s in check.surfaces if s.name in named or any(map(s.is_made_of, visible))]
 
 
-def _collect(check: VisualCheck, end: Ending, surfaces: Sequence[Surface], found: _Found) -> None:
+def _about(check: VisualCheck, end: Ending, surface: Surface) -> list[Showing]:
+    """The calls that showed this surface of exactly the final files."""
     capture = check.capture
-    if capture.tool not in end.desk.grants:
-        found.problems.append(f"nobody can take pictures: {capture.tool} is not registered here")
+    wanted = Ask(capture.tool, capture.operation, ((capture.input, surface.name),))
+    return [s for s in end.desk.showings if (s.ask, s.commit) == (wanted, end.commit)]
+
+
+def _broken(check: VisualCheck, end: Ending) -> list[str]:
+    """Also a surface that nobody had to show, and also by a call that brought no pictures."""
+    return [
+        surface.name
+        for surface in check.surfaces
+        if any(showing.outcome is ExitClass.FAIL for showing in _about(check, end, surface))
+    ]
+
+
+def _collect(check: VisualCheck, end: Ending, surfaces: Sequence[Surface], found: _Found) -> None:
+    tool = check.capture.tool
+    if tool not in end.desk.grants:
+        found.problems.append(f"nobody can take pictures: {tool} is not registered here")
         return
-    for surface in check.surfaces:
-        wanted = Ask(capture.tool, capture.operation, ((capture.input, surface.name),))
-        about = [s for s in end.desk.showings if (s.ask, s.commit) == (wanted, end.commit)]
-        # Also of a surface that nobody had to show, and of a call that brought no pictures.
-        if any(showing.outcome is ExitClass.FAIL for showing in about):
-            found.broken.append(surface.name)
-        if surface in surfaces:
-            found.take(surface.name, about)
+    for surface in surfaces:
+        found.take(surface.name, _about(check, end, surface))
     if len(found.pictures) > MOST_PICTURES:
         found.problems.append(f"there are more than {MOST_PICTURES} pictures, too many for a judge")
 
@@ -443,6 +457,9 @@ def _judge(brief: Brief, surfaces: Sequence[Surface], found: _Found) -> _Judgeme
     except NoAnswerError as err:
         found.problems.append(str(err))
         return None
+    except OSError as err:
+        found.problems.append(_said(f"the judge could not be asked: {err}"))
+        return None
     if any(criterion.met == "cannot-tell" for criterion in answer.criteria):
         found.problems.append("the pictures do not show whether every criterion is met")
     makers = (brief.judge.maker, brief.agent_maker)
@@ -477,33 +494,62 @@ def _record(end: Ending, changed: Changed, found: _Found, judgement: _Judgement 
     )
 
 
-def _look(check: VisualCheck, brief: Brief, end: Ending, changed: Changed, place: Path) -> Visual:
-    found = _Found(place, end.desk, problems=_not_on_a_list(check, changed))
-    surfaces = _to_look_at(check, brief, changed.visible)
-    _collect(check, end, surfaces, found)
-    return _record(end, changed, found, _judge(brief, surfaces, found))
+def _look(
+    check: VisualCheck, brief: Brief, end: Ending, changed: Changed, found: _Found
+) -> _Judgement | None:
+    # What the judge said is worth more than a directory that cannot be deleted.
+    with tempfile.TemporaryDirectory(prefix="visual-", ignore_cleanup_errors=True) as place:
+        found.place = Path(place)
+        surfaces = _to_look_at(check, brief, changed.visible)
+        _collect(check, end, surfaces, found)
+        return _judge(brief, surfaces, found)
 
 
-def _unmeasured(commit: str | None, why: str) -> Visual:
-    """Before anybody knows which files changed, or if that is all that is known."""
-    return Visual(needed="unknown", outcome=Outcome.UNMEASURED, commit=commit, problems=(why,))
+def _looked(
+    check: VisualCheck, brief: Brief, end: Ending, changed: Changed, found: _Found
+) -> Visual:
+    """What is found stays in ``found``, so nothing that goes wrong later can lose it."""
+    judgement = None
+    if end.desk.broken:
+        found.problems.append("the broker failed")
+    else:
+        try:
+            judgement = _look(check, brief, end, changed, found)
+        except OSError as err:
+            # The agent's work is done and paid for. That nobody could look at it is no reason to
+            # lose it.
+            found.problems.append(_said(f"it could not be checked: {err}"))
+    return _record(end, changed, found, judgement)
+
+
+def _unknown(end: Ending, broken: Sequence[str], why: str) -> Visual:
+    """Nobody knows which files changed."""
+    return Visual(
+        needed="unknown",
+        outcome=_outcome((why,), broken, None),
+        commit=end.commit,
+        problems=(why,),
+        broken_surfaces=tuple(broken),
+    )
 
 
 def look(check: VisualCheck, brief: Brief, end: Ending) -> JsonObject:
     if end.commit is None:
+        # No picture can be of files that are no commit.
         why = "its files cannot be committed, so nobody knows what changed"
-        return _unmeasured(None, why).as_json()
+        return _unknown(end, (), why).as_json()
+    broken = _broken(check, end)
     try:
         changed = check.sort_out(_changed(end, end.commit))
-        if not changed.visible and not changed.unclassified:
-            return Visual(needed=False, outcome=None, commit=end.commit).as_json()
-        if end.desk.broken:
-            return _unmeasured(end.commit, "the broker failed").as_json()
-        with tempfile.TemporaryDirectory(prefix="visual-") as place:
-            return _look(check, brief, end, changed, Path(place)).as_json()
     except (GitError, OSError) as err:
-        # The agent's work is done and paid for. That nobody could look at it is no reason to lose it.
-        return _unmeasured(end.commit, clean(f"it could not be checked: {err}", ())).as_json()
+        return _unknown(end, broken, _said(f"nobody knows what changed: {err}")).as_json()
+    if not changed.visible and not changed.unclassified:
+        # What is broken there cannot be from this change. It is on record all the same.
+        return Visual(
+            needed=False, outcome=None, commit=end.commit, broken_surfaces=tuple(broken)
+        ).as_json()
+    found = _Found(end.desk, broken, _not_on_a_list(check, changed))
+    return _looked(check, brief, end, changed, found).as_json()
 
 
 def shows_only(check: VisualCheck | None) -> tuple[str, str]:

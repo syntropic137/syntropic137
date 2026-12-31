@@ -184,8 +184,8 @@ def _too_late() -> NoAnswerError:
     return NoAnswerError(f"the judge gave no answer within {_LIMIT_S} s")
 
 
-def _say(judge: Judge, request: bytes, place: Path, limit_s: float) -> bytes:
-    """What the program printed. It runs beside the pictures and nothing else."""
+def _say(judge: Judge, request: bytes, place: Path, end: float) -> bytes:
+    """What the program printed until ``end``. It runs beside the pictures and nothing else."""
     env = {name: os.environ[name] for name in _VARIABLES if name in os.environ}
     with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as said:
         given.write(request)
@@ -200,7 +200,7 @@ def _say(judge: Judge, request: bytes, place: Path, limit_s: float) -> bytes:
             start_new_session=True,
         )
         try:
-            code = process.wait(timeout=limit_s)
+            code = process.wait(timeout=max(0, end - monotonic()))
         except subprocess.TimeoutExpired as err:
             raise _too_late() from err
         finally:
@@ -251,15 +251,17 @@ def _one_try(
     criteria: dict[str, Wanted],
     pictures: Sequence[Picture],
     place: Path,
-    limit_s: float,
+    end: float,
 ) -> Answer:
     if file_digest(judge.program) != judge.digest:
         raise NoAnswerError("the judge's program changed during the job")
     number = "".join(secrets.choice("0123456789") for _ in range(_DIGITS_SHOWN))
     shown = place / f"{_NUMBER}.png"
     shown.write_bytes(number_png(number))
-    answer = _read(_say(judge, _request(criteria, pictures, shown), place, limit_s))
+    answer = _read(_say(judge, _request(criteria, pictures, shown), place, end))
     _check(answer, number, criteria, pictures)
+    if monotonic() > end:
+        raise _too_late()
     return answer
 
 
@@ -269,10 +271,10 @@ def ask(
     """The first answer in the right form, and how often the judge was asked for it."""
     problem, end = NoAnswerError(), monotonic() + _LIMIT_S
     for tries in range(1, _TRIES + 1):
-        if (left := end - monotonic()) <= 0:
+        if monotonic() >= end:
             raise _too_late()
         try:
-            return _one_try(judge, criteria, pictures, place, left), tries
+            return _one_try(judge, criteria, pictures, place, end), tries
         except NoAnswerError as err:
             problem = err
     raise problem

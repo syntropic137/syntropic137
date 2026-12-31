@@ -3,12 +3,15 @@ scripted agent and a scripted judge."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -18,7 +21,7 @@ from test_job_tools import Setup
 
 from syn_recipe import tool_files
 from syn_recipe.bundle import tree_digest
-from syn_recipe.evals.trees import git
+from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs import __main__ as command
 from syn_recipe.jobs import pictures, visual, visual_judge
 from syn_recipe.jobs.live import opened
@@ -30,6 +33,8 @@ from syn_recipe.loader import RecipeError, load_recipe
 from syn_recipe.runtime import tool_keeper
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from syn_recipe.runtime.hook_dispatch import JsonObject
     from syn_recipe.visual import VisualCheck
 
@@ -481,6 +486,16 @@ def test_only_a_later_complete_call_makes_up_for_one_without_a_verdict(
     site.act(f"if turn == {failing}: code = 3")
     seen = site.look(_page("good", f"{CAPTURE}; {CAPTURE}"))
     assert (seen["outcome"], seen["passed_over"]) == (outcome, int(outcome == "PASS"))
+    # The complete one is looked at in any case.
+    assert [bool(p["shows"]) for p in seen["pictures"]] == [True] * 3
+
+
+def test_an_incomplete_last_call_does_not_hide_a_defect(site: Site) -> None:
+    site.act("if turn == 2: code = 3")
+    seen = site.look(_page("defect", f"{CAPTURE}; {CAPTURE}"))
+    assert (seen["outcome"], seen["passed_over"]) == ("FAIL", 0)
+    assert seen["problems"] == ["site: the tool gave no verdict: no-verdict"]
+    assert _sha("defect.png") in {p["sha256"] for p in seen["pictures"] if p["defects"]}
 
 
 def test_more_pictures_than_a_judge_gets_are_not_cut(
@@ -503,6 +518,107 @@ def test_a_stored_picture_that_changed_is_not_shown(
 
     monkeypatch.setattr("syn_recipe.jobs.run.look", changed)
     assert "is not the file any more" in _problems(site.look(_page("good")))
+
+
+# --- what goes wrong around it --------------------------------------------------
+
+
+def _no_room(*_: object, **__: object) -> bytes:
+    raise OSError(28, "No space left on device")
+
+
+def _list_fails(_: Site, patch: pytest.MonkeyPatch) -> None:
+    def fails(*_: object) -> None:
+        raise GitError("git diff-tree failed")
+
+    patch.setattr(visual, "_changed", fails)
+
+
+def _no_directory(_: Site, patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(visual, "tempfile", SimpleNamespace(TemporaryDirectory=_no_room))
+
+
+def _no_picture_can_be_kept(_: Site, patch: pytest.MonkeyPatch) -> None:
+    patch.setattr(visual, "check_png", _no_room)
+
+
+def _judge_does_not_start(site: Site, _: pytest.MonkeyPatch) -> None:
+    # The system does not know what kind of program this is.
+    site.judge.write_bytes(b"\0\0\0\0")
+
+
+def _broker_fails(_: Site, patch: pytest.MonkeyPatch) -> None:
+    real = visual.look
+
+    def look(check: VisualCheck, brief: Brief, end: Ending) -> JsonObject:
+        end.desk.broken = RuntimeError("a tool changed")
+        return real(check, brief, end)
+
+    patch.setattr("syn_recipe.jobs.run.look", look)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize(
+    ("goes_wrong", "says"),
+    [
+        (_list_fails, "git diff-tree failed"),
+        (_no_directory, "No space left"),
+        (_no_picture_can_be_kept, "No space left"),
+        (_judge_does_not_start, "the judge could not be asked"),
+        (_broker_fails, "the broker failed"),
+    ],
+)
+def test_no_error_loses_what_the_tool_found_broken(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    goes_wrong: Callable[[Site, pytest.MonkeyPatch], None],
+    says: str,
+    code: int,
+) -> None:
+    goes_wrong(site, monkeypatch)
+    site.act(f"code = {code}")
+    seen = site.look(_page("good", f"{CAPTURE} || true"))
+    outcome = "FAIL" if code else "UNMEASURED"
+    assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
+    assert says in "; ".join(seen["problems"])
+    assert is_in_the_way(seen)
+
+
+def test_a_picture_that_cannot_be_kept_does_not_hide_a_defect_on_another(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, last = visual.check_png, (SAMPLES / "frame-3.png").read_bytes()
+    monkeypatch.setattr(
+        visual, "check_png", lambda data: _no_room() if data == last else real(data)
+    )
+    seen = site.look(_page("defect"))
+    assert seen["outcome"] == "FAIL"
+    assert "tour-frame-03.png could not be checked" in seen["problems"][0]
+
+
+@pytest.mark.parametrize(("which", "outcome"), [("good", "PASS"), ("defect", "FAIL")])
+def test_what_the_judge_said_stays_if_its_pictures_cannot_be_deleted(
+    site: Site, monkeypatch: pytest.MonkeyPatch, which: str, outcome: str
+) -> None:
+    @contextlib.contextmanager
+    def stuck(prefix: str, ignore_cleanup_errors: bool = False) -> Iterator[str]:
+        with tempfile.TemporaryDirectory(prefix=prefix) as place:
+            yield place
+        if not ignore_cleanup_errors:
+            _no_room()
+
+    monkeypatch.setattr(visual, "tempfile", SimpleNamespace(TemporaryDirectory=stuck))
+    seen = site.look(_page(which))
+    assert (seen["outcome"], seen["problems"]) == (outcome, [])
+    assert seen["judged_by"]
+
+
+def test_a_broken_surface_is_on_record_also_if_the_check_is_not_needed(site: Site) -> None:
+    site.act("code = 1")
+    seen = site.look(f"mkdir docs; echo a > docs/a; {CAPTURE} > /dev/null || true")
+    # Nothing that this change could have broken. Whoever reads the record still finds it.
+    assert (seen["needed"], seen["outcome"]) == (False, None)
+    assert seen["broken_surfaces"] == ["site"]
 
 
 # --- the judge ------------------------------------------------------------------
@@ -555,8 +671,8 @@ def test_all_tries_of_a_judge_together_have_one_limit(
 ) -> None:
     now, limits = [0.0], list[float]()
 
-    def slow(judge: Judge, request: bytes, place: Path, limit_s: float) -> bytes:
-        limits.append(limit_s)
+    def slow(judge: Judge, request: bytes, place: Path, end: float) -> bytes:
+        limits.append(end - now[0])
         now[0] += 500
         return b"let me think"
 
@@ -564,6 +680,35 @@ def test_all_tries_of_a_judge_together_have_one_limit(
     monkeypatch.setattr(visual_judge, "_say", slow)
     assert "no answer within 900 s" in _problems(site.look(_page("good")))
     assert limits == [900, 400]
+
+
+def test_what_is_done_before_the_judge_starts_is_part_of_its_time(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, real = [0.0], visual_judge.number_png
+
+    def slow(number: str) -> bytes:
+        now[0] += 899.99
+        return real(number)
+
+    monkeypatch.setattr(visual_judge, "monotonic", lambda: now[0])
+    monkeypatch.setattr(visual_judge, "number_png", slow)
+    assert "no answer within 900 s" in _problems(site.look(_page("good")))
+
+
+def test_an_answer_that_comes_too_late_is_none(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    now, real = [0.0], visual_judge._say
+
+    def late(judge: Judge, request: bytes, place: Path, end: float) -> bytes:
+        said = real(judge, request, place, end)
+        now[0] += 901
+        return said
+
+    monkeypatch.setattr(visual_judge, "monotonic", lambda: now[0])
+    monkeypatch.setattr(visual_judge, "_say", late)
+    seen = site.look(_page("good"))
+    assert "no answer within 900 s" in _problems(seen)
+    assert (len(site.asked()), seen["judged_by"]) == (1, None)
 
 
 def test_the_judge_gets_only_the_variables_that_are_named(

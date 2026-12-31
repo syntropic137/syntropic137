@@ -216,9 +216,10 @@ pictures, and not that it looked at them.** The alternative was a call of our ow
 ended. It costs a second remote build for each job, and an agent that never even asked for pictures would
 get through. The price is that an agent that forgets to ask has to be run again.
 
-**3. Asking again does not help.** For each surface the last call about the commit has to be complete.
-Every other complete call counts too, with all its pictures. So nobody can repeat a call until a defect
-that comes and goes is gone. Calls that were not complete are counted in the record.
+**3. Asking again does not help.** For each surface the last call about the commit has to be complete, or
+the outcome cannot be a pass. Every other complete call counts too, with all its pictures, also if the
+last one is not complete. So nobody can repeat a call until a defect that comes and goes is gone.
+Earlier calls that were not complete are counted in the record.
 
 **4. What there has to be:** for each surface a screenshot, a video, and at least three frames of each
 video, as `NAME-frame-01.png` and so on beside `NAME.mp4`. The capture tool makes the frames. It has a
@@ -245,6 +246,8 @@ The outcome is the first of these that is true:
 | `PASS` | Everything was there, every criterion is met, and no picture shows a defect |
 
 So a known defect is never hidden by something that is missing, and `problems` still says what that is.
+That also holds for an error of the check itself, such as a full disk: what the tool said is read first,
+and what was found until then stays. If the check is not needed, a broken surface is only on record.
 For the same reason the judge is asked about the pictures that there are, also if the answer cannot
 become a pass any more.
 
