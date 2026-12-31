@@ -198,6 +198,18 @@ def help_of_bs():
     return done.stdout
 
 
+def places_in(text):
+    """Every place that the help lists, or None if any part of a list is not understood."""
+    # Up to the space or bracket after it, or the beginning of a name could pass for one.
+    found = re.findall(r"--place[ \t]+([^\s\]]+)", text)
+    # Without a bar it is a sentence about the option.
+    lists = [one for one in found if "|" in one]
+    name = r"[a-z0-9][a-z0-9_-]*"
+    if len(set(lists)) != 1 or not re.fullmatch(rf"{name}(\|{name})+", lists[0]):
+        return None
+    return lists[0].split("|")
+
+
 def place_to_ask_for():
     """Where the operator lets a build run, if this `bs` can be told so."""
     place = os.environ.get("BS_PLACE", "")
@@ -206,15 +218,15 @@ def place_to_ask_for():
             "the operator has not said where builds may run: register this tool with "
             f"--env BS_PLACE, and where the job is started {SET_IT}"
         )
-    listed = re.search(r"--place ([a-z0-9-]+(?:\|[a-z0-9-]+)+)", help_of_bs())
+    listed = places_in(help_of_bs())
     if not listed:
         raise Refused(
-            "this bs cannot be told where to build, because its help lists no --place: "
-            "update bs, and register the tool again"
+            "this bs cannot be told where to build, because its help has no --place with a list "
+            "of plain names: update bs, and register the tool again"
         )
-    if place not in listed[1].split("|"):
+    if place not in listed:
         # For the operator alone: the names can be those of machines.
-        print(f"BS_PLACE has to be one of {listed[1]}", file=sys.stderr)
+        print(f"BS_PLACE has to be one of {', '.join(listed)}", file=sys.stderr)
         raise Refused(f"BS_PLACE is no place that this bs knows: where the job is started {SET_IT}")
     return place
 

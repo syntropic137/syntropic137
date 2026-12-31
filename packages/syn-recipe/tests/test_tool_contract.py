@@ -29,6 +29,7 @@ import json, os, sys
 from pathlib import Path
 if sys.argv[1:] == ["remote", "--help"]:
     print("usage: bs remote test|build [--store <dir>] " + os.environ["FAKE_PLACES"], file=sys.stderr)
+    print("  --place: which workers may run it, as in --place far", file=sys.stderr)
     sys.exit(2)
 with open(os.environ["FAKE_ASKED"], "a") as asked:
     print(*sys.argv[1:], file=asked)
@@ -125,8 +126,21 @@ def test_every_build_asks_for_the_place_of_the_operator(
         ("far", "[--place any|near]", ("no place", "set BS_PLACE", "bs remote --help")),
         ("any|near", "[--place any|near]", ("no place", "set BS_PLACE")),
         ("--follow", "[--place any|near]", ("no place", "set BS_PLACE")),
+        # Only the beginning of a name, or its end.
+        ("near", "[--place any|near_pool]", ("no place", "set BS_PLACE")),
+        ("near", "[--place any|near-pool]", ("no place", "set BS_PLACE")),
+        ("near", "[--place any|not-near]", ("no place", "set BS_PLACE")),
         # An older client.
         ("any", "[--base <sha>]", ("no --place", "update bs", "register the tool again")),
+        # Lists that are not understood to their end, so none of their names counts.
+        ("any", "[--place any|near.pool]", ("no --place", "update bs")),
+        ("any", "[--place any|near,far]", ("no --place", "update bs")),
+        ("any", "[--place any|near|...]", ("no --place", "update bs")),
+        ("any", "[--place any|<host>]", ("no --place", "update bs")),
+        ("any", "[--place any|]", ("no --place", "update bs")),
+        ("any", "[--place any|Near]", ("no --place", "update bs")),
+        ("any", "[--place any|near] [--place any|far]", ("no --place", "update bs")),
+        ("any", "[--placement any|near]", ("no --place", "update bs")),
     ],
 )
 def test_without_a_place_that_bs_knows_nothing_is_built(
@@ -253,6 +267,17 @@ def test_a_registered_tool_builds_and_records_where_its_operator_says(
     words = asked.split()
     assert (words.count("--place"), words[words.index("--place") + 1]) == (1, place)
     assert "near" not in words
+
+
+@pytest.mark.parametrize("end", ["] [--base <sha>]", " [--base <sha>]", "\n  --base <sha>", ""])
+def test_the_list_of_places_is_read_to_its_end(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", f"--place any|near_pool{end}")
+    monkeypatch.setenv("BS_PLACE", "near_pool")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "near_pool")
 
 
 def test_a_failure_carries_what_the_agent_needs_to_fix_it(
