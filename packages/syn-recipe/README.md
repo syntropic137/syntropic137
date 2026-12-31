@@ -99,7 +99,11 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
 - **The operator says where builds run.** `--env` passes a variable of the operator on to the tool.
   For the example build tool that has to include `BS_PLACE`, set where the job is started. The agent
-  and the recipe cannot set it. What was asked for is `place` in `calls.jsonl`.
+  and the recipe cannot change what the tool gets. What was asked for is `place` in the lines of
+  `calls.jsonl` about builds.
+- **That binds the tool, not the agent.** `run` starts its command as you, with your whole
+  environment. If `bs` and its login are on that machine, the command can call `bs` itself and build
+  anywhere. The setting holds only where the agent has neither, as in a workspace container.
 - **The agent picks only what the contract leaves open.** For a tool that is registered with
   `binds: workspace-commit`, the broker commits the files as they are and fills in `repo` and
   `sha`. Every other input in the contract is the agent's.

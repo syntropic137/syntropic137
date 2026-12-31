@@ -36,9 +36,8 @@ if TYPE_CHECKING:
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
-# What a build says about its own cost, and where it was asked to run. For the record, not for the
-# agent.
-_COST = ("build_secs", "crates_compiled", "place")
+# What a build says about its own cost. For the record, not for the agent.
+_COST = ("build_secs", "crates_compiled")
 # An answer that is nested deeper than this is cut there.
 _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
@@ -281,7 +280,8 @@ class Desk:
 
     def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> None:
         # Another kind of tool may use the same names for something else.
-        said = result.data if asked.get("tool") in self.builders else {}
+        is_build = asked.get("tool") in self.builders
+        said = result.data if is_build else {}
         line: JsonObject = {
             "schema": "syn137.tool-call/v1",
             "job": self.job,
@@ -295,6 +295,9 @@ class Desk:
             "build_job": said.get("job_id"),
         }
         line |= asked | {key: said.get(key) for key in _COST}
+        if is_build:
+            # Where the operator let it run. Also for the record alone.
+            line["place"] = said.get("place")
         with self._writing, self.record.open("a") as record:
             record.write(json.dumps(line) + "\n")
 

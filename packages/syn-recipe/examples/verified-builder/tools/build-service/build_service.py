@@ -20,6 +20,9 @@ from pathlib import Path
 
 REFUSED = 2
 NO_VERDICT = 3
+# `bs` answers a question for help at once, and asks nobody for that.
+HELP_LIMIT_S = 60
+SET_IT = "set BS_PLACE to one of the values that `bs remote --help` lists for --place"
 # What `bs remote --help` says each exit code with a verdict stands for.
 VERDICTS = {0: ("PASS",), 1: ("TEST_FAIL", "BUILD_FAIL", "CRASH", "VOID")}
 
@@ -169,28 +172,50 @@ def clean_tree(sha):
     return git("rev-parse", sha + "^{tree}")
 
 
+def help_of_bs():
+    """What `bs remote --help` says. Nothing has been sent if that fails, so it is a refusal."""
+    advice = "install or repair bs, and register the tool again"
+    try:
+        done = subprocess.run(
+            ["bs", "remote", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=HELP_LIMIT_S,
+        )
+    except FileNotFoundError:
+        raise Refused(f"no bs on PATH can be started: {advice}") from None
+    except subprocess.TimeoutExpired:
+        raise Refused(f"bs remote --help did not end in {HELP_LIMIT_S} s: {advice}") from None
+    except OSError as err:
+        raise Refused(f"bs cannot be started ({type(err).__name__}): {advice}") from None
+    # It ends with 2 after its help, as after a wrong call.
+    if done.returncode not in (0, 2):
+        print(done.stdout, file=sys.stderr)
+        raise Refused(f"bs remote --help failed with exit code {done.returncode}: {advice}")
+    return done.stdout
+
+
 def place_to_ask_for():
     """Where the operator lets a build run, if this `bs` can be told so."""
     place = os.environ.get("BS_PLACE", "")
     if not place:
-        raise Refused("the operator has not said where builds may run (BS_PLACE)")
-    # Its exit code says nothing: `bs` ends with 2 after this help.
-    text = subprocess.run(
-        ["bs", "remote", "--help"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=False,
-        timeout=60,
-    ).stdout
-    listed = re.search(r"--place ([a-z0-9-]+(?:\|[a-z0-9-]+)+)", text)
+        raise Refused(
+            "the operator has not said where builds may run: register this tool with "
+            f"--env BS_PLACE, and where the job is started {SET_IT}"
+        )
+    listed = re.search(r"--place ([a-z0-9-]+(?:\|[a-z0-9-]+)+)", help_of_bs())
     if not listed:
-        raise Refused("this bs cannot be told where to build: its help lists no --place")
+        raise Refused(
+            "this bs cannot be told where to build, because its help lists no --place: "
+            "update bs, and register the tool again"
+        )
     if place not in listed[1].split("|"):
         # For the operator alone: the names can be those of machines.
         print(f"BS_PLACE has to be one of {listed[1]}", file=sys.stderr)
-        raise Refused("BS_PLACE is no place that this bs knows")
+        raise Refused(f"BS_PLACE is no place that this bs knows: where the job is started {SET_IT}")
     return place
 
 

@@ -116,9 +116,13 @@ one. The first real registration is AweHelm's build service, in AweHelm's deploy
 - **Place.** The operator says on which workers a build may run: the registration passes the
   variable `BS_PLACE` on, and the adapter gives it to `bs` as `--place`. There is no default, because
   the service's own could be a host that must get no builds. Without it, with a value that `bs` does
-  not list, or with a `bs` that has no `--place`, nothing is sent. No input of the contract names a
-  place, so neither a recipe nor an agent can choose one. What was asked for is `place` in the
-  verdict's data and in the call record.
+  not list, or with a `bs` that has no `--place` or cannot say so, the call is refused and nothing is
+  sent. No input of the contract names a place, so nobody can choose one through the tool. What was
+  asked for is `place` in the verdict's data and in the record of a build.
+- **The place binds the tool, not the agent.** `python -m syn_recipe.jobs run` starts its command as
+  the operator, with the operator's whole environment. Where `bs` and its login are available, that
+  command can call `bs` itself, without a place. So the setting holds only where the agent has
+  neither the program nor the login, as in a workspace container.
 - **Comparing the place later.** `place` is what was asked for, not where the job ran. The service
   names the `worker` of each job, and does not say which workers a place stands for. A check of the
   record needs either that list from the operator, or the place from the service's own record of the
