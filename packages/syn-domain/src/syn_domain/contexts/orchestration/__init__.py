@@ -12,6 +12,10 @@ Usage:
     )
 """
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    UnsupportedOnAntigravityError,
+    require_antigravity_can_honour,
+)
 from syn_domain.contexts.orchestration._shared.claude_plugin_errors import (
     ClaudePluginError,
     ClaudePluginInvalidName,
@@ -52,6 +56,12 @@ from syn_domain.contexts.orchestration._shared.execution_list_reads import Execu
 from syn_domain.contexts.orchestration._shared.file_transfer import (
     FileRefusal,
     FilesRefusedError,
+)
+from syn_domain.contexts.orchestration._shared.offered_providers import (
+    ProviderNotOfferedError,
+    require_offered_provider,
+    require_offered_providers,
+    require_runnable_phases,
 )
 from syn_domain.contexts.orchestration._shared.repository_baseline import BaselineRequest
 from syn_domain.contexts.orchestration._shared.required_recipes import (
@@ -585,6 +595,7 @@ __all__ = [
     # What a phase spent, as the failure path reports it (#1262)
     "PhaseUsage",
     "PlannedPhase",
+    "ProviderNotOfferedError",
     "ProvisionStep",
     "ProvisionStepTimeoutError",
     "PullRequestCommenter",
@@ -647,6 +658,7 @@ __all__ = [
     "TriggerDispatchStreakCheck",
     "UnservableRecipeError",
     "UnsupportedExecutionTypeError",
+    "UnsupportedOnAntigravityError",
     "UnsupportedToolPolicyForProviderError",
     "UpdateEvalHandler",
     "UpdatePhasePromptCommand",
@@ -706,12 +718,16 @@ __all__ = [
     "render_workspace_prompt",
     "replays_generic",
     "repository_key",
+    "require_antigravity_can_honour",
     "require_consistent_phase_kind",
     "require_memory_within_cap",
+    "require_offered_provider",
+    "require_offered_providers",
     "require_phases_within_cap",
     "require_pids_within_cap",
     "require_recipe",
     "require_recipes",
+    "require_runnable_phases",
     "require_servable_recipe",
     "require_supported_execution_type",
     "roster_of",

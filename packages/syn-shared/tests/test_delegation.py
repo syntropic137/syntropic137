@@ -17,9 +17,9 @@ pytestmark = pytest.mark.unit
 def test_each_primary_provider_delegates_to_the_other_cli() -> None:
     assert DELEGATION_TARGET_BY_PRIMARY[AgentProvider.CLAUDE] is DelegationTarget.CODEX
     assert DELEGATION_TARGET_BY_PRIMARY[AgentProvider.CODEX] is DelegationTarget.CLAUDE
-    # Every executable provider must have a delegate, or a delegating phase of
-    # that provider could never be asserted on.
-    assert set(DELEGATION_TARGET_BY_PRIMARY) == set(AgentProvider)
+    # Any other provider has no delegate, and a phase that asks it for one is
+    # refused (`require_delegation_support`).
+    assert set(AgentProvider) - set(DELEGATION_TARGET_BY_PRIMARY) == {AgentProvider.ANTIGRAVITY}
 
 
 @pytest.mark.parametrize(

@@ -194,6 +194,18 @@ def _command_steps(declared: object) -> tuple[CommandStep, ...]:
     return tuple(CommandStep.model_validate(step) for step in declared)
 
 
+def _require_its_providers_can_honour(phase: PhaseDefinition) -> None:
+    """Raise if the phase asks for what its provider, or its fallback's, cannot do."""
+    from syn_domain.contexts.orchestration import require_antigravity_can_honour
+
+    for agent in (phase, phase.fallback_agent):
+        if agent is not None:
+            require_enforceable_cost_limit(
+                agent.provider, phase.max_cost_usd, phase_id=phase.phase_id
+            )
+    require_antigravity_can_honour(phase)
+
+
 def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefinition]:
     from syn_domain.contexts.orchestration import (
         PhaseDefinition,
@@ -282,11 +294,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         for d in defs:
             require_consistent_phase_kind(d)
             require_servable_recipe(d)
-            require_enforceable_cost_limit(d.provider, d.max_cost_usd, phase_id=d.phase_id)
-            if d.fallback_agent is not None:
-                require_enforceable_cost_limit(
-                    d.fallback_agent.provider, d.max_cost_usd, phase_id=d.phase_id
-                )
+            _require_its_providers_can_honour(d)
         return defs
     return [
         PhaseDefinition(

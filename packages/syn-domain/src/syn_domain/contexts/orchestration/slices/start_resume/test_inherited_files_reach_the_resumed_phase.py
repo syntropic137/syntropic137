@@ -85,7 +85,6 @@ from syn_domain.contexts.orchestration.slices.execution_todo.projection import (
 from syn_domain.contexts.orchestration.slices.start_resume import StartResumeHandler
 from syn_domain.testing.fake_agent_handler import A_DELIVERABLE, FakeAgentExecutionHandler
 from syn_domain.testing.fake_session_repository import FakeSessionRepository
-from syn_shared.agents import AgentRunner
 
 if TYPE_CHECKING:
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
@@ -273,8 +272,8 @@ class _ReadsItsInputs:
         session_id: str,
         agent_model: str | None,
         timeout_seconds: int,
+        runner: Runner,
         collector: ObservabilityCollector | None = None,
-        runner: Runner = AgentRunner.CLAUDE,
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
@@ -291,9 +290,9 @@ class _ReadsItsInputs:
             session_id,
             agent_model,
             timeout_seconds,
-            collector,
-            runner,
-            on_launch,
+            collector=collector,
+            runner=runner,
+            on_launch=on_launch,
         )
 
 

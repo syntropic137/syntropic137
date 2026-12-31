@@ -77,7 +77,6 @@ from syn_domain.contexts.orchestration.slices.start_resume.test_1458_a_resume_is
     _github_app as _github_app,  # autouse fixture: a GitHub App that mints tokens
 )
 from syn_domain.testing.fake_agent_handler import A_DELIVERABLE, FakeAgentExecutionHandler
-from syn_shared.agents import AgentRunner
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -285,8 +284,8 @@ class _Acts(_ReadsItsSetup):
         session_id: str,
         agent_model: str | None,
         timeout_seconds: int,
+        runner: Runner,
         collector: ObservabilityCollector | None = None,
-        runner: Runner = AgentRunner.CLAUDE,
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
@@ -306,9 +305,9 @@ class _Acts(_ReadsItsSetup):
             session_id,
             agent_model,
             timeout_seconds,
-            collector,
-            runner,
-            on_launch,
+            collector=collector,
+            runner=runner,
+            on_launch=on_launch,
         )
 
 

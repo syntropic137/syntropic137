@@ -46,7 +46,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.instruct
     CODEX_INSTRUCTIONS_STAGED,
     INSTALL_CODEX_INSTRUCTIONS,
 )
-from syn_shared.agents import AgentProvider
+from syn_shared.agents import AgentProvider, AgentRunner
 from syn_shared.settings import get_settings
 
 # =========================================================================
@@ -117,6 +117,7 @@ class TestAgentExecutionHandler:
                 session_id="sess-1",
                 agent_model="claude-haiku",
                 timeout_seconds=300,
+                runner=AgentRunner.CLAUDE,
             )
 
         assert isinstance(result.command, AgentExecutionCompletedCommand)
@@ -164,6 +165,7 @@ class TestAgentExecutionHandler:
                 session_id="sess-1",
                 agent_model="claude-haiku",
                 timeout_seconds=300,
+                runner=AgentRunner.CLAUDE,
             )
 
         assert result.command.exit_code == 0, (
@@ -213,6 +215,7 @@ class TestAgentExecutionHandler:
                 session_id="sess-1",
                 agent_model="claude-haiku",
                 timeout_seconds=300,
+                runner=AgentRunner.CLAUDE,
             )
 
         # Command must use the result-event totals
@@ -263,6 +266,7 @@ class TestAgentExecutionHandler:
                 session_id="sess-1",
                 agent_model="claude-haiku",
                 timeout_seconds=300,
+                runner=AgentRunner.CLAUDE,
                 collector=collector,
             )
 
@@ -2337,10 +2341,14 @@ class TestInstructionsReachEveryAgent:
 
 @pytest.mark.unit
 def test_every_provider_declares_whether_it_expands_at_imports() -> None:
-    """Measured on the pinned CLIs: claude expands @path, codex 0.160.1 does not (#1835)."""
+    """Measured on the pinned CLIs: claude expands @path, codex 0.160.1 does not (#1835).
+
+    Not measured for antigravity: False is the choice that is right either way.
+    """
     assert {p: p.expands_at_imports for p in AgentProvider} == {
         AgentProvider.CLAUDE: True,
         AgentProvider.CODEX: False,
+        AgentProvider.ANTIGRAVITY: False,
     }
 
 

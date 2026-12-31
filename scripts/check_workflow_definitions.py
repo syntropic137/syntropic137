@@ -32,7 +32,7 @@ from syn_domain.contexts.orchestration._shared.workflow_definition import (
     is_phase_id,
 )
 from syn_domain.contexts.orchestration._shared.yaml_to_command import build_command_from_definition
-from syn_shared.agents import AgentProvider
+from syn_shared.agents import PROVIDERS_WITHOUT_TOOL_LIST
 from syn_shared.tools import ToolName
 
 if TYPE_CHECKING:
@@ -351,14 +351,13 @@ def skill_grant_notices(path: Path) -> list[str]:
     declares skills, workflow-scope or its own. Not a failure: the grant is
     deliberate. But the YAML then lists fewer tools than the agent holds, and
     the author reading it should be told rather than left to find out. Codex
-    has no Skill tool and refuses a tool list, so it never appears here: its
-    skills land as context only.
+    and antigravity refuse a tool list, so they never appear here.
     """
     definition = WorkflowDefinition.from_file(path)
     notices: list[str] = []
     for phase in definition.phases:
         provider = phase.agent.provider if phase.agent else None
-        if provider == AgentProvider.CODEX or not phase.allowed_tools:
+        if provider in PROVIDERS_WITHOUT_TOOL_LIST or not phase.allowed_tools:
             continue
         if ToolName.SKILL in phase.allowed_tools:
             continue

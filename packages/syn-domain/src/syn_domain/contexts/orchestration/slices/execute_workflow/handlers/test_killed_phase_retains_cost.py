@@ -34,6 +34,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.ObservabilityColl
     ObservabilityCollector,
 )
 from syn_domain.contexts.orchestration.slices.execution_cost.timescale_query import price_phase_rows
+from syn_shared.agents import AgentRunner
 from syn_shared.events import SESSION_SUMMARY, TOKEN_USAGE
 
 if TYPE_CHECKING:
@@ -169,6 +170,7 @@ async def _run_phase(lines: list[str], exit_code: int) -> _RecordingWriter:
         session_id=_SESSION_ID,
         agent_model=_MODEL,
         timeout_seconds=3600,
+        runner=AgentRunner.CLAUDE,
         collector=collector,
     )
     return writer

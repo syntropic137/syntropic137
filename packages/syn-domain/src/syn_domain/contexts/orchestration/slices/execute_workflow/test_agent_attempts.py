@@ -156,8 +156,8 @@ class _RecordingHandler:
         session_id: str,
         agent_model: str | None,
         timeout_seconds: int,
+        runner: Runner,
         collector: ObservabilityCollector | None = None,
-        runner: Runner = AgentRunner.CLAUDE,
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
@@ -185,9 +185,9 @@ class _RecordingHandler:
             session_id,
             agent_model,
             timeout_seconds,
-            collector,
-            runner,
-            on_launch,
+            collector=collector,
+            runner=runner,
+            on_launch=on_launch,
         )
 
 

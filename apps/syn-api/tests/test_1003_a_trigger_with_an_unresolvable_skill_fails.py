@@ -51,6 +51,7 @@ class _Phase:
         self.phase_id = phase_id
         self.recipe = recipe
         self.provider = None
+        self.fallback_agent = None
         self.skills = (_Ref(skill_name),)
 
 

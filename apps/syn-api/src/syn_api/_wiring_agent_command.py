@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from syn_api._antigravity_command import antigravity_stdin, build_antigravity_command
 from syn_api._codex_command import (
     UnsupportedToolPolicyError,
     _build_codex_command,
@@ -18,7 +19,9 @@ from syn_api._codex_command import (
 )
 from syn_domain.contexts.orchestration import AgentLaunch
 from syn_shared.agents import (
+    PROVIDERS_WITHOUT_TOOL_LIST,
     AgentProvider,
+    PhaseModelRequiredError,
     UnsupportedAgentProviderError,
     require_executable_provider,
     resolve_claude_model,
@@ -88,6 +91,14 @@ def _build_claude_command(phase: ExecutablePhase) -> list[str]:
     return cmd
 
 
+def _build_antigravity_command(phase: ExecutablePhase) -> list[str]:
+    """The ``agy`` argv. Without a model it would run whatever ``agy`` picks, so that raises."""
+    model = phase.agent_config.model
+    if model is None:
+        raise PhaseModelRequiredError(AgentProvider.ANTIGRAVITY, None, phase_id=phase.phase_id)
+    return build_antigravity_command(model, phase_id=phase.phase_id)
+
+
 #: Carries the prompt from the platform to the launch wrapper. The wrapper
 #: unsets it before the harness starts, so neither the harness nor anything the
 #: agent runs inherits it.
@@ -108,8 +119,9 @@ def _prompt_on_stdin(harness_argv: list[str], prompt: str) -> AgentLaunch:
     A harness argv is readable by every process in the workspace through
     ``/proc/<pid>/cmdline``. With the prompt in it, ``ps aux | grep <a command
     the task names>`` found the harness, and an agent cleaning up its own stray
-    ``pytest`` SIGTERMed itself (#2355). Both CLIs read the task from stdin:
-    ``claude -p`` given no positional prompt, ``codex exec -``.
+    ``pytest`` SIGTERMed itself (#2355). Every CLI reads the task from stdin:
+    ``claude -p`` given no positional prompt, ``codex exec -``, and ``agy``,
+    whose ``prompt`` is the JSON line of ``antigravity_stdin``.
     """
     return AgentLaunch(
         argv=("sh", "-c", _PROMPT_ON_STDIN, _WRAPPER_ARGV0, *harness_argv),
@@ -136,13 +148,13 @@ def _build_agent_command(
     # Every harness carries the grant in the prompt; only claude can also
     # enforce it on the command line.
     scoped_prompt = apply_tool_policy_to_prompt(prompt, phase.agent_config.allowed_tools)
+    if provider in PROVIDERS_WITHOUT_TOOL_LIST and phase.agent_config.allowed_tools:
+        raise UnsupportedToolPolicyError(
+            provider=str(provider),
+            phase_id=phase.phase_id,
+            declared=list(phase.agent_config.allowed_tools),
+        )
     if provider is AgentProvider.CODEX:
-        if phase.agent_config.allowed_tools:
-            raise UnsupportedToolPolicyError(
-                provider=str(provider),
-                phase_id=phase.phase_id,
-                declared=list(phase.agent_config.allowed_tools),
-            )
         return _prompt_on_stdin(
             _build_codex_command(
                 phase.agent_config.model,
@@ -150,6 +162,8 @@ def _build_agent_command(
             ),
             scoped_prompt,
         )
+    if provider is AgentProvider.ANTIGRAVITY:
+        return _prompt_on_stdin(_build_antigravity_command(phase), antigravity_stdin(scoped_prompt))
     if provider is AgentProvider.CLAUDE:
         return _prompt_on_stdin(_build_claude_command(phase), scoped_prompt)
     raise UnsupportedAgentProviderError(provider, phase_id=phase.phase_id)

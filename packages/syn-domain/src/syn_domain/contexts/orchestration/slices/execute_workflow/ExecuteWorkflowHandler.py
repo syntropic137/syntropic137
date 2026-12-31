@@ -17,7 +17,11 @@ from event_sourcing import StreamAlreadyExistsError
 
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    require_antigravity_can_honour,
+)
 from syn_domain.contexts.orchestration._shared.eval_choice import EvalSelection, LaunchEval
+from syn_domain.contexts.orchestration._shared.offered_providers import require_offered_providers
 from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     WorkspaceResourceRequest,
@@ -293,6 +297,7 @@ def validate_phase_declarations(
             raise UnsupportedToolPolicyForProviderError(
                 provider=str(provider), phase_id=phase_id, declared=list(tools)
             )
+        require_antigravity_can_honour(phase)
 
 
 def _phase_declares_anything(
@@ -413,6 +418,7 @@ def _build_agent_config_from_phase(phase: object) -> AgentConfiguration:
     defaults = AgentConfiguration()
     resolved_provider = phase_provider or defaults.provider
     provider = require_executable_provider(resolved_provider, phase_id=phase_id)
+    require_antigravity_can_honour(phase)
     # Codex has no tool vocabulary (ADR-069 section 3), so this combination can
     # never be honoured. The YAML validator refuses it at authoring time, but a
     # stored template bypasses that, and the only other guard is in the command
@@ -691,7 +697,7 @@ class ExecuteWorkflowHandler:
         return _resolve_repos_from_template(merged_inputs, workflow)
 
     async def validate_stored_declarations(self, workflow_id: str) -> None:
-        """Apply `validate_phase_declarations` to a stored template, by id.
+        """Apply `validate_phase_declarations`, and the provider gate, to a stored template.
 
         Exists so a caller that has not loaded the aggregate - the trigger
         dispatcher - can refuse a bad template BEFORE acknowledging the
@@ -703,6 +709,7 @@ class ExecuteWorkflowHandler:
         """
         workflow = await self._workflow_repo.get_by_id(workflow_id)
         if workflow is not None:
+            require_offered_providers(workflow.phases)
             validate_phase_declarations(workflow)
 
     async def _get_executable_phases(
@@ -723,6 +730,9 @@ class ExecuteWorkflowHandler:
         workflow_skill_refs = workflow.skills
         memory_ceiling = deployment_memory_ceiling_mb()
         pids_ceiling = deployment_pids_ceiling()
+        # Asked before a run was accepted too, but a direct handler caller, or a
+        # start that waited in a queue, reaches only this one.
+        require_offered_providers(workflow.phases)
         executable_phases: list[ExecutablePhase] = []
         for phase in workflow.phases:
             # EXECUTION-BOUNDARY re-check, not a duplicate of the YAML rule.

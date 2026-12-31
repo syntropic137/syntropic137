@@ -36,6 +36,10 @@ class AgentProvider(StrEnum):
     CODEX = "codex"
     """Headless ``codex exec`` docker-exec path (the codex bridge)."""
 
+    ANTIGRAVITY = "antigravity"
+    """Headless ``agy`` (Antigravity CLI). A workflow may name it; no execution
+    starts on it yet (``NOT_OFFERED_YET`` in the orchestration context)."""
+
     @property
     def expands_at_imports(self) -> bool:
         """Whether this provider's CLI expands ``@path`` lines in its instruction file.
@@ -52,8 +56,18 @@ class AgentProvider(StrEnum):
 _EXPANDS_AT_IMPORTS: dict[AgentProvider, bool] = {
     AgentProvider.CLAUDE: True,
     AgentProvider.CODEX: False,
+    # NOT MEASURED for agy. False is the safe side: content that is inlined is
+    # read either way, a bare ``@path`` only by a CLI that expands it.
+    AgentProvider.ANTIGRAVITY: False,
 }
 """One entry per ``AgentProvider``: a new provider must say which it is."""
+
+
+PROVIDERS_WITHOUT_TOOL_LIST: frozenset[AgentProvider] = frozenset(
+    {AgentProvider.CODEX, AgentProvider.ANTIGRAVITY}
+)
+"""Providers whose CLI has no flag that limits which tools exist, so a phase's
+``allowed_tools`` would be accepted and never applied (ADR-069 section 3)."""
 
 
 class PhaseSandbox(StrEnum):
@@ -222,7 +236,7 @@ def require_enforceable_cost_limit(
 
     A cost limit stops the agent on the turn its priced usage crosses the
     limit, which needs usage reported WHILE the run is going. ``claude -p``
-    reports it per model call. ``codex exec`` reports it on a single
+    reports it per model call, and so does ``agy``. ``codex exec`` reports it on a single
     ``turn.completed`` at the end of the run, so on codex the "stop" would
     land after all the money was spent and only turn a finished phase into a
     failed one. Refused at authoring, the same shape as ``allowed_tools`` on
@@ -271,10 +285,10 @@ def _unsupported_provider_message(provider: object, phase_id: str | None) -> str
             f"'{AgentProvider.CLAUDE}' (claude -p) or '{AgentProvider.CODEX}' (codex exec) and "
             "re-upload the workflow YAML, then execute again."
         )
-    supported = ", ".join(f"'{member}'" for member in AgentProvider)
+    known = ", ".join(f"'{member}'" for member in AgentProvider)
     return (
         f"{where} declares agent.provider={provider!r}, which is not an executable provider. "
-        f"Supported providers: {supported}."
+        f"Known providers: {known}. One that cannot be started yet says so when it is started."
     )
 
 
@@ -298,15 +312,17 @@ def require_executable_provider(
 
 
 class AgentRunner(StrEnum):
-    """Which stream processor drives a headless phase (claude vs codex)."""
+    """Which stream processor drives a headless phase."""
 
     CLAUDE = "claude"
     CODEX = "codex"
+    ANTIGRAVITY = "antigravity"
 
 
 _RUNNER_BY_PROVIDER: dict[AgentProvider, AgentRunner] = {
     AgentProvider.CLAUDE: AgentRunner.CLAUDE,
     AgentProvider.CODEX: AgentRunner.CODEX,
+    AgentProvider.ANTIGRAVITY: AgentRunner.ANTIGRAVITY,
 }
 """Which stream processor drives each provider. One entry per AgentProvider."""
 
@@ -622,13 +638,20 @@ class PhaseModelDefaults:
     (``Settings.phase_model_defaults``) and handed to the template
     create/update and phase-edit handlers, which persist the result in the
     template events. Constructing it bare gives the static fallbacks.
+
+    Antigravity has none: no default model has been decided for it.
     """
 
     claude: str = DEFAULT_CLAUDE_MODEL
     codex: str = DEFAULT_CODEX_MODEL
 
-    def for_provider(self, provider: str | None) -> str:
-        """Default model for ``provider``. ``None`` means the claude default path."""
+    def for_provider(self, provider: str | None) -> str | None:
+        """Default model for ``provider``, or None when it has none.
+
+        ``provider=None`` means the claude default path.
+        """
+        if provider == AgentProvider.ANTIGRAVITY:
+            return None
         return self.codex if provider == AgentProvider.CODEX else self.claude
 
 
@@ -674,7 +697,7 @@ CODEX_MODEL_IDS: frozenset[ModelId] = frozenset(
 ANTIGRAVITY_MODEL_IDS: frozenset[ModelId] = frozenset({ModelId.GEMINI_4_NEON})
 """Every ``ModelId`` only the Antigravity CLI (``agy``) can run. With the two
 sets above this partitions ``ModelId`` (pinned by a test), so a new member must
-pick a side. No ``AgentProvider`` runs these yet."""
+pick a side."""
 
 ANTIGRAVITY_MODEL_SLUGS: dict[str, ModelId] = {
     f"{ModelId.GEMINI_4_NEON}-{effort}": ModelId.GEMINI_4_NEON
@@ -682,6 +705,23 @@ ANTIGRAVITY_MODEL_SLUGS: dict[str, ModelId] = {
 }
 """What ``agy --model`` takes, and reports back in ``init``: the model plus how
 hard it thinks. The price depends on the model alone."""
+
+
+class PhaseModelRequiredError(ValueError):
+    """A phase names no usable model, and its provider has no default to give it."""
+
+    def __init__(
+        self, provider: str | None, model: str | None, *, phase_id: str | None = None
+    ) -> None:
+        self.provider = provider
+        self.model = model
+        self.phase_id = phase_id
+        where = f"Phase {phase_id!r}" if phase_id else "A phase"
+        named = f"names the model '{model}', which it cannot run" if model else "names no model"
+        super().__init__(
+            f"{where} on provider '{provider}' {named}. This provider has no default "
+            f"model, so declare one: {', '.join(ANTIGRAVITY_MODEL_SLUGS)}."
+        )
 
 
 def _is_codex_provider(provider: str | None) -> bool:
@@ -697,10 +737,14 @@ def model_is_for_provider(model: str, provider: str | None) -> bool | None:
     replaced on a guess.
     """
     if model in _CLAUDE_ALIASES or model in CLAUDE_MODEL_IDS:
-        return not _is_codex_provider(provider)
+        return provider not in (AgentProvider.CODEX, AgentProvider.ANTIGRAVITY)
     if model in _CODEX_ALIASES or model in CODEX_MODEL_IDS:
         return _is_codex_provider(provider)
-    if model in ANTIGRAVITY_MODEL_SLUGS or model in ANTIGRAVITY_MODEL_IDS:
+    if model in ANTIGRAVITY_MODEL_SLUGS:
+        return provider == AgentProvider.ANTIGRAVITY
+    if model in ANTIGRAVITY_MODEL_IDS:
+        # The bare id leaves out how hard it thinks, which ``agy --model`` takes
+        # with it, and which one was meant is not ours to guess.
         return False
     return None
 
@@ -733,16 +777,20 @@ def normalize_phase_model(
        ``RetiredModelError``: a template cannot be installed or edited into
        running one. Execution does not refuse here (see
        ``resolve_phase_model``).
+
+    5. Likewise ``PhaseModelRequiredError`` where rule 3 has no default to give.
     """
-    model, was_defaulted = _normalise(provider, model, defaults)
+    usable, was_defaulted = _normalise(provider, model, defaults)
+    if usable is None:
+        raise PhaseModelRequiredError(provider, model)
     if not _is_codex_provider(provider):
-        resolve_claude_model(model)
-    return model, was_defaulted
+        resolve_claude_model(usable)
+    return usable, was_defaulted
 
 
 def _normalise(
     provider: str | None, model: str | None, defaults: PhaseModelDefaults
-) -> tuple[str, bool]:
+) -> tuple[str | None, bool]:
     normalised = model.strip() if model is not None else None
     if not normalised or model_is_for_provider(normalised, provider) is False:
         return defaults.for_provider(provider), True
@@ -752,7 +800,7 @@ def _normalise(
 _STATIC_DEFAULTS = PhaseModelDefaults()
 
 
-def resolve_phase_model(provider: str | None, model: str | None) -> str:
+def resolve_phase_model(provider: str | None, model: str | None) -> str | None:
     """Normalise a phase's model at EXECUTION, with the static fallbacks.
 
     Both ``AgentConfiguration`` copies call this from ``__post_init__``. It is
@@ -765,8 +813,19 @@ def resolve_phase_model(provider: str | None, model: str | None) -> str:
     It does NOT refuse a retired model: configs are rebuilt from history, and
     a past run that used one must still load. The refusal at execution is
     ``resolve_claude_model`` in the claude command builder, right before launch.
+
+    ``None`` when the provider has no default to fall back to. For the same
+    reason that does not raise here either; ``require_phase_model`` does.
     """
     return _normalise(provider, model, _STATIC_DEFAULTS)[0]
+
+
+def require_phase_model(
+    provider: str | None, model: str | None, *, phase_id: str | None = None
+) -> None:
+    """Raise if execution would have no model to run ``provider`` with."""
+    if resolve_phase_model(provider, model) is None:
+        raise PhaseModelRequiredError(provider, model, phase_id=phase_id)
 
 
 @dataclass(frozen=True)
@@ -774,18 +833,19 @@ class PhaseModelResolution:
     """What a phase DEFINITION will run as, for definition surfaces.
 
     ``effective`` is what execution uses (``resolve_phase_model``): the stored
-    model, or the provider default when it is unset or belongs to the other
-    provider. ``alias`` resolves ``effective`` when it is an alias.
+    model, or the provider default when it is unset or belongs to another
+    provider, or None when that provider has no default. ``alias`` resolves
+    ``effective`` when it is an alias.
     """
 
     stored: str | None
-    effective: str
+    effective: str | None
     alias: ModelAliasResolution | None
 
     @property
     def substituted(self) -> bool:
         """True when execution will NOT run the stored value as written."""
-        return (self.stored or "").strip() != self.effective
+        return (self.stored or "").strip() != (self.effective or "")
 
     @property
     def concrete(self) -> str | None:

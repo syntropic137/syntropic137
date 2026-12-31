@@ -59,6 +59,7 @@ def _parent(
     requests: Mapping[str, int],
     pids: Mapping[str, int] = MappingProxyType({}),
     recipes: Mapping[str, str] = MappingProxyType({}),
+    agents: Mapping[str, AgentConfiguration] = MappingProxyType({}),
 ) -> WorkflowExecutionAggregate:
     """Completed `research`, failed before `plan`: a resume runs `plan` and `implement`."""
     aggregate = WorkflowExecutionAggregate()
@@ -78,7 +79,7 @@ def _parent(
                     phase_id=p,
                     name=p.title(),
                     order=i + 1,
-                    agent_config=AgentConfiguration(),
+                    agent_config=agents.get(p) or AgentConfiguration(),
                     prompt_template=f"{p} as pinned",
                     recipe=recipes.get(p),
                     resources=WorkspaceResourceRequest(

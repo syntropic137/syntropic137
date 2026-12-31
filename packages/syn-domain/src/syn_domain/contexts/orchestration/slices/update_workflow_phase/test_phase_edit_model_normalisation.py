@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
+    FallbackAgent,
     PhaseDefinition,
     WorkflowClassification,
     WorkflowType,
@@ -39,6 +40,7 @@ from syn_domain.contexts.orchestration.slices.update_workflow_phase.UpdateWorkfl
     UpdateWorkflowPhaseHandler,
 )
 from syn_shared.agents import (
+    ANTIGRAVITY_MODEL_SLUGS,
     AgentProvider,
     CodexModelAlias,
     ModelAlias,
@@ -110,6 +112,46 @@ async def _edit(
     (phase,) = aggregate.phases
     assert phase.prompt_template == "new"
     return phase.provider, phase.model, phase.model_defaulted
+
+
+class TestSwitchToAntigravity:
+    """The edit names a provider and a model; the rest of the phase stays, and must fit."""
+
+    _SLUG = next(iter(ANTIGRAVITY_MODEL_SLUGS))
+
+    @pytest.mark.parametrize(
+        ("kept", "error"),
+        [
+            (_phase(None, None).model_copy(update={"allowed_tools": ["Read"]}), "allowed_tools"),
+            (_phase(None, None).model_copy(update={"allow_delegation": True}), "Delegation"),
+            (
+                _phase(None, None).model_copy(
+                    update={"fallback_agent": FallbackAgent(provider="codex")}
+                ),
+                "codex credential",
+            ),
+        ],
+    )
+    async def test_what_the_phase_keeps_is_checked_and_nothing_is_saved(
+        self, kept: PhaseDefinition, error: str
+    ) -> None:
+        repository = await _legacy(kept)
+        events = len(repository.streams["wf"])
+
+        with pytest.raises(ValueError, match=error):
+            await _edit(repository, provider=AgentProvider.ANTIGRAVITY, model=self._SLUG)
+
+        assert len(repository.streams["wf"]) == events
+
+    async def test_it_needs_a_model_and_then_is_saved(self) -> None:
+        repository = await _legacy(_phase(None, None))
+        with pytest.raises(ValueError, match="has no default model"):
+            await _edit(repository, provider=AgentProvider.ANTIGRAVITY)
+        assert await _edit(repository, provider=AgentProvider.ANTIGRAVITY, model=self._SLUG) == (
+            AgentProvider.ANTIGRAVITY,
+            self._SLUG,
+            False,
+        )
 
 
 class TestProviderSwitch:

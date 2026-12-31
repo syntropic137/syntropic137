@@ -64,6 +64,7 @@ describe('workflow detail', () => {
     expect(k2.tools).toEqual(['Read'])
     expect(k2.skills).toEqual([{ name: 's', source: './skills/s', ref: 'main' }])
     expect(agentOf({ provider: null, agent_type: '' }).agent).toBe('Agent')
+    expect(agentOf({ provider: 'antigravity' })).toEqual({ agent: 'Antigravity', agentKind: 'other' })
     expect(phaseModelChip({ model: 'opus', model_display: 'default → opus → claude-opus-5-5' })).toBe('claude-opus-5-5')
     expect(phaseModelChip({ model: null })).toBe('default model')
   })

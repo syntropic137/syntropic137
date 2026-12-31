@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    require_antigravity_can_honour,
+)
 from syn_shared.agents import AgentProvider, normalize_phase_model
 
 if TYPE_CHECKING:
@@ -91,6 +94,11 @@ class UpdateWorkflowPhaseHandler:
         # Dispatch command to aggregate (uses @command_handler decorator).
         # An unknown phase_id is left for the aggregate to refuse.
         aggregate.update_phase_prompt(command)
+        # The phase as the edit leaves it, tools, delegation and fallback included.
+        # Raising here saves nothing.
+        for phase in aggregate.phases:
+            if phase.phase_id == command.phase_id:
+                require_antigravity_can_honour(phase)
 
         # Persist via repository
         await self._repository.save(aggregate)

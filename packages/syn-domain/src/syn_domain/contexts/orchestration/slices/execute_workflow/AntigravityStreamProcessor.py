@@ -3,8 +3,8 @@
 Parses ``agy --output-format stream-json`` into the same Lane-2 collector calls
 and the same ``StreamResult`` as the claude and codex processors. A sibling of
 those two rather than a shared base, for the reason ``CodexStreamProcessor``
-gives. NOT ROUTED YET: ``AgentProvider`` has no antigravity member, so no phase
-can select it until the workspace image carries ``agy`` and its login.
+gives. ``AgentExecutionHandler`` selects it for ``AgentRunner.ANTIGRAVITY``; no
+execution starts on that provider yet (``NOT_OFFERED_YET``).
 
 What the real recordings under ``tests/fixtures/antigravity`` establish:
 
@@ -59,7 +59,7 @@ from syn_shared.antigravity_stream import (
     ANTIGRAVITY_STATUS_SUCCESS,
     ANTIGRAVITY_TOOL_NAMES,
     AntigravityEvent,
-    AntigravityLine,
+    AntigravityInit,
     AntigravityResult,
     AntigravityStep,
     AntigravityStepState,
@@ -67,6 +67,7 @@ from syn_shared.antigravity_stream import (
     AntigravityToolInfo,
     AntigravityToolParameters,
     AntigravityUsage,
+    load_antigravity_json,
     parse_antigravity_line,
 )
 from syn_shared.observed_model import RecordedModel
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MISSING_RESULT_REASON: Final[str] = "antigravity stream ended without a result event"
+BROKEN_STREAM_REASON: Final[str] = "antigravity stream held an event that could not be read"
 
 _MAX_PREVIEW_LEN = 500
 _MAX_FAULT_LEN = 160
@@ -145,6 +147,22 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
     return exit_line is not None and int(exit_line.group(1)) == 0, output
 
 
+def _is_a_lost_event(line: str) -> bool:
+    """Whether an unreadable line held an event the platform has to read.
+
+    One that is not one proper JSON object may have been any event. One that has
+    the name or the payload of a known event may have reported a failure, which a
+    later success must not hide.
+    """
+    try:
+        event = load_antigravity_json(line)
+    except ValueError:
+        return True
+    return not isinstance(event, dict) or any(
+        known in event or known == event.get("event") for known in AntigravityEvent
+    )
+
+
 def antigravity_fault_reason(message: str) -> str:
     """The reason text agy's own words about a failed run are reported under."""
     said = message.strip()[:_MAX_FAULT_LEN]
@@ -187,6 +205,9 @@ class AntigravityStreamProcessor:
         self._last_agent_message: str | None = None
         self._verdict_reader = VerdictReader()
         self._result: AntigravityResult | None = None
+        #: The first failed result. A later success does not take it back.
+        self._failed: AntigravityResult | None = None
+        self._broken = False
 
     @property
     def leader_native_session_id(self) -> str | None:
@@ -285,26 +306,28 @@ class AntigravityStreamProcessor:
         return True, over
 
     async def _process_line(self, line: str) -> None:
-        if not line.lstrip().startswith("{"):
+        if "{" not in line:
+            # Plain text. With a brace it may be an event that something got in
+            # front of or around, so it has to be read, or it breaks the stream.
             return
         event = parse_antigravity_line(line)
-        if event is not None and event.event == AntigravityEvent.INIT:
-            self._note_init(event)
-        elif event is not None and event.event == AntigravityEvent.RESULT:
-            if event.result is not None:
-                self._handle_result(event.result)
+        if event is not None and event.init is not None:
+            self._note_init(event.conversation_id, event.init)
+        elif event is not None and event.result is not None:
+            self._handle_result(event.result)
         elif event is not None and event.step_update is not None:
             await self._handle_step(event.step_update)
         else:
             # It may be a tool call in a shape a newer agy uses, so a restart on
             # another agent must not assume that nothing happened.
             self._collector.note_agent_activity(outside=True)
+            self._broken |= _is_a_lost_event(line)
             logger.warning("Unreadable antigravity line: %s", line[:100])
 
-    def _note_init(self, event: AntigravityLine) -> None:
-        self._note_leader(event.conversation_id)
-        if self._announced_model is None and event.init is not None:
-            self._announced_model = announced_model_from(event.init.model)
+    def _note_init(self, conversation_id: str | None, init: AntigravityInit) -> None:
+        self._note_leader(conversation_id)
+        if self._announced_model is None:
+            self._announced_model = announced_model_from(init.model)
             self._collector.note_observed_model(self._announced_model)
 
     def _note_leader(self, conversation_id: str | None) -> None:
@@ -405,17 +428,19 @@ class AntigravityStreamProcessor:
             # A call whose own line was lost still spent from the phase's budget.
             self._spend(result.usage.beyond(self._observed))
         self._result = result
+        if self._failed is None and result.status != ANTIGRAVITY_STATUS_SUCCESS:
+            self._failed = result
         # Repeats the last response, so reading it again changes nothing. It is
         # the only copy if that step's own lines were lost.
         self._take_message(result.response or "")
 
     def _error_reason(self) -> str | None:
-        if self._result is None:
-            return MISSING_RESULT_REASON
-        status = self._result.status
-        if status == ANTIGRAVITY_STATUS_SUCCESS:
-            return None
-        return antigravity_fault_reason(self._result.error or f"status {status or 'missing'}")
+        if self._failed is not None:
+            said = self._failed.error or f"status {self._failed.status or 'missing'}"
+            return antigravity_fault_reason(said)
+        if self._broken:
+            return BROKEN_STREAM_REASON
+        return MISSING_RESULT_REASON if self._result is None else None
 
     def _pricing_model(self) -> str | None:
         return RecordedModel(

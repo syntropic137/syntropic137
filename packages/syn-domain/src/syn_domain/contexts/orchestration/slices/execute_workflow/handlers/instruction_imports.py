@@ -18,6 +18,8 @@ import shlex
 from enum import Enum
 from typing import TYPE_CHECKING, Final
 
+from syn_shared.agents import AgentProvider
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -188,6 +190,32 @@ CODEX_POINTER = (
     "codex's global instructions file (~/.codex/AGENTS.md), which codex loads "
     "in every directory.\n"
 )
+
+
+async def instruction_files(
+    workspace: ManagedWorkspace,
+    imports: Sequence[str],
+    context: str,
+    *,
+    inline_for: frozenset[AgentProvider],
+    notice: str,
+) -> list[tuple[str, bytes]]:
+    """The files that give every agent that may run here the repos' instructions.
+
+    ``context`` is the @-import form, right for an agent that expands it. Codex
+    gets the content in its global file (``install_codex_instructions``).
+    Antigravity, which never shares a phase with another provider, gets it in
+    /workspace/AGENTS.md itself. That ``agy`` reads that file is NOT MEASURED.
+    """
+    agents_md = context
+    files = [("CLAUDE.md", context)]
+    if inline_for:
+        inlined = await inline_instruction_files(workspace, imports, notice=notice)
+        agents_md = inlined
+        if AgentProvider.CODEX in inline_for:
+            agents_md = CODEX_POINTER
+            files.append((CODEX_INSTRUCTIONS_STAGED, inlined))
+    return [(name, text.encode()) for name, text in (("AGENTS.md", agents_md), *files)]
 
 
 async def install_codex_instructions(workspace: ManagedWorkspace, names: Sequence[str]) -> None:

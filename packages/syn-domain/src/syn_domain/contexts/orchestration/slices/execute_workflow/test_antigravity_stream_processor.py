@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     )
 
 from syn_domain.contexts.orchestration.slices.execute_workflow.AntigravityStreamProcessor import (
+    BROKEN_STREAM_REASON,
     MISSING_RESULT_REASON,
     AntigravityStreamProcessor,
 )
@@ -295,8 +296,61 @@ async def test_a_subagent_does_not_speak_for_the_phase() -> None:
     assert result.last_agent_message == "TASK DONE\n"
 
 
+async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
+    """It was an event, and what it said is lost: a failure, or work nobody saw.
+
+    This used to count as noise. None of the recorded streams has such a line.
+    """
+    whole = _recorded("tools_and_failures")
+    result, _, _ = await _run([*whole[:3], whole[3][:-5], *whole[4:]])
+    assert result.error_reason == BROKEN_STREAM_REASON
+    for recording in _FIXTURES.glob("*.ndjson"):
+        result, _, _ = await _run(_recorded(recording.stem))
+        assert result.error_reason != BROKEN_STREAM_REASON, recording.name
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        '{"event": "result", "result": {"status": "ERROR", "usage": "invalid"}}',
+        '{"event": "result", "result": null}',
+        '{"event": "result"}',
+        '{"event": "result", "step_update": {}}',
+        '{"event": "step_update", "step_update": {"usage": "invalid"}}',
+        '{"event": "step_update"}',
+        '{"event": "init"}',
+        '{"event": "init", "init": null}',
+        '{"result": {"status": "ERROR"}}',
+        '{"event": "result", "result": {"status": "ERROR"}, "result": {"status": "SUCCESS"}}',
+        '{"event": "result", "result": {"status": "ERROR", "status": "SUCCESS"}}',
+        '{"event": "result", "event": "other"}',
+        '{"event": "result", "result": {"status": "SUCCESS", "extra": NaN}}',
+        '\ufeff{"event": "result", "result": {"status": "ERROR"}}',
+        'a warning{"event": "result", "result": {"status": "ERROR"}}',
+        '[{"event": "result", "result": {"status": "ERROR"}}]',
+        '\ufeff{"ev\\u0065nt": "result", "result": {"status": "ERROR"}}',
+        '{"event": "other", "result": {"status": "ERROR"}}',
+        '{"event": "init", "init": {}, "result": {"status": "ERROR"}}',
+    ],
+)
+async def test_a_known_event_in_an_unknown_shape_is_not_hidden_by_a_later_success(
+    unreadable: str,
+) -> None:
+    result, _, _ = await _run([unreadable, *_recorded("tools_and_failures")])
+    assert result.error_reason == BROKEN_STREAM_REASON
+    result, _, _ = await _run([unreadable])
+    assert result.error_reason == BROKEN_STREAM_REASON
+
+
+async def test_a_later_success_does_not_take_back_a_failed_result() -> None:
+    success = _recorded("tools_and_failures")
+    result, _, _ = await _run([*_recorded("not_logged_in"), *success, success[-1]])
+    assert result.error_reason is not None
+    assert "authentication failed" in result.error_reason
+
+
 async def test_other_text_on_stdout_is_ignored() -> None:
-    noise = ["", "warning: something", "{ not json", "[]", '{"event": 3}', '{"event": "init"}']
+    noise = ["", "warning: something", "[]", '{"event": 3}', '{"event": "other"}']
     result, _, _ = await _run([*noise, *_recorded("tools_and_failures"), *noise])
     assert result.error_reason is None
     assert result.announced_model == "gemini-4-neon-low"

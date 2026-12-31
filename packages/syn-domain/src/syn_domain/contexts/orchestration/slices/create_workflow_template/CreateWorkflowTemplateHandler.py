@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    require_antigravity_can_honour,
+)
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     require_phases_within_cap,
@@ -122,6 +125,8 @@ class CreateWorkflowTemplateHandler:
         require_phases_within_cap(
             command.phases, self._memory_ceiling_mb, pids_cap=self._pids_ceiling
         )
+        for phase in command.phases:
+            require_antigravity_can_honour(phase)
         aggregate = await self._repository.get_by_id(command.aggregate_id)
         defaulted = command.model_copy(
             update={"phases": _with_default_models(command.phases, self._model_defaults)}

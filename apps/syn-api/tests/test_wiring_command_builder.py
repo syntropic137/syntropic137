@@ -15,6 +15,7 @@ still reported ``completed`` (#1167). See test_codex_sandbox_least_privilege.py.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -23,17 +24,34 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from syn_api._antigravity_command import build_antigravity_command
+from syn_api._codex_command import UnsupportedToolPolicyError
 from syn_api._wiring_agent_command import (
     PROMPT_ENV,
     _build_agent_command,
     _build_claude_command,
     _build_codex_command,
 )
+from syn_domain.contexts.orchestration import ProviderNotOfferedError
+from syn_domain.contexts.orchestration._shared.offered_providers import NOT_OFFERED_YET
+from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     ExecutablePhase,
 )
-from syn_shared.agents import CODEX_SANDBOX_FLAGS, PhaseSandbox
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers import (
+    test_1376_the_handler_hands_the_limit_to_the_stream as streams,
+)
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
+    AgentExecutionHandler,
+)
+from syn_shared.agents import (
+    ANTIGRAVITY_MODEL_SLUGS,
+    CODEX_SANDBOX_FLAGS,
+    AgentRunner,
+    PhaseModelRequiredError,
+    PhaseSandbox,
+)
 
 # Without this the whole module collects ZERO under CI's `pytest -m unit`, and
 # the gate goes green having run none of it - including the argv pin that
@@ -145,6 +163,57 @@ def test_agent_command_dispatches_on_provider_string() -> None:
     # declaration is now refused rather than dropped (#964).
     assert _harness(_build_agent_command(_phase("codex", tools=()), "x"))[0] == "codex"
     assert _harness(_build_agent_command(_phase("claude"), "x"))[0] == "claude"
+
+
+_AGY_SLUG = next(iter(ANTIGRAVITY_MODEL_SLUGS))
+
+
+@pytest.fixture
+def gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(NOT_OFFERED_YET, "antigravity")
+
+
+@pytest.mark.usefixtures("gate_open")
+def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
+    launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), 'say "hi"')
+
+    assert _harness(launch) == build_antigravity_command(_AGY_SLUG, phase_id="phase-1")
+    message = json.loads(launch.environment[PROMPT_ENV])
+    assert message["event"] == "user"
+    assert 'say "hi"' in message["message"]["content"]
+
+
+def test_behind_the_gate_there_is_no_antigravity_command() -> None:
+    with pytest.raises(ProviderNotOfferedError, match="phase-1"):
+        _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), "x")
+
+
+@pytest.mark.anyio
+async def test_a_model_that_is_named_like_a_cli_is_not_that_cli() -> None:
+    """The gate is about the provider, so an argument of codex's never meets it."""
+    launch = _build_agent_command(_phase("codex", model="agy", tools=()), "x")
+    assert "agy" in launch.argv
+    workspace = streams._ScriptedWorkspace(streams._codex_turn())
+    result = await AgentExecutionHandler(controller=None).handle(
+        todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="phase-1"),
+        workspace=workspace,  # type: ignore[arg-type]
+        agent_env={},
+        claude_cmd=list(launch.argv),
+        session_id="s",
+        agent_model="agy",
+        timeout_seconds=60,
+        collector=streams._Collector(),  # type: ignore[arg-type]
+        runner=AgentRunner.CODEX,
+    )
+    assert result.stream_result.line_count == len(streams._codex_turn())
+
+
+@pytest.mark.usefixtures("gate_open")
+def test_antigravity_refuses_a_tool_list_and_a_missing_model() -> None:
+    with pytest.raises(UnsupportedToolPolicyError, match="antigravity"):
+        _build_agent_command(_phase("antigravity", model=_AGY_SLUG), "x")
+    with pytest.raises(PhaseModelRequiredError, match="phase-1"):
+        _build_agent_command(_phase("antigravity", model="", tools=()), "x")
 
 
 def test_claude_command_argv_is_pinned() -> None:

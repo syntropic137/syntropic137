@@ -33,6 +33,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.phase_delegate_im
     capture_and_import_phase,
     leader_recorder,
 )
+from syn_shared.agents import AgentRunner
 from syn_shared.settings.session_store import SessionStoreSettings
 
 if TYPE_CHECKING:
@@ -146,6 +147,7 @@ async def test_a_decoy_after_an_interrupted_run_is_not_captured(
             session_id="s-1",
             agent_model="claude-opus-4-20250514",
             timeout_seconds=60,
+            runner=AgentRunner.CLAUDE,
             collector=None,
             on_launch=on_launch,
             on_leader=leader_recorder(leaders, workspace, _PHASE),  # type: ignore[arg-type]

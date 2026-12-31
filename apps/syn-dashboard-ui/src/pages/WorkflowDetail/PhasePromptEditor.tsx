@@ -6,8 +6,8 @@ import MarkdownViewer from '../../components/MarkdownViewer'
 import { PhaseModelBadge } from '../../components/PhaseModelBadge'
 import {
   AGENT_PROVIDER,
-  PROVIDER_OPTIONS,
   providerLabel,
+  providerOptionsFor,
   providerUsesModelField,
 } from '../../constants/agentProviders'
 import type { PhaseDefinition } from '../../types'
@@ -60,7 +60,7 @@ function ConfigFields({ phase, provider, model, timeout, tools, onChange }: {
       <div>
         <label className="mb-1 block text-xs text-[var(--color-text-secondary)]">Provider</label>
         <select value={selectedProvider} onChange={(e) => onChange('editedProvider', e.target.value)} className={inputClass}>
-          {PROVIDER_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          {providerOptionsFor(phase.provider ?? '').map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
       </div>
       {providerUsesModelField(selectedProvider) && (
