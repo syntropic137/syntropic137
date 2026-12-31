@@ -268,7 +268,9 @@ def test_everything_that_a_job_opens_is_in_the_list_of_this_test(
 ) -> None:
     closed = _closing(monkeypatch, {})
     does(tmp_path)
-    assert sorted(closed) == sorted(opens)
+    # The last one first. The copy at the end is made when all the others are closed.
+    by_now = [name for name in opens if name != "copied"]
+    assert closed == [*reversed(by_now), *opens[len(by_now) :]]
 
 
 @pytest.mark.parametrize("ends", ENDS)

@@ -18,7 +18,7 @@ import pytest
 import yaml
 from test_job_live import Platform
 from test_job_steps import LIVE, RUN
-from test_job_tools import Setup
+from test_job_tools import Setup, tool_yaml
 from test_tool_files import WEBM
 
 from syn_recipe import tool_files
@@ -48,6 +48,9 @@ pytestmark = pytest.mark.unit
 
 RECIPE = Path(__file__).parents[3] / "recipes/dreamship-implement"
 SAMPLES = Path(__file__).parent / "fixtures/visual"
+BUILD_SERVICE = (
+    Path(__file__).parents[1] / "examples/verified-builder/tools/build-service/build_service.py"
+)
 CAPTURED = {"tool": "visual-evidence", "operation": "capture", "input": "surface"}
 CHECK: dict[str, object] = {
     "schema": "syn137.visual-check/v1",
@@ -378,6 +381,47 @@ def test_with_the_tool_the_agent_finds_it_without_asking(site: Site) -> None:
     tools = site.setup.said()["tools"]
     assert isinstance(tools, dict)
     assert [*tools] == ["builder", "visual-evidence"]
+
+
+def _drives_bs(installed: Path) -> None:
+    """The example adapter for `bs`, behind the contract that is already there. No `bs` is started:
+    without a place it refuses before."""
+    shutil.copy(BUILD_SERVICE, installed)
+    about = yaml.safe_load((installed / "tool.yaml").read_text())
+    (installed / "tool.yaml").write_text(yaml.safe_dump(about | {"command": "./build_service.py"}))
+
+
+def test_a_build_without_a_place_is_refused_and_no_defect(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BS_PLACE", raising=False)
+    exits = yaml.safe_load(BUILD_SERVICE.with_name("tool.yaml").read_text())["contract"][
+        "exit_codes"
+    ]
+    site.setup.ask(exit_codes=exits)
+    installed = site.setup.installed
+    (installed / "tool.yaml").write_text(tool_yaml("./build.py", exit_codes=exits))
+    _drives_bs(installed)
+    site.register()
+    done = site.done(_page("good"))
+    seen = _visual(done)
+    # The pictures say nothing about the build, and the build nothing about the pictures.
+    assert (seen["outcome"], seen["broken_surfaces"], done["passed"]) == ("PASS", [], [])
+    calls = [(call["tool"], call["outcome"]) for call in site.setup.calls()]
+    assert calls == [("visual-evidence", "pass"), ("builder", "refused")]
+
+
+def test_pictures_without_a_place_to_build_are_refused_and_no_defect(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BS_PLACE", raising=False)
+    _drives_bs(site.installed)
+    site.register()
+    seen = site.look(_page("good", f"{CAPTURE} > {site.root}/said || true"))
+    said = site.setup.said()
+    assert "has not said where builds may run" in str(said["data"])
+    assert _problems(seen) == "site: the tool gave no verdict: refused"
+    assert seen["broken_surfaces"] == []
 
 
 def test_a_registered_tool_with_another_contract_is_refused(site: Site) -> None:
