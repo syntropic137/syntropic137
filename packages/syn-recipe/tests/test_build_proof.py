@@ -262,6 +262,36 @@ def test_rounding_and_two_clocks_contradict_nothing(
     assert checker.on(call())[0] == 0
 
 
+@pytest.mark.parametrize(
+    ("times", "code"),
+    [
+        # Exactly at the limit, where a sum of fractions in base two is a little beyond it.
+        ({"test_secs": 2.51, "wall_secs": 3.53, "overhead_secs": -0.01}, 0),
+        ({"test_secs": 2.51, "wall_secs": 3.53, "overhead_secs": 0.0}, 0),
+        ({"test_secs": 2.511, "wall_secs": 3.53, "overhead_secs": 0.0}, 3),
+        ({"test_secs": 2.51, "wall_secs": 3.53, "overhead_secs": -0.011}, 3),
+        # The call took up to 0.05 s more than its line says, on a clock that is 5 s behind.
+        ({"wall_secs": 90.53, "finished_unix": ENDED - 5}, 0),
+        ({"wall_secs": 90.56, "finished_unix": ENDED - 5}, 0),
+        ({"wall_secs": 90.561, "finished_unix": ENDED - 5}, 4),
+        ({"wall_secs": 90.56, "finished_unix": ENDED - 5.001}, 4),
+        # And on one that is ahead.
+        ({"wall_secs": 90.56, "finished_unix": ENDED + 5}, 0),
+        ({"wall_secs": 90.561, "finished_unix": ENDED + 5}, 4),
+        ({"wall_secs": 90.56, "finished_unix": ENDED + 5.001}, 4),
+        # What is less than a thousandth is nothing.
+        ({"build_secs": 1.0304}, 0),
+        ({"build_secs": 1.031}, 4),
+    ],
+    ids=str,
+)
+def test_times_are_compared_in_whole_thousandths(
+    service: Service, checker: Checker, times: JsonObject, code: int
+) -> None:
+    service.knows(tested({"build_secs": 1.03} | times))
+    assert checker.on(call(build_secs=1.03))[0] == code
+
+
 def test_a_failure_that_the_service_saw_is_proven_too(service: Service, checker: Checker) -> None:
     failed: JsonObject = {"outcome": "TEST_FAIL", "failed": ["cart::two"]}
     failed["counts"] = {"passed": 3, "failed": 1, "ignored": 0}
@@ -417,6 +447,9 @@ def test_a_wrong_commit_of_a_lint_run_is_still_found(service: Service, checker: 
         json.dumps(tested()).replace(str(ENDED - 3), "1e999").encode(),
         json.dumps(tested(job_id=OTHER_JOB)).encode(),
         json.dumps(tested({"wall_secs": -1.0})).encode(),
+        # Finite, and too large to be counted.
+        json.dumps(tested({"wall_secs": 1e308})).encode(),
+        json.dumps(tested({"overhead_secs": -1e308})).encode(),
         json.dumps(tested({"build_secs": -1.5})).encode(),
         json.dumps(tested({"test_secs": -1.5})).encode(),
         json.dumps(tested({"finished_unix": -1.5})).encode(),
@@ -433,7 +466,7 @@ def test_a_wrong_commit_of_a_lint_run_is_still_found(service: Service, checker: 
         "text",
         "infinite",
         "other",
-        *("wall", "build", "tests", "end", "crates", "counts"),
+        *("wall", "huge", "huge overhead", "build", "tests", "end", "crates", "counts"),
         "long",
     ],
 )
@@ -1144,3 +1177,9 @@ def test_removing_the_credential_leaves_the_document_whole(
     assert (code, said["verdict"], said["calls"][0]["claim"]["seconds"]) == (0, "PROVEN", 90.5)
     assert JOB not in out + checker.text
     assert said["calls"][0]["claim"]["build_job"] == "[removed]"
+
+
+def test_a_time_is_a_whole_number_of_thousandths() -> None:
+    # 1.001 * 1000 is a little less than 1001.
+    counted = [build_history.thousandths(n / 1000) for n in range(20_000)]
+    assert counted == [*range(20_000)]

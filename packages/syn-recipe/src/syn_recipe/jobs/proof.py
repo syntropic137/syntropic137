@@ -47,6 +47,7 @@ from syn_recipe.jobs.build_history import (
     Loose,
     NoAnswerError,
     NotNegative,
+    thousandths,
 )
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict
@@ -66,12 +67,12 @@ MOST_CLAIMS = 200
 COMMAND_LIMIT_S = 300.0
 _GIT_LIMIT_S = 20.0
 # How far the clocks of the broker and of a worker may be apart. Both also cut off fractions.
-CLOCK_SLACK_S = 5.0
+CLOCK_SLACK_MS = 5000
 # The worker takes all its times from one clock, and its overhead is what the others leave of the
 # whole. So only the rounding of a sum can make them too long, or the overhead negative.
-_ROUNDING_S = 0.01
+_ROUNDING_MS = 10
 # The broker writes the length of a call with one decimal.
-_CALL_ROUNDING_S = 0.05 + _ROUNDING_S
+_CALL_ROUNDING_MS = 50 + _ROUNDING_MS
 
 # What the service calls an operation of the contract.
 _KINDS = {
@@ -135,7 +136,7 @@ class Claim(Loose):
     contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
     # When the call had ended, and how long it took.
     at: AwareDatetime
-    seconds: Annotated[float, Field(ge=0, le=7 * 86_400)]
+    seconds: Annotated[NotNegative, Field(le=7 * 86_400)]
     outcome: Literal["pass", "fail"]
     operation: Literal["test", "test-report", "build", "check", "clippy", "doc"]
     commit: Annotated[str, StringConstraints(pattern=COMMIT_ID)]
@@ -213,10 +214,10 @@ def _contradicted(field: str, why: str) -> Check:
 
 def judge(checks: tuple[Check, ...]) -> Verdict:
     """Proven only if everything that is needed was looked at, and everything agreed."""
-    found = {check.verdict for check in checks}
+    found = {one.verdict for one in checks}
     if Verdict.CONTRADICTED in found:
         return Verdict.CONTRADICTED
-    is_complete = {check.field for check in checks} == NEEDED
+    is_complete = {one.field for one in checks} == NEEDED
     return Verdict.PROVEN if is_complete and found == {Verdict.PROVEN} else Verdict.UNPROVEN
 
 
@@ -259,15 +260,12 @@ def read_record(raw: bytes, tool: str | None = None) -> Record:
     for number, line in enumerate(lines, 1):
         if line is None:
             unreadable.append(_unreadable(number, {"line"}))
-        elif line.get("outcome") not in [*_VERDICTS] or (
-            tool and _is_of_another(line, tool, names)
-        ):
+        elif not _has_a_verdict(line) or (tool and _is_of_another(line, tool, names)):
             others += 1
+        elif isinstance(claim := _claim_in(line), Claim):
+            claims.append((number, claim))
         else:
-            try:
-                claims.append((number, Claim.model_validate_json(json.dumps(line))))
-            except ValidationError as err:
-                unreadable.append(_unreadable(number, _fields_in(err)))
+            unreadable.append(_unreadable(number, claim))
         if len(claims) + len(unreadable) > MOST_CLAIMS:
             msg = f"the record has more than {MOST_CLAIMS} calls to check"
             raise RecordError(msg)
@@ -284,6 +282,18 @@ def _parsed(text: bytes) -> JsonObject | None:
         return None
     is_known = line.pop("schema", None) == "syn137.tool-call/v1"
     return line if is_known and line.get("outcome") in [*ExitClass] else None
+
+
+def _has_a_verdict(line: JsonObject) -> bool:
+    return line.get("outcome") in [*_VERDICTS]
+
+
+def _claim_in(line: JsonObject) -> Claim | set[str]:
+    """What it claims, or the fields that are wrong."""
+    try:
+        return Claim.model_validate_json(json.dumps(line))
+    except ValidationError as err:
+        return _fields_in(err)
 
 
 def _fields_in(err: ValidationError) -> set[str]:
@@ -337,7 +347,7 @@ def _compare(field: str, claimed: object, *said: object) -> Check:
 
 def _lowest(checks: Iterable[Check]) -> Check:
     order = (Verdict.CONTRADICTED, Verdict.UNPROVEN, Verdict.PROVEN)
-    return min(checks, key=lambda check: order.index(check.verdict))
+    return min(checks, key=lambda one: order.index(one.verdict))
 
 
 def compare(claim: Claim, evidence: Evidence, job: BuildJob) -> tuple[Check, ...]:
@@ -437,7 +447,7 @@ def _outcome(claim: Claim, job: BuildJob, result: BuildResult) -> Check:
     # The worker's word on both, as far as it repeats them.
     ended = (_compare("outcome", "done", *result.said("state")),)
     ended += (_compare("outcome", job.outcome, result.outcome),)
-    if bad := [check for check in ended if check.verdict is not Verdict.PROVEN]:
+    if bad := [one for one in ended if one.verdict is not Verdict.PROVEN]:
         return _lowest(bad)
     if not _is_supported(job, result):
         return _unproven("outcome", "the service's result does not support its own outcome")
@@ -472,20 +482,26 @@ def _cost(claim: Claim, result: BuildResult) -> Check:
 def _time(claim: Claim, result: BuildResult) -> Check:
     if result.finished_unix is None or result.wall_secs is None:
         return _unproven("time", _NOT_SAID)
-    overhead = result.overhead_secs or 0
-    # Never less than nothing: it must not make room for the others.
-    parts = (result.build_secs or 0, result.test_secs or 0, max(0, overhead))
-    if overhead < -_ROUNDING_S or sum(parts) > result.wall_secs + _ROUNDING_S:
+    whole = thousandths(result.wall_secs)
+    if not _fits_into(whole, result):
         return _unproven("time", "the parts of the job do not fit into the whole")
     # Two clocks can be apart, and still a call is as long on one as on the other.
-    if result.wall_secs > claim.seconds + _CALL_ROUNDING_S:
+    longest = thousandths(claim.seconds) + _CALL_ROUNDING_MS
+    if whole > longest:
         return _contradicted("time", "the service ran the job for longer than the call took")
-    ended = claim.at.timestamp()
-    earliest, latest = ended - claim.seconds - CLOCK_SLACK_S, ended + CLOCK_SLACK_S
-    began = result.finished_unix - result.wall_secs
-    if earliest <= began and result.finished_unix <= latest:
+    call_ended, job_ended = thousandths(claim.at.timestamp()), thousandths(result.finished_unix)
+    earliest, latest = call_ended - longest - CLOCK_SLACK_MS, call_ended + CLOCK_SLACK_MS
+    if earliest <= job_ended - whole and job_ended <= latest:
         return _proven("time")
     return _contradicted("time", "the service ran the job outside the time of the call")
+
+
+def _fits_into(whole: int, result: BuildResult) -> bool:
+    parts = (result.build_secs, result.test_secs, result.overhead_secs)
+    building, testing, overhead = (thousandths(part or 0) for part in parts)
+    # Never less than nothing: it must not make room for the others.
+    is_long = building + testing + max(0, overhead) > whole + _ROUNDING_MS
+    return overhead >= -_ROUNDING_MS and not is_long
 
 
 def _in_the_record(claim: Claim, record: Record, tool: str | None) -> Check:
@@ -569,10 +585,17 @@ def cleaned(proof: JobProof, clean: Callable[[str], str]) -> JobProof:
     """Every text that somebody else could have chosen. Verdicts, numbers and names stay."""
 
     def claim_of(claim: Claim) -> Claim:
-        names = ("job", "contract", "commit", "tool", "build_job", "place")
-        texts = {name: clean(getattr(claim, name) or "") or None for name in names}
-        inputs = claim.inputs.model_copy(update={"package": clean(claim.inputs.package)})
-        return claim.model_copy(update=texts | {"inputs": inputs})
+        return claim.model_copy(
+            update={
+                "job": clean(claim.job),
+                "contract": clean(claim.contract),
+                "commit": clean(claim.commit),
+                "tool": clean(claim.tool),
+                "build_job": clean(claim.build_job),
+                "place": claim.place and clean(claim.place),
+                "inputs": _Inputs.model_construct(package=clean(claim.inputs.package)),
+            }
+        )
 
     calls = tuple(
         call.model_copy(

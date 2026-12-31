@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from syn_recipe.loader import RecipeError
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
@@ -27,7 +27,14 @@ if TYPE_CHECKING:
 
 JOB_ID = r"^[0-9a-f]{32}$"
 COMMIT_ID = r"^[0-9a-f]{40}$"
-NotNegative = Annotated[float, Field(ge=0)]
+# No time here is longer, also since 1970. A number without a limit could not be counted.
+_LONGEST_S = 1e11
+# Rounded to thousandths once, when it is read. Then two that are written alike are alike, and
+# ``thousandths`` can add and compare them without the errors of fractions in base two.
+Seconds = Annotated[
+    float, Field(ge=-_LONGEST_S, le=_LONGEST_S), AfterValidator(lambda s: round(s, 3))
+]
+NotNegative = Annotated[Seconds, Field(ge=0)]
 # The service accepts results of up to 2 MiB, and adds little to them.
 MOST_ANSWER_BYTES = 4 * 1024 * 1024
 # Of the lines around the chunks of a body, and how many may follow the last chunk.
@@ -38,6 +45,10 @@ REQUEST_LIMIT_S = 20.0
 KNOWN_ANSWER, KNOWN_RESULT = 1, 1
 # A shorter one could be a part of an ordinary word, and then it cannot be removed from a text.
 SHORTEST_CREDENTIAL = 16
+
+
+def thousandths(seconds: float) -> int:
+    return round(seconds * 1000)
 
 
 class SettingsError(RecipeError):
@@ -96,7 +107,7 @@ class BuildResult(Named):
     build_secs: NotNegative | None = None
     test_secs: NotNegative | None = None
     # What is left of the whole time.
-    overhead_secs: float | None = None
+    overhead_secs: Seconds | None = None
     crates_compiled: Annotated[int, Field(ge=0)] | None = None
     # When the tests ended, in seconds since 1970, and how long that step took.
     finished_unix: NotNegative | None = None
