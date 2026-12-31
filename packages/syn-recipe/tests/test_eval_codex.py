@@ -456,6 +456,12 @@ def test_tokens_of_nobody_are_no_evidence(tmp_path: Path) -> None:
     assert (found.models, found.unreadable) == ({"m"}, 1)
 
 
+def test_a_turn_of_nobody_is_no_evidence(tmp_path: Path) -> None:
+    keep(tmp_path, "rollout-a.jsonl", {"type": "turn_context", "payload": {}}, CONTEXT, tokens(5))
+    found = codex_events.kept(tmp_path)
+    assert (found.models, found.unreadable) == ({"m"}, 1)
+
+
 def test_only_files_of_its_own_are_read(tmp_path: Path) -> None:
     real = keep(tmp_path / "elsewhere", "rollout-a.jsonl", CONTEXT)
     (tmp_path / "sessions").mkdir()

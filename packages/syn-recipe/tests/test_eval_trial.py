@@ -2914,6 +2914,12 @@ assert not git("remote").stdout and not os.path.exists("tests/fixed.txt")
             Outcome.INVALID,
             "ran claude-opus-5-6, other",
         ),
+        # Not declared, however little it did.
+        (
+            {"modelUsage": {"claude-opus-5-6": {"outputTokens": 9}, "other": {"outputTokens": 1}}},
+            Outcome.INVALID,
+            "ran claude-opus-5-6, other",
+        ),
         (
             {"modelUsage": {"claude-opus-5-6": {}, "claude-haiku-5-5": {"outputTokens": 9}}},
             Outcome.INVALID,
