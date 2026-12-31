@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.broker import is_named_like_a_secret
@@ -52,6 +52,10 @@ class Registration(Strict):
     binds: Literal["none", "workspace-commit"]
     # Names of variables of the operator that the tool gets, besides PATH.
     env: tuple[Name, ...] = ()
+    # The operator's word that no picture or video of this tool can show a secret: they cannot be
+    # searched for one, as text is. Which operation returns files is up to the contract, and the
+    # two have to agree.
+    may_return_files: StrictBool = False
 
     @model_validator(mode="after")
     def _holds_no_credential(self) -> Self:
@@ -80,6 +84,10 @@ class Grant:
     @property
     def builds(self) -> bool:
         return self.registration.binds == "workspace-commit"
+
+    def returns_files(self, operation: str) -> bool:
+        said = any(o.returns_files for o in self.contract.operations if o.name == operation)
+        return said and self.registration.may_return_files
 
     def env(self) -> dict[str, str]:
         names = ("PATH", *self.registration.env)
@@ -175,7 +183,18 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
     return Grant(asked.ref, tool, contract, registration)
 
 
+def _check_files(contract: ToolContract, registration: Registration) -> None:
+    returning = [o.name for o in contract.operations if o.returns_files]
+    if returning and not registration.may_return_files:
+        msg = f"{contract.id} {returning[0]}: returns files, which its registration does not allow"
+        raise NotSettledError(msg)
+    if registration.may_return_files and not returning:
+        msg = f"{contract.id}: is registered to return files, and no operation of it does"
+        raise NotSettledError(msg)
+
+
 def _check_runnable(tool: Tool, contract: ToolContract, registration: Registration) -> None:
+    _check_files(contract, registration)
     if not tool.manifest.command.startswith("./"):
         # It runs among the agent's files, and an interpreter could load a module from there.
         msg = f"{contract.id}: the command of a registered tool has to be a file in its folder"

@@ -33,6 +33,11 @@ def _parser() -> argparse.ArgumentParser:
         default="workspace-commit",
         help="workspace-commit: it builds the job's files; none: it only answers",
     )
+    add.add_argument(
+        "--may-return-files",
+        action="store_true",
+        help="you state that no picture or video of this tool can show a secret",
+    )
     start = sub.add_parser("run", help="run a command with the tools of a recipe's agent")
     start.add_argument("recipe", type=Path)
     start.add_argument("--agent", default="main")
@@ -65,6 +70,8 @@ def _register(args: argparse.Namespace) -> int:
         "binds": args.binds,
         "env": args.env,
     }
+    if args.may_return_files:
+        entry["may_return_files"] = True
     # JSON is YAML too, so this can be the whole registry or a part of one.
     tools = {tool.manifest.contract.id: entry}
     print(json.dumps({"schema": "syn137.tool-registry/v1", "tools": tools}, indent=2))
