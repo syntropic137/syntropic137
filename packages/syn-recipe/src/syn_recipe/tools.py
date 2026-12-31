@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, ExitCode, Retry
 from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
+from syn_recipe.tool_files import StoppedError, environment, wait_for
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from typing import IO
 
     from syn_recipe.loader import Tool
+    from syn_recipe.tool_files import Outbox
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _UNDECLARED = "the contract does not declare this exit code"
@@ -97,8 +99,12 @@ def call(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     starting: AbstractContextManager[object] | None = None,
+    outbox: Outbox | None = None,
 ) -> ToolResult:
-    """``starting`` is held while the process starts, and raises if it may not."""
+    """``starting`` is held while the process starts, and raises if it may not.
+
+    Only with an ``outbox`` does the tool learn of a place for files.
+    """
     argv = build_argv(tool, operation, inputs)
     contract = tool.manifest.contract
     assert contract is not None  # build_argv refused otherwise
@@ -122,20 +128,20 @@ def call(
                     stdin=subprocess.DEVNULL,
                     stdout=stdout,
                     cwd=cwd,
-                    env=env,
+                    env=environment(env, outbox),
                     start_new_session=True,
                 )
             except OSError as err:
                 return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
         try:
-            process.wait(timeout=contract.timeout_s)
-        except subprocess.TimeoutExpired:
+            wait_for(process, contract.timeout_s, outbox)
+        except StoppedError as err:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             # The remote side may still be working, so "try again" would be bad advice. What the
             # tool did say is no verdict, but it can name the job to inspect.
-            detail = f"no answer within {contract.timeout_s} s"
-            return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, detail, data=_answer(stdout))
+            data = _answer(stdout)
+            return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, str(err), data=data)
         data = _answer(stdout)
     code = process.returncode
     meaning = next(

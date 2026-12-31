@@ -10,6 +10,8 @@ import socket
 import sys
 import tempfile
 import threading
+import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from importlib import resources
 from pathlib import Path
@@ -22,14 +24,27 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from email.message import Message
     from io import BufferedIOBase
+    from typing import BinaryIO
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
 # A request names an operation and a few short inputs.
 _LONGEST_REQUEST = 64 * 1024
 _SILENCE_S = 30
+_CHUNK = 256 * 1024
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@dataclass(frozen=True)
+class Attachment:
+    """An answer that is the bytes of a file, already open. Whoever sends it closes it."""
+
+    file: BinaryIO
+    size: int
+
+
+type Answer = Callable[[JsonObject], tuple[int, JsonObject | Attachment]]
 
 
 class Server(ThreadingUnixStreamServer):
@@ -159,7 +174,7 @@ def _read_request(headers: Message, body: BufferedIOBase) -> JsonObject:
 class _Handler(BaseHTTPRequestHandler):
     """Hands every request to ``answer``, also one that cannot be read."""
 
-    answer: Callable[[JsonObject], tuple[int, JsonObject]]
+    answer: Answer
 
     def handle_one_request(self) -> None:
         try:
@@ -189,6 +204,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _say(self, request: JsonObject) -> None:
         self._is_answered = True
         status, said = self.answer(request)
+        if isinstance(said, Attachment):
+            self._send(status, said)
+            return
         body = json.dumps(said).encode()
         # The agent may have been stopped while its request ran.
         with contextlib.suppress(OSError):
@@ -196,6 +214,20 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+    def _send(self, status: int, said: Attachment) -> None:
+        """In parts, so that many clients need little memory. All parts share one time limit: a
+        client that reads slowly would otherwise hold up the end of the job."""
+        until, left = time.monotonic() + _SILENCE_S, said.size
+        with said.file, contextlib.suppress(OSError):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(said.size))
+            self.end_headers()
+            while left and (part := said.file.read(min(left, _CHUNK))):
+                self.connection.settimeout(max(0.001, until - time.monotonic()))
+                self.wfile.write(part)
+                left -= len(part)
 
     def log_message(self, format: str, *args: object) -> None:
         """The runner keeps its own record."""
@@ -206,10 +238,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def answering(
-    here: int, name: str, answer: Callable[[JsonObject], tuple[int, JsonObject]]
-) -> Iterator[None]:
-    """Answer JSON with JSON until the block ends, and then wait for what is still running.
+def answering(here: int, name: str, answer: Answer) -> Iterator[None]:
+    """Answer JSON until the block ends, and then wait for what is still running.
 
     ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
     """
