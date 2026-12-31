@@ -375,7 +375,17 @@ def test_of_a_link_to_nothing_only_the_link_goes(hooks: Path, tmp_path: Path) ->
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "record", ["none", "empty", "another's", "a link", "a directory", "a pipe", "a longer name"]
+    "record",
+    [
+        "none",
+        "empty",
+        "another's",
+        "a link",
+        "a hard link",
+        "a directory",
+        "a pipe",
+        "a longer name",
+    ],
 )
 def test_a_record_that_does_not_prove_it_deletes_nothing(
     hooks: Path, tmp_path: Path, record: str, caplog: pytest.LogCaptureFixture
@@ -390,6 +400,8 @@ def test_a_record_that_does_not_prove_it_deletes_nothing(
         owner.write_text("")
     elif record == "a link":
         owner.symlink_to("id-1")  # which says `ws-1`
+    elif record == "a hard link":
+        owner.hardlink_to(hooks / "owners/id-1")
     elif record == "a directory":
         owner.mkdir()
     elif record == "a pipe":

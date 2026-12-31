@@ -198,7 +198,9 @@ def _owner(places: _Places, workspace_id: str) -> str | None:
     except OSError:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        found = os.fstat(fd)
+        # With a second name it could be the record of another workspace.
+        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
             return None
         return os.read(fd, _LONGEST_NAME).decode(errors="replace")
     finally:
