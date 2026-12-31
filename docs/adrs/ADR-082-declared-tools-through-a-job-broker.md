@@ -102,6 +102,57 @@ the dashboard and an eval scorecard read that record. Neither parses the agent's
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
 
+### D7. A tool can return pictures and video, and the client fetches them
+
+An agent that builds something visual has to see it. The danger is the way into the workspace: the
+broker runs beside the platform's secrets, and an agent can put a link where the broker would write.
+So **the broker never writes into a workspace**. The client asks for each file by its digest over the
+job's socket, and writes it as the agent's own user.
+
+**Who may.** The operation says `returns_files: true` in the contract, and the operator registers the
+tool with `may_return_files: true`. The default for both is no. If they disagree, the phase is refused
+at dispatch. The operator's word means that no picture or video of this tool can show a secret. `clean`
+cannot search a picture, so D4's second line of defence is missing here.
+
+**What the tool gets.** A new empty directory in the job's own directory, named in `APSS_TOOL_FILES`.
+An operation without files never has this variable, even if the broker has it. The name and the rules
+are those of APS-V1-0005, section 5.5. Some rules here are stricter, and the numbers are ours.
+
+**What the broker takes**, after the tool has ended with a `pass` or a `fail`:
+
+| Rule | Value |
+|---|---|
+| Kind | Regular files with one name, opened without following a link and checked when open. No subdirectories |
+| Name | `[a-z0-9][a-z0-9._-]{0,63}`, with the ending of its type |
+| Type, by the first bytes | PNG, JPEG, WebM, MP4. Nothing is decoded. SVG and HTML are left out, because they can carry a program |
+| One call | 20 files, 16 MiB each, 64 MiB together |
+| One job | 256 MiB of different content |
+
+If one file breaks a rule, none is returned and `files_refused` says why. The verdict stays as it is.
+Without a `pass` or a `fail` there are no files either: the tool may have been stopped in the middle,
+or its report may be about another commit.
+
+**A tool that has not really ended.** The broker stops what is left of the tool's process group. A
+child can leave that group, so the check does not rely on it. The broker copies each file once, never
+more than one byte over the limit, and checks, names and sends only the copy. A file that changed
+meanwhile is refused.
+
+**A disk that fills up before the check.** The broker looks at the directory twice a second while the
+tool runs. At 128 MiB or 1000 entries it stops the tool, and the outcome is `unknown`. This does not
+cover what a tool writes elsewhere, or a file that it deleted and still writes to.
+
+**Record.** The files stay in the job's directory as `files/<sha256>`. The result and the call record
+have the same list: `name`, `type`, `size` and `digest`. So a reviewer sees what the agent was offered.
+
+**The socket.** The broker answers only for digests that a recorded call of this job returned. Any
+other request for a file is `refused` and counted. A file is sent in parts, and 30 seconds is the
+limit for all of them, so a client that reads slowly cannot hold up the end of the job.
+
+**What stays open to attack.** A picture can contain text that tries to steer whoever looks at it. The
+agent gains nothing, because its own code made the picture. For a judge it is untrusted material, like
+the diff. Whoever opens a video uses a decoder on bytes that an agent's code made. A page that shows
+these files has to send them with a fixed type and `nosniff`, and never from the platform's own origin.
+
 ## The first tool: a build service and its cache
 
 | Operation | Runs | The agent supplies | Bound by the broker |
@@ -155,7 +206,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), and the call record (4, without the scorecard). A
+before the start (2, without the connectors), the call record (4, without the scorecard), and files
+from a tool (D7). The eval runner's own protocol does not offer files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
@@ -173,3 +225,7 @@ not applied there yet: those stay what the phase says.
 
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.
+- D7 is built, and a security review of it is still to come. It has to settle three things: whether a
+  client that fetches is acceptable as the only way in, whether the types and limits are right, and
+  whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
+  today, if the operator says so.

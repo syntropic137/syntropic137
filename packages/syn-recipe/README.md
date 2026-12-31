@@ -103,6 +103,15 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   cannot read as one JSON object, for example with some thousand levels, is shown as empty and is
   neither a pass nor a fail, as for every tool. Its `pass` means that the call worked, so it never appears under `passed`. Its contract
   may not have an input named `repo` or `sha`: that would let an agent name a commit of others.
+- **A tool can return pictures and video**, if its operation says `returns_files: true` and you
+  register it with `--may-return-files`. With that flag you state that nothing it shows can be a
+  secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
+  files there, at most 20 of 16 MiB each and 64 MiB together, with names such as `home-1.png` and no
+  subdirectories. At 128 MiB or 1000 entries it is stopped while it runs. It has to finish writing before it ends. `files` in the answer has the name, type,
+  size, digest and `path` of each. The client puts them in a new directory beside itself, or in
+  `TMPDIR` if it cannot write there, and never in the project. If one file breaks a rule, `files` is
+  empty and `files_refused` says why. The verdict stays the same. `NEW_DIRECTORY/files` keeps the
+  bytes under their SHA-256, at most 256 MiB for a job.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
   could not be read, with what the build cost. **`job.json`** has the
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
@@ -146,6 +155,9 @@ What it does not do yet:
 - It trusts what the operator registers. A pattern in the contract is matched against what the agent
   sends, without a time limit, so it may not be one that backtracks, such as `(a+)+`.
 - `passed` means that the tests in the final files passed. The agent may have changed those tests.
+- `syn-recipe call` and the eval runner's own `build` client offer a tool no place for files.
+- A request for a returned file is not in `calls.jsonl`, unless it is refused. The call that returned
+  the file is.
 
 ## Launch an agent
 
