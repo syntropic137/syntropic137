@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -89,6 +90,30 @@ async def test_the_container_sees_it_read_only_beside_the_workspace(tmp_path: Pa
     (here / "bundle").mkdir()
     await backend.adapter.destroy(handle)
     assert backend.left() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("chosen", "recipe_hooks", "made"),
+    [
+        (None, True, [str(WORKSPACE_TMPDIR)]),
+        ("/workspace/other", True, ["/workspace/other", str(WORKSPACE_TMPDIR)]),
+        ("/workspace/other", False, ["/workspace/other"]),
+    ],
+)
+async def test_the_hooks_temporary_directory_exists_whatever_the_agents_is(
+    tmp_path: Path, chosen: str | None, recipe_hooks: bool, made: list[str]
+) -> None:
+    backend = _Backend(tmp_path)
+    config = IsolationConfig(
+        execution_id="e",
+        workspace_id="ws-1",
+        recipe_hooks=recipe_hooks,
+        environment={"TMPDIR": chosen} if chosen else {},
+    )
+    await backend.adapter.create(config)
+    (call,) = backend.provider.execute.call_args_list
+    assert shlex.split(call.args[1]) == ["mkdir", "-p", *made]
 
 
 @pytest.mark.unit

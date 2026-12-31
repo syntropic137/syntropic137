@@ -235,7 +235,8 @@ async def _require_an_answer(workspace: ManagedWorkspace, search_path: str) -> N
     if said.exit_code != 0:
         msg = "the workspace cannot reach the tools of its recipe from inside"
         raise RecipeUnavailableError(msg)
-    script = 'PATH=$1; command -v tool; [ "$(command -v tool)" = "$2/tool" ]'
+    # The file, not how its path is written.
+    script = 'PATH=$1; command -v tool; [ "$(command -v tool)" -ef "$2/tool" ]'
     ask = ["sh", "-c", script, "sh", search_path, _IN_WORKSPACE]
     said = await workspace.execute(ask, timeout_seconds=_PROBE_LIMIT_S)
     if said.exit_code != 0:

@@ -176,6 +176,70 @@ async def test_the_hooks_of_its_recipe_go_with_a_dir_and_no_others(
     assert [path.name for path in hooks.iterdir()] == ["ws-other"]
 
 
+def _marked_with_hooks(base: Path, tmp_path: Path) -> tuple[Path, Path]:
+    """A proven workspace whose delete is still to come, and the hooks of its recipe."""
+    ws = _workspace(base, "ws-hooks", tmp_path)
+    found = ws.lstat()
+    claimed = claim_workspace_dir(str(ws))
+    marked = authorize_and_mark(claimed, "ws-hooks", (found.st_dev, found.st_ino), now=time.time())
+    hooks = base / RECIPE_HOOKS_DIRNAME / "ws-hooks" / "bundle"
+    hooks.mkdir(parents=True)
+    return Path(marked), hooks
+
+
+@pytest.mark.parametrize("last_look", ["a mount", "no answer"])
+async def test_hooks_stay_if_the_last_judgment_keeps_the_dir(
+    base: Path, tmp_path: Path, last_look: str
+) -> None:
+    """A container may be running with them, and would lose them."""
+    marked, hooks = _marked_with_hooks(base, tmp_path)
+    looks: list[int] = []
+
+    async def containers() -> list[ContainerMounts]:
+        looks.append(1)
+        if len(looks) < 3:
+            return []  # as the pass opens, and as the delete is resumed
+        if last_look == "no answer":
+            raise OSError("no answer from the container runtime")
+        return [ContainerMounts("late0000001", (f"{HOST_BASE}/{marked.name}",))]
+
+    reclaimer = _reclaimer(base)
+    reclaimer.list_containers = containers
+    result = await reclaimer.run_once()
+    expected = RetainedReason.MOUNTED if last_look == "a mount" else RetainedReason.UNREADABLE
+    assert _reason(result, "ws-hooks") is expected
+    assert len(looks) == 3
+    assert marked.is_dir()
+    assert hooks.is_dir()
+
+
+@pytest.mark.parametrize("stop", ["an error", "out of time"])
+async def test_hooks_stay_until_the_whole_dir_is_deleted(
+    base: Path, tmp_path: Path, stop: str
+) -> None:
+    marked, hooks = _marked_with_hooks(base, tmp_path)
+    reclaimer = _reclaimer(base)
+    real = reclaimer.delete_tree
+
+    def halfway(path: str, identity: tuple[int, int], deadline: float) -> bool:
+        (Path(path) / "repos/app/README.md").unlink()
+        if stop == "an error":
+            raise PermissionError(13, "Permission denied", path)
+        return False
+
+    reclaimer.delete_tree = halfway
+    result = await reclaimer.run_once()
+    assert result.reclaimed == ()
+    assert marked.is_dir()
+    assert hooks.is_dir()
+
+    # The same directory, when it is really gone.
+    _git(marked / "repos/app", "checkout", "README.md")
+    reclaimer.delete_tree = real
+    assert (await reclaimer.run_once()).reclaimed == ("ws-hooks",)
+    assert not hooks.parent.exists()
+
+
 async def test_a_fresh_mtime_does_not_hold_a_settled_dir(base: Path, tmp_path: Path) -> None:
     """Eligibility is the terminal event, never file times (G3)."""
     ws = _workspace(base, "ws-touched", tmp_path)

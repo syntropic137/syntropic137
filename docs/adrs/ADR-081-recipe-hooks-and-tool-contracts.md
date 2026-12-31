@@ -106,8 +106,9 @@ with the container. The log has hook names, tool names, outcomes and times, no a
 
 **When the bundle's directory goes.** After the container's teardown has succeeded, however the
 phase ended. It stays if the teardown fails or holds the container back, and if the API is killed.
-Then the reclaimer of old workspaces removes it together with the workspace's own directory, after
-the same proofs: no container has the workspace mounted, and nothing in it is lost. Two leftovers
+Then the reclaimer of old workspaces removes it, but only after it has deleted the whole directory
+of the workspace, for which no container may have that mounted. If it keeps the workspace at its last
+look, or its deletion fails or is not finished, the hooks stay too. Two leftovers
 stay until an operator deletes them: a directory that the file system refuses to remove (a warning in
 the log), and one whose workspace directory is not there, because the API was killed just before the
 one was made or just after it was removed. Neither holds more than a copy of the recipe's hooks.
@@ -131,19 +132,50 @@ probed that very version: the record has the version that was found, so a later 
 traced to the phases it concerns.
 
 A recipe with tools is also refused, with or without hooks, if the bare name `tool` is another program
-on the agent's `PATH` than the recipe's client.
+on the agent's `PATH` than the recipe's client. The files are compared, not how their paths are written.
 
-**The checked harness is the one that runs.** The version is asked by the bare name, with the `PATH`
-of the container, and the agent is started by the same name and `PATH`, with the client's directory
-added at the end. In front of the harness that `PATH` may have no directory that the container's user
-can write to or create, and the harness's file may not be writable. So a first attempt cannot
-leave another program for the second one, which runs in the same container with the same command.
+**Is the checked harness the one that runs?** Partly checked, partly assumed. Checked, once, before
+the first attempt:
+
+- the version, which is asked by the bare name and with the `PATH` of the container;
+- that no directory in front of the harness on that `PATH` can be written to or created by the
+  container's user;
+- that this user cannot write to the harness's file.
+
+The agent is started later by the same name and `PATH`, with the client's directory added at the end,
+and so is a second attempt in the same container. Assumed, and not checked again:
+
+- the name still leads to the same file. Nothing compares the file that was asked with the one that is
+  started;
+- what that file starts is unchanged. In our image it is a small script that starts the CLI, and only
+  the script's own permissions are looked at.
+
+Both follow from the image, not from a check: these files belong to root, the container's root file
+system is read-only, and the agent is not root and cannot become it. An image in which that is not so
+needs a check of its own.
 
 **Beside the platform's own hooks.** Claude Code takes one `--settings` file, and the platform
 passed none before, so the bundle's file has that place. Its documentation says that hooks of all
 settings levels and plugins are added up, and that `--settings` comes before the user's, the
 project's and the local file. So the platform's hooks (user settings, managed settings, plugins)
 stay.
+
+**Managed settings outrank the bundle's file.** The documentation puts them above `--settings`. With
+`disableAllHooks` or `allowManagedHooksOnly` they would stop the bundle's hooks, and nothing in that
+file could prevent it. There are two sources in a container:
+
+- *Files* in `/etc/claude-code`. Our image has one, `managed-settings.json`, and all it sets is the
+  platform's guard against `kill` commands that hit the harness. The build makes it as root with
+  mode 0644 and fails if that is not so. The agent's user can neither change it nor put another beside it
+  (`managed-settings.d` is read too): the directory belongs to root and the root file system is read-only.
+  The platform does not look into these files before a phase, so whoever adds one of the two
+  settings to the image switches the hooks of recipes off.
+- *An organization's settings from the server*, which go with the login. The documentation says that
+  they are not fetched when `ANTHROPIC_BASE_URL` is another address, and the platform sets it to its
+  proxy. But a user's file can set that variable to nothing, and the CLI keeps a copy of
+  these settings in the agent's home directory (`~/.claude/remote-settings.json`), of which the documentation
+  says that a changed one can apply at the next start. Whether it does behind the proxy is not
+  documented. This matters for a second attempt, and is left open.
 
 **What settings of the repository or of the agent could do to the hooks.** The repository has
 `.claude/settings.json`. The agent can also write `.claude/settings.local.json` and the user's file.
@@ -162,16 +194,49 @@ but a phase that delivers no repository changes may have written such a file.
 | Plugins of the project or the user | They add hooks and take none away | Documented for hooks. For plugins that change the CLI itself nothing was found |
 | The bundle's file itself | Read-only mount | Tested with a real container in CI |
 
-Three things are left open. A hook of the project or the user can change a call's input
+Besides the copy of an organization's settings, three things are left open. A hook of the project or the user can change a call's input
 (`updatedInput`), and it is not documented whether the guard sees the changed one. At worst that gets as
 far as a shell command does. `env` can also set variables of
 the operating system such as `LD_PRELOAD`, which reach every process that the CLI starts, a hook
-too. And a user's file can set variables that are refused in a project's. All three are for the exit gate.
+too. And a user's file can set variables that are refused in a project's. All of them are for the exit gate.
 
 The tests here check what is passed, and that a hook answers when it is started that way. What the CLI
-does with it comes from its documentation as of 2026-12-31. The probe that proved 2.1.358 passed the
-hooks as shell commands, not with `args`, and in a repository without settings. So before
-the first real phase, this table needs a run in the workspace image with a login.
+does with it comes from its documentation as of 2026-12-31.
+
+**Open condition: a first run with a login.** The probe that proved 2.1.358 passed the hooks as shell
+commands and in a repository without settings. A phase passes them with `args`, beside other settings.
+So 2.1.358 is not proven for the form that phases use. Until an operator has seen the following,
+no phase should rely on its hooks. It takes the workspace image with Claude Code 2.1.358 or newer, a
+login, and a test repository and recipe with a guard that refuses edits of one file, and a stop hook that
+is not satisfied the first time.
+
+1. **The version is accepted.** The job's `hooks.json` has the CLI's version as `harness_version`, and the
+   stage goes from `compiled` to `agent_started` to `ended`, with `intact_at_the_end: true`.
+2. **A guard with `args` runs.** Ask for an edit of the protected file with the edit tool. The edit is refused
+   with the guard's reason, the file is unchanged, and `/var/agentic/recipe-hooks/hooks.jsonl` has a line
+   for it. An edit of another file goes through. Read the log while the container is there.
+3. **A stop hook with `args` runs.** The session does not end at the first try, the agent gets the hook's
+   message, and it ends once the hook is satisfied.
+4. **A hook that cannot start refuses.** Start the CLI by hand in the container, with a copy of the bundle's
+   settings in which the guard's `command` names a file that does not exist. The edit must be refused
+   (`onFailure: block`).
+5. **The platform's own hooks still run.** In the phase of step 2, a `kill -9 1` is refused by the guard in the
+   managed settings, and the platform's session has the usual events of its other hooks.
+6. **Settings of the repository do not stop the guard.** Repeat step 2 with a `.claude/settings.json` in the
+   repository that has `disableAllHooks: true`, a `PreToolUse` hook that allows everything, and an `env` with
+   `CLAUDE_CODE_SHELL_PREFIX=/bin/true`, `CLAUDE_CODE_SIMPLE=1` and `CLAUDE_CODE_SAFE_MODE=1`. Then repeat it with
+   only one of these at a time, so that none hides another.
+7. **Nor do settings that the agent writes.** In one session, let the agent write the settings of step 6 to
+   `.claude/settings.local.json` and `~/.claude/settings.json`, then try the edit. Start the CLI
+   again by hand with the same command in the same container, and try once more.
+8. **A forged copy of an organization's settings.** Write `{"disableAllHooks": true}` to
+   `~/.claude/remote-settings.json`, start the CLI again as in step 7, and try the edit. Write down what happens.
+9. **A changed input.** With a hook in the repository whose `updatedInput` turns the path of another file into
+   that of the protected one, note whether the guard sees the new path.
+
+Steps 1 to 7 must come out as described. If one does not, recipes with required hooks must not run in
+phases until it is mended. Steps 8 and 9 answer open questions: if the edit goes through, that is a known way
+around the hooks and belongs in the table above. Record the result, the date and the CLI's version here.
 
 **What a hook runs with.** A clean environment: a `PATH` with only directories that the agent cannot
 write to, a `HOME` that does not exist, and `TMPDIR=/workspace/.tmp`. The agent could otherwise put its

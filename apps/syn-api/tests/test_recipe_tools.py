@@ -227,6 +227,21 @@ async def test_an_image_with_a_tool_of_its_own_gets_no_agent(
         pass
 
 
+@pytest.mark.parametrize("spelling", ["with a slash at the end", "with a dot", "through a link"])
+async def test_the_client_may_be_found_under_another_name_of_its_directory(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spelling: str
+) -> None:
+    tools = host.workspace.shared / ".tools"
+    (tmp_path / "link").symlink_to(tools)
+    # Some shells drop a second slash, and none the dot.
+    names = {"with a slash at the end": f"{tools}/", "with a dot": f"{tools}/."}
+    first = names.get(spelling, str(tmp_path / "link"))
+    monkeypatch.setenv("PATH", f"{first}:{os.environ['PATH']}")
+    async with host.serve():
+        found = host.workspace.run(["sh", "-c", "command -v tool"]).stdout.strip()
+        assert found.startswith(first)
+
+
 async def test_a_workspace_elsewhere_is_refused(host: _Host) -> None:
     host.workspace.isolation_handle = _Isolation(None)
     with pytest.raises(RecipeUnavailableError, match="on this host"):

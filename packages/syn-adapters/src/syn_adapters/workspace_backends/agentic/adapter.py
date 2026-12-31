@@ -485,7 +485,13 @@ class AgenticIsolationAdapter:
                 f"Workspace provisioning failed for execution {config.execution_id}: {exc}"
             ) from exc
 
-        await self._ensure_tmpdir(workspace_obj, environment, config.execution_id)
+        # Hooks have theirs, whatever the agent's is.
+        await self._ensure_tmpdir(
+            workspace_obj,
+            environment,
+            config.execution_id,
+            also=() if hooks is None else (_EXECUTABLE_TMPDIR,),
+        )
 
         # Store for later operations
         self._workspaces[workspace_obj.id] = workspace_obj  # type: ignore[arg-type]  # Workspace vs AgenticWorkspace adapter boundary
@@ -506,7 +512,11 @@ class AgenticIsolationAdapter:
         )
 
     async def _ensure_tmpdir(
-        self, workspace: object, environment: Mapping[str, str], execution_id: str
+        self,
+        workspace: object,
+        environment: Mapping[str, str],
+        execution_id: str,
+        also: tuple[str, ...] = (),
     ) -> None:
         """Create the workspace's TMPDIR before anything runs in it (PC-120).
 
@@ -524,8 +534,9 @@ class AgenticIsolationAdapter:
         a provisioning failure: a workspace whose TMPDIR cannot be made would
         fail later, with a far worse message.
         """
-        tmpdir = environment.get("TMPDIR")
-        if not tmpdir:
+        # Each once, in this order.
+        wanted = tuple(dict.fromkeys(d for d in (environment.get("TMPDIR"), *also) if d))
+        if not wanted:
             return
         # The container exists and no caller holds a handle to it yet, so
         # nobody else can reap it: every way out of here but success - a
@@ -533,7 +544,7 @@ class AgenticIsolationAdapter:
         try:
             result = await self._provider.execute(
                 workspace,  # type: ignore[arg-type]  # Workspace vs AgenticWorkspace adapter boundary
-                shlex.join(["mkdir", "-p", tmpdir]),
+                shlex.join(["mkdir", "-p", *wanted]),
             )
         except BaseException:
             await self._reap_unregistered(workspace, execution_id)
@@ -542,7 +553,7 @@ class AgenticIsolationAdapter:
             await self._reap_unregistered(workspace, execution_id)
             raise WorkspaceProvisionError(
                 f"Workspace provisioning failed for execution {execution_id}: "
-                f"could not create TMPDIR {tmpdir} (exit {result.exit_code}): "
+                f"could not create TMPDIR {' '.join(wanted)} (exit {result.exit_code}): "
                 f"{(result.stderr or result.stdout or '').strip()[:300] or 'no output'}"
             )
 
