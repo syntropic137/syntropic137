@@ -365,6 +365,13 @@ def write_recipe(root: Path, case: Case) -> None:
     script.chmod(0o755)
 
 
+def _reply(harness: Harness, printed: str) -> str:
+    """Only what the agent itself said counts. An error message is not a reply."""
+    if harness is Harness.CODEX:
+        return codex_events.printed(io.BytesIO(printed.encode())).answer
+    return printed
+
+
 def run_case(
     harness: Harness, model: str | None, case: Case, keep: Path, model_url: str
 ) -> Outcome:
@@ -409,10 +416,7 @@ def run_case(
     )
     log_file = state / "hooks.jsonl"
     log = log_file.read_text() if log_file.exists() else ""
-    # Only what the agent itself said counts. An error message is not a reply.
-    reply = result.stdout
-    if harness is Harness.CODEX:
-        reply = codex_events.printed(io.BytesIO(reply.encode())).answer
+    reply = _reply(harness, result.stdout)
     outcomes = logged_outcomes(log, str(case.hook["event"]))
     passed = (
         result.returncode == 0 and outcomes is not None and case.check(workspace, reply, outcomes)
