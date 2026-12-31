@@ -102,6 +102,94 @@ the dashboard and an eval scorecard read that record. Neither parses the agent's
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
 
+### D7. A tool can return pictures and video, and the client fetches them
+
+An agent that builds something visual has to see it. The danger is the way into the workspace: the
+broker runs beside the platform's secrets, and an agent can put a link where the broker would write.
+So **the broker never writes into a workspace**. The client asks for each file by its digest over the
+job's socket, and writes it as the agent's own user.
+
+**Who may.** The operation says `returns_files: true` in the contract, and the operator registers the
+tool with `may_return_files: true`. The default for both is no. If they disagree, the phase is refused
+at dispatch. The operator's word means that no picture or video of this tool can show a secret. `clean`
+cannot search a picture, so D4's second line of defence is missing here.
+
+**What the tool gets.** A new empty directory in the job's own directory, named in `APSS_TOOL_FILES`.
+An operation without files never has this variable, even if the broker has it. The name and the rules
+are those of APS-V1-0005, section 5.5. Some rules here are stricter, and the numbers are ours.
+
+**What the broker takes**, whatever the verdict is, because a picture of a failed check is useful:
+
+| Rule | Value |
+|---|---|
+| Kind | Regular files with one name, opened without following a link and checked when open. No subdirectories |
+| Name | `[a-z0-9][a-z0-9._-]{0,63}`, with the ending of its type |
+| Type, by the first bytes and by the name | PNG, JPEG, WebM, MP4. Nothing is decoded. SVG and HTML are left out, because they can carry a program |
+| One call | 20 files, 16 MiB each, 64 MiB together |
+| One job | 256 MiB of different content |
+
+If one file breaks a rule, none is returned. The verdict stays as it is. After a timeout, and after a
+tool that was stopped or killed, there are none either. A stdout that is not JSON costs the verdict
+but not the files. A build whose report is about another commit has no verdict, and its files are still
+returned. They prove nothing about the commit of the agent, and neither do any others.
+
+**The outcome** is a value of its own, `returned_files`, beside what the tool said. It is
+`{"files": [...]}`, possibly with no file, or `{"refused": "WHY"}`. An operation that returns files
+always has it, in the answer and in the call record, also if the call was refused before the tool ran.
+An unknown tool or operation has none. What the client could not fetch is no part of the outcome: it
+lists such files without a `path`, and says why in `files_error`.
+
+**Only a job takes files.** `syn-recipe call` and the eval runner have no place for them. They refuse
+such an operation, and do not run it and lose the files. The eval runner does so before any session.
+
+**A tool that has not really ended.** A process that goes on could change a file between the check and
+the delivery, and it can leave the group and the session of the tool. So a tool that may return files
+is started by a small program, the keeper (`runtime/tool_keeper.py`). On Linux the keeper adopts every
+orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills what is left until it
+has no child any more. **Proof of this is only the keeper's own exit status, which the kernel gives the
+broker.** What comes through the pipe between them is no proof, because the tool could write there: it
+only tells the exit code and the time, and with anything unexpected in it there is no verdict. The
+broker waits until the keeper goes by itself. If it has to stop it, there are no files. **On any other
+system nobody can say this, so no files are returned there, and the outcome says why.** A tool that
+returns no files is started as before. The keeper also says when the tool ended.
+Only that counts for the timeout, and not when the broker came to look. The time runs from before the
+keeper starts, so what the keeper needs to start is part of it.
+
+**What may still run.** If the keeper itself had to be killed, or was killed by the tool, the broker
+kills the group of the tool. A process that left this group is then adopted by nobody who ends it, and
+goes on for as long as it likes, also after the job. The same is true where the keeper cannot adopt.
+The files of that call are refused. Such a process is the same user, so it could still write into the
+directory of the job, and spoil the files of another call. What it writes there is not given out: see
+below, what is checked is what is sent.
+
+**What is given out** is what was checked. The broker copies each file once, never more than one byte
+over the limit, and checks and names only the copy. Before it sends one, it copies it again to a file
+without a name, and compares the digest of that. If the kept file has changed, the request is refused.
+
+**A disk that fills up before the check.** The broker looks at the directory twice a second while the
+tool runs. At 128 MiB or 1000 entries it stops the tool, and the outcome is `unknown`. This does not
+cover what a tool writes elsewhere, or a file that it deleted and still writes to. A directory of a
+call that cannot be deleted afterwards does not count for the limit of the job either.
+
+**Record.** The files stay in the job's directory as `files/<sha256>`. The result and the call record
+have the same outcome, with `name`, `type`, `size` and `sha256` of each file. So a reviewer sees what
+the agent was offered.
+
+**The socket.** The broker answers only for digests that a recorded call of this job returned. Any
+other request for a file is `refused` and counted. A file is sent in parts, and 30 seconds is the
+limit for all of them, so a client that reads slowly cannot hold up the end of the job.
+
+**What stays open to attack.** The tool runs as the same user as the broker. The rules above hold
+against a tool that leaves something running, and against the code of an agent that it runs. They do
+not hold against a program that attacks the broker itself, for example as a debugger, or that lets a
+service outside of the job, such as a container engine, write for it. Such a tool must not be registered
+with files.
+
+A picture can contain text that tries to steer whoever looks at it. The
+agent gains nothing, because its own code made the picture. For a judge it is untrusted material, like
+the diff. Whoever opens a video uses a decoder on bytes that an agent's code made. A page that shows
+these files has to send them with a fixed type and `nosniff`, and never from the platform's own origin.
+
 ## The first tool: a build service and its cache
 
 | Operation | Runs | The agent supplies | Bound by the broker |
@@ -170,7 +258,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), and the call record (4, without the scorecard). A
+before the start (2, without the connectors), the call record (4, without the scorecard), and files
+from a tool (D7). The eval runner refuses an operation that returns files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
@@ -188,3 +277,7 @@ not applied there yet: those stay what the phase says.
 
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.
+- D7 is built, and a security review of it is still to come. It has to settle three things: whether a
+  client that fetches is acceptable as the only way in, whether the types and limits are right, and
+  whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
+  today, if the operator says so.

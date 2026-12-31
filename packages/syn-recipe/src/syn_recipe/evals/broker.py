@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from syn_recipe.evals.trees import Exact
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.tool_files import Outbox
 
 # Names and values that go into a call, without what the broker fills in itself.
 type Inputs = tuple[tuple[str, str], ...]
@@ -98,6 +99,7 @@ class Builder:
         commit: str,
         keep: Callable[[ToolResult], None] | None = None,
         door: Door | None = None,
+        outbox: Outbox | None = None,
     ) -> ToolResult:
         """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
@@ -113,6 +115,7 @@ class Builder:
                 cwd=self.checkout,
                 env=self.env,
                 starting=door.held() if door else None,
+                outbox=outbox,
             )
             self.times.append((started, time.monotonic()))
             self.unchanged()
@@ -218,6 +221,8 @@ class Submission:
     door: Door = field(default_factory=Door)
     # Where to read exactly the files to commit, if not in the workspace itself.
     copied: Callable[[], AbstractContextManager[Exact]] | None = None
+    # Where this one build may leave files.
+    outbox: Outbox | None = None
 
     def end(self) -> None:
         self.door.close(RequestRefusedError("the job is over"))
@@ -500,7 +505,13 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
                 # Without the door too, this saves a checkout.
                 msg = "the trial is over"
                 raise RequestRefusedError(msg)
-            return builder.build(operation, submission.inputs, commit, door=submission.door)
+            return builder.build(
+                operation,
+                submission.inputs,
+                commit,
+                door=submission.door,
+                outbox=submission.outbox,
+            )
     except BadFilesError as err:
         raise RequestRefusedError(builder.clean(str(err))) from err
     except InvalidCallError as err:

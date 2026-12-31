@@ -24,6 +24,7 @@ from syn_recipe.evals.broker import (
     without,
 )
 from syn_recipe.evals.sockets import answering, install_client
+from syn_recipe.jobs.files import Files, Returned
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -33,8 +34,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from syn_recipe.evals.broker import Builder, Submission
+    from syn_recipe.evals.sockets import Attachment
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.tool_files import Outbox
 
 # What a build says about its own cost. For the record, not for the agent.
 _COST = ("build_secs", "crates_compiled")
@@ -43,6 +46,9 @@ _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
 _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
+_NO_SUCH_FILE = "no call of this job returned that file, or it is not the same any more"
+_NOT_COLLECTED = Returned(refused="the broker failed")
+_NOT_STARTED = Returned(refused="the tool did not run")
 
 
 def _worst(how: JsonValue) -> int:
@@ -59,6 +65,16 @@ def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     if "unfinished_tests" in data:
         listed["unfinished_tests"] = [clean(name) for name in as_texts(data["unfinished_tests"])]
     return listed
+
+
+def _files_in(returned: Returned | None) -> JsonObject:
+    """The same for the agent and the record. Nothing for a tool that returns no files."""
+    return {"returned_files": returned.as_json()} if returned else {}
+
+
+def _withheld(returned: Returned | None) -> Returned | None:
+    """After all none, for a tool that may return files."""
+    return _NOT_COLLECTED if returned else None
 
 
 @dataclass
@@ -156,9 +172,12 @@ class Desk:
     passed: dict[str, list[str]] = field(default_factory=dict)
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
+    # What the tools returned besides their answers.
+    files: Files = field(init=False)
     _writing: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
+        self.files = Files(self.record.parent / "files")
         for builder in self.builders.values():
             builder.unchanged = partial(self._still_good, builder.unchanged)
 
@@ -179,28 +198,41 @@ class Desk:
         if self.broken:
             raise self.broken
 
-    def answer(self, request: JsonObject) -> tuple[int, JsonObject]:
+    def answer(self, request: JsonObject) -> tuple[int, JsonObject | Attachment]:
         if not request:
             return 200, {"tools": self._menu()}
+        if found := self._file(request):
+            return 200, found
         ask = Ask.read(request)
         started = time.monotonic()
-        if problem := self._problem(ask):
-            result = self._refused(ask, problem)
-            # Such a request may hold anything the agent likes, so it is only counted.
-            asked: JsonObject = {}
+        asked: JsonObject = {}
+        returned: Returned | None = None
+        # A refused request may hold anything the agent likes, so it is only counted.
+        if "file" in request:
+            result = self._refused(ask, _NO_SUCH_FILE)
+        elif problem := self._problem(ask):
+            result, returned = self._refused(ask, problem), self._not_started(ask)
         else:
-            result = self._carry_out(ask)
+            result, returned = self._with_files(ask)
             asked = {"tool": ask.ref, "operation": ask.operation, "inputs": dict(ask.inputs)}
         try:
-            self._write(asked, result, time.monotonic() - started)
+            self._write(asked | _files_in(returned), result, time.monotonic() - started)
         except OSError as err:
             # A verdict that is not on record does not count.
             self._stop(err)
-            result = self._failed(ask)
+            result, returned = self._failed(ask), _withheld(returned)
+        if returned:
+            self.files.offer(returned)
         if result.outcome is ExitClass.PASS and ask.ref in self.builders:
             about = ask.in_words()
             self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
-        return 200, self._shown(ask.ref, result)
+        return 200, self._shown(ask.ref, result) | _files_in(returned)
+
+    def _file(self, request: JsonObject) -> Attachment | None:
+        """Bytes that a call of this job returned. Not on record, as the call itself names them."""
+        if self.broken or {*request} != {"file"}:
+            return None
+        return self.files.find(as_text(request["file"]))
 
     def _menu(self) -> JsonObject:
         menu: JsonObject = {}
@@ -208,7 +240,10 @@ class Desk:
             operations: JsonObject = {}
             for op in grant.contract.operations:
                 takes: list[JsonValue] = [*sorted({*op.input.properties} - BOUND)]
-                operations[op.name] = {"takes": takes, "about": op.description}
+                about: JsonObject = {"takes": takes, "about": op.description}
+                if grant.returns_files(op.name):
+                    about["returns_files"] = True
+                operations[op.name] = about
             menu[ref] = operations
         return menu
 
@@ -233,14 +268,31 @@ class Desk:
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _carry_out(self, ask: Ask) -> ToolResult:
+    def _not_started(self, ask: Ask) -> Returned | None:
+        """The outcome of an operation that returns files is always there. Others have none."""
+        grant = self.grants.get(ask.ref)
+        return _NOT_STARTED if grant and grant.returns_files(ask.operation) else None
+
+    def _with_files(self, ask: Ask) -> tuple[ToolResult, Returned | None]:
+        """Also what the tool left, if both its contract and its registration allow files."""
+        if not self.grants[ask.ref].returns_files(ask.operation):
+            return self._carry_out(ask), None
+        try:
+            with self.files.receiving() as drop:
+                result = self._carry_out(ask, drop.outbox)
+                return result, _NOT_COLLECTED if self.broken else drop.taken()
+        except Exception as err:
+            self._stop(err)
+            return self._failed(ask), _NOT_COLLECTED
+
+    def _carry_out(self, ask: Ask, outbox: Outbox | None = None) -> ToolResult:
         if self.broken:
             # What the operator installed cannot be trusted any more, and that is not only one tool.
             return self._failed(ask)
         try:
             if ask.ref not in self.builders:
-                return self._call(ask)
-            submission = replace(self.submission, inputs=ask.inputs)
+                return self._call(ask, outbox)
+            submission = replace(self.submission, inputs=ask.inputs, outbox=outbox)
             return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
             return self._refused(ask, str(err))
@@ -248,7 +300,7 @@ class Desk:
             self._stop(err)
             return self._failed(ask)
 
-    def _call(self, ask: Ask) -> ToolResult:
+    def _call(self, ask: Ask, outbox: Outbox | None) -> ToolResult:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
         grant = self.grants[ask.ref]
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
@@ -260,6 +312,7 @@ class Desk:
                 cwd=Path(empty),
                 env=grant.env(),
                 starting=self.submission.door.held(),
+                outbox=outbox,
             )
             self._still_good(grant.check)
         return result

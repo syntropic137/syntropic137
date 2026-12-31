@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import re
-import signal
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -14,6 +11,7 @@ from typing import TYPE_CHECKING
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, ExitCode, Retry
 from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
+from syn_recipe.tool_files import StoppedError, start
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -22,6 +20,7 @@ if TYPE_CHECKING:
     from typing import IO
 
     from syn_recipe.loader import Tool
+    from syn_recipe.tool_files import Outbox
 
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _UNDECLARED = "the contract does not declare this exit code"
@@ -81,6 +80,17 @@ def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[s
     return (command, *tool.manifest.args, *filled)
 
 
+def refuse_files(tool: Tool, operation: str) -> None:
+    """For whoever has no place for files. The tool would run, and its files would be lost."""
+    contract = tool.manifest.contract
+    if contract and any(o.returns_files for o in contract.operations if o.name == operation):
+        msg = (
+            f"{operation} returns files, and only a job can take them: use it with "
+            "`python -m syn_recipe.jobs run`, or in a workflow phase that names a recipe"
+        )
+        raise InvalidCallError(msg)
+
+
 def _answer(stdout: IO[bytes]) -> JsonObject | None:
     stdout.seek(0)
     out = stdout.read(MAX_OUTPUT_BYTES + 1)
@@ -97,9 +107,16 @@ def call(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     starting: AbstractContextManager[object] | None = None,
+    outbox: Outbox | None = None,
 ) -> ToolResult:
-    """``starting`` is held while the process starts, and raises if it may not."""
+    """``starting`` is held while the process starts, and raises if it may not.
+
+    Only with an ``outbox`` does the tool learn of a place for files. An operation that returns
+    some is refused without one.
+    """
     argv = build_argv(tool, operation, inputs)
+    if outbox is None:
+        refuse_files(tool, operation)
     contract = tool.manifest.contract
     assert contract is not None  # build_argv refused otherwise
 
@@ -117,27 +134,17 @@ def call(
     with tempfile.TemporaryFile() as stdout:
         with starting or contextlib.nullcontext():
             try:
-                process = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout,
-                    cwd=cwd,
-                    env=env,
-                    start_new_session=True,
-                )
+                program = start(argv, stdout, cwd, env, outbox, contract.timeout_s)
             except OSError as err:
                 return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
         try:
-            process.wait(timeout=contract.timeout_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            code = program.wait()
+        except StoppedError as err:
             # The remote side may still be working, so "try again" would be bad advice. What the
             # tool did say is no verdict, but it can name the job to inspect.
-            detail = f"no answer within {contract.timeout_s} s"
-            return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, detail, data=_answer(stdout))
+            data = _answer(stdout)
+            return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, str(err), data=data)
         data = _answer(stdout)
-    code = process.returncode
     meaning = next(
         (c for c in contract.exit_codes if c.code == code),
         ExitCode.model_validate(

@@ -10,7 +10,7 @@ import re
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,62}$")]
 SemVer = Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")]
@@ -258,6 +258,8 @@ class Operation(Strict):
     argv: Annotated[tuple[str, ...], Field(min_length=1)]
     input: OperationInput
     effects: Effects
+    # It may leave pictures and videos in the directory that APSS_TOOL_FILES names (ADR-082, D7).
+    returns_files: StrictBool = False
 
     @model_validator(mode="after")
     def _inputs_line_up(self) -> Self:
