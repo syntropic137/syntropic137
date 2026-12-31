@@ -7,6 +7,7 @@ on the real base in the runner's own checkout, and calls the build tool there.
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import os
 import re
@@ -46,8 +47,11 @@ class Door:
         self._why: Exception | None = None
 
     def close(self, why: Exception) -> None:
+        # Before the lock: who already waits for it does not start either.
+        self._why = self._why or why
         with self._lock:
-            self._why = self._why or why
+            # Whoever was starting has started.
+            pass
 
     @contextlib.contextmanager
     def held(self) -> Iterator[None]:
@@ -384,13 +388,14 @@ def own_secrets(secret_names: tuple[str, ...]) -> set[str]:
 def without(values: set[str], text: str) -> str:
     """``clean`` for many texts: the runner's secrets are looked up only once."""
     text = printable(text)
-    spans = [span for value in values for span in _places(text, value)]
-    text = _cut(text, spans)
+    text = _cut(text, [_places(text, value) for value in values])
     # Each rule by itself: what one removes can be how another one finds a secret.
-    found = (match for rule in _SECRET_TEXT for match in rule.finditer(text))
-    return _cut(
-        text, [(match.end(1) if match.re.groups else match.start(), match.end()) for match in found]
-    )
+    return _cut(text, [_matches(text, rule) for rule in _SECRET_TEXT])
+
+
+def _matches(text: str, rule: re.Pattern[str]) -> Iterator[tuple[int, int]]:
+    for match in rule.finditer(text):
+        yield match.end(1) if rule.groups else match.start(), match.end()
 
 
 def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
@@ -405,10 +410,13 @@ def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
         start = text.find(value, stop)
 
 
-def _cut(text: str, spans: list[tuple[int, int]]) -> str:
-    """All spans are of the original: removing one must not hide a part of another."""
+def _cut(text: str, found: list[Iterator[tuple[int, int]]]) -> str:
+    """All places are of the original: removing one must not hide a part of another.
+
+    Each iterator is in order and they are read together, since there can be a million places.
+    """
     pieces, end = [], 0
-    for start, stop in sorted(spans):
+    for start, stop in heapq.merge(*found):
         if start > end or not pieces:
             pieces += [text[end:start], "[removed]"]
         end = max(end, stop)

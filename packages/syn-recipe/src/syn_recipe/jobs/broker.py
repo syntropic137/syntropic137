@@ -155,8 +155,9 @@ class Desk:
             builder.unchanged = partial(self._still_good, builder.unchanged)
 
     def _stop(self, err: Exception) -> None:
-        self.broken = self.broken or err
+        # The door first: whoever sees that the job is broken must not find it open.
         self.submission.door.close(err)
+        self.broken = self.broken or err
 
     def _still_good(self, check: Callable[[], None]) -> None:
         """The last thing before a tool runs, and again before its answer counts."""

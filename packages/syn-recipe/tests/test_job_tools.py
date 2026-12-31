@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import os
@@ -488,10 +489,50 @@ def test_a_door_that_closes_waits_for_who_is_in_it_and_lets_nobody_else_in(setup
         order.append("started")
     closing.join()
     assert order == ["started", "closed"]
+    with pytest.raises(RequestRefusedError, match="too late"), door.held():
+        pass
     inputs = {"repo": "octo/repo", "sha": "a" * 40, "package": "core"}
     with pytest.raises(RequestRefusedError, match="too late"):
         call(grants["builder"].tool, "test", inputs, setup.clone, starting=door.held())
     assert not (setup.root / "control/turn").exists()
+
+
+def test_who_waits_at_the_door_does_not_start_once_it_closes() -> None:
+    door, came = Door(), []
+
+    def start() -> None:
+        with contextlib.suppress(RequestRefusedError), door.held():
+            came.append("started")
+
+    with door.held():
+        waiting = threading.Thread(target=start)
+        closing = threading.Thread(target=door.close, args=(RequestRefusedError("too late"),))
+        waiting.start()
+        time.sleep(0.2)
+        # It is behind the other one in the line for the lock.
+        closing.start()
+        time.sleep(0.2)
+    waiting.join()
+    closing.join()
+    assert came == []
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [("abcd" * 20_000, "[removed]"), ("0000x" * 16_000, "[removed]x" * 16_000)],
+    ids=["several that overlap", "one again and again"],
+)
+def test_many_places_need_little_memory(
+    monkeypatch: pytest.MonkeyPatch, said: str, shown: str
+) -> None:
+    for number, value in enumerate(("abcd", "bcda", "cdab", "dabc", "0000")):
+        monkeypatch.setenv(f"SOME_TOKEN_{number}", value)
+    tracemalloc.start()
+    try:
+        assert clean(said, ()) == shown
+        assert tracemalloc.get_traced_memory()[1] < 2_000_000
+    finally:
+        tracemalloc.stop()
 
 
 def test_a_short_secret_in_a_long_run_is_one_place(monkeypatch: pytest.MonkeyPatch) -> None:
