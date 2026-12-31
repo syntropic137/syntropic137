@@ -129,7 +129,7 @@ contract:
         required: [id, text]
         properties:
           id: { type: string, pattern: "[0-9]{1,9}" }
-          text: { type: string, pattern: ".{1,2000}" }
+          text: { type: string, max_length: 2000 }
   statuses:
     - { status: 201, class: pass, retry: never, meaning: Commented }
     - { status: 404, class: fail, retry: after-change, meaning: No such issue }
@@ -141,12 +141,19 @@ for an input, next to `path` and `json`.
 - **The contract names no host.** `credential.ref` is the name of the connector in `tools.json`.
   The operator decides there which service it is, and that it has `"access": "broker"` (ADR-080
   D9). A contract cannot set a header either.
-- **An input fills one whole value**: a segment of the path, a value of the query or a string in
+- **An input fills one whole value**: a segment of the path, a value of the query or a value in
   the JSON. It is always encoded, so it adds no parameter, no key and no second segment. In a path,
-  `.`, `..`, `/`, `\` and `%` are refused. A value is one line, as for every tool.
+  `.`, `..`, `/`, `\` and `%` are refused.
+- **An input has a type.** `string` with one of `pattern`, `enum` and `max_length`, `integer` with
+  `minimum` and `maximum`, or `boolean`. The agent writes each as text. In the JSON an integer and
+  a boolean are what they are, not strings. `max_length` is for free text: it may have line feeds
+  and tabs, and goes only into the JSON. A leading `-` is allowed, since there is no command line.
+  An operation may also take nothing.
 - **What the contract does not list is no verdict.** Another status, or an answer that is not one
-  JSON object, is `unknown`, never `pass`. So is a timeout or a broken connection once the
-  connector was reached: the service may have acted, and the advice is to look first.
+  JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
+  A timeout or a broken connection is `unknown` too, once the connector was reached: the service may
+  have acted, and the advice is to look first.
+- **The answer is under `data.body`**, whatever JSON value it is. After a 204, `data` is empty.
 - **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
   proxy variable is read. There is one deadline for the whole call. A compressed answer and one over
   4 MiB are refused.

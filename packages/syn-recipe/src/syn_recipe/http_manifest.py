@@ -12,12 +12,18 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, StringConstraints, field_validator, model_validator
 
+from syn_recipe.http_inputs import (
+    HttpBoolean,
+    HttpOperationInput,
+    HttpString,
+    fits_in_a_path,
+    is_text,
+)
 from syn_recipe.manifest import (
     Credential,
     Effects,
     ExitClass,
     Implementation,
-    OperationInput,
     Retry,
     SemVer,
     Slug,
@@ -27,11 +33,14 @@ from syn_recipe.manifest import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from syn_recipe.http_inputs import HttpInput
+
 _FIELD = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 # What a path may say as it stands. No percent sign: it is written plainly, and encoded once.
-PLAIN_IN_PATH = "-._~!$&'()*+,=:@"
+PLAIN_IN_PATH = "-._~!$&'()*+,;=:@"
 _PLAIN_SEGMENT = re.compile(rf"[A-Za-z0-9{re.escape(PLAIN_IN_PATH)}]+")
-_QueryName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.\[\]-]*$")]
+# How many objects and arrays can be in each other in a body, with the body itself.
+_DEEPEST = 8
 
 
 def input_in(text: str) -> str | None:
@@ -41,25 +50,41 @@ def input_in(text: str) -> str | None:
 
 
 def _check_whole(text: str) -> str:
-    if _FIELD.search(text) and input_in(text) is None:
+    # No brace at all in a text that is meant as it stands: it could be a misspelled input.
+    if ("{" in text or "}" in text) and input_in(text) is None:
         msg = f"{text!r}: an input fills a whole segment, value or string, never a part of one"
         raise ValueError(msg)
     return text
 
 
-def _strings(value: JsonValue) -> Iterator[str]:
-    """Every string that can be an input. A key cannot."""
+def _check_name(name: str) -> None:
+    """Of a parameter or a member. An input cannot choose one."""
+    if not is_text(name) or "{" in name or "}" in name:
+        msg = f"{name!r} cannot be a name: it is empty, or has a brace or a control character"
+        raise ValueError(msg)
+
+
+def _strings(value: JsonValue, depth: int = 0) -> Iterator[str]:
+    """Every string that can be an input. A name cannot."""
     if isinstance(value, str):
         yield value
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if _FIELD.search(key):
-                msg = f"json key {key!r}: an input cannot choose a key"
-                raise ValueError(msg)
-            yield from _strings(item)
+        return
+    if not isinstance(value, list | dict):
+        return
+    if depth == _DEEPEST:
+        msg = f"json is more than {_DEEPEST} levels deep"
+        raise ValueError(msg)
+    for item in value.values() if isinstance(value, dict) else value:
+        yield from _strings(item, depth + 1)
+
+
+def _names(value: JsonValue) -> Iterator[str]:
+    """Every name of a member. ``_strings`` has seen how deep it is."""
+    if isinstance(value, dict):
+        yield from value
+    if isinstance(value, list | dict):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _names(item)
 
 
 class HttpRequest(Strict):
@@ -67,7 +92,7 @@ class HttpRequest(Strict):
 
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
     path: str
-    query: dict[_QueryName, str] = Field(default_factory=dict)
+    query: dict[str, str] = Field(default_factory=dict)
     json_: dict[str, JsonValue] | None = Field(default=None, alias="json")
 
     @field_validator("path")
@@ -89,7 +114,8 @@ class HttpRequest(Strict):
     @field_validator("query")
     @classmethod
     def _has_whole_values(cls, query: dict[str, str]) -> dict[str, str]:
-        for value in query.values():
+        for name, value in query.items():
+            _check_name(name)
             _check_whole(value)
         return query
 
@@ -97,13 +123,15 @@ class HttpRequest(Strict):
     def _has_a_body_that_can_be_sent(self) -> Self:
         if self.json_ is None:
             return self
-        if self.method == "GET":
-            msg = "a GET has no json"
+        if self.method in ("GET", "DELETE"):
+            msg = f"a {self.method} has no json"
             raise ValueError(msg)
-        # NaN is a number for YAML and none for JSON.
-        json.dumps(self.json_, allow_nan=False)
         for text in _strings(self.json_):
             _check_whole(text)
+        for name in _names(self.json_):
+            _check_name(name)
+        # NaN is a number for YAML and none for JSON.
+        json.dumps(self.json_, allow_nan=False)
         return self
 
     @property
@@ -116,11 +144,24 @@ class HttpRequest(Strict):
         return {name for text in texts if (name := input_in(text)) is not None}
 
 
+def _misplaced(kind: HttpInput, *, is_in_path: bool, is_in_query: bool) -> str:
+    """Why an input cannot be where it is used, or nothing."""
+    if isinstance(kind, HttpBoolean) and is_in_path:
+        return "a boolean cannot be a part of a path"
+    if not isinstance(kind, HttpString):
+        return ""
+    if kind.max_length is not None and (is_in_path or is_in_query):
+        return "with max_length it can only be used in json"
+    if is_in_path and not all(map(fits_in_a_path, kind.enum or ())):
+        return "its enum has a value that cannot be a part of a path"
+    return ""
+
+
 class HttpOperation(Strict):
     name: Slug
     description: str = ""
     http: HttpRequest
-    input: OperationInput
+    input: HttpOperationInput
     effects: Effects
 
     @model_validator(mode="after")
@@ -137,9 +178,20 @@ class HttpOperation(Strict):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _inputs_fit_where_they_are_used(self) -> Self:
+        in_path = {input_in(text) for text in self.http.segments}
+        in_query = {input_in(text) for text in self.http.query.values()}
+        for name, kind in self.input.properties.items():
+            why = _misplaced(kind, is_in_path=name in in_path, is_in_query=name in in_query)
+            if why:
+                msg = f"operation {self.name}: input {name}: {why}"
+                raise ValueError(msg)
+        return self
+
 
 class HttpStatus(Strict):
-    """What an answer with this status means, if it is also one JSON object."""
+    """What an answer with this status means, if its body is one JSON value (none with a 204)."""
 
     status: Annotated[int, Field(ge=200, le=599)]
     class_: ExitClass = Field(alias="class")

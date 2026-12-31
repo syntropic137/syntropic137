@@ -90,6 +90,7 @@ uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yam
 ```bash
 tool                                    # what this job may use
 tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3 no verdict
+tool issues comment id=7 text@note.md   # a value from a file, exactly as it is; @- is the input
 ```
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
@@ -108,7 +109,8 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   broker sends it through the connector that `credential.ref` names, which has `"access": "broker"`
   in `tools.json`. `register DIRECTORY` alone allows operations that are `read-only`. Add
   `--allow read-only --allow mutating` for one that changes something. `run` finds the connectors at
-  `/run/syn-tool-broker/broker.sock`, or where `--connectors` says.
+  `/run/syn-tool-broker/broker.sock`, or where `--connectors` says. The answer of the API is
+  under `data.body`.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
   could not be read, with what the build cost, and for `protocol: http` with the `status`.
   **`job.json`** has the final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,

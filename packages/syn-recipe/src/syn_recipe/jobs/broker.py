@@ -23,11 +23,11 @@ from syn_recipe.evals.broker import (
     own_secrets,
     without,
 )
-from syn_recipe.evals.sockets import answering, install_client
+from syn_recipe.evals.sockets import LONGEST_REQUEST, answering, install_client
 from syn_recipe.http_manifest import HttpContract
 from syn_recipe.jobs.http_call import CONNECTORS, call_http
 from syn_recipe.jobs.registry import BOUND
-from syn_recipe.manifest import ExitClass, Retry
+from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
 from syn_recipe.tools import ToolResult, call
 
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from syn_recipe.evals.broker import Builder, Submission
+    from syn_recipe.http_inputs import HttpInput
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
@@ -45,6 +46,13 @@ _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
 _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
+
+
+def _accepts(kind: ToolInput | HttpInput, value: str) -> bool:
+    if isinstance(kind, ToolInput):
+        # Whatever the pattern says: no program can be given half a character or a null.
+        return value.isprintable() and kind.accepts(value)
+    return kind.accepts(value)
 
 
 def _worst(how: JsonValue) -> int:
@@ -229,11 +237,28 @@ class Desk:
                 f"{operation.name} is {operation.effects.value}, which the operator does not allow"
             )
         free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
-        if {name for name, _ in ask.inputs} != set(free):
-            return f"{operation.name} takes exactly: {', '.join(sorted(free))}"
-        # Whatever the pattern says: no program can be given half a character or a null.
-        bad = [n for n, v in ask.inputs if not (v.isprintable() and free[n].accepts(v))]
-        return f"{operation.name} does not accept that {bad[0]}" if bad else ""
+        return self._misfit(operation.name, free, ask)
+
+    def _misfit(self, name: str, free: Mapping[str, ToolInput | HttpInput], ask: Ask) -> str:
+        if {given for given, _ in ask.inputs} != set(free):
+            return f"{name} takes exactly: {', '.join(sorted(free)) or 'nothing'}"
+        bad = [n for n, v in ask.inputs if not _accepts(free[n], v)]
+        if bad:
+            return f"{name} does not accept that {bad[0]}"
+        # The socket may take more than this for the sake of another tool.
+        is_program = any(isinstance(kind, ToolInput) for kind in free.values())
+        is_long = is_program and len(json.dumps(dict(ask.inputs))) > LONGEST_REQUEST
+        return f"{name} does not accept that much" if is_long else ""
+
+    def _longest_request(self) -> int:
+        """Room for the free text that an operation of this job takes, however it is escaped."""
+        texts = (
+            sum(kind.most_bytes for kind in operation.input.properties.values())
+            for grant in self.grants.values()
+            if isinstance(grant.contract, HttpContract)
+            for operation in grant.contract.operations
+        )
+        return LONGEST_REQUEST + max(texts, default=0)
 
     def _refused(self, ask: Ask, why: str) -> ToolResult:
         grant = self.grants.get(ask.ref)
@@ -322,7 +347,7 @@ class Desk:
     def open(self, place: int, python: str) -> Iterator[None]:
         """Answer until the block ends, for whoever runs ``tool`` in this directory."""
         install_client(place, "tool", python)
-        with answering(place, "tool.sock", self.answer):
+        with answering(place, "tool.sock", self.answer, self._longest_request()):
             try:
                 yield
             finally:

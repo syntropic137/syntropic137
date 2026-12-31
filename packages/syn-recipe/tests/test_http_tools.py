@@ -179,7 +179,7 @@ def test_the_status_says_what_happened(
     service.say = lambda to: answer(to, status, b'{"a": 1}')
     result = send(service)
     assert (result.outcome, result.retry, result.status) == (outcome, retry, status)
-    assert (result.exit_code, result.data) == (None, {"a": 1})
+    assert (result.exit_code, result.data) == (None, {"body": {"a": 1}})
     assert result.as_json()["status"] == status
 
 
@@ -189,21 +189,21 @@ def test_the_status_says_what_happened(
     [
         b"",
         b"ok",
-        b"[1]",
-        b"null",
+        b"[1",
+        b"nul",
         b'{"a": 1} x',
         b'{"a": 1, "a": 2}',
         b'{"a": NaN}',
         b'{"a": "\xff"}',
     ],
 )
-def test_what_is_not_one_json_object_is_no_verdict(
+def test_what_is_not_one_json_value_is_no_verdict(
     service: Service, status: int, body: bytes
 ) -> None:
     service.say = lambda to: answer(to, status, body)
     result = send(service)
     assert (result.outcome, result.status, result.data) == ("unknown", status, {})
-    assert "was not one valid JSON object" in result.detail
+    assert "was not one valid JSON value" in result.detail
 
 
 def test_a_redirect_is_not_followed(service: Service) -> None:
@@ -377,7 +377,8 @@ def test_an_agent_uses_an_api_without_any_program(setup: HttpSetup, service: Ser
     done = run(order)
     said = setup.said()
     assert (said["outcome"], said["status"]) == ("pass", 200)
-    assert said["data"] == {"by": "https://[removed]@example.org/x", "echo": "[removed]", "n": 3}
+    shown = {"by": "https://[removed]@example.org/x", "echo": "[removed]", "n": 3}
+    assert said["data"] == {"body": shown}
     assert service.seen[0].target == "/v1/issues?q=a%20b&limit=5&state=open"
     # Its pass proves nothing about the files.
     assert (done["exit_code"], done["passed"]) == (0, [])

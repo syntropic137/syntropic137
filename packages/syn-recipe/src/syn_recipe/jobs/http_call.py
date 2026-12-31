@@ -12,14 +12,16 @@ import json
 import socket
 import time
 from dataclasses import dataclass
+from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
 
+from syn_recipe.http_inputs import fits_in_a_path
 from syn_recipe.http_manifest import PLAIN_IN_PATH, input_in
 from syn_recipe.manifest import ExitClass, Retry
-from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
+from syn_recipe.runtime.hook_dispatch import HookFailure, parse_json
 from syn_recipe.tools import MAX_OUTPUT_BYTES, InvalidCallError, ToolResult
 
 if TYPE_CHECKING:
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from _typeshed import ReadableBuffer, WriteableBuffer
     from pydantic import JsonValue
 
-    from syn_recipe.http_manifest import HttpContract, HttpRequest
+    from syn_recipe.http_manifest import HttpContract, HttpOperation
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
 # Where docker-compose.yaml mounts the volume that envoy-proxy and api share. The same path is in
@@ -37,7 +39,6 @@ if TYPE_CHECKING:
 CONNECTORS = Path("/run/syn-tool-broker/broker.sock")
 # On an answer that the connector gave itself, without asking the service.
 _CONNECTOR_REFUSED = "x-syn-tools-refused"
-_NOT_IN_A_PATH = frozenset("/\\%")
 
 
 @dataclass(frozen=True)
@@ -97,13 +98,13 @@ def _segment(text: str, inputs: Mapping[str, str]) -> str:
     if name is None:
         return quote(text, safe=PLAIN_IN_PATH)
     value = inputs[name]
-    if value in ("", ".", "..") or _NOT_IN_A_PATH & set(value):
+    if not fits_in_a_path(value):
         msg = f"{name} is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
         raise InvalidCallError(msg)
     return quote(value, safe="")
 
 
-def _filled(value: JsonValue, inputs: Mapping[str, str]) -> JsonValue:
+def _filled(value: JsonValue, inputs: Mapping[str, JsonValue]) -> JsonValue:
     if isinstance(value, str):
         name = input_in(value)
         return value if name is None else inputs[name]
@@ -114,14 +115,19 @@ def _filled(value: JsonValue, inputs: Mapping[str, str]) -> JsonValue:
     return value
 
 
-def _build(http: HttpRequest, inputs: Mapping[str, str]) -> _Sent:
+def _build(operation: HttpOperation, inputs: Mapping[str, str]) -> _Sent:
+    http = operation.http
     target = "/" + "/".join(_segment(text, inputs) if text else "" for text in http.segments)
     if http.query:
         # Each value is filled by itself, so none can add a second parameter.
         pairs = [(key, _filled(value, inputs)) for key, value in http.query.items()]
         target += "?" + urlencode(pairs, quote_via=quote, safe="")
-    body = None if http.json_ is None else json.dumps(_filled(http.json_, inputs)).encode()
-    return _Sent(http.method, target, body)
+    if http.json_ is None:
+        return _Sent(http.method, target, None)
+    # Only here is a number more than its digits.
+    kinds = operation.input.properties
+    values = {name: kinds[name].as_json(text) for name, text in inputs.items()}
+    return _Sent(http.method, target, json.dumps(_filled(http.json_, values)).encode())
 
 
 def _unknown(detail: str) -> _Outcome:
@@ -155,9 +161,9 @@ def call_http(
         said = (what.outcome, what.retry, None, what.detail, data or {}, status)
         return ToolResult(name, operation, *said)
 
-    request = next(o.http for o in contract.operations if o.name == operation)
+    asked = next(o for o in contract.operations if o.name == operation)
     try:
-        sent = _build(request, inputs)
+        sent = _build(asked, inputs)
     except InvalidCallError as err:
         return result(_Outcome(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, str(err)))
     connection = _Connection(contract.credential.ref, connectors, contract.timeout_s)
@@ -199,9 +205,15 @@ def _answer(
     if len(raw) > MAX_OUTPUT_BYTES:
         return _unknown(f"the answer is longer than {MAX_OUTPUT_BYTES} bytes"), status, None
     meaning = _meaning(contract, status)
+    if status == HTTPStatus.NO_CONTENT:
+        # Python does not read a body that comes with it, so the length has to say it.
+        if raw or response.getheader("Content-Length", "0").strip() != "0":
+            return _unknown("a 204 cannot have a body, and this one has"), status, None
+        return meaning, status, None
     try:
-        return meaning, status, parse_object(raw, "the answer")
+        # Any value can be the answer, and a result needs an object: so always under one name.
+        return meaning, status, {"body": parse_json(raw, "the answer")}
     except HookFailure:
         # Also for a status that is listed: a proxy on the way says 429 or 503 as well.
-        detail = f"{meaning.detail}; the answer was not one valid JSON object"
+        detail = f"{meaning.detail}; the answer was not one valid JSON value"
         return _unknown(detail.removeprefix("; ")), status, None

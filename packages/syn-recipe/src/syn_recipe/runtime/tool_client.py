@@ -2,6 +2,8 @@
 
 Without arguments it lists the tools, their operations and what each one takes. A build tool
 sees the files of this workspace exactly as they are now, committed or not.
+INPUT@FILE takes the value from a file and INPUT@- from the standard input, exactly as it is
+there. Use it for text that is long or has more than one line.
 Prints one JSON object. Exit code: 0 pass, 1 fail, 2 refused, 3 no verdict or no answer.
 """
 
@@ -21,8 +23,21 @@ class Broker(http.client.HTTPConnection):
         self.sock.connect("tool.sock")
 
 
+def pair(word: str) -> tuple[str, str, str]:
+    """INPUT=VALUE in three parts, as from ``partition``."""
+    if "=" in word or "@" not in word:
+        return word.partition("=")
+    name, _, place = word.partition("@")
+    try:
+        raw = sys.stdin.buffer.read() if place == "-" else Path(place).read_bytes()
+        return name, "@", raw.decode("utf-8")
+    except (OSError, ValueError) as err:
+        print(json.dumps({"outcome": "refused", "detail": f"{word}: {err}"}))
+        sys.exit(2)
+
+
 def read(words: list[str]) -> dict[str, object]:
-    pairs = [word.partition("=") for word in words[2:]]
+    pairs = [pair(word) for word in words[2:]]
     names = {name for name, _, _ in pairs}
     if len(words) < 2 or len(names) != len(pairs) or not all(is_set for _, is_set, _ in pairs):
         print(json.dumps({"outcome": "refused", "detail": __doc__}))

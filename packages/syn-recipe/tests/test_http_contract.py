@@ -126,7 +126,7 @@ def test_a_program_is_read_as_before(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["/", "/v1/", "/v1/{a}/", "/{a}", "/v1/documents:analyze/{a}", "/@me/~x/a,b=c"],
+    ["/", "/v1/", "/v1/{a}/", "/{a}", "/v1/documents:analyze/{a}", "/@me/~x/a,b=c;d"],
 )
 def test_a_plain_path_is_accepted(tmp_path: Path, path: str) -> None:
     names = {} if "{a}" in path else {"query": {"a": "{a}"}}
@@ -177,10 +177,11 @@ def test_any_other_path_is_refused(tmp_path: Path, path: str) -> None:
         (one(query={"q": "is:open {a}"}), "fills a whole"),
         (one(query={"{a}": "{a}"}), "query"),
         (one("POST", json={"x": {"y": ["to {a}"]}}), "fills a whole"),
-        (one("POST", json={"{a}": "{a}"}), "cannot choose a key"),
-        (one("POST", json={"x": [{"{a}": "{a}"}]}), "cannot choose a key"),
+        (one("POST", json={"{a}": "{a}"}), "cannot be a name"),
+        (one("POST", json={"x": [{"{a}": "{a}"}]}), "cannot be a name"),
         (one("POST", json={"a": "{a}", "n": float("nan")}), "JSON"),
         (one("GET", json={"a": "{a}"}), "a GET has no json"),
+        (one("DELETE", json={"a": "{a}"}), "a DELETE has no json"),
         (one(query={"a": "{a}", "b": "{b}"}), "the same set"),
         (one("GET", "/v1", "mutating", "a", "b", query={"a": "{a}"}), "the same set"),
         (one("PUT", "/{a}", "read-only"), "a PUT is not read-only"),
