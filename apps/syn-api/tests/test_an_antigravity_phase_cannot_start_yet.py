@@ -167,6 +167,28 @@ async def test_a_resume_is_a_422_and_the_parent_keeps_its_one_resume(
     assert executions.saved == []
 
 
+@pytest.mark.parametrize(
+    ("pinned", "why"),
+    [
+        (AgentConfiguration(provider=_AGY, model=_SLUG, allow_delegation=True), "elegation"),
+        (AgentConfiguration(provider=_AGY), "model"),
+    ],
+)
+@pytest.mark.usefixtures("gate_open")
+async def test_past_the_gate_a_resume_its_child_would_refuse_is_not_admitted(
+    pinned: AgentConfiguration, why: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executions = _Executions(_parent({}, agents={"implement": pinned}))
+    _point_wiring_at(executions, monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        await resume(PARENT, ResumeRequest())
+
+    assert refused.value.status_code == 422
+    assert why in str(refused.value.detail)
+    assert executions.saved == []
+
+
 async def test_a_phase_the_resume_does_not_run_does_not_block_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

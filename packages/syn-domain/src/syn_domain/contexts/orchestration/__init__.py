@@ -60,6 +60,7 @@ from syn_domain.contexts.orchestration._shared.file_transfer import (
 from syn_domain.contexts.orchestration._shared.offered_providers import (
     ProviderNotOfferedError,
     require_offered_providers,
+    require_runnable_phases,
 )
 from syn_domain.contexts.orchestration._shared.repository_baseline import BaselineRequest
 from syn_domain.contexts.orchestration._shared.required_recipes import (
@@ -724,6 +725,7 @@ __all__ = [
     "require_pids_within_cap",
     "require_recipe",
     "require_recipes",
+    "require_runnable_phases",
     "require_servable_recipe",
     "require_supported_execution_type",
     "roster_of",

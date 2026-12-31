@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
 class AntigravityEvent(StrEnum):
@@ -142,6 +142,15 @@ class AntigravityLine(_Payload):
     init: AntigravityInit | None = None
     step_update: AntigravityStep | None = None
     result: AntigravityResult | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_what_the_event_does_not_name(cls, line: object) -> object:
+        """A payload under another event's key is not this event's, and not that event."""
+        if not isinstance(line, dict):
+            return line
+        others = [key for key in AntigravityEvent if key != line.get("event")]
+        return {key: value for key, value in line.items() if key not in others}
 
 
 def parse_antigravity_line(line: str) -> AntigravityLine | None:

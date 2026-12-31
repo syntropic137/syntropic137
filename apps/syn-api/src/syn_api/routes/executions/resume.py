@@ -109,17 +109,20 @@ def _refuse_over_todays_ceiling(command: StartResumeCommand) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def _refuse_provider_not_offered(command: StartResumeCommand) -> None:
-    """422 when a phase the resume runs names a provider that cannot be started yet."""
+def _refuse_unrunnable_phases(command: StartResumeCommand) -> None:
+    """422 when a phase the resume runs cannot be started, for the child's own reasons.
+
+    The same check as the child's start, so no resume is admitted that it refuses.
+    """
     from syn_domain.contexts.orchestration import (
         ProviderNotOfferedError,
         phases_the_resume_runs,
-        require_offered_providers,
+        require_runnable_phases,
     )
 
     try:
-        require_offered_providers(phases_the_resume_runs(command))
-    except ProviderNotOfferedError as exc:
+        require_runnable_phases(phases_the_resume_runs(command))
+    except (ProviderNotOfferedError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
@@ -205,7 +208,7 @@ async def resume(execution_id: str, request: ResumeRequest) -> ResumeResponse:
     if start_refusal is not None:
         raise HTTPException(status_code=409, detail=start_refusal)
     _refuse_over_todays_ceiling(command)
-    _refuse_provider_not_offered(command)
+    _refuse_unrunnable_phases(command)
     await _refuse_without_recipes(command)
     try:
         await inherited_outputs(await get_artifact_query(), command.resumed_from)

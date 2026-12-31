@@ -315,6 +315,7 @@ async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
         '{"event": "result", "result": {"status": "ERROR", "usage": "invalid"}}',
         '{"event": "result", "result": null}',
         '{"event": "result"}',
+        '{"event": "result", "step_update": {}}',
     ],
 )
 async def test_a_result_in_an_unknown_shape_is_not_hidden_by_a_later_success(
@@ -324,6 +325,11 @@ async def test_a_result_in_an_unknown_shape_is_not_hidden_by_a_later_success(
     assert result.error_reason == BROKEN_STREAM_REASON
     result, _, _ = await _run([unreadable])
     assert result.error_reason == BROKEN_STREAM_REASON
+
+
+async def test_only_a_result_event_reports_a_result() -> None:
+    result, _, _ = await _run(['{"event": "step_update", "result": {"status": "SUCCESS"}}'])
+    assert result.error_reason == MISSING_RESULT_REASON
 
 
 async def test_a_later_success_does_not_take_back_a_failed_result() -> None:

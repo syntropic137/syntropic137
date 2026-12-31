@@ -40,7 +40,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.SubagentTracker i
 from syn_domain.contexts.orchestration.slices.execute_workflow.TokenAccumulator import (
     TokenAccumulator,
 )
-from syn_shared.agents import AgentRunner
+from syn_shared.agents import AgentProvider, AgentRunner
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -65,6 +65,9 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+_PROVIDER_OF: Final[dict[str, str]] = {"agy": AgentProvider.ANTIGRAVITY}
+"""The provider an executable belongs to, where the two have different names."""
 
 type _StreamProcessor = EventStreamProcessor | CodexStreamProcessor | AntigravityStreamProcessor
 
@@ -531,8 +534,10 @@ class AgentExecutionHandler:
         still bind its verdict to the right session (#859).
         """
         assert todo.phase_id is not None
-        # Before the process starts, whoever called.
-        require_offered_provider(runner, phase_id=todo.phase_id)
+        # Before the process starts, whoever called. The runner says how the
+        # stream is read, the argv what runs, and a caller gives them apart.
+        for named in (runner, *claude_cmd[:1]):
+            require_offered_provider(_PROVIDER_OF.get(named, named), phase_id=todo.phase_id)
 
         tokens = TokenAccumulator()
         subagents = SubagentTracker()

@@ -378,19 +378,30 @@ def _recorded(name: str) -> list[str]:
     return (_FIXTURES / f"{name}.ndjson").read_text().splitlines()
 
 
-async def test_behind_the_gate_no_agent_process_starts() -> None:
+@pytest.mark.parametrize(
+    ("argv", "runner"),
+    [
+        (["agy"], AgentRunner.ANTIGRAVITY),
+        (["agy"], AgentRunner.CLAUDE),
+        (["claude"], AgentRunner.ANTIGRAVITY),
+    ],
+    ids=["both", "only-the-argv", "only-the-runner"],
+)
+async def test_behind_the_gate_no_agent_process_starts(
+    argv: list[str], runner: AgentRunner
+) -> None:
     workspace = MagicMock()
     with pytest.raises(ProviderNotOfferedError, match="review"):
         await AgentExecutionHandler(controller=None).handle(
             todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="review"),
             workspace=workspace,
             agent_env={},
-            claude_cmd=["agy"],
+            claude_cmd=argv,
             session_id="sess",
             agent_model=_SLUG,
             timeout_seconds=60,
             collector=MagicMock(),
-            runner=AgentRunner.ANTIGRAVITY,
+            runner=runner,
         )
     assert workspace.mock_calls == []
 
