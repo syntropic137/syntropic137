@@ -46,6 +46,7 @@ REQUEST = RecipeRequest(
 @dataclass(frozen=True)
 class _Isolation:
     host_workspace_path: str | None
+    recipe_hooks_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,9 +115,11 @@ async def test_the_agent_builds_its_files_and_the_record_stays(host: _Host) -> N
     async with host.serve() as served:
         assert served.instructions.startswith("Build with `tool`.")
         assert "/workspace/.tools/tool" in served.instructions
-        first, _, rest = served.search_path.partition(":")
-        assert first == "/workspace/.tools"
+        # Last, so that nothing in it stands in for a program of the image.
+        rest, _, last = served.search_path.rpartition(":")
+        assert last == "/workspace/.tools"
         assert rest
+        assert (served.arguments, served.hooks) == ((), None)
         assert (await host.workspace.execute(build, timeout_seconds=60)).exit_code == 1
         (host.project / "value.txt").write_text("good\n")
         assert (await host.workspace.execute(build, timeout_seconds=60)).exit_code == 0

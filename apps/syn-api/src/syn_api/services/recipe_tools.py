@@ -1,4 +1,4 @@
-"""Serve an agent recipe's tools to a phase, from outside its workspace (ADR-082).
+"""Serve an agent recipe's tools and hooks to a phase, from outside its workspace (ADR-082).
 
 The agent runs ``tool`` in its workspace. That talks to a socket in the directory that the
 workspace and this process share, and ``syn_recipe`` answers it here: it commits a copy of the
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from syn_api.services.recipe_hooks import applied, plan_hooks, write_record
 from syn_domain.contexts.orchestration import (
     phases_the_resume_runs,
     require_recipe,
@@ -35,12 +36,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
+    from syn_api.services.recipe_hooks import HooksPlan
     from syn_domain.contexts.orchestration import WorkflowTemplateAggregate
     from syn_domain.contexts.orchestration.domain.aggregate_execution.commands import (
         StartResumeCommand,
     )
     from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeRequest
     from syn_recipe.loader import RecipeExtensions
+    from syn_recipe.phase import PhaseHooks
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +68,18 @@ class RecipeTools:
 
     def choose(self, name: str, provider: str) -> _Chosen:
         """The recipe and its agent for this harness, with every tool as it was registered."""
+        from syn_recipe.bundle import LaunchRefusedError
         from syn_recipe.jobs.registry import agent_for, settle
         from syn_recipe.loader import RecipeError, load_recipe
+        from syn_recipe.phase import require_enforceable
 
         try:
             recipe = load_recipe(self._recipes / name)
             agent = agent_for(recipe, provider)
             settle(recipe, agent, self._registry)
+            require_enforceable(recipe, provider)
             instructions = (recipe.root / "SYSTEM.md").read_text()
-        except (RecipeError, OSError, UnicodeDecodeError) as err:
+        except (RecipeError, LaunchRefusedError, OSError, UnicodeDecodeError) as err:
             msg = f"the recipe '{name}' cannot be used: {err}"
             raise RecipeUnavailableError(msg) from err
         return _Chosen(recipe, agent, instructions)
@@ -90,6 +96,7 @@ class RecipeTools:
             msg = "a recipe's tools need a workspace on this host, which shares a directory with us"
             raise RecipeUnavailableError(msg)
         chosen = await asyncio.to_thread(self.choose, request.recipe, request.provider)
+        plan = await plan_hooks(chosen.recipe, request, workspace)
         python, search_path = await _look_inside(workspace)
         job = uuid.uuid4().hex
         about = {
@@ -98,16 +105,19 @@ class RecipeTools:
             "recipe": request.recipe,
             "agent": chosen.agent,
         }
-        serving = self._opened(chosen, request, Path(shared), python, job, about)
+        serving = self._opened(chosen, request, Path(shared), python, job, about, plan)
         # In a thread, because git, builds and the end of the job take minutes.
         opening = asyncio.create_task(asyncio.to_thread(serving.__enter__))
         try:
-            await asyncio.shield(opening)
+            hooks = await asyncio.shield(opening)
             await _require_an_answer(workspace)
             logger.info("Serving recipe %s to phase %s", request.recipe, request.phase_id)
             yield ServedRecipe(
                 f"{chosen.instructions.strip()}\n\n`tool` is `{_IN_WORKSPACE}/tool`.",
-                f"{_IN_WORKSPACE}:{search_path}",
+                # Last: the agent can write there, and must not put a `claude` before the real one.
+                f"{search_path}:{_IN_WORKSPACE}",
+                hooks.arguments if hooks else (),
+                applied(request, hooks),
             )
         finally:
             # Whoever is cancelled goes on to remove the workspace, which the job still reads.
@@ -115,8 +125,8 @@ class RecipeTools:
 
     async def _end(
         self,
-        opening: asyncio.Task[None],
-        serving: contextlib.AbstractContextManager[None],
+        opening: asyncio.Task[PhaseHooks | None],
+        serving: contextlib.AbstractContextManager[PhaseHooks | None],
         job: str,
     ) -> None:
         # A phase can be cancelled while its tools are still being opened.
@@ -133,7 +143,9 @@ class RecipeTools:
         python: str,
         job: str,
         about: dict[str, str],
-    ) -> Iterator[None]:
+        plan: HooksPlan | None,
+    ) -> Iterator[PhaseHooks | None]:
+        from syn_recipe.bundle import LaunchRefusedError
         from syn_recipe.evals.trees import GitError
         from syn_recipe.jobs.live import Live, copy_history, opened
         from syn_recipe.jobs.snapshot import Shared
@@ -148,6 +160,9 @@ class RecipeTools:
             until.callback(shutil.rmtree, place / "clone", ignore_errors=True)
             try:
                 base = copy_history(shared / "repos" / name, url, place / "clone")
+                hooks = self._apply(chosen, request, plan, name, base)
+                if (known := applied(request, hooks)) is not None:
+                    write_record(place, known, intact_at_the_end=None)
                 live = Live(
                     recipe=chosen.recipe,
                     agent=chosen.agent,
@@ -162,12 +177,33 @@ class RecipeTools:
                     out=place / "job",
                 )
                 until.enter_context(opened(live))
+            except LaunchRefusedError as err:
+                msg = f"the hooks of recipe '{request.recipe}' cannot be applied: {err}"
+                raise RecipeUnavailableError(msg) from err
             except (GitError, RecipeError, OSError) as err:
                 msg = f"the tools of recipe '{request.recipe}' cannot be served: {err}"
                 raise RecipeUnavailableError(msg) from err
-            yield
+            yield hooks
+            if hooks is not None and known is not None:
+                is_intact = hooks.is_intact()
+                write_record(place, known, intact_at_the_end=is_intact)
+                if not is_intact:
+                    logger.error("The hooks of recipe job %s were changed while it ran", job)
 
-    def _close(self, serving: contextlib.AbstractContextManager[None], job: str) -> None:
+    @staticmethod
+    def _apply(
+        chosen: _Chosen, request: RecipeRequest, plan: HooksPlan | None, repository: str, base: str
+    ) -> PhaseHooks | None:
+        from syn_recipe.phase import compile_for_phase
+
+        if plan is None:
+            return None
+        container = plan.container(repository, base)
+        return compile_for_phase(chosen.recipe, request.provider, container, plan.directory)
+
+    def _close(
+        self, serving: contextlib.AbstractContextManager[PhaseHooks | None], job: str
+    ) -> None:
         """The phase has ended either way, so what goes wrong now is for the operator to read."""
         try:
             serving.__exit__(None, None, None)

@@ -24,6 +24,7 @@ from syn_domain.contexts.orchestration.domain.commands.ExecuteWorkflowCommand im
     ExecuteWorkflowCommand,
 )
 from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
+    AppliedHooks,
     RecipeRequest,
     RecipeUnavailableError,
     ServedRecipe,
@@ -126,7 +127,12 @@ async def test_nothing_starts_if_the_definition_that_starts_cannot_have_its_reci
     assert (await _phase(tools=None, repos=2)).recipe is None
 
 
+HOOKS = AppliedHooks("build-it", "2.1.358", "d" * 64, ("guard", "finish"), ("finish",))
+
+
 class _Tools(_Known):
+    hooks: AppliedHooks | None = None
+
     def __init__(self, happened: list[str]) -> None:
         self.happened, self.asked = happened, list[RecipeRequest]()
 
@@ -136,7 +142,9 @@ class _Tools(_Known):
         self.asked.append(request)
         self.happened.append("tools opened")
         try:
-            yield ServedRecipe("Use `tool`.\n", "/workspace/.tools:/usr/bin")
+            yield ServedRecipe(
+                "Use `tool`.\n", "/usr/bin:/workspace/.tools", ("--settings", "f"), self.hooks
+            )
         finally:
             self.happened.append("tools closed")
 
@@ -173,11 +181,15 @@ async def _provision(
         finally:
             happened.append("workspace closed")
 
+    def create_workspace(*, recipe_hooks: bool, **_: object) -> object:
+        assert recipe_hooks is (phase.recipe is not None)
+        return workspace()
+
     async def prompt(*_: object) -> str:
         return "the task"
 
     handler = module.WorkspaceProvisionHandler(
-        workspace_service=MagicMock(create_workspace=lambda **_: workspace()),
+        workspace_service=MagicMock(create_workspace=create_workspace),
         prompt_builder=prompt,
         command_builder=MagicMock(),
         recipe_tools=tools,
@@ -190,19 +202,33 @@ async def test_the_agent_gets_the_instructions_and_the_tools(happened: list[str]
     tools = _Tools(happened)
     result = await _provision(await _phase("recipe: build-it"), happened, tools)
     assert tools.asked == [RecipeRequest("build-it", "implement", "claude", URL)]
-    (prompt,) = result.claude_cmd
+    prompt, *arguments = result.claude_cmd
+    assert arguments == ["--settings", "f"]
     assert prompt.startswith("Use `tool`.\n")
     assert prompt.endswith("\n\nthe task")
-    assert result.agent_env == {"SESSION": "s", "PATH": "/workspace/.tools:/usr/bin"}
+    assert result.agent_env == {"SESSION": "s", "PATH": "/usr/bin:/workspace/.tools"}
     assert happened == ["workspace opened", "tools opened"]
     await result.workspace_cm.__aexit__(None, None, None)
     assert happened[2:] == ["tools closed", "workspace closed"]
+
+
+async def test_the_phase_says_which_exit_gates_nobody_runs(
+    happened: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    tools = _Tools(happened)
+    tools.hooks = HOOKS
+    lines = ("recipe: build-it", "agent: {provider: claude, allow_delegation: true}")
+    result = await _provision(await _phase(*lines), happened, tools)
+    assert result.hooks == HOOKS
+    assert tools.asked[0].may_delegate
+    assert "its exit gates are not run: finish" in caplog.text
 
 
 async def test_a_phase_without_a_recipe_is_as_it_was(happened: list[str]) -> None:
     tools = _Tools(happened)
     result = await _provision(await _phase(), happened, tools)
     assert (result.claude_cmd, result.agent_env) == (["the task"], {"SESSION": "s"})
+    assert result.hooks is None
     await result.workspace_cm.__aexit__(None, None, None)
     assert happened == ["workspace opened", "workspace closed"]
 

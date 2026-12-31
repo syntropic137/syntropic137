@@ -126,7 +126,7 @@ also if the agent added it with `git add -f`, and a submodule stays at the commi
 
 ### In a deployment of the platform
 
-A workflow phase gets a recipe's instructions and tools with `recipe: NAME`. The API container then
+A workflow phase gets a recipe's instructions, tools and hooks with `recipe: NAME`. The API container then
 serves them, so the recipes, the tools' programs and the records have to be in there. For example, in
 a compose file of your own beside the published one:
 
@@ -152,7 +152,15 @@ it and all that it starts can read the platform's secrets. A program that runs c
 such as `cargo`, `pytest` or `bun`, would hand them to whatever the agent wrote. Nothing checks this:
 it is up to you. The digest in the registry only proves that a program is still the one you registered.
 
-What it does not do yet:
+The hooks are compiled for the harness that is found in the phase's container
+([ADR-081 D7](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md)). If that version is not
+proven to enforce what the recipe requires, the phase ends before its agent starts, and the message
+names the capability, the proven version and the found one. `hooks.json` in the job's record says
+which hooks applied and which exit gates were not run. The bundle is in `.recipe-hooks` in the
+workspaces directory while the phase runs. If the API is killed in that time, that small folder
+stays, and you can delete it.
+
+What `jobs run` does not do yet, and in a phase only the first and the second point are different:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
   and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in

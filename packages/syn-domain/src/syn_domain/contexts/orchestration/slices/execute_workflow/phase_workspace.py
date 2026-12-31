@@ -225,6 +225,7 @@ class PhaseWorkspace:
             agent_env=result.agent_env,
             claude_cmd=result.claude_cmd,
             fallback=result.fallback,
+            hooks=result.hooks,
             # The phase's own declaration, handed over here because this is the
             # only frame that holds both it and the workspace it describes. The
             # terminal paths that need it are given an exception and a phase id

@@ -90,7 +90,10 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration._shared.workspace_credential_policy import (
         WorkspaceCredentialPolicy,
     )
-    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import (
+        AppliedHooks,
+        RecipeToolsPort,
+    )
     from syn_domain.contexts.orchestration.slices.execute_workflow.ArtifactCollector import (
         ArtifactCollector,
     )
@@ -298,6 +301,7 @@ class ProvisionResult:
         "claude_cmd",
         "command",
         "fallback",
+        "hooks",
         "workspace",
         "workspace_cm",
     )
@@ -310,8 +314,10 @@ class ProvisionResult:
         claude_cmd: list[str],
         command: ProvisionWorkspaceCompletedCommand,
         fallback: FallbackLaunch | None = None,
+        hooks: AppliedHooks | None = None,
     ) -> None:
         self.workspace = workspace
+        self.hooks = hooks  # of the phase's recipe
         self.fallback = fallback
         self.workspace_cm = workspace_cm  # async context manager for cleanup
         self.agent_env = agent_env
@@ -416,6 +422,7 @@ class WorkspaceProvisionHandler:
             platform_access=phase.platform_access,
             eval_id=eval_id,
             resources=phase.resources,
+            recipe_hooks=phase.recipe is not None,
         )
 
         # Enter the async context manager; clean up on any exception (P0: container leak fix)
@@ -759,6 +766,7 @@ class WorkspaceProvisionHandler:
         )
         if served is not None:
             agent_env.update(served.environment)
+            claude_cmd.extend(served.recipe.arguments)
         fallback: FallbackLaunch | None = None
         if phase.fallback_agent is not None:
             # The SAME prompt, built once: the fallback re-runs this phase, it
@@ -777,6 +785,7 @@ class WorkspaceProvisionHandler:
             claude_cmd=claude_cmd,
             command=command,
             fallback=fallback,
+            hooks=served.recipe.hooks if served is not None else None,
         )
 
     async def _launch_for(
