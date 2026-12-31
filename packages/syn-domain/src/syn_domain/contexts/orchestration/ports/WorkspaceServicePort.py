@@ -42,6 +42,7 @@ class WorkspaceServicePort(Protocol):
         platform_access: PlatformScope = PlatformScope.READ,
         eval_id: str | None = None,
         resources: "WorkspaceResourceRequest | None" = None,
+        recipe_hooks: bool = False,
     ) -> AbstractAsyncContextManager["ManagedWorkspace"]:
         """Create an isolated workspace for agent execution.
 
@@ -65,6 +66,8 @@ class WorkspaceServicePort(Protocol):
                 ``memory_mb`` (okrs-51p.30). None or empty: the deployment
                 default. A request above the deployment ceiling raises
                 ``WorkspaceMemoryOverCapError`` before any container exists.
+            recipe_hooks: Whether the phase runs with a recipe, whose hooks need
+                a directory that the agent cannot write to (ADR-081 D7).
 
         Returns:
             AsyncContextManager that yields ManagedWorkspace.

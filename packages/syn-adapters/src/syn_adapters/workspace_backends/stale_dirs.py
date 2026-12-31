@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
 from syn_adapters.workspace_backends.orphaned import docker_inspect_raw, parse_inspect
+from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME
 from syn_adapters.workspace_backends.reclaim_delete import (
     AUTH_DIRNAME,
     CLAIM_PREFIX,
@@ -341,8 +342,8 @@ def scan_workspace_dirs(base: str) -> list[WorkspaceDirListing]:
         return []
     listings: list[WorkspaceDirListing] = []
     for entry in sorted(root.iterdir()):
-        if entry.name == AUTH_DIRNAME:
-            continue  # the reclaimer's own records, never a workspace
+        if entry.name in (AUTH_DIRNAME, RECIPE_HOOKS_DIRNAME):
+            continue  # the reclaimer's own records and recipes' hooks, never a workspace
         if entry.is_dir() and not entry.is_symlink():
             listings.append(measure_workspace_dir(entry))
     return listings

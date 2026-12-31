@@ -73,6 +73,7 @@ from syn_adapters.workspace_backends.exec_status_lost import (
 )
 from syn_adapters.workspace_backends.host_labels import host_labels
 from syn_adapters.workspace_backends.host_security import host_security_failure
+from syn_adapters.workspace_backends.recipe_hooks_dir import RecipeHooksDir
 from syn_domain.contexts.orchestration import (
     FileRefusal,
     FilesRefusedError,
@@ -303,6 +304,7 @@ class AgenticIsolationAdapter:
             )
         )
         self._workspaces: dict[str, AgenticWorkspace] = {}
+        self._recipe_hooks: dict[str, RecipeHooksDir] = {}
 
     @property
     def credential_policy(self) -> WorkspaceCredentialPolicy:
@@ -388,6 +390,24 @@ class AgenticIsolationAdapter:
         Returns:
             IsolationHandle for subsequent operations
         """
+        # Only where a mount of this host's directories means something. Elsewhere the
+        # handle has none, and who needs one refuses.
+        if not (config.recipe_hooks and self._kit.shares_host_kernel):
+            return await self._create(config, None)
+        hooks = RecipeHooksDir.make(
+            config.workspace_id, self._container_base_dir, self._host_base_dir
+        )
+        try:
+            handle = await self._create(config, hooks)
+        except BaseException:
+            hooks.remove()
+            raise
+        self._recipe_hooks[handle.isolation_id] = hooks
+        return dataclasses.replace(handle, recipe_hooks_dir=str(hooks.here))
+
+    async def _create(
+        self, config: IsolationConfig, hooks: RecipeHooksDir | None
+    ) -> IsolationHandle:
         from agentic_isolation import ResourceLimits, WorkspaceConfig
 
         from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
@@ -430,7 +450,7 @@ class AgenticIsolationAdapter:
             working_dir="/workspace",
             environment=environment,
             credentials=session_store_credential_bindings(self._session_store),
-            mounts=capture_mounts,
+            mounts=[*capture_mounts, *([hooks.mount] if hooks else [])],
             labels=_container_labels(config),
             # The provider-level policy (image-derived runtime, AppArmor,
             # seccomp) with only this phase's pids limit replaced
@@ -612,6 +632,9 @@ class AgenticIsolationAdapter:
             )
             raise WorkspaceTeardownError(failure, usage)
         self._workspaces.pop(handle.isolation_id, None)
+        hooks = self._recipe_hooks.pop(handle.isolation_id, None)
+        if hooks is not None:
+            await asyncio.to_thread(hooks.remove)
         return usage
 
     async def execute(

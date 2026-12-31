@@ -13,7 +13,7 @@ It is an allowlist of what the platform's own create paths send today:
 
 | Path | Image | HostConfig |
 |---|---|---|
-| workspace (agentic_isolation DockerProvider) | ``ghcr.io/agentparadise/agentic-workspace-*`` or ``SYN_WORKSPACE_DOCKER_IMAGE`` | cap-drop ALL, no-new-privileges, named seccomp/apparmor, optional ``runsc``, bind ``<workspaces root>/...:/workspace``, ``syn-capture-*`` volumes, tmpfs |
+| workspace (agentic_isolation DockerProvider) | ``ghcr.io/agentparadise/agentic-workspace-*`` or ``SYN_WORKSPACE_DOCKER_IMAGE`` | cap-drop ALL, no-new-privileges, named seccomp/apparmor, optional ``runsc``, bind ``<workspaces root>/...:/workspace``, ``syn-capture-*`` volumes, tmpfs; for a phase with a recipe also ``<workspaces root>/.recipe-hooks/...:/opt/syn-recipe:ro`` |
 | sidecar proxy (docker_sidecar_helpers) | ``syn-sidecar-proxy`` | network, memory, cpus |
 | capture recovery (docker_recovery) | the workspace image, possibly as a local image ID | network none, cap-drop ALL, ``syn-capture-*`` volume, tmpfs |
 

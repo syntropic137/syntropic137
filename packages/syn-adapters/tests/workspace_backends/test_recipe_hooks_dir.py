@@ -1,0 +1,176 @@
+"""The directory for a recipe's hooks: written outside, read-only inside, gone afterwards."""
+
+from __future__ import annotations
+
+import subprocess
+from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from agentic_isolation.providers.base import ExecuteResult
+
+from syn_adapters.workspace_backends import backend_kit
+from syn_adapters.workspace_backends.agentic.adapter import AgenticIsolationAdapter
+from syn_adapters.workspace_backends.backend_kit import BackendKit
+from syn_adapters.workspace_backends.recipe_hooks_dir import RECIPE_HOOKS_DIRNAME
+from syn_adapters.workspace_backends.service import WorkspaceService
+from syn_adapters.workspace_backends.service.workspace_service import WorkspaceServiceConfig
+from syn_adapters.workspace_backends.stale_dirs import scan_workspace_dirs
+from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
+    IsolationConfig,
+)
+from syn_shared.settings.session_store import SessionStoreSettings
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from agentic_isolation import MountConfig
+
+    from syn_adapters.workspace_backends.agentic.credentials import WorkspaceCredentials
+
+CONFIG = IsolationConfig(execution_id="e", workspace_id="ws-1", recipe_hooks=True)
+
+
+class _Backend:
+    """The adapter over a provider that makes no container."""
+
+    def __init__(self, base: Path, kit: BackendKit | None = None) -> None:
+        self.base = base
+        container = MagicMock(id="c-1", metadata={"workspace_dir": str(base / "ws-1")})
+        self.provider = MagicMock(
+            create=AsyncMock(return_value=container),
+            execute=AsyncMock(return_value=ExecuteResult(exit_code=0, stdout="", stderr="")),
+            teardown=AsyncMock(
+                return_value=MagicMock(usage=None, finalization=MagicMock(state="completed"))
+            ),
+        )
+
+        def provide(_: WorkspaceCredentials) -> MagicMock:
+            return self.provider
+
+        self.adapter = AgenticIsolationAdapter(
+            workspace_container_dir=str(base),
+            workspace_host_dir="/srv/workspaces",
+            session_store=SessionStoreSettings(url=None, _env_file=None),
+            kit=kit,
+            provider=provide,
+        )
+
+    def mounts(self) -> list[MountConfig]:
+        (config,) = self.provider.create.call_args.args
+        return cast("list[MountConfig]", config.mounts)
+
+    def left(self) -> list[str]:
+        return [p.name for p in self.base.glob(f"{RECIPE_HOOKS_DIRNAME}/*")]
+
+
+@pytest.fixture(autouse=True)
+def unverified_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def as_it_is(image: str) -> str:
+        return image
+
+    monkeypatch.setattr(backend_kit, "verify_image_async", as_it_is)
+
+
+@pytest.mark.unit
+async def test_the_container_sees_it_read_only_beside_the_workspace(tmp_path: Path) -> None:
+    backend = _Backend(tmp_path)
+    handle = await backend.adapter.create(CONFIG)
+    here = tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1"
+    assert handle.recipe_hooks_dir == str(here)
+    assert here.stat().st_mode & 0o777 == 0o755
+    assert not list(here.iterdir())
+    # The Docker host has another name for the same directory.
+    assert [mount.to_docker_run_arg() for mount in backend.mounts()] == [
+        f"type=bind,source=/srv/workspaces/{RECIPE_HOOKS_DIRNAME}/ws-1,"
+        "target=/opt/syn-recipe,readonly"
+    ]
+    (here / "bundle").mkdir()
+    await backend.adapter.destroy(handle)
+    assert backend.left() == []
+
+
+@pytest.mark.unit
+async def test_a_phase_without_a_recipe_has_none(tmp_path: Path) -> None:
+    backend = _Backend(tmp_path)
+    handle = await backend.adapter.create(IsolationConfig(execution_id="e", workspace_id="ws-1"))
+    assert handle.recipe_hooks_dir is None
+    assert backend.mounts() == []
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.unit
+async def test_a_backend_somewhere_else_says_that_it_has_none(tmp_path: Path) -> None:
+    backend = _Backend(tmp_path, BackendKit(shares_host_kernel=False))
+    assert (await backend.adapter.create(CONFIG)).recipe_hooks_dir is None
+    assert backend.mounts() == []
+
+
+@pytest.mark.unit
+async def test_a_workspace_that_is_not_made_leaves_none(tmp_path: Path) -> None:
+    backend = _Backend(tmp_path)
+    backend.provider.create.side_effect = OSError("no")
+    with pytest.raises(Exception, match="no"):
+        await backend.adapter.create(CONFIG)
+    assert backend.left() == []
+
+
+@pytest.mark.unit
+async def test_the_service_asks_for_it_and_nothing_takes_it_for_a_workspace(tmp_path: Path) -> None:
+    backend = _Backend(tmp_path)
+    service = WorkspaceService(
+        config=WorkspaceServiceConfig(),
+        isolation=backend.adapter,
+        sidecar=MagicMock(),
+        token_injection=MagicMock(),
+        event_stream=MagicMock(),
+    )
+    async with service.create_workspace("e", with_sidecar=False, recipe_hooks=True) as workspace:
+        assert workspace.isolation_handle.recipe_hooks_dir is not None
+        assert backend.left() == [workspace.workspace_id]
+        assert scan_workspace_dirs(str(tmp_path)) == []
+    assert backend.left() == []
+    async with service.create_workspace("e", with_sidecar=False) as workspace:
+        assert workspace.isolation_handle.recipe_hooks_dir is None
+
+
+@pytest.mark.integration
+async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As root in the container, which is more than an agent is."""
+    monkeypatch.setenv("SYN_AGENT_NETWORK", "bridge")
+    subprocess.run(["docker", "pull", "-q", "alpine:3"], check=True, capture_output=True)
+    adapter = AgenticIsolationAdapter(
+        default_image="alpine:3", workspace_container_dir=str(tmp_path)
+    )
+    handle = await adapter.create(CONFIG)
+
+    async def sh(script: str) -> tuple[int, str]:
+        done = await adapter.execute(handle, ["sh", "-c", script], timeout_seconds=30)
+        return done.exit_code, done.stdout.strip()
+
+    try:
+        assert handle.recipe_hooks_dir is not None
+        mounted = tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1"
+        # Renamed into its place, as the real bundle is.
+        (mounted / "draft").mkdir()
+        (mounted / "draft/guard").write_text("guard\n")
+        (mounted / "draft").rename(mounted / "bundle")
+        guard = "/opt/syn-recipe/bundle/guard"
+        assert await sh(f"cat {guard}") == (0, "guard")
+        for change in (
+            f"echo x > {guard}",
+            f"rm {guard}",
+            f"chmod 777 {guard}",
+            "mv /opt/syn-recipe/bundle /opt/syn-recipe/x",
+            "mount -o remount,rw /opt/syn-recipe",
+            "umount /opt/syn-recipe",
+        ):
+            assert (await sh(change))[0] != 0, change
+        assert (mounted / "bundle/guard").read_text() == "guard\n"
+    finally:
+        # The container's root made these, and we may not be root.
+        await sh("chmod -R a+rwX /workspace")
+        await adapter.destroy(handle)
+    assert not (tmp_path / RECIPE_HOOKS_DIRNAME / "ws-1").exists()

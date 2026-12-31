@@ -694,6 +694,7 @@ class WorkspaceService:
         platform_access: PlatformScope = PlatformScope.READ,
         eval_id: str | None = None,
         resources: WorkspaceResourceRequest | None = None,
+        recipe_hooks: bool = False,
     ) -> AsyncIterator[ManagedWorkspace]:
         """Create a managed workspace with full lifecycle.
 
@@ -717,6 +718,8 @@ class WorkspaceService:
                 ``memory_max_mb`` raises ``WorkspaceMemoryOverCapError``, and
                 one above ``pids_max`` raises ``WorkspacePidsOverCapError``,
                 before any container or token exists.
+            recipe_hooks: Give the workspace a directory for a recipe's hooks,
+                read-only inside (ADR-081 D7).
 
         Yields:
             ManagedWorkspace for command execution
@@ -743,6 +746,7 @@ class WorkspaceService:
             memory_mb=memory_mb,
             pids_limit=wanted.pids_limit_or(self._config.pids_limit),
         )
+        isolation_config = dataclasses.replace(isolation_config, recipe_hooks=recipe_hooks)
         reservation = await self._reserve_memory(memory_mb, workspace_id)
 
         isolation_handle: IsolationHandle | None = None
