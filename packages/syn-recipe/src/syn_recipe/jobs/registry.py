@@ -17,14 +17,16 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.broker import is_named_like_a_secret
+from syn_recipe.http_manifest import HttpContract
 from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
-from syn_recipe.manifest import Strict
+from syn_recipe.manifest import Effects, Strict, ToolManifest
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from syn_recipe.http_manifest import HttpOperation
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.manifest import ToolContract
+    from syn_recipe.manifest import Operation, ToolContract
 
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")]
@@ -52,6 +54,9 @@ class Registration(Strict):
     binds: Literal["none", "workspace-commit"]
     # Names of variables of the operator that the tool gets, besides PATH.
     env: tuple[Name, ...] = ()
+    # Only for a tool with protocol: http. The effects that an operation may have to be offered
+    # here, read-only if nothing is said. A program is not asked: registering it is the yes.
+    allows: Annotated[tuple[Effects, ...], Field(min_length=1)] | None = None
 
     @model_validator(mode="after")
     def _holds_no_credential(self) -> Self:
@@ -74,12 +79,22 @@ class Grant:
 
     ref: str
     tool: Tool
-    contract: ToolContract
+    contract: ToolContract | HttpContract
     registration: Registration
 
     @property
     def builds(self) -> bool:
         return self.registration.binds == "workspace-commit"
+
+    @property
+    def operations(self) -> tuple[Operation | HttpOperation, ...]:
+        """What the operator lets this job do. Of a program that is all it can."""
+        return tuple(o for o in self.contract.operations if not self.withholds(o))
+
+    def withholds(self, operation: Operation | HttpOperation) -> bool:
+        if not isinstance(self.contract, HttpContract):
+            return False
+        return operation.effects not in (self.registration.allows or (Effects.READ_ONLY,))
 
     def env(self) -> dict[str, str]:
         names = ("PATH", *self.registration.env)
@@ -171,11 +186,36 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
             else f"the recipe and the registry disagree on what {wanted.id} {wanted.version} is"
         )
         raise NotSettledError(msg)
-    _check_runnable(tool, contract, registration)
-    return Grant(asked.ref, tool, contract, registration)
+    grant = Grant(asked.ref, tool, contract, registration)
+    if isinstance(contract, HttpContract):
+        _check_http(grant)
+    else:
+        _check_runnable(tool, contract, registration)
+    return grant
+
+
+def _check_http(grant: Grant) -> None:
+    """Nothing in its registration may promise what a tool without a process cannot keep."""
+    about, name = grant.registration, grant.contract.id
+    bound = BOUND & {n for o in grant.contract.operations for n in o.input.properties}
+    problems = (
+        (about.binds != "none", "is only a request, so register it with binds: none"),
+        (bool(about.programs or about.env), "starts nothing, so it has no programs and no env"),
+        (not grant.operations, "has only operations with effects that its registration forbids"),
+        (bool(bound), f"no input may be called {' or '.join(sorted(bound))}, as in a build tool"),
+    )
+    for is_bad, why in problems:
+        if is_bad:
+            msg = f"{name}: {why}"
+            raise NotSettledError(msg)
 
 
 def _check_runnable(tool: Tool, contract: ToolContract, registration: Registration) -> None:
+    if registration.allows is not None:
+        # Nobody would look at it, and the operator would think that somebody does.
+        msg = f"{contract.id}: allows is only for a tool with protocol: http"
+        raise NotSettledError(msg)
+    assert isinstance(tool.manifest, ToolManifest)  # its contract is one of a program
     if not tool.manifest.command.startswith("./"):
         # It runs among the agent's files, and an interpreter could load a module from there.
         msg = f"{contract.id}: the command of a registered tool has to be a file in its folder"

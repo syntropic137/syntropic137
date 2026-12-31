@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from syn_recipe.http_manifest import HttpToolManifest
 from syn_recipe.manifest import HookManifest, ToolManifest
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ class RecipeError(ValueError):
 class Tool:
     ref: str
     directory: Path
-    manifest: ToolManifest
+    manifest: ToolManifest | HttpToolManifest
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,12 @@ def read_yaml[M: BaseModel](path: Path, model: type[M]) -> M:
         raise RecipeError(msg) from err
 
 
+class _Protocol(BaseModel):
+    # Only what says which of the two manifests the file has to be.
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    protocol: object = None
+
+
 def _names_a_program(command: str) -> bool:
     """A name on PATH, an absolute path, or ./file inside the tool's own directory.
 
@@ -100,7 +107,10 @@ def load_tool(directory: Path) -> Tool:
     if not directory.is_dir():
         msg = f"{directory}: everything in tools/ has to be a folder with a tool.yaml"
         raise RecipeError(msg)
-    manifest = read_yaml(directory / "tool.yaml", ToolManifest)
+    file = directory / "tool.yaml"
+    if read_yaml(file, _Protocol).protocol == "http":
+        return Tool(directory.name, directory, read_yaml(file, HttpToolManifest))
+    manifest = read_yaml(file, ToolManifest)
     if not _names_a_program(manifest.command):
         msg = (
             f"{directory}/tool.yaml: command {manifest.command} has to be a program name, an "

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from syn_recipe.loader import RecipeError
-from syn_recipe.manifest import ExitClass, ExitCode, Retry
+from syn_recipe.manifest import ExitClass, ExitCode, Retry, ToolContract, ToolManifest
 from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
 
 if TYPE_CHECKING:
@@ -57,7 +57,11 @@ class ToolResult:
 
 
 def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[str, ...]:
-    contract = tool.manifest.contract
+    manifest = tool.manifest
+    if not isinstance(manifest, ToolManifest):
+        msg = f"tool {tool.ref} is no program: only the broker of a job can send its requests"
+        raise RecipeError(msg)
+    contract = manifest.contract
     if contract is None:
         msg = f"tool {tool.ref} has no contract"
         raise RecipeError(msg)
@@ -73,12 +77,12 @@ def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[s
         if not op.input.properties[name].accepts(value):
             msg = f"{operation}: {name} does not accept {value!r}"
             raise InvalidCallError(msg)
-    command = tool.manifest.command
+    command = manifest.command
     if command.startswith("."):
         command = str((tool.directory / command).resolve())
     # One pass over the template, so a value that contains "{sha}" stays a value.
     filled = (re.sub(r"\{([a-z][a-z0-9_]*)\}", lambda m: inputs[m[1]], part) for part in op.argv)
-    return (command, *tool.manifest.args, *filled)
+    return (command, *manifest.args, *filled)
 
 
 def _answer(stdout: IO[bytes]) -> JsonObject | None:
@@ -101,7 +105,7 @@ def call(
     """``starting`` is held while the process starts, and raises if it may not."""
     argv = build_argv(tool, operation, inputs)
     contract = tool.manifest.contract
-    assert contract is not None  # build_argv refused otherwise
+    assert isinstance(contract, ToolContract)  # build_argv refused otherwise
 
     def result(
         outcome: ExitClass,

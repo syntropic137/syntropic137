@@ -75,6 +75,7 @@ from syn_recipe.evals.trees import (
     restore_git,
     write_whole,
 )
+from syn_recipe.manifest import ToolManifest
 from syn_recipe.tools import InvalidCallError, build_argv
 
 if TYPE_CHECKING:
@@ -246,7 +247,8 @@ class Runner:
             raise ExperimentChangedError(msg)
         self._refuse_links()
         # The tool runs inside the agent's files. An interpreter could load its module from there.
-        if not self.recipe.tool(self.pack.build_tool).manifest.command.startswith("./"):
+        manifest = self.recipe.tool(self.pack.build_tool).manifest
+        if not (isinstance(manifest, ToolManifest) and manifest.command.startswith("./")):
             msg = (
                 f"the command of {self.pack.build_tool} must be a file in the recipe, as in ./build"
             )
