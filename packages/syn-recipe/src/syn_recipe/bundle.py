@@ -63,7 +63,7 @@ def _hook_argv(recipe: RecipeExtensions, hook: Hook) -> tuple[str, ...]:
     return (command, *tool.manifest.args, *hook.run.args)
 
 
-def _hooks_json(recipe: RecipeExtensions, manifest: HookManifest, workspace: str) -> str:
+def _hooks_json(recipe: RecipeExtensions, manifest: HookManifest, layout: Layout) -> str:
     hooks: list[JsonValue] = [
         {
             "id": hook.id,
@@ -78,7 +78,7 @@ def _hooks_json(recipe: RecipeExtensions, manifest: HookManifest, workspace: str
         }
         for hook in manifest.hooks
     ]
-    return as_json({"workspace": workspace, "hooks": hooks})
+    return as_json({"workspace": layout.workspace, "base": layout.base, "hooks": hooks})
 
 
 def _digest(path: Path) -> str:
@@ -97,7 +97,7 @@ def _stage(
         shutil.copytree(recipe.tool(ref).directory, staging / "tools" / ref)
     runtime = resources.files("syn_recipe.runtime").joinpath("hook_dispatch.py")
     (staging / "hook_dispatch.py").write_bytes(runtime.read_bytes())
-    (staging / "hooks.json").write_text(_hooks_json(recipe, manifest, layout.workspace))
+    (staging / "hooks.json").write_text(_hooks_json(recipe, manifest, layout))
     outside: JsonObject = {}
     for file in native.files:
         folder = "workspace" if file.root is Root.WORKSPACE else ""

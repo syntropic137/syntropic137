@@ -35,6 +35,10 @@ class Layout:
     state: str
     workspace: str
     python: str = "python3"
+    # Put before every hook command, for example to give it a clean environment.
+    start: tuple[str, ...] = ()
+    # The commit that the agent started from, for a hook that asks what the agent changed.
+    base: str | None = None
 
     def __post_init__(self) -> None:
         for path in (self.bundle, self.state, self.workspace):
@@ -133,6 +137,7 @@ def _guarded(command: list[str], seconds: int, fallback: str, answer: str) -> st
 
 def _dispatcher(harness: Harness, layout: Layout, *what: str) -> list[str]:
     return [
+        *layout.start,
         layout.python,
         "-I",
         f"{layout.bundle}/hook_dispatch.py",

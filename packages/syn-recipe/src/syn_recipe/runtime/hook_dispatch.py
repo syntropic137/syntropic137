@@ -27,7 +27,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeAlias
 
@@ -79,6 +79,8 @@ class Event:
     may_continue: bool = True
     # The harness named a tool this file does not know, so nobody can say what it does.
     unknown_tool: bool = False
+    # The commit the agent started from, if whoever compiled the bundle knew it.
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -416,6 +418,7 @@ def run_tool(hook: Hook, event: Event, workspace: str, continuation: int) -> Ver
         "event": event.event,
         "workspace": workspace,
         "cwd": event.cwd,
+        "base": event.base,
         "tool": tool,
         "continuation": continuation,
     }
@@ -613,7 +616,7 @@ def render_claude(event: str, answer: Answer) -> JsonObject:
 # --- entry point --------------------------------------------------------------
 
 
-def load_hooks(bundle: Path) -> tuple[str, list[Hook]]:
+def load_hooks(bundle: Path) -> tuple[str, str | None, list[Hook]]:
     doc = parse_object((bundle / "hooks.json").read_bytes(), "hooks.json")
     hooks: list[Hook] = []
     raw = doc.get("hooks")
@@ -638,7 +641,7 @@ def load_hooks(bundle: Path) -> tuple[str, list[Hook]]:
                 max_continuations=limit,
             )
         )
-    return as_text(doc["workspace"]), hooks
+    return as_text(doc["workspace"]), as_text(doc["base"]) or None, hooks
 
 
 def emit(answer: JsonObject) -> None:
@@ -664,11 +667,11 @@ def main(argv: list[str]) -> int:
         emit(render(args.harness, "session-start", answer, waiting))
         return 0
 
-    workspace, all_hooks = load_hooks(args.bundle)
+    workspace, base, all_hooks = load_hooks(args.bundle)
     hook = next((h for h in all_hooks if h.id == args.hook), None)
     if hook is None:
         raise HookFailure(f"no hook {args.hook} in this bundle")
-    event = read_event(args.harness, hook.event, payload)
+    event = replace(read_event(args.harness, hook.event, payload), base=base)
     state = State(args.state, event.session)
     answer = decide(hook, event, workspace, state)
     emit(render(args.harness, event.event, answer, state))
