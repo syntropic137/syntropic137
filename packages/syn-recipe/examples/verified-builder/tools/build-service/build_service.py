@@ -200,14 +200,16 @@ def help_of_bs():
 
 def places_in(text):
     """Every place that the help lists, or None if any part of a list is not understood."""
-    # Up to the space or bracket after it, or the beginning of a name could pass for one.
-    found = re.findall(r"--place[ \t]+([^\s\]]+)", text)
+    # Not the end of another option, and up to the space or bracket after the list, or the beginning
+    # of a name could pass for one.
+    found = re.findall(r"(?<![\w-])--place[ \t]+([^\s\]]+)", text)
     # Without a bar it is a sentence about the option.
     lists = [one for one in found if "|" in one]
     name = r"[a-z0-9][a-z0-9_-]*"
-    if len(set(lists)) != 1 or not re.fullmatch(rf"{name}(\|{name})+", lists[0]):
+    if not lists or not all(re.fullmatch(rf"{name}(\|{name})+", one) for one in lists):
         return None
-    return lists[0].split("|")
+    places = lists[0].split("|")
+    return places if all(set(one.split("|")) == set(places) for one in lists) else None
 
 
 def place_to_ask_for():

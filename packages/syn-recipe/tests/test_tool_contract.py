@@ -141,6 +141,8 @@ def test_every_build_asks_for_the_place_of_the_operator(
         ("any", "[--place any|Near]", ("no --place", "update bs")),
         ("any", "[--place any|near] [--place any|far]", ("no --place", "update bs")),
         ("any", "[--placement any|near]", ("no --place", "update bs")),
+        ("any", "[--cache--place any|near]", ("no --place", "update bs")),
+        ("any", "[--no-place any|near] [--x_--place any|near]", ("no --place", "update bs")),
     ],
 )
 def test_without_a_place_that_bs_knows_nothing_is_built(
@@ -278,6 +280,23 @@ def test_the_list_of_places_is_read_to_its_end(
     monkeypatch.setenv("BS_PLACE", "near_pool")
     result = call(build_service, "test", GOOD)
     assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "near_pool")
+
+
+@pytest.mark.parametrize(
+    "places",
+    [
+        "[--place any|near|far] [--place far|near|any]",
+        "[--cache--place any|cold] [--place any|near]",
+    ],
+)
+def test_the_list_of_places_is_found_among_others(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, places: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", places)
+    monkeypatch.setenv("BS_PLACE", "near")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "near")
 
 
 def test_a_failure_carries_what_the_agent_needs_to_fix_it(
