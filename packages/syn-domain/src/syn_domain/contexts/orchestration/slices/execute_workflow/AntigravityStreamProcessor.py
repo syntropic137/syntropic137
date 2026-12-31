@@ -147,17 +147,17 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
     return exit_line is not None and int(exit_line.group(1)) == 0, output
 
 
-def _loses_an_outcome(line: str) -> bool:
-    """Whether an unreadable line may have said how the run went.
+def _is_a_lost_event(line: str) -> bool:
+    """Whether an unreadable line held an event the platform has to read.
 
-    One that is not JSON may have been any event. A ``result`` in an unknown
+    One that is not JSON may have been any event. A known event in an unknown
     shape may have reported a failure, which a later success must not hide.
     """
     try:
         event = json.loads(line)
     except ValueError:
         return True
-    return isinstance(event, dict) and event.get("event") == AntigravityEvent.RESULT
+    return isinstance(event, dict) and event.get("event") in list(AntigravityEvent)
 
 
 def antigravity_fault_reason(message: str) -> str:
@@ -316,7 +316,7 @@ class AntigravityStreamProcessor:
             # It may be a tool call in a shape a newer agy uses, so a restart on
             # another agent must not assume that nothing happened.
             self._collector.note_agent_activity(outside=True)
-            self._broken |= _loses_an_outcome(line)
+            self._broken |= _is_a_lost_event(line)
             logger.warning("Unreadable antigravity line: %s", line[:100])
 
     def _note_init(self, event: AntigravityLine) -> None:

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,9 +33,14 @@ from syn_api._wiring_agent_command import (
     _build_claude_command,
     _build_codex_command,
 )
+from syn_domain.contexts.orchestration import ProviderNotOfferedError
+from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     ExecutablePhase,
+)
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
+    AgentExecutionHandler,
 )
 from syn_shared.agents import (
     ANTIGRAVITY_MODEL_SLUGS,
@@ -165,6 +171,24 @@ def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
     message = json.loads(launch.environment[PROMPT_ENV])
     assert message["event"] == "user"
     assert 'say "hi"' in message["message"]["content"]
+
+
+@pytest.mark.anyio
+async def test_the_gate_knows_the_antigravity_launch_whatever_runner_is_named() -> None:
+    launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), "x")
+    workspace = MagicMock()
+    with pytest.raises(ProviderNotOfferedError):
+        await AgentExecutionHandler(controller=None).handle(
+            todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="phase-1"),
+            workspace=workspace,
+            agent_env={},
+            claude_cmd=list(launch.argv),
+            session_id="s",
+            agent_model=_AGY_SLUG,
+            timeout_seconds=60,
+            collector=MagicMock(),
+        )
+    assert workspace.mock_calls == []
 
 
 def test_antigravity_refuses_a_tool_list_and_a_missing_model() -> None:

@@ -697,7 +697,7 @@ class ExecuteWorkflowHandler:
         return _resolve_repos_from_template(merged_inputs, workflow)
 
     async def validate_stored_declarations(self, workflow_id: str) -> None:
-        """Apply `validate_phase_declarations` to a stored template, by id.
+        """Apply `validate_phase_declarations`, and the provider gate, to a stored template.
 
         Exists so a caller that has not loaded the aggregate - the trigger
         dispatcher - can refuse a bad template BEFORE acknowledging the
@@ -710,6 +710,7 @@ class ExecuteWorkflowHandler:
         workflow = await self._workflow_repo.get_by_id(workflow_id)
         if workflow is not None:
             validate_phase_declarations(workflow)
+            require_offered_providers(workflow.phases)
 
     async def _get_executable_phases(
         self,

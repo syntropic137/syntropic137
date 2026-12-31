@@ -6,6 +6,7 @@ production yet. They are tested here so that opening it connects tested code.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -361,6 +362,19 @@ async def test_the_agent_gets_no_claude_or_codex_credential(every_credential: li
     assert [c for c in every_credential if c in launched] == []
 
 
+@pytest.mark.parametrize(("provider", "staged"), [(_AGY, False), (AgentProvider.CODEX, True)])
+@pytest.mark.usefixtures("gate_open")
+async def test_provisioning_stages_the_codex_login_for_codex_alone(
+    provider: str, staged: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provisioning = sys.modules[WorkspaceProvisionHandler.__module__]
+    secrets = AsyncMock(wraps=provisioning._setup_secrets)
+    monkeypatch.setattr(provisioning, "_setup_secrets", secrets)
+    model = _SLUG if provider == _AGY else None
+    await _provisioned_files({}, agent=AgentConfiguration(provider=provider, model=model))
+    assert [c.kwargs["include_codex_auth"] for c in secrets.await_args_list] == [staged]
+
+
 @pytest.mark.usefixtures("gate_open")
 async def test_it_gets_the_instructions_themselves_not_an_import() -> None:
     files = await _provisioned_files(
@@ -383,9 +397,10 @@ def _recorded(name: str) -> list[str]:
     [
         (["agy"], AgentRunner.ANTIGRAVITY),
         (["agy"], AgentRunner.CLAUDE),
+        (["sh", "-c", "script", "wrapper", "agy", "--model", _SLUG], AgentRunner.CLAUDE),
         (["claude"], AgentRunner.ANTIGRAVITY),
     ],
-    ids=["both", "only-the-argv", "only-the-runner"],
+    ids=["both", "only-the-argv", "wrapped", "only-the-runner"],
 )
 async def test_behind_the_gate_no_agent_process_starts(
     argv: list[str], runner: AgentRunner

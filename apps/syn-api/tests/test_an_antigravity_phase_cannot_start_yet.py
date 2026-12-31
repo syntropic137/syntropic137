@@ -7,7 +7,7 @@ The workflow itself may be stored and read. One gate refuses for all three
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import test_1003_a_trigger_with_an_unresolvable_skill_fails as triggers  # pyright: ignore[reportMissingImports]
@@ -21,6 +21,7 @@ from test_resume_refuses_a_request_above_todays_ceiling import (  # pyright: ign
     _parent,
 )
 
+from syn_api._wiring_admission import BackgroundWorkflowDispatcher
 from syn_api.routes.executions import commands
 from syn_api.routes.executions.resume import ResumeRequest, resume
 from syn_api.routes.workflows.commands import _build_phase_defs
@@ -143,6 +144,27 @@ async def test_past_the_gate_a_trigger_starts(monkeypatch: pytest.MonkeyPatch) -
         assert (handler.handled, processed) == (1, 1)
     finally:
         await dispatcher.shutdown()
+
+
+async def test_a_recovered_request_is_refused_before_its_eval_is_resolved() -> None:
+    """Resolving can freeze the eval, and this request was recorded without one."""
+    workflow = _rehydrate(_AGY)
+    workflow._phases = [p.model_copy(update={"model": _SLUG}) for p in workflow.phases]
+    handler = ExecuteWorkflowHandler.__new__(ExecuteWorkflowHandler)
+    handler._workflow_repo = triggers._Workflows(workflow)  # type: ignore[assignment]
+    request = MagicMock(workflow_id=WORKFLOW_ID, withdrawn=False, launch_eval=None)
+    budget = MagicMock()
+    budget.position.return_value = None
+    resolve_eval = AsyncMock()
+    dispatcher = BackgroundWorkflowDispatcher(
+        handler,
+        budget=budget,
+        requests=MagicMock(get_by_id=AsyncMock(return_value=request)),
+        launch_eval_for_workflow=resolve_eval,
+    )
+    with pytest.raises(ProviderNotOfferedError):
+        await dispatcher.start_requested("exec-1", on_failure=AsyncMock())
+    resolve_eval.assert_not_called()
 
 
 # -- resume -------------------------------------------------------------------

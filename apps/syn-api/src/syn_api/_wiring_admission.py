@@ -499,6 +499,10 @@ class BackgroundWorkflowDispatcher:
             # Its record is settled `withdrawn` by the event itself (#1650).
             logger.info("Not starting %s: its request was withdrawn", execution_id)
             return None
+        if self._maintenance is not None:
+            await self._maintenance.refuse_early()
+        # Before the eval is resolved: that can freeze it, for a start refused here.
+        await self._handler.validate_stored_declarations(request.workflow_id)
         from syn_domain.contexts.orchestration import ExecuteWorkflowCommand
 
         command = ExecuteWorkflowCommand(
@@ -510,9 +514,6 @@ class BackgroundWorkflowDispatcher:
             tags=request.tags,
             launch_eval=await self._requested_launch_eval(request),
         )
-        if self._maintenance is not None:
-            await self._maintenance.refuse_early()
-        await self._handler.validate_stored_declarations(command.aggregate_id)
         if self._maintenance is None:
             if self._admits_to_run_queue:
                 await admit_now(

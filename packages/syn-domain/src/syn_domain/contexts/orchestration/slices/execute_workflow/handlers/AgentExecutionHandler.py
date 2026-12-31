@@ -535,9 +535,10 @@ class AgentExecutionHandler:
         """
         assert todo.phase_id is not None
         # Before the process starts, whoever called. The runner says how the
-        # stream is read, the argv what runs, and a caller gives them apart.
-        for named in (runner, *claude_cmd[:1]):
-            require_offered_provider(_PROVIDER_OF.get(named, named), phase_id=todo.phase_id)
+        # stream is read, the argv what runs, and a caller gives them apart. The
+        # launch wrapper is a shell, so the CLI is not the argv's first word.
+        for provider in (runner, *(_PROVIDER_OF.get(word) for word in claude_cmd)):
+            require_offered_provider(provider, phase_id=todo.phase_id)
 
         tokens = TokenAccumulator()
         subagents = SubagentTracker()
