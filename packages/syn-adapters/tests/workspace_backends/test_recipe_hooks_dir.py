@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 import subprocess
 from typing import TYPE_CHECKING, cast
@@ -18,7 +19,7 @@ from syn_adapters.workspace_backends.errors import WorkspaceProvisionError
 from syn_adapters.workspace_backends.recipe_hooks_dir import (
     RECIPE_HOOKS_DIRNAME,
     RecipeHooksDir,
-    remove_recipe_hooks,
+    reclaim_recipe_hooks,
 )
 from syn_adapters.workspace_backends.service import WorkspaceService
 from syn_adapters.workspace_backends.service.workspace_service import WorkspaceServiceConfig
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
 
 # The platform's name for the workspace. The provider gives its directory another, `ws-1` here.
 CONFIG = IsolationConfig(execution_id="e", workspace_id="id-1", recipe_hooks=True)
+
+_ALL_OF_ONE = ["hooks/id-1", "links/ws-1", "owners/id-1"]
 
 
 class _Backend:
@@ -70,7 +73,8 @@ class _Backend:
         return cast("list[MountConfig]", config.mounts)
 
     def left(self) -> list[str]:
-        return sorted(p.name for p in self.base.glob(f"{RECIPE_HOOKS_DIRNAME}/*"))
+        root = self.base / RECIPE_HOOKS_DIRNAME
+        return sorted(str(p.relative_to(root)) for p in root.glob("*/*"))
 
 
 @pytest.fixture(autouse=True)
@@ -85,17 +89,17 @@ def unverified_image(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_the_container_sees_it_read_only_beside_the_workspace(tmp_path: Path) -> None:
     backend = _Backend(tmp_path)
     handle = await backend.adapter.create(CONFIG)
-    here = tmp_path / RECIPE_HOOKS_DIRNAME / "id-1"
+    here = tmp_path / RECIPE_HOOKS_DIRNAME / "hooks/id-1"
     assert handle.recipe_hooks_dir == str(here)
     assert here.stat().st_mode & 0o777 == 0o755
     assert not list(here.iterdir())
     # The Docker host has another name for the same directory.
     assert [mount.to_docker_run_arg() for mount in backend.mounts()] == [
-        f"type=bind,source=/srv/workspaces/{RECIPE_HOOKS_DIRNAME}/id-1,"
+        f"type=bind,source=/srv/workspaces/{RECIPE_HOOKS_DIRNAME}/hooks/id-1,"
         "target=/opt/syn-recipe,readonly"
     ]
     (here / "bundle").mkdir()
-    assert (here.parent / "ws-1").resolve() == here.resolve()
+    assert backend.left() == _ALL_OF_ONE
     await backend.adapter.destroy(handle)
     assert backend.left() == []
 
@@ -157,7 +161,7 @@ async def test_it_stays_if_nobody_knows_whether_there_is_a_container(tmp_path: P
     backend.provider.create.side_effect = OSError("no")
     with pytest.raises(WorkspaceProvisionError, match="no"):
         await backend.adapter.create(CONFIG)
-    assert backend.left() == ["id-1"]
+    assert backend.left() == ["hooks/id-1"]
 
 
 def _ends(state: str) -> MagicMock:
@@ -169,9 +173,9 @@ def _ends(state: str) -> MagicMock:
     ("teardown", "left"),
     [
         (AsyncMock(return_value=_ends("completed")), []),
-        (AsyncMock(return_value=_ends("failed")), ["id-1", "id-1.owner", "ws-1"]),
-        (AsyncMock(return_value=_ends("retained")), ["id-1", "id-1.owner", "ws-1"]),
-        (AsyncMock(side_effect=OSError("no daemon")), ["id-1", "id-1.owner", "ws-1"]),
+        (AsyncMock(return_value=_ends("failed")), _ALL_OF_ONE),
+        (AsyncMock(return_value=_ends("retained")), _ALL_OF_ONE),
+        (AsyncMock(side_effect=OSError("no daemon")), _ALL_OF_ONE),
     ],
     ids=["completed", "failed", "retained", "raised"],
 )
@@ -212,7 +216,7 @@ async def test_a_second_cancellation_does_not_remove_it_before_the_container(
     creating.cancel()
     with pytest.raises(asyncio.CancelledError):
         await creating
-    assert backend.left() == ["id-1", "id-1.owner", "ws-1"]
+    assert backend.left() == _ALL_OF_ONE
     may_end.set()
     async with asyncio.timeout(10):
         while backend.left():
@@ -231,130 +235,226 @@ async def test_the_service_asks_for_it_and_nothing_takes_it_for_a_workspace(tmp_
     )
     async with service.create_workspace("e", with_sidecar=False, recipe_hooks=True) as workspace:
         assert workspace.isolation_handle.recipe_hooks_dir is not None
-        assert backend.left() == sorted(
-            [workspace.workspace_id, f"{workspace.workspace_id}.owner", "ws-1"]
-        )
+        made = workspace.workspace_id
+        assert backend.left() == [f"hooks/{made}", "links/ws-1", f"owners/{made}"]
         assert scan_workspace_dirs(str(tmp_path)) == []
     assert backend.left() == []
     async with service.create_workspace("e", with_sidecar=False) as workspace:
         assert workspace.isolation_handle.recipe_hooks_dir is None
 
 
-def _two_workspaces(base: Path) -> Path:
+def _made(base: Path, number: int) -> RecipeHooksDir:
+    made = RecipeHooksDir.make(f"id-{number}", str(base), None)
+    (made.here / "bundle").mkdir()
+    return made.linked_from(str(base / f"ws-{number}"))
+
+
+@pytest.fixture
+def hooks(tmp_path: Path) -> Path:
     """`ws-1` and its neighbour `ws-2`, each with a file of work and with hooks."""
     for number in (1, 2):
-        (base / f"ws-{number}").mkdir()
-        (base / f"ws-{number}/work").write_text("work")
-        made = RecipeHooksDir.make(f"id-{number}", str(base), None)
-        (made.linked_from(str(base / f"ws-{number}")).here / "bundle").mkdir()
-    return base / RECIPE_HOOKS_DIRNAME
+        (tmp_path / f"ws-{number}").mkdir()
+        (tmp_path / f"ws-{number}/work").write_text("work")
+        _made(tmp_path, number)
+    return tmp_path / RECIPE_HOOKS_DIRNAME
 
 
 def _files(base: Path) -> list[str]:
     return sorted(str(path.relative_to(base)) for path in base.rglob("*"))
 
 
+def _reclaim_deletes_nothing(base: Path, name: str = "ws-1") -> None:
+    before = _files(base)
+    reclaim_recipe_hooks(str(base), name)
+    assert _files(base) == before
+
+
+_NEIGHBOUR = ["hooks/id-2", "links/ws-2", "owners/id-2"]
+
+
+def _entries(hooks: Path) -> list[str]:
+    return sorted(str(path.relative_to(hooks)) for path in hooks.glob("*/*"))
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["ws-1", "id-1"], ids=["by its directory", "by its id"])
-def test_the_hooks_of_one_workspace_go_with_all_that_leads_to_them(
-    tmp_path: Path, name: str
+def test_the_reclaimer_finds_the_hooks_of_a_workspace_by_its_directory(
+    hooks: Path, tmp_path: Path
 ) -> None:
-    hooks = _two_workspaces(tmp_path)
-    remove_recipe_hooks(str(tmp_path), name)
-    assert sorted(path.name for path in hooks.iterdir()) == ["id-2", "id-2.owner", "ws-2"]
-    assert (hooks / "id-2/bundle").is_dir()
+    reclaim_recipe_hooks(str(tmp_path), "ws-1")
+    assert _entries(hooks) == _NEIGHBOUR
+    assert (hooks / "hooks/id-2/bundle").is_dir()
     assert (tmp_path / "ws-1/work").exists()
 
 
 @pytest.mark.unit
+def test_whoever_made_them_follows_no_link(hooks: Path, tmp_path: Path) -> None:
+    made = _made(tmp_path, 3)
+    (hooks / "links/ws-3").unlink()
+    (hooks / "links/ws-3").symlink_to("id-2")
+    made.remove()
+    assert _entries(hooks) == sorted(["hooks/id-1", "links/ws-1", "owners/id-1", *_NEIGHBOUR])
+    assert (hooks / "hooks/id-2/bundle").is_dir()
+
+
+@pytest.mark.unit
+def test_whoever_made_them_needs_no_link(hooks: Path, tmp_path: Path) -> None:
+    """The name was taken, so they have none."""
+    (hooks / "links/ws-3").write_text("")
+    made = _made(tmp_path, 3)
+    assert made.link is None
+    made.remove()
+    assert "hooks/id-3" not in _entries(hooks)
+    assert "owners/id-3" not in _entries(hooks)
+    assert "links/ws-3" in _entries(hooks)
+
+
+@pytest.mark.unit
+def test_whoever_made_them_leaves_what_took_their_place(
+    hooks: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    made = _made(tmp_path, 3)
+    made.here.rename(tmp_path / "moved")
+    made.here.symlink_to("id-2")
+    before = _files(tmp_path)
+    made.remove()
+    assert _files(tmp_path) == before
+    assert "are left in" in caplog.text
+
+
+@pytest.mark.unit
+def test_an_id_that_is_the_name_of_a_workspace_is_not_taken_for_it(
+    hooks: Path, tmp_path: Path
+) -> None:
+    """Hooks with the id `ws-1` belong to `ws-9`, and `ws-1` has some of its own."""
+    other = RecipeHooksDir.make("ws-1", str(tmp_path), None).linked_from("ws-9")
+    reclaim_recipe_hooks(str(tmp_path), "ws-1")
+    assert _entries(hooks) == sorted(["hooks/ws-1", "links/ws-9", "owners/ws-1", *_NEIGHBOUR])
+    # Nor if it has none.
+    _reclaim_deletes_nothing(tmp_path)
+    other.remove()
+    assert _entries(hooks) == _NEIGHBOUR
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("found", ["directory", "file"])
+def test_the_reclaimer_goes_only_through_a_link(
+    hooks: Path, tmp_path: Path, found: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    (hooks / "links/ws-1").unlink()
+    if found == "directory":
+        (hooks / "links/ws-1/bundle").mkdir(parents=True)
+    else:
+        (hooks / "links/ws-1").write_text("id-1")
+    _reclaim_deletes_nothing(tmp_path)
+    assert "are left in" in caplog.text
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
-    "target", ["id-2", "..", ".", "/absolute", "ws-2", "../ws-2", "id-2/bundle", "id-2.owner"]
+    "target", ["absolute", "..", ".", "../ws-2", "../hooks/id-2", "id-2/bundle"]
 )
-def test_a_link_that_leads_elsewhere_deletes_nothing(
-    tmp_path: Path, target: str, caplog: pytest.LogCaptureFixture
+def test_a_link_to_a_path_deletes_nothing(
+    hooks: Path, tmp_path: Path, target: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    hooks = _two_workspaces(tmp_path)
-    link = hooks / "ws-1"
+    link = hooks / "links/ws-1"
     link.unlink()
-    link.symlink_to(hooks / "id-2" if target == "/absolute" else target)
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-1")
-    assert _files(tmp_path) == before
-    assert "does not lead to hooks of its workspace" in caplog.text
+    link.symlink_to(hooks / "hooks/id-2" if target == "absolute" else target)
+    _reclaim_deletes_nothing(tmp_path)
+    assert "leads to no id" in caplog.text
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("record", [None, "ws-2", ""], ids=["none", "another's", "empty"])
-def test_a_link_without_a_record_that_agrees_deletes_nothing(
-    tmp_path: Path, record: str | None
+def test_of_a_link_to_nothing_only_the_link_goes(hooks: Path, tmp_path: Path) -> None:
+    (hooks / "links/ws-1").unlink()
+    (hooks / "links/ws-1").symlink_to("id-3")
+    before = _files(tmp_path)
+    reclaim_recipe_hooks(str(tmp_path), "ws-1")
+    left = [name for name in before if name != f"{RECIPE_HOOKS_DIRNAME}/links/ws-1"]
+    assert _files(tmp_path) == left
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "record", ["none", "empty", "another's", "a link", "a directory", "a pipe", "a longer name"]
+)
+def test_a_record_that_does_not_prove_it_deletes_nothing(
+    hooks: Path, tmp_path: Path, record: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    hooks = _two_workspaces(tmp_path)
-    (hooks / "id-1.owner").unlink()
-    if record is not None:
-        (hooks / "id-1.owner").write_text(record)
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-1")
-    assert _files(tmp_path) == before
+    """`ws-1` leads to the hooks of `ws-2`, whose record is all that stands before them."""
+    link, owner = hooks / "links/ws-1", hooks / "owners/id-2"
+    link.unlink()
+    link.symlink_to("id-2")
+    if record != "another's":
+        owner.unlink()
+    if record == "empty":
+        owner.write_text("")
+    elif record == "a link":
+        owner.symlink_to("id-1")  # which says `ws-1`
+    elif record == "a directory":
+        owner.mkdir()
+    elif record == "a pipe":
+        os.mkfifo(owner)
+    elif record == "a longer name":
+        owner.write_text("ws-1\n")
+    _reclaim_deletes_nothing(tmp_path)
+    assert "No record says" in caplog.text
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("target", ["other", "..", ".", "../ws-2", "id-2/bundle", "/absolute"])
-def test_a_record_that_agrees_is_not_enough(
-    tmp_path: Path, target: str, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("found", ["link", "file"])
+def test_hooks_that_are_no_directory_are_left(
+    hooks: Path, tmp_path: Path, found: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The target has to be a directory directly below ours, and no link to one."""
-    hooks = _two_workspaces(tmp_path)
-    (hooks / "other").symlink_to("id-2")
-    there = hooks / ("id-2" if target == "/absolute" else target)
-    (hooks / "ws-1").unlink()
-    (hooks / "ws-1").symlink_to(there if target == "/absolute" else target)
-    there.with_name(f"{there.name}.owner").write_text("ws-1")
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-1")
-    assert _files(tmp_path) == before
-    assert "does not lead to hooks of its workspace" in caplog.text
+    """Although link and record agree."""
+    (hooks / "hooks/id-1/bundle").rmdir()
+    (hooks / "hooks/id-1").rmdir()
+    if found == "link":
+        (hooks / "hooks/id-1").symlink_to("id-2")
+    else:
+        (hooks / "hooks/id-1").write_text("")
+    _reclaim_deletes_nothing(tmp_path)
+    assert "are left in" in caplog.text
 
 
 @pytest.mark.unit
-def test_of_a_link_to_nothing_only_the_link_goes(tmp_path: Path) -> None:
-    hooks = _two_workspaces(tmp_path)
-    (hooks / "ws-1").unlink()
-    (hooks / "ws-1").symlink_to("id-3")
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-1")
-    assert _files(tmp_path) == [name for name in before if name != f"{RECIPE_HOOKS_DIRNAME}/ws-1"]
+def test_hooks_that_are_left_halfway_keep_what_leads_to_them(
+    hooks: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`rmtree` ends like this if somebody else deletes a file that it has just listed."""
+    assert hooks.is_dir()
+    monkeypatch.setattr("shutil.rmtree", MagicMock(side_effect=FileNotFoundError))
+    _reclaim_deletes_nothing(tmp_path)
+    assert "are left in" in caplog.text
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["", ".", "..", "../ws-2", "/", "id-2/bundle"])
+@pytest.mark.parametrize("place", ["", "hooks", "owners", "links"])
+def test_a_place_that_is_a_link_deletes_nothing(
+    hooks: Path, tmp_path: Path, place: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    (hooks / place).rename(tmp_path / "moved")
+    (hooks / place).symlink_to(tmp_path / "moved")
+    _reclaim_deletes_nothing(tmp_path)
+    assert "are left in" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["", ".", "..", "../ws-2", "/", "../links/ws-2"])
 def test_a_name_that_is_a_path_deletes_nothing(
-    tmp_path: Path, name: str, caplog: pytest.LogCaptureFixture
+    hooks: Path, tmp_path: Path, name: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _two_workspaces(tmp_path)
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), name)
-    assert _files(tmp_path) == before
+    assert hooks.is_dir()
+    _reclaim_deletes_nothing(tmp_path, name)
     assert "No hooks are removed" in caplog.text
 
 
 @pytest.mark.unit
-def test_our_directory_as_a_link_deletes_nothing(tmp_path: Path) -> None:
-    hooks = _two_workspaces(tmp_path)
-    hooks.rename(tmp_path / "moved")
-    hooks.symlink_to("moved")
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-1")
-    assert _files(tmp_path) == before
-
-
-@pytest.mark.unit
 def test_a_workspace_without_hooks_is_nothing_to_report(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    hooks: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _two_workspaces(tmp_path)
-    before = _files(tmp_path)
-    remove_recipe_hooks(str(tmp_path), "ws-3")
-    assert _files(tmp_path) == before
+    _reclaim_deletes_nothing(tmp_path, "ws-3")
+    # Nor where no recipe has ever been used.
+    reclaim_recipe_hooks(str(hooks), "ws-3")
     assert not caplog.records
 
 
@@ -376,10 +476,11 @@ async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it
 
     try:
         assert handle.recipe_hooks_dir is not None
-        mounted = tmp_path / RECIPE_HOOKS_DIRNAME / "id-1"
+        mounted = tmp_path / RECIPE_HOOKS_DIRNAME / "hooks/id-1"
         # By the name that the provider gave the workspace's directory, which is all a reclaimer has.
         (workspace,) = scan_workspace_dirs(str(tmp_path))
-        assert (mounted.parent / workspace.workspace_id).resolve() == mounted.resolve()
+        link = tmp_path / RECIPE_HOOKS_DIRNAME / "links" / workspace.workspace_id
+        assert str(link.readlink()) == "id-1"
         # Renamed into its place, as the real bundle is.
         (mounted / "draft").mkdir()
         (mounted / "draft/guard").write_text("guard\n")
@@ -407,4 +508,4 @@ async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it
         # The container's root made these, and we may not be root.
         await sh("chmod -R a+rwX /workspace")
         await adapter.destroy(handle)
-    assert not list((tmp_path / RECIPE_HOOKS_DIRNAME).iterdir())
+    assert not list((tmp_path / RECIPE_HOOKS_DIRNAME).glob("*/*"))

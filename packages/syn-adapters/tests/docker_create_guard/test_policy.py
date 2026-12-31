@@ -137,7 +137,7 @@ class TestPlatformShapesPass:
     def test_workspace_of_a_phase_with_a_recipe(self) -> None:
         hooks: JsonObject = {
             "Type": "bind",
-            "Source": f"{ROOT}/.recipe-hooks/ws-1",
+            "Source": f"{ROOT}/.recipe-hooks/hooks/id-1",
             "Target": "/opt/syn-recipe",
             "ReadOnly": True,
         }

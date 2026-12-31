@@ -424,7 +424,7 @@ class WorkspaceDirReclaimer:
         event store, Postgres, MinIO artifacts, transcripts, telemetry - is
         kept for every run, failed ones included, and is never reached here.
         """
-        from syn_adapters.workspace_backends.recipe_hooks_dir import remove_recipe_hooks
+        from syn_adapters.workspace_backends.recipe_hooks_dir import reclaim_recipe_hooks
 
         if Path(at).parent != Path(self.base_dir):
             refused = Retained(
@@ -447,7 +447,7 @@ class WorkspaceDirReclaimer:
             )
             return _Deferred()
         # Nowhere else: a directory that is kept may have a container that needs them.
-        await asyncio.to_thread(remove_recipe_hooks, self.base_dir, listing.workspace_id)
+        await asyncio.to_thread(reclaim_recipe_hooks, self.base_dir, listing.workspace_id)
         await asyncio.to_thread(_forget, self.base_dir, listing.workspace_id)
         logger.info(
             "WorkspaceReclaimed workspace_id=%s host_dir=%s size_bytes=%d",

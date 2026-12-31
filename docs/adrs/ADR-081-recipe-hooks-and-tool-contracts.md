@@ -109,9 +109,11 @@ phase ended or if it could not start. It stays if the teardown fails or holds th
 the API is killed. Then the reclaimer of old workspaces removes it, but only after it has deleted the
 whole directory of the workspace. If it keeps the workspace at its last look, or its deletion fails or is
 not finished, the hooks stay too. The reclaimer knows a workspace by the name of its directory, which is
-made up together with the container. So a link of that name leads to the hooks, and a record beside them
-names the workspace. Through a link only a directory directly below `.recipe-hooks` is removed, and only
-if its record names this workspace.
+made up together with the container. The platform's process that made the hooks knows them by an id. Below
+`.recipe-hooks` the two kinds of names have places of their own: `hooks/<id>` are the hooks, `owners/<id>` is a
+record that names the workspace, and `links/<name>` leads to the id. Whoever made the hooks removes them by the
+id. The reclaimer starts at the link, and removes the hooks only if the record names this workspace. Neither
+follows a link in any of these places.
 
 These leftovers stay until an operator deletes them, and none holds more than a copy of the recipe's hooks:
 

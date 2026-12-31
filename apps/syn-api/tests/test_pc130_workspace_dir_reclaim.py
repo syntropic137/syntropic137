@@ -172,10 +172,14 @@ async def test_the_hooks_of_its_recipe_go_with_a_dir_and_no_others(
         (made.linked_from(str(base / directory)).here / "bundle").mkdir()
     mounted = ContainerMounts("c1", (f"{HOST_BASE}/ws-hooks",))
     await _reclaimer(base, containers=[mounted]).run_once()
-    assert (hooks / "id-1/bundle").is_dir()
+    assert (hooks / "hooks/id-1/bundle").is_dir()
     result = await _reclaimer(base).run_once()
     assert result.reclaimed == ("ws-hooks",)
-    assert sorted(path.name for path in hooks.iterdir()) == ["id-2", "id-2.owner", "ws-other"]
+    assert sorted(str(path.relative_to(hooks)) for path in hooks.glob("*/*")) == [
+        "hooks/id-2",
+        "links/ws-other",
+        "owners/id-2",
+    ]
 
 
 def _marked_with_hooks(base: Path, tmp_path: Path) -> tuple[Path, Path]:
