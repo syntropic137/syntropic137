@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import shlex
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +20,8 @@ from syn_recipe.evals.broker import (
     build_workspace,
     clean,
     for_the_agent,
+    own_secrets,
+    without,
 )
 from syn_recipe.evals.sockets import answering, install_client
 from syn_recipe.jobs.registry import BOUND
@@ -36,6 +40,9 @@ if TYPE_CHECKING:
 _COST = ("build_secs", "crates_compiled")
 # An answer that is nested deeper than this is cut there.
 _DEEPEST = 32
+# And after so many values. The end of the job waits until an answer has been cleaned.
+_MOST_VALUES = 50_000
+_CUT = "[cut: too many values]"
 
 
 def _worst(how: JsonValue) -> int:
@@ -54,26 +61,49 @@ def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
     return listed
 
 
-def _cleaned(value: JsonValue, depth: int = 0) -> JsonValue:
-    """The same answer, without what looks like a secret."""
-    if isinstance(value, str):
-        return clean(value, ())
-    if not isinstance(value, dict | list):
-        return value
-    if depth == _DEEPEST:
-        return "[nested too deep]"
-    if isinstance(value, list):
-        return [_cleaned(item, depth + 1) for item in value]
-    kept: JsonObject = {}
-    times: dict[str, int] = {}
-    for name, item in value.items():
-        # Two names can be the same once they are clean. Both are shown.
-        shown = plain = clean(name, ())
-        while shown in kept:
-            times[plain] = times.get(plain, 1) + 1
-            shown = f"{plain} ({times[plain]})"
-        kept[shown] = _cleaned(item, depth + 1)
-    return kept
+@dataclass
+class _Cleaning:
+    """An answer of any shape, without what looks like a secret, and not more than can be read."""
+
+    clean: Callable[[str], str]
+    left: int = _MOST_VALUES
+
+    def of(self, value: JsonValue, depth: int = 0) -> JsonValue:
+        self.left -= 1
+        if isinstance(value, str):
+            return self.clean(value)
+        if isinstance(value, float) and not math.isfinite(value):
+            # 1e400 is one for Python, and JSON has no way to write it.
+            return str(value)
+        if not isinstance(value, dict | list):
+            return value
+        if depth == _DEEPEST:
+            return "[nested too deep]"
+        return self._list(value, depth) if isinstance(value, list) else self._dict(value, depth)
+
+    def _list(self, value: list[JsonValue], depth: int) -> JsonValue:
+        kept: list[JsonValue] = []
+        for item in value:
+            if self.left <= 0:
+                kept.append(_CUT)
+                break
+            kept.append(self.of(item, depth + 1))
+        return kept
+
+    def _dict(self, value: JsonObject, depth: int) -> JsonValue:
+        kept: JsonObject = {}
+        times: dict[str, int] = {}
+        for name, item in value.items():
+            if self.left <= 0:
+                kept[_CUT] = None
+                break
+            # Two names can be the same once they are clean. Both are shown.
+            shown = plain = self.clean(name)
+            while shown in kept:
+                times[plain] = times.get(plain, 1) + 1
+                shown = f"{plain} ({times[plain]})"
+            kept[shown] = self.of(item, depth + 1)
+        return kept
 
 
 @dataclass(frozen=True)
@@ -119,6 +149,17 @@ class Desk:
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
     _writing: threading.Lock = field(default_factory=threading.Lock)
+
+    def __post_init__(self) -> None:
+        for builder in self.builders.values():
+            builder.unchanged = partial(self._still_good, builder.unchanged)
+
+    def _still_good(self, check: Callable[[], None]) -> None:
+        """The last thing before a tool runs, and again before its answer counts."""
+        check()
+        # Another call may have found something during this check.
+        if self.broken:
+            raise self.broken
 
     def answer(self, request: JsonObject) -> tuple[int, JsonObject]:
         if not request:
@@ -193,8 +234,7 @@ class Desk:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
         grant = self.grants[ask.ref]
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
-            # Right before it runs, and again before its answer counts.
-            grant.check()
+            self._still_good(grant.check)
             # After the check, which can take a while. The end of the job waits for this call.
             if self.submission.is_over.is_set():
                 msg = "the job is over"
@@ -202,7 +242,7 @@ class Desk:
             result = call(
                 grant.tool, ask.operation, dict(ask.inputs), cwd=Path(empty), env=grant.env()
             )
-            grant.check()
+            self._still_good(grant.check)
         return result
 
     def _failed(self, ask: Ask) -> ToolResult:
@@ -213,7 +253,7 @@ class Desk:
     def _shown(self, ref: str, result: ToolResult) -> JsonObject:
         builder = self.builders.get(ref)
         if builder is None or not result.data:
-            data = _cleaned(result.data)
+            data = _Cleaning(partial(without, own_secrets(()))).of(result.data)
         else:
             data = for_the_agent(result.data, builder.clean)
             data |= _tests_in(result.data, builder.clean)

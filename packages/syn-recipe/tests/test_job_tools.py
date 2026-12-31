@@ -2,32 +2,39 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
+from syn_recipe.evals.broker import Submission
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
-from syn_recipe.jobs.broker import Ask
-from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
+from syn_recipe.jobs.broker import Ask, Desk
+from syn_recipe.jobs.registry import Grant, NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from syn_recipe.evals.broker import Builder
+    from syn_recipe.tools import ToolResult
 
 pytestmark = pytest.mark.unit
 
@@ -421,6 +428,69 @@ print(json.dumps(twice if sys.argv[1] == "twice" else {}))
     assert first["data"] == {"x?[removed]": "failed", "x?[removed] (2)": "ok"}
     assert first["detail"] == second["detail"] == "see https://[removed]@x.org"
     assert second["data"] == {}
+
+
+def test_a_call_that_was_let_in_does_not_run_once_another_one_failed(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = setup.root / "control/ran"
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
+    order = setup.order("tool builder test query=a & tool builder test query=b & wait")
+    turns, is_broken, real = itertools.count(), threading.Event(), Desk._failed
+
+    def check(_: Grant) -> None:
+        if threading.current_thread() is threading.main_thread():
+            return
+        if next(turns) == 0:
+            # Its files were fine, and before it can start the other call finds a change.
+            assert is_broken.wait(30)
+        else:
+            raise NotSettledError("changed")
+
+    def failed(desk: Desk, ask: Ask) -> ToolResult:
+        is_broken.set()
+        return real(desk, ask)
+
+    monkeypatch.setattr(Grant, "check", check)
+    monkeypatch.setattr(Desk, "_failed", failed)
+    with pytest.raises(NotSettledError, match="changed"):
+        run(order)
+    assert not ran.exists()
+    assert [call["outcome"] for call in setup.calls()] == ["unknown", "unknown"]
+
+
+def test_a_build_does_not_start_once_another_call_failed(tmp_path: Path) -> None:
+    builder = cast("Builder", SimpleNamespace(unchanged=lambda: None))
+    submission = Submission(tmp_path, "base", (), (), ())
+    desk = Desk("job", {}, {"builder": builder}, submission, tmp_path / "calls.jsonl")
+    builder.unchanged()
+    desk.broken = NotSettledError("changed")
+    with pytest.raises(NotSettledError, match="changed"):
+        builder.unchanged()
+
+
+def test_an_odd_or_huge_answer_is_cut_and_still_json(setup: Setup) -> None:
+    script = """
+import sys
+odd = '{"big": 1e400, "many": ["last one"' + ', ""' * 900000 + ', "too late"]}'
+print(odd if sys.argv[1] == "wide" else '{"a": "' + "?" * 3000000 + '"}')
+"""
+    _install(setup, _takes(["{query}"], "query"), "none", script)
+    ask = "tool builder test query="
+    started = time.monotonic()
+    run(setup.order(f"{ask}wide > {setup.root}/wide; {ask}long > {setup.root}/long"))
+    assert time.monotonic() - started < 60
+
+    def no_such_number(name: str) -> None:
+        raise AssertionError(name)
+
+    text = (setup.root / "wide").read_text()
+    data = json.loads(text, parse_constant=no_such_number)["data"]
+    assert (data["big"], data["many"][0]) == ("inf", "last one")
+    assert (data["many"][-1], len(data["many"]) < 51_000) == ("[cut: too many values]", True)
+    long = setup.said("long")["data"]
+    assert long == {"a": "?" * 3000000}
 
 
 def test_what_passed_is_named_without_doubt() -> None:

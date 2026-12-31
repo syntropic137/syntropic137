@@ -207,7 +207,7 @@ _SECRET_TEXT = re.compile(
     | authorization:\ ? \S+ (?:\ \S+)? | \b password \ ?[:=]\ ? \S+
     | -(?:key|token):\ ? \S+
     | \b [a-z0-9_]* (?:_token|_secret|_password|_key) =\S+
-    | (?<=[?&]) [^=&\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
+    | (?<=[?&]) [^=&?\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
 )
 
 
@@ -329,13 +329,21 @@ def _spellings(value: str) -> set[str]:
 
 def clean(text: str, secret_names: tuple[str, ...]) -> str:
     """Without the runner's own secrets and what looks like one. A second line of defence."""
-    text = printable(text)
-    values = {
+    return without(own_secrets(secret_names), text)
+
+
+def own_secrets(secret_names: tuple[str, ...]) -> set[str]:
+    return {
         spelled
         for name, value in os.environ.items()
         if len(value) >= 4 and (name in secret_names or _SECRET_NAME.search(name))
         for spelled in _spellings(value)
     }
+
+
+def without(values: set[str], text: str) -> str:
+    """``clean`` for many texts: the runner's secrets are looked up only once."""
+    text = printable(text)
     # All are looked for in the original: removing one must not hide a part of another.
     hit = [False] * len(text)
     for value in values:
