@@ -46,6 +46,15 @@ class ServedLaunch:
         argv.extend(self.recipe.arguments)
         environment["PATH"] = self.recipe.search_path
 
+    async def agent_started(self) -> None:
+        """Best-effort, as every observer of a launch: the phase goes on under its hooks."""
+        if self.recipe.on_launch is None:
+            return
+        try:
+            await self.recipe.on_launch()
+        except Exception:
+            logger.warning("A recipe was not told that its agent started", exc_info=True)
+
     def prompt(self, task: str) -> str:
         return f"{self.recipe.instructions.strip()}\n\n---\n\n{_THE_PHASE_COUNTS}\n\n{task}"
 

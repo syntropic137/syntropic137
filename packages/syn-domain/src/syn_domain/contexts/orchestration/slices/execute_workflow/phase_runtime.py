@@ -119,6 +119,8 @@ class PhaseLaunch:
     fallback: FallbackLaunch | None = None
     #: Told the leader id the harness announced, however the run ends (#859).
     on_leader: Callable[[str], None] | None = None
+    #: What the phase's recipe gave it, which wants to know when the agent's process is there.
+    served: ServedLaunch | None = None
 
 
 @dataclass(frozen=True)
@@ -471,6 +473,7 @@ class PhaseRuntime:
             session_manager=self._session_managers.get(phase_id),
             fallback=self._fallbacks.get(phase_id),
             on_leader=leader_recorder(self._leader_native_ids, workspace, phase_id),
+            served=self._served.get(phase_id),
         )
 
     async def record_launch(self, phase_id: str) -> None:

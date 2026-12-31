@@ -479,7 +479,7 @@ class _AgentRun:
                 timeout_seconds=grant.timeout_seconds,
                 collector=collector,
                 runner=runner,
-                on_launch=observer_for(session_manager),
+                on_launch=observer_for(session_manager, self._launch.served),
                 cost_limit=self._cost_limit,
                 on_push=self._on_push,
                 on_leader=self._launch.on_leader,

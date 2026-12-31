@@ -37,7 +37,9 @@ async def _launch(record: AsyncMock, hooks: AppliedHooks | None) -> None:
         delivers_repo_changes=False,
         served=ServedLaunch(ServedRecipe("Work.", "/usr/bin", hooks=hooks)),
     )
-    runtime.launch("p", session_id="s")
+    launch = runtime.launch("p", session_id="s")
+    assert launch.served is not None
+    assert launch.served.recipe.hooks is hooks
     await runtime.record_launch("p")
 
 

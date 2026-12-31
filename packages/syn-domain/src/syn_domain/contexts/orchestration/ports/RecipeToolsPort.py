@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 from syn_domain.contexts._shared.start_refusal import WorkflowNotStartableError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
@@ -58,6 +59,8 @@ class ServedRecipe:
     arguments: tuple[str, ...] = ()
     #: None if the recipe has no hooks. Hooks that cannot be applied are a refusal.
     hooks: AppliedHooks | None = None
+    #: Told each time an agent's process has been seen, so that no record claims one too early.
+    on_launch: Callable[[], Awaitable[None]] | None = None
 
 
 class RecipeUnavailableError(WorkflowNotStartableError):

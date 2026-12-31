@@ -34,6 +34,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects 
     AgentConfiguration,
     ExecutablePhase,
 )
+from syn_domain.contexts.orchestration.ports.RecipeToolsPort import ServedRecipe
 from syn_domain.contexts.orchestration.slices.execute_workflow.agent_attempts import (
     run_phase_agent,
 )
@@ -48,6 +49,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.invocation_attemp
     UnregisteredLaunchError,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.phase_runtime import PhaseLaunch
+from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch import ServedLaunch
 from syn_domain.contexts.orchestration.slices.execute_workflow.SessionLifecycleManager import (
     SessionLifecycleManager,
 )
@@ -302,6 +304,26 @@ async def _run(
         observability=observability,
         retry_policy=retry_policy,
     )
+
+
+class TestWhoIsToldThatTheAgentStarted:
+    async def test_a_recipe_is_told_once_for_each_process(self) -> None:
+        """Its record says whether there was an agent, and writing it fails no phase (ADR-081 D7)."""
+        told = AsyncMock(side_effect=OSError("the disk is full"))
+        launch = replace(
+            _launch(), served=ServedLaunch(ServedRecipe("Work.", "/usr/bin", on_launch=told))
+        )
+        handler = _RecordingHandler(
+            scripted=FakeAgentExecutionHandler(
+                attempts=[
+                    FakeAgentExecutionHandler.failed(stream_error=AT_CAPACITY),
+                    FakeAgentExecutionHandler.success(says="done"),
+                ]
+            )
+        )
+        result = await _run(handler, launch=launch)
+        assert result.exit_code == 0
+        assert told.await_count == len(handler.attempts) == 2
 
 
 class TestWhichResultTheCallerGets:
