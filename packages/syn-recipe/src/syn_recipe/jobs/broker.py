@@ -24,7 +24,7 @@ from syn_recipe.evals.broker import (
     without,
 )
 from syn_recipe.evals.sockets import answering, install_client
-from syn_recipe.jobs.files import Files
+from syn_recipe.jobs.files import Files, Returned
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
     from syn_recipe.evals.broker import Builder, Submission
     from syn_recipe.evals.sockets import Attachment
-    from syn_recipe.jobs.files import Returned
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tool_files import Outbox
@@ -47,7 +46,8 @@ _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
 _MOST_VALUES = 50_000
 _CUT = "[cut: too many values]"
-_NO_SUCH_FILE = "no call of this job returned that file"
+_NO_SUCH_FILE = "no call of this job returned that file, or it is not the same any more"
+_NOT_COLLECTED = Returned(refused="the broker failed")
 
 
 def _worst(how: JsonValue) -> int:
@@ -68,7 +68,12 @@ def _tests_in(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
 
 def _files_in(returned: Returned | None) -> JsonObject:
     """The same for the agent and the record. Nothing for a tool that returns no files."""
-    return returned.as_json() if returned else {}
+    return {"returned_files": returned.as_json()} if returned else {}
+
+
+def _withheld(returned: Returned | None) -> Returned | None:
+    """After all none, for a tool that may return files."""
+    return _NOT_COLLECTED if returned else None
 
 
 @dataclass
@@ -212,7 +217,7 @@ class Desk:
         except OSError as err:
             # A verdict that is not on record does not count.
             self._stop(err)
-            result, returned = self._failed(ask), None
+            result, returned = self._failed(ask), _withheld(returned)
         if returned:
             self.files.offer(returned)
         if result.outcome is ExitClass.PASS and ask.ref in self.builders:
@@ -267,10 +272,10 @@ class Desk:
         try:
             with self.files.receiving() as drop:
                 result = self._carry_out(ask, drop.outbox)
-                return result, drop.taken(result.outcome)
+                return result, _NOT_COLLECTED if self.broken else drop.taken()
         except Exception as err:
             self._stop(err)
-            return self._failed(ask), None
+            return self._failed(ask), _NOT_COLLECTED
 
     def _carry_out(self, ask: Ask, outbox: Outbox | None = None) -> ToolResult:
         if self.broken:

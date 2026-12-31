@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import re
-import signal
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -14,7 +11,7 @@ from typing import TYPE_CHECKING
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, ExitCode, Retry
 from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
-from syn_recipe.tool_files import StoppedError, environment, wait_for
+from syn_recipe.tool_files import StoppedError, start
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -123,27 +120,17 @@ def call(
     with tempfile.TemporaryFile() as stdout:
         with starting or contextlib.nullcontext():
             try:
-                process = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout,
-                    cwd=cwd,
-                    env=environment(env, outbox),
-                    start_new_session=True,
-                )
+                program = start(argv, stdout, cwd, env, outbox)
             except OSError as err:
                 return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
         try:
-            wait_for(process, contract.timeout_s, outbox)
+            code = program.wait(contract.timeout_s)
         except StoppedError as err:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
             # The remote side may still be working, so "try again" would be bad advice. What the
             # tool did say is no verdict, but it can name the job to inspect.
             data = _answer(stdout)
             return result(ExitClass.UNKNOWN, Retry.INSPECT_FIRST, str(err), data=data)
         data = _answer(stdout)
-    code = process.returncode
     meaning = next(
         (c for c in contract.exit_codes if c.code == code),
         ExitCode.model_validate(

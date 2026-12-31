@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.evals.sockets import Attachment, holding
-from syn_recipe.manifest import ExitClass
 from syn_recipe.tool_files import Outbox
 
 if TYPE_CHECKING:
@@ -39,7 +38,7 @@ _TYPES = {
 }
 # As much of a file as its type is read from.
 _START = 64
-# Matroska begins like WebM. The field for the kind of document says which it is.
+# Matroska begins like WebM. The field for the kind of document, in the first element, says which.
 _EBML, _IS_WEBM = b"\x1a\x45\xdf\xa3", b"\x42\x82\x84webm"
 # HEIC, AVIF and QuickTime have the same box in front, with another brand in it.
 _MP4_BRANDS = frozenset(
@@ -73,19 +72,31 @@ class Kept:
     digest: str
 
     def as_json(self) -> JsonObject:
-        return {"name": self.name, "type": self.type, "size": self.size, "digest": self.digest}
+        return {"name": self.name, "type": self.type, "size": self.size, "sha256": self.digest}
 
 
 @dataclass(frozen=True)
 class Returned:
-    """All files of a call, or none and why."""
+    """What came of collecting the files of a call: all of them, which can be none, or a refusal."""
 
     files: tuple[Kept, ...] = ()
     refused: str = ""
 
     def as_json(self) -> JsonObject:
-        said: JsonObject = {"files": [file.as_json() for file in self.files]}
-        return said | ({"files_refused": self.refused} if self.refused else {})
+        """One of two keys, so that no files and a refusal never look the same."""
+        if self.refused:
+            return {"refused": self.refused}
+        return {"files": [file.as_json() for file in self.files]}
+
+
+def _is_webm(start: bytes) -> bool:
+    """Only what is in the first element counts. Its size begins with as many zero bits as it has
+    more bytes."""
+    if not start.startswith(_EBML) or len(start) < 5 or not start[4]:
+        return False
+    begin = 4 + 9 - start[4].bit_length()
+    size = int.from_bytes(start[4:begin]) & ((1 << 7 * (begin - 4)) - 1)
+    return _IS_WEBM in start[begin : begin + size]
 
 
 def type_of(start: bytes) -> str:
@@ -94,7 +105,7 @@ def type_of(start: bytes) -> str:
         return "image/png"
     if start.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
-    if start.startswith(_EBML) and _IS_WEBM in start[:_START]:
+    if _is_webm(start[:_START]):
         return "video/webm"
     if start[4:8] == b"ftyp" and start[8:12] in _MP4_BRANDS:
         return "video/mp4"
@@ -103,7 +114,9 @@ def type_of(start: bytes) -> str:
 
 def _names_in(here: int, most: int) -> list[str]:
     names: list[str] = []
-    with os.scandir(here) as entries:
+    # Opened again: ``here`` is older than the files, and btrfs lists only what was there when a
+    # directory was opened.
+    with holding(Path(), here) as now, os.scandir(now) as entries:
         for entry in entries:
             if len(names) == most:
                 msg = f"there are more than {most} files"
@@ -223,14 +236,23 @@ class Files:
         self._offered.update(file.digest for file in returned.files)
 
     def find(self, digest: str) -> Attachment | None:
-        """A path is made only of a digest that we worked out ourselves."""
+        """A path is made only of a digest that we worked out ourselves.
+
+        Other programs run as the same user, so the file is checked again. What is sent is a copy
+        without a name, which nobody can open in between."""
         if digest not in self._offered:
             return None
+        copy = tempfile.TemporaryFile(dir=self.place)  # noqa: SIM115 - whoever sends it closes it
         try:
-            file = (self.place / digest).open("rb")
+            with (self.place / digest).open("rb") as file:
+                size, found, _ = _copied(file.fileno(), copy, self._kept[digest])
+            copy.seek(0)
         except OSError:
+            found, size = "", 0
+        if found != digest:
+            copy.close()
             return None
-        return Attachment(file, self._kept[digest])
+        return Attachment(copy, size)
 
 
 @dataclass(frozen=True)
@@ -241,11 +263,10 @@ class Drop:
     here: int
     outbox: Outbox
 
-    def taken(self, outcome: ExitClass) -> Returned:
-        """After the tool has ended. Whatever is wrong here changes nothing about its verdict."""
-        if outcome not in (ExitClass.PASS, ExitClass.FAIL):
-            # It may have been stopped in the middle, or speak of a commit that is not this one.
-            return Returned(refused="files come only with a pass or a fail")
+    def taken(self) -> Returned:
+        """Whatever the verdict is, and without any effect on it."""
+        if self.outbox.problem:
+            return Returned(refused=self.outbox.problem)
         try:
             return Returned(self.files.keep(self.here))
         except _NotTakenError as err:

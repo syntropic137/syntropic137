@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from test_job_live import Platform
 from test_job_tools import BUILDER, CONTRACT, INPUT, Setup, tool_yaml
 
+from syn_recipe import tool_files
 from syn_recipe.evals import sockets
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.sockets import Attachment, answering, holding, install_client
@@ -32,14 +33,19 @@ from syn_recipe.jobs.live import opened
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.run import run
 from syn_recipe.loader import RecipeError, load_tool
-from syn_recipe.manifest import ExitClass, Operation
+from syn_recipe.manifest import Operation
+from syn_recipe.runtime import tool_keeper
 from syn_recipe.tools import call
 
 if TYPE_CHECKING:
-    from syn_recipe.jobs.files import Returned
+    from syn_recipe.jobs.files import Drop, Returned
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
 pytestmark = pytest.mark.unit
+
+IS_LINUX = sys.platform.startswith("linux")
+REAL_IS_OVER = tool_files._is_over
+NOBODY_KNOWS = "nobody can say that every process of the tool has ended"
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"a picture"
 JPEG = b"\xff\xd8\xff\xe0" + b"a photo"
@@ -89,10 +95,19 @@ class Studio:
         self.install([_look(returns_files=True)])
 
     def install(
-        self, operations: list[dict[str, object]], *, script: str = "", **registered: object
+        self,
+        operations: list[dict[str, object]],
+        *,
+        script: str = "",
+        exit_codes: object = CONTRACT["exit_codes"],
+        timeout_s: int = 60,
+        **registered: object,
     ) -> None:
-        # One second for a tool that never ends would be too short for one that starts slowly.
-        about: dict[str, object] = {"operations": operations, "timeout_s": 60}
+        about = CONTRACT | {
+            "operations": operations,
+            "timeout_s": timeout_s,
+            "exit_codes": exit_codes,
+        }
         (self.setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", **about))
         self.setup.ask(**about)
         text = f"#!{sys.executable}\n{script or ACTOR}"
@@ -113,6 +128,43 @@ class Studio:
     def kept(self) -> dict[str, bytes]:
         place = self.out / "files"
         return {path.name: path.read_bytes() for path in place.iterdir()} if place.exists() else {}
+
+
+def _outcome(said: dict[str, object]) -> dict[str, object]:
+    files = said["returned_files"]
+    assert isinstance(files, dict)
+    return files
+
+
+def _returned(said: dict[str, object]) -> list[dict[str, str]]:
+    """The list of files, and it is an error if there is a refusal."""
+    outcome = _outcome(said)
+    assert [*outcome] == ["files"], outcome
+    listed = outcome["files"]
+    assert isinstance(listed, list)
+    return listed
+
+
+def _refused(said: dict[str, object]) -> str:
+    """Why there are no files, and it is an error if there is a list."""
+    outcome = _outcome(said)
+    assert [*outcome] == ["refused"], outcome
+    return str(outcome["refused"])
+
+
+@pytest.fixture
+def as_it_is() -> None:
+    """For a test that must see what this system can really say."""
+
+
+@pytest.fixture(autouse=True)
+def _a_system_that_can_say_it(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside of Linux the broker returns no files at all. So that the other rules can be tested
+    there too, the word of the keeper that it does not know is enough in these tests."""
+    if not IS_LINUX and "as_it_is" not in request.fixturenames:
+        monkeypatch.setattr(tool_files, "_is_over", lambda last: last in ("ended", "unknown"))
 
 
 @pytest.fixture
@@ -140,8 +192,7 @@ def test_the_agent_gets_the_files_that_the_tool_left(studio: Studio) -> None:
         "".join(f"(place / {n!r}).write_bytes({c!r})\n" for n, c in contents.items())
     )
     assert (studio.code, said["outcome"]) == (0, "pass")
-    listed = said["files"]
-    assert isinstance(listed, list)
+    listed = _returned(said)
     assert [file["name"] for file in listed] == [*contents]
     kinds = ["image/png", "image/jpeg", "video/webm", "video/mp4", "image/jpeg"]
     assert [file["type"] for file in listed] == kinds
@@ -149,12 +200,11 @@ def test_the_agent_gets_the_files_that_the_tool_left(studio: Studio) -> None:
     for file in listed:
         path, content = Path(file.pop("path")), contents[file["name"]]
         assert path.read_bytes() == content
-        assert (file["size"], file["digest"]) == (len(content), _sha(content))
+        assert (file["size"], file["sha256"]) == (len(content), _sha(content))
         assert not path.is_relative_to(workspace)
     # The record has the same, and the job keeps the bytes under these digests.
     (record,) = studio.setup.calls()
-    assert record["files"] == listed
-    assert "files_refused" not in record
+    assert record["returned_files"] == {"files": listed}
     assert studio.kept() == {_sha(content): content for content in contents.values()}
     # The tool got a new directory, outside of the workspace, that did not stay.
     data = said["data"]
@@ -175,7 +225,7 @@ def test_the_files_of_a_container_job_are_beside_the_project_and_in_no_commit(
     with opened(platform.live()) as job:
         ask = [job.client, "builder", "look", "query=a"]
         done = subprocess.run(ask, capture_output=True, text=True, check=True, cwd=platform.project)
-        path = Path(json.loads(done.stdout)["files"][0]["path"])
+        path = Path(_returned(json.loads(done.stdout))[0]["path"])
         assert path.read_bytes() == PNG
         assert path.is_relative_to((platform.shared / ".tools").resolve())
     names = platform.in_commit(str(job.done["commit"]))
@@ -203,19 +253,18 @@ def test_a_build_returns_files_with_its_verdict_and_bad_ones_do_not_change_it(
     # A picture of what is broken is the reason to have this.
     assert (failed["outcome"], passed["outcome"], bad["outcome"]) == ("fail", "pass", "pass")
     for said in (failed, passed):
-        assert [file["digest"] for file in said["files"]] == [_sha(PNG)]  # type: ignore[index,union-attr]
-    assert bad["files"] == []
-    assert "a.png is not a PNG" in str(bad["files_refused"])
+        assert [file["sha256"] for file in _returned(said)] == [_sha(PNG)]
+    assert "a.png is not a PNG" in _refused(bad)
     assert (done["exit_code"], done["passed"]) == (0, ["builder test core"])
 
 
-def test_a_build_of_something_else_returns_no_files(studio: Studio) -> None:
+def test_a_build_without_a_verdict_that_counts_still_returns_its_files(studio: Studio) -> None:
     script = BUILDER.format(python="").partition("\n")[2].replace('"commit": sha', '"commit": "x"')
     leave = f"Path(os.environ['APSS_TOOL_FILES'], 'a.png').write_bytes({PNG!r})\npassed = "
     studio.install([BUILD], script=script.replace("passed = ", leave), binds="workspace-commit")
     run(studio.setup.order(f"tool builder test package=core > {studio.setup.root}/said"))
     said = studio.setup.said()
-    assert (said["outcome"], said["files"], studio.kept()) == ("no-verdict", [], {})
+    assert (said["outcome"], len(_returned(said))) == ("no-verdict", 1)
 
 
 # --- only who may ---------------------------------------------------------------
@@ -349,10 +398,10 @@ def test_one_file_that_breaks_a_rule_costs_all_files_and_no_verdict(
     (studio.setup.root / "control/secret.png").write_bytes(PNG + b"of the operator")
     good = f"png = {PNG!r}; (place / 'a.png').write_bytes(png); b = place / 'b.png'\n"
     said = studio.look(good + leave)
-    assert (studio.code, said["outcome"], said["files"]) == (0, "pass", [])
-    assert says in str(said["files_refused"])
+    assert (studio.code, said["outcome"]) == (0, "pass")
+    assert says in _refused(said)
     (record,) = studio.setup.calls()
-    assert (record["files"], record["files_refused"]) == ([], said["files_refused"])
+    assert record["returned_files"] == said["returned_files"]
     assert studio.kept() == {}
 
 
@@ -378,6 +427,9 @@ def test_the_limits_are_those_of_the_decision() -> None:
         (MP4, "video/mp4"),
         (EBML + b"\x42\x82\x88matroska", ""),
         (EBML + bytes(64) + b"\x42\x82\x84webm", ""),
+        # After the first element, which is empty here.
+        (b"\x1a\x45\xdf\xa3\x80\x42\x82\x84webm", ""),
+        (b"\x1a\x45\xdf\xa3", ""),
         (b"\0\0\0\x20ftypheic", ""),
         (b"\0\0\0\x20ftypqt  ", ""),
         (b"\0\0\0\x20moovisom", ""),
@@ -389,12 +441,18 @@ def test_the_type_is_in_the_first_bytes(start: bytes, kind: str) -> None:
     assert type_of(start) == kind
 
 
+def _taken(drop: Drop) -> Returned:
+    """As after a tool that has ended."""
+    drop.outbox.problem = ""
+    return drop.taken()
+
+
 def _left(place: Files, **contents: bytes) -> Returned:
     """What comes of a call that passed and left these pictures."""
     with place.receiving() as drop:
         for name, content in contents.items():
             (drop.outbox.place / f"{name}.png").write_bytes(content)
-        return drop.taken(ExitClass.PASS)
+        return _taken(drop)
 
 
 def test_a_job_keeps_no_more_than_its_limit_and_the_same_bytes_once(tmp_path: Path) -> None:
@@ -425,7 +483,7 @@ def test_a_name_that_is_replaced_after_it_was_opened_changes_nothing(
             return real(*args)  # type: ignore[arg-type]
 
         monkeypatch.setattr(files, "_copied", replaced)
-        returned = drop.taken(ExitClass.PASS)
+        returned = _taken(drop)
     assert [file.digest for file in returned.files] == [_sha(PNG)]
 
 
@@ -436,7 +494,7 @@ def test_a_directory_that_is_replaced_by_a_link_leads_nowhere(tmp_path: Path) ->
     with Files(tmp_path / "files").receiving() as drop:
         drop.outbox.place.rename(tmp_path / "moved")
         drop.outbox.place.symlink_to(other)
-        assert drop.taken(ExitClass.PASS).files == ()
+        assert _taken(drop).files == ()
 
 
 # --- a tool that has not really ended -------------------------------------------
@@ -456,7 +514,7 @@ def test_a_file_that_changes_during_the_check_is_not_returned(
             return type_of(start)
 
         monkeypatch.setattr(files, "type_of", written)
-        returned = drop.taken(ExitClass.PASS)
+        returned = _taken(drop)
     assert (returned.files, returned.refused) == ((), "a.png was still being written")
 
 
@@ -475,7 +533,7 @@ def test_a_file_that_grows_without_end_is_read_up_to_the_limit(
     with place.receiving() as drop:
         (drop.outbox.place / "a.png").write_bytes(PNG)
         monkeypatch.setattr(files.os, "read", endless)
-        returned = drop.taken(ExitClass.PASS)
+        returned = _taken(drop)
     assert "larger than 1000" in returned.refused
     assert sum(read) == 1001
 
@@ -494,33 +552,134 @@ def test_a_child_that_the_tool_leaves_behind_is_stopped(studio: Studio) -> None:
     assert alive.stat().st_size == before
 
 
-def test_a_child_that_cannot_be_stopped_changes_nothing_that_was_returned(studio: Studio) -> None:
-    ready, stop = (studio.setup.root / "control" / name for name in ("ready", "stop"))
-    child = (
-        "import os, pathlib, sys, time\nfile = open(sys.argv[1], 'r+b', buffering=0)\n"
-        f"pathlib.Path({str(ready)!r}).touch()\nend = time.time() + 30\n"
-        f"while time.time() < end and not pathlib.Path({str(stop)!r}).exists():\n"
-        "    file.seek(20); file.write(os.urandom(8)); time.sleep(0.001)\n"
+# Starts a process that no signal to the group or the session of the tool reaches, through one that
+# ends at once, and without the variables of the tool. It goes on writing into the picture.
+CHILD = """
+import os, sys, time
+if os.fork(): os._exit(0)
+os.setsid()
+file = open(sys.argv[1], "r+b", buffering=0)
+end = time.time() + 20
+while time.time() < end:
+    file.seek(20); file.write(os.urandom(8))
+    open(sys.argv[2], "a").write("x")
+    time.sleep(0.01)
+"""
+ESCAPE = f"""
+(place / "a.png").write_bytes({PNG + bytes(100)!r})
+subprocess.Popen([sys.executable, "-c", {CHILD!r}, str(place / "a.png"), str(control / "alive")],
+                 stdout=subprocess.DEVNULL, env={{}}, start_new_session=True)
+while not (control / "alive").exists(): time.sleep(0.02)
+"""
+
+
+def _is_growing(path: Path) -> bool:
+    before = path.stat().st_size
+    time.sleep(0.5)
+    return path.stat().st_size > before
+
+
+@pytest.mark.usefixtures("as_it_is")
+def test_no_file_is_taken_while_a_process_of_the_tool_may_be_alive(studio: Studio) -> None:
+    said = studio.look(ESCAPE)
+    is_alive = _is_growing(studio.setup.root / "control/alive")
+    # The verdict is that of the tool in any case.
+    assert (studio.code, said["outcome"]) == (0, "pass")
+    if is_alive:
+        assert _refused(said) == NOBODY_KNOWS
+        assert studio.kept() == {}
+    else:
+        (file,) = _returned(said)
+        assert _sha(Path(file["path"]).read_bytes()) == file["sha256"]
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="only Linux lets a process adopt all orphans")
+@pytest.mark.usefixtures("as_it_is")
+def test_on_linux_every_process_of_the_tool_is_ended_first(studio: Studio) -> None:
+    said = studio.look(ESCAPE)
+    assert not _is_growing(studio.setup.root / "control/alive")
+    assert len(_returned(said)) == 1
+
+
+@pytest.mark.skipif(IS_LINUX, reason="Linux can say it")
+@pytest.mark.usefixtures("as_it_is")
+def test_a_system_that_cannot_say_whether_all_have_ended_returns_no_files(studio: Studio) -> None:
+    said = studio.look(f"(place / 'a.png').write_bytes({PNG!r})")
+    assert (studio.code, said["outcome"], _refused(said)) == (0, "pass", NOBODY_KNOWS)
+    assert studio.setup.calls()[0]["returned_files"] == said["returned_files"]
+
+
+@pytest.mark.parametrize("last", ["left", "unknown", "", None])
+def test_only_a_clear_answer_of_the_keeper_counts(last: str | None) -> None:
+    assert REAL_IS_OVER("ended")
+    assert not REAL_IS_OVER(last)
+
+
+def test_a_tool_that_kills_its_keeper_returns_no_files(studio: Studio) -> None:
+    alive = studio.setup.root / "control/alive"
+    said = studio.look(
+        f"(place / 'a.png').write_bytes({PNG!r}); os.kill(os.getppid(), 9)\n"
+        f"while True: open({str(alive)!r}, 'a').write('x'); time.sleep(0.05)"
     )
-    try:
-        said = studio.look(
-            f"(place / 'a.png').write_bytes({PNG + bytes(100)!r})\n"
-            f"subprocess.Popen([sys.executable, '-c', {child!r}, str(place / 'a.png')], "
-            "stdout=subprocess.DEVNULL, start_new_session=True)\n"
-            "while not (control / 'ready').exists(): time.sleep(0.05)"
-        )
-    finally:
-        stop.touch()
-    # Either it was seen, or what the agent got is what is on record.
-    assert said["outcome"] == "pass"
-    assert "files_error" not in said
-    listed = said["files"]
-    assert isinstance(listed, list)
-    assert listed or "still being written" in str(said["files_refused"])
-    for file in listed:
-        assert _sha(Path(file["path"]).read_bytes()) == file["digest"]
-    for digest, content in studio.kept().items():
-        assert _sha(content) == digest
+    assert (said["outcome"], said["detail"]) == ("unknown", "nobody saw how it ended")
+    assert _refused(said) == "the tool was stopped before it had ended"
+    assert not (alive.exists() and _is_growing(alive))
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="only there can a process open the pipe of another")
+def test_a_tool_cannot_speak_for_its_keeper(studio: Studio) -> None:
+    said = studio.look(
+        f"(place / 'a.png').write_bytes({PNG!r}); keeper = f'/proc/{{os.getppid()}}/fd'\n"
+        "for fd in os.listdir(keeper):\n"
+        "    if os.readlink(f'{keeper}/{fd}').startswith('pipe:'):\n"
+        "        open(f'{keeper}/{fd}', 'w').write('code 0\\nended\\n')\n"
+        "os.kill(os.getppid(), 9); time.sleep(5)"
+    )
+    # The false code was believed, or this shows nothing.
+    assert "stdout was not one valid JSON object" in str(said["detail"])
+    assert _refused(said) == NOBODY_KNOWS
+
+
+def test_the_keeper_finds_the_children_of_one_process(tmp_path: Path) -> None:
+    for pid, name, parent in ((10, "a", 7), (11, "b) S 7 (c", 8), (12, "d) x", 7), (13, "e", 77)):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(f"{pid} ({name}) S {parent} 1 1 0")
+    (tmp_path / "14").mkdir()
+    (tmp_path / "self").mkdir()
+    assert sorted(tool_keeper.children(7, tmp_path)) == [10, 12]
+
+
+def test_a_tool_that_may_return_files_gets_the_same_as_any_other(studio: Studio) -> None:
+    what = (
+        "answer |= {'env': dict(os.environ), 'cwd': os.listdir(), 'args': sys.argv[1:], "
+        "'stdin': sys.stdin.read(), 'open': sorted(map(int, os.listdir('/dev/fd')))}"
+    )
+    kept = studio.look(what)["data"]
+    studio.out.rename(studio.setup.root / "first")
+    studio.install([_look()], may_return_files=False)
+    plain = studio.look(what)["data"]
+    assert isinstance(kept, dict)
+    assert isinstance(plain, dict)
+    assert kept["env"].pop("APSS_TOOL_FILES") == kept.pop("place")
+    del plain["place"], kept["found"], plain["found"]
+    assert kept == plain
+
+
+def test_a_tool_that_cannot_start_says_the_same_with_and_without_files(studio: Studio) -> None:
+    text = f"#!/no/such/program\n{ACTOR}"
+    (studio.setup.installed / "build.py").write_text(text)
+    studio.setup.register(binds="none", may_return_files=True)
+    said = studio.look("")
+    assert (said["outcome"], _refused(said)) == ("refused", "the tool did not run")
+    studio.out.rename(studio.setup.root / "first")
+    (studio.setup.installed / "tool.yaml").write_text(
+        tool_yaml("./build.py", operations=[_look()], timeout_s=60)
+    )
+    studio.setup.ask(operations=[_look()], timeout_s=60)
+    studio.setup.register(binds="none")
+    plain = studio.look("")
+    assert "cannot start" in str(plain["detail"])
+    assert said["detail"] == plain["detail"]
 
 
 @pytest.mark.parametrize(
@@ -542,7 +701,7 @@ def test_a_tool_that_fills_the_disk_is_stopped_while_it_runs(
     assert time.monotonic() - started < 40
     assert (studio.code, said["outcome"], said["retry"]) == (3, "unknown", "inspect-first")
     assert "far more than a call may return" in str(said["detail"])
-    assert said["files"] == []
+    assert _refused(said) == "the tool was stopped before it had ended"
     assert not list(studio.out.glob("tool-files-*"))
 
 
@@ -553,14 +712,56 @@ def test_a_tool_that_takes_too_long_returns_no_files(studio: Studio) -> None:
     studio.setup.register(binds="none", may_return_files=True)
     said = studio.look(f"(place / 'a.png').write_bytes({PNG!r}); time.sleep(50)")
     assert (said["outcome"], said["detail"]) == ("unknown", "no answer within 2 s")
-    assert (said["files"], studio.kept()) == ([], {})
+    assert (_refused(said), studio.kept()) == ("the tool was stopped before it had ended", {})
 
 
-@pytest.mark.parametrize("end", ["code = 9", "sys.exit(0)", "os.kill(os.getpid(), 9)"])
-def test_without_a_verdict_there_are_no_files(studio: Studio, end: str) -> None:
+@pytest.mark.parametrize(
+    ("end", "outcome"),
+    [
+        ("code = 1", "fail"),
+        ("code = 2", "refused"),
+        ("code = 3", "no-verdict"),
+        ("code = 9", "unknown"),
+        # Without one JSON object on stdout.
+        ("sys.exit(0)", "unknown"),
+        ("print('not JSON')", "unknown"),
+    ],
+)
+def test_files_come_with_every_kind_of_verdict(studio: Studio, end: str, outcome: str) -> None:
+    exits = [
+        {"code": 0, "class": "pass", "retry": "never"},
+        {"code": 1, "class": "fail", "retry": "after-change"},
+        {"code": 2, "class": "refused", "retry": "never"},
+        {"code": 3, "class": "no-verdict", "retry": "inspect-first"},
+    ]
+    studio.install([_look(returns_files=True)], exit_codes=exits)
     said = studio.look(f"(place / 'a.png').write_bytes({PNG!r}); {end}")
-    assert (said["outcome"], said["files"], studio.kept()) == ("unknown", [], {})
-    assert said["files_refused"] == "files come only with a pass or a fail"
+    assert said["outcome"] == outcome
+    assert [file["sha256"] for file in _returned(said)] == [_sha(PNG)]
+
+
+def test_a_tool_that_was_killed_returns_no_files(studio: Studio) -> None:
+    said = studio.look(f"(place / 'a.png').write_bytes({PNG!r}); os.kill(os.getpid(), 9)")
+    assert (said["outcome"], _refused(said), studio.kept()) == (
+        "unknown",
+        "the tool was killed",
+        {},
+    )
+
+
+def test_no_files_and_a_refusal_are_told_apart(studio: Studio) -> None:
+    root = studio.setup.root
+    none = studio.look("", then=f"echo '(place / \"a\").touch()' > {root}/control/act; "
+                       f"tool builder look query=a > {root}/second; true")  # fmt: skip
+    refused = studio.setup.said("second")
+    assert none["returned_files"] == {"files": []}
+    assert refused["returned_files"] == {
+        "refused": "a is not a PNG, JPEG, WebM or MP4 file with the name of one"
+    }
+    listed = [call["returned_files"] for call in studio.setup.calls()]
+    assert listed == [none["returned_files"], refused["returned_files"]]
+    # Beside what the tool said, and not a part of it.
+    assert "refused" not in json.dumps([none["data"], refused["data"]])
 
 
 # --- when our own side fails ----------------------------------------------------
@@ -574,8 +775,8 @@ def test_a_full_disk_costs_the_files_and_not_the_verdict(
 
     monkeypatch.setattr(files, "_copied", full)
     said = studio.look(f"(place / 'a.png').write_bytes({PNG!r})")
-    assert (studio.code, said["outcome"], said["files"]) == (0, "pass", [])
-    assert said["files_refused"] == "the broker could not keep the files"
+    assert (studio.code, said["outcome"]) == (0, "pass")
+    assert _refused(said) == "the broker could not keep the files"
 
 
 def test_without_a_place_for_files_nothing_runs(
@@ -600,7 +801,28 @@ def test_files_of_a_call_that_is_not_on_record_are_not_offered(studio: Studio) -
         )
     said = studio.setup.said()
     assert said["outcome"] == "unknown"
-    assert "files" not in said
+    assert _refused(said) == "the broker failed"
+
+
+def test_a_tool_that_changes_while_it_runs_returns_no_files(studio: Studio) -> None:
+    change = f"open({str(studio.setup.installed / 'more')!r}, 'w').write('x')"
+    with pytest.raises(NotSettledError):
+        studio.look(f"(place / 'a.png').write_bytes({PNG!r}); {change}")
+    said = studio.setup.said()
+    assert (said["outcome"], _refused(said), studio.kept()) == ("unknown", "the broker failed", {})
+    assert studio.setup.calls()[0]["returned_files"] == said["returned_files"]
+
+
+def test_a_file_that_changes_after_the_last_check_is_sent_as_it_was(tmp_path: Path) -> None:
+    place = Files(tmp_path / "files")
+    returned = _left(place, a=PNG)
+    place.offer(returned)
+    found = place.find(_sha(PNG))
+    assert found is not None
+    (tmp_path / "files" / _sha(PNG)).write_bytes(PNG.replace(b"picture", b"forgery"))
+    with found.file as file:
+        assert file.read() == PNG
+    assert place.find(_sha(PNG)) is None
 
 
 # --- what the socket gives out --------------------------------------------------
@@ -649,7 +871,7 @@ def test_the_socket_gives_out_only_files_of_calls_of_this_job(studio: Studio) ->
         answer = json.loads(said)
         assert (answer["outcome"], answer["detail"]) == (
             "refused",
-            "no call of this job returned that file",
+            "no call of this job returned that file, or it is not the same any more",
         )
     # Each refusal is counted, without a word of what was asked.
     call, *lines = studio.setup.calls()
@@ -739,7 +961,7 @@ def test_a_large_file_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.Monke
 # --- the client -----------------------------------------------------------------
 
 
-def test_bytes_that_are_not_what_was_returned_are_not_left_with_the_agent(
+def test_a_stored_file_that_changes_is_not_given_out(
     studio: Studio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real = Files.offer
@@ -753,21 +975,25 @@ def test_bytes_that_are_not_what_was_returned_are_not_left_with_the_agent(
     said = studio.look(f"(place / 'a.png').write_bytes({PNG!r})")
     assert (studio.code, said["outcome"]) == (0, "pass")
     assert "did not arrive as it was returned" in str(said["files_error"])
-    assert "path" not in json.dumps(said["files"])
+    assert [file.keys() for file in _returned(said)] == [{"name", "type", "size", "sha256"}]
+    # The broker saw it, and not only the client.
+    assert [call["outcome"] for call in studio.setup.calls()] == ["pass", "refused"]
     assert [path.name for path in (studio.out / "bin").iterdir()] == ["tool"]
 
 
-def _client(tmp_path: Path, name: str, cwd: Path, **env: str) -> dict[str, object]:
+def _client(
+    tmp_path: Path, name: str, cwd: Path, sent: bytes = PNG, **env: str
+) -> dict[str, object]:
     """What the client says if a broker, honest or not, returns one picture with this name."""
-    listed: JsonObject = {"name": name, "type": "image/png", "size": len(PNG), "digest": _sha(PNG)}
+    listed: JsonObject = {"name": name, "type": "image/png", "size": len(PNG), "sha256": _sha(PNG)}
     path, place = tmp_path / "bytes", tmp_path / "client"
-    path.write_bytes(PNG)
+    path.write_bytes(sent)
     place.mkdir()
 
     def answer(request: JsonObject) -> tuple[int, JsonObject | Attachment]:
         if "file" in request:
             return 200, Attachment(path.open("rb"), len(PNG))
-        return 200, {"outcome": "pass", "files": [listed]}
+        return 200, {"outcome": "pass", "returned_files": {"files": [listed]}}
 
     with holding(place) as here:
         install_client(here, "tool", python())
@@ -787,6 +1013,12 @@ def _client(tmp_path: Path, name: str, cwd: Path, **env: str) -> dict[str, objec
     return json.loads(done.stdout)
 
 
+def test_the_client_keeps_no_bytes_that_do_not_fit_the_digest(tmp_path: Path) -> None:
+    said = _client(tmp_path, "a.png", tmp_path, sent=PNG.replace(b"picture", b"forgery"))
+    assert "did not arrive as it was returned" in str(said["files_error"])
+    assert {path.name for path in (tmp_path / "client").iterdir()} == {"tool"}
+
+
 @pytest.mark.parametrize("name", ["../a.png", "/tmp/a.png", "..", "a\n"])
 def test_the_client_writes_nowhere_else_whatever_the_name(tmp_path: Path, name: str) -> None:
     said = _client(tmp_path, name, tmp_path)
@@ -801,7 +1033,7 @@ def test_a_client_that_cannot_write_beside_itself_uses_the_temporary_files(tmp_p
     temporary.mkdir()
     git("init", "-q", cwd=project)
     said = _client(tmp_path, "a.png", project / "src", TMPDIR=str(temporary))
-    (file,) = said["files"]  # type: ignore[misc]
+    (file,) = _returned(said)
     assert Path(file["path"]).is_relative_to(temporary.resolve())
     assert Path(file["path"]).read_bytes() == PNG
 

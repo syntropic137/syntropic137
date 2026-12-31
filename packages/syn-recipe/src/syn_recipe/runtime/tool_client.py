@@ -3,7 +3,8 @@
 Without arguments it lists the tools, their operations and what each one takes. A build tool
 sees the files of this workspace exactly as they are now, committed or not.
 Prints one JSON object. Exit code: 0 pass, 1 fail, 2 refused, 3 no verdict or no answer.
-If an operation returns files, "files" has the path of each. They are outside the project.
+If an operation returns files, "returned_files" has a list under "files", with the path of each, or
+says under "refused" why there is none. The paths are outside the project.
 """
 
 import hashlib
@@ -106,10 +107,10 @@ try:
 except (OSError, ValueError, http.client.HTTPException) as err:
     print(json.dumps({"error": f"no answer from the tool broker: {err}"}))
     sys.exit(3)
-if answer.get("files"):
-    listed = [File(file["name"], file["size"], file["digest"]) for file in answer["files"]]
+if returned := answer.get("returned_files", {}).get("files"):
+    listed = [File(file["name"], file["size"], file["sha256"]) for file in returned]
     try:
-        for file, path in zip(answer["files"], fetch_all(listed, started_in), strict=True):
+        for file, path in zip(returned, fetch_all(listed, started_in), strict=True):
             file["path"] = path
     except (OSError, ValueError, http.client.HTTPException) as err:
         # The verdict stays what it is.

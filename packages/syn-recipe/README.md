@@ -107,11 +107,14 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   register it with `--may-return-files`. With that flag you state that nothing it shows can be a
   secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
   files there, at most 20 of 16 MiB each and 64 MiB together, with names such as `home-1.png` and no
-  subdirectories. At 128 MiB or 1000 entries it is stopped while it runs. It has to finish writing before it ends. `files` in the answer has the name, type,
-  size, digest and `path` of each. The client puts them in a new directory beside itself, or in
-  `TMPDIR` if it cannot write there, and never in the project. If one file breaks a rule, `files` is
-  empty and `files_refused` says why. The verdict stays the same. `NEW_DIRECTORY/files` keeps the
-  bytes under their SHA-256, at most 256 MiB for a job.
+  subdirectories. At 128 MiB or 1000 entries it is stopped while it runs. It has to finish writing
+  before it ends: what it left running is killed first. **Only Linux can make sure of that, so on
+  macOS the files are always refused.** `returned_files` in the answer is `{"files": [...]}`, with the
+  `name`, `type`, `size`, `sha256` and `path` of each, or `{"refused": "WHY"}` if one file breaks a
+  rule or the tool was stopped. The verdict stays the same, and any verdict can have files. The
+  client puts them in a new directory beside itself, or in `TMPDIR` if it cannot write there, and
+  never in the project. `NEW_DIRECTORY/files` keeps the bytes under their SHA-256, at most 256 MiB
+  for a job.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
   could not be read, with what the build cost. **`job.json`** has the
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
