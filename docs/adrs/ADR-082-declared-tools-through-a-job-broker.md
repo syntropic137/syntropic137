@@ -118,37 +118,56 @@ cannot search a picture, so D4's second line of defence is missing here.
 An operation without files never has this variable, even if the broker has it. The name and the rules
 are those of APS-V1-0005, section 5.5. Some rules here are stricter, and the numbers are ours.
 
-**What the broker takes**, after the tool has ended with a `pass` or a `fail`:
+**What the broker takes**, whatever the verdict is, because a picture of a failed check is useful:
 
 | Rule | Value |
 |---|---|
 | Kind | Regular files with one name, opened without following a link and checked when open. No subdirectories |
 | Name | `[a-z0-9][a-z0-9._-]{0,63}`, with the ending of its type |
-| Type, by the first bytes | PNG, JPEG, WebM, MP4. Nothing is decoded. SVG and HTML are left out, because they can carry a program |
+| Type, by the first bytes and by the name | PNG, JPEG, WebM, MP4. Nothing is decoded. SVG and HTML are left out, because they can carry a program |
 | One call | 20 files, 16 MiB each, 64 MiB together |
 | One job | 256 MiB of different content |
 
-If one file breaks a rule, none is returned and `files_refused` says why. The verdict stays as it is.
-Without a `pass` or a `fail` there are no files either: the tool may have been stopped in the middle,
-or its report may be about another commit.
+If one file breaks a rule, none is returned. The verdict stays as it is. After a timeout, and after a
+tool that was stopped or killed, there are none either. A stdout that is not JSON costs the verdict
+but not the files. A build whose report is about another commit has no verdict, and its files are still
+returned. They prove nothing about the commit of the agent, and neither do any others.
 
-**A tool that has not really ended.** The broker stops what is left of the tool's process group. A
-child can leave that group, so the check does not rely on it. The broker copies each file once, never
-more than one byte over the limit, and checks, names and sends only the copy. A file that changed
-meanwhile is refused.
+**The outcome** is a value of its own, `returned_files`, beside what the tool said. It is
+`{"files": [...]}`, possibly with no file, or `{"refused": "WHY"}`. An operation that returns files
+always has it, in the answer and in the call record.
+
+**A tool that has not really ended.** A process that goes on could change a file between the check and
+the delivery, and it can leave the group and the session of the tool. So a tool that may return files
+is started by a small program, the keeper (`runtime/tool_keeper.py`). On Linux the keeper adopts every
+orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills what is left until it
+has no child any more. Only if it says so, and has itself ended as it should, does the broker take
+files. **On any other system nobody can say this, so no files are returned there, and the outcome
+says why.** A tool that returns no files is started as before.
+
+**What is given out** is what was checked. The broker copies each file once, never more than one byte
+over the limit, and checks and names only the copy. Before it sends one, it copies it again to a file
+without a name, and compares the digest of that. If the kept file has changed, the request is refused.
 
 **A disk that fills up before the check.** The broker looks at the directory twice a second while the
 tool runs. At 128 MiB or 1000 entries it stops the tool, and the outcome is `unknown`. This does not
 cover what a tool writes elsewhere, or a file that it deleted and still writes to.
 
 **Record.** The files stay in the job's directory as `files/<sha256>`. The result and the call record
-have the same list: `name`, `type`, `size` and `digest`. So a reviewer sees what the agent was offered.
+have the same outcome, with `name`, `type`, `size` and `sha256` of each file. So a reviewer sees what
+the agent was offered.
 
 **The socket.** The broker answers only for digests that a recorded call of this job returned. Any
 other request for a file is `refused` and counted. A file is sent in parts, and 30 seconds is the
 limit for all of them, so a client that reads slowly cannot hold up the end of the job.
 
-**What stays open to attack.** A picture can contain text that tries to steer whoever looks at it. The
+**What stays open to attack.** The tool runs as the same user as the broker. The rules above hold
+against a tool that leaves something running, and against the code of an agent that it runs. They do
+not hold against a program that attacks the broker itself, for example as a debugger, or that lets a
+service outside of the job, such as a container engine, write for it. Such a tool must not be registered
+with files.
+
+A picture can contain text that tries to steer whoever looks at it. The
 agent gains nothing, because its own code made the picture. For a judge it is untrusted material, like
 the diff. Whoever opens a video uses a decoder on bytes that an agent's code made. A page that shows
 these files has to send them with a fixed type and `nosniff`, and never from the platform's own origin.
