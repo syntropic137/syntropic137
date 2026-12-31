@@ -111,6 +111,38 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 - **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
   did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
 
+### Check that the builds really ran
+
+`calls.jsonl` says what the job got. Whether the builds happened, only the build service can say:
+
+```bash
+uv run python -m syn_recipe.jobs.proof NEW_DIRECTORY/calls.jsonl --repo OWNER/NAME
+```
+
+For each call that claims a pass or a fail it reads that job from the service and compares the
+repository, commit, operation, package, arguments, outcome and time. It starts nothing.
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `PROVEN` | 0 | The service confirms every field of every such call |
+| `UNPROVEN` | 3 | The service does not know the job (any more), or does not say something; or there is no build |
+| `CONTRADICTED` | 4 | The service says something else, or two calls name one job. The field is named |
+
+It ends with 2 if nothing was checked: no usable record, address or credential. JSON
+(`syn137.build-proof/v1`) goes to stdout and a summary to stderr. The address and the credential
+come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to be the credential that
+started the builds, because the service shows a job only to its caller. If the job also had tools
+that build nothing, name the build tool's contract with `--tool ID`.
+
+- **Only tests can be proven today.** For `build`, `check`, `clippy` and `doc`, and for a test whose
+  code did not compile, the service names no package, no arguments and no time. Such a call is
+  `UNPROVEN` at best, and so is its job.
+- **What a proof rests on.** The repository, commit and operation that were asked for, and the
+  outcome, are in the service's own record. The package, the arguments, the counts and the time of a
+  test come from the worker, out of the container in which the tested code ran.
+- `PROVEN` says that the builds ran, not that they passed, nor that one of them was of the final
+  files. That is what `passed` in `job.json` is for.
+
 ### When something else starts the agent
 
 A platform that runs its agents in containers of its own uses `syn_recipe.jobs.live` instead of
