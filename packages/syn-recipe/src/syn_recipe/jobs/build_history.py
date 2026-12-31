@@ -14,10 +14,10 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, Annotated
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from syn_recipe.loader import RecipeError
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
@@ -26,8 +26,12 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 JOB_ID = r"^[0-9a-f]{32}$"
+COMMIT_ID = r"^[0-9a-f]{40}$"
+NotNegative = Annotated[float, Field(ge=0)]
 # The service accepts results of up to 2 MiB, and adds little to them.
 MOST_ANSWER_BYTES = 4 * 1024 * 1024
+# Of the lines around the chunks of a body, and how many may follow the last chunk.
+_LONGEST_LINE, _MOST_TRAILERS = 1024, 100
 # For one request as a whole, from the name of the host to the last byte.
 REQUEST_LIMIT_S = 20.0
 # The one form of an answer, and of a result in it, whose fields mean what is written here.
@@ -59,6 +63,10 @@ class Named(Loose):
     commit: str | None = None
     op: str | None = None
     operation: str | None = None
+    state: str | None = None
+    # Which try it was, and who did it.
+    attempt: int | None = None
+    worker: str | None = None
 
     def said(self, *names: str) -> tuple[str | None, ...]:
         """The values of those names that are there, also an empty one or a null."""
@@ -81,15 +89,18 @@ class BuildResult(Named):
     cargo_args: tuple[str, ...] | None = None
     libtest_args: tuple[str, ...] | None = None
     source: Source = Source()
-    counts: dict[str, int] | None = None
+    counts: dict[str, Annotated[int, Field(ge=0)]] | None = None
     failed: tuple[str, ...] | None = None
     tests: dict[str, str] | None = None
     unfinished_tests: tuple[str, ...] | None = None
-    build_secs: float | None = None
-    crates_compiled: int | None = None
+    build_secs: NotNegative | None = None
+    test_secs: NotNegative | None = None
+    # What is left of the whole time.
+    overhead_secs: float | None = None
+    crates_compiled: Annotated[int, Field(ge=0)] | None = None
     # When the tests ended, in seconds since 1970, and how long that step took.
-    finished_unix: float | None = None
-    wall_secs: float | None = None
+    finished_unix: NotNegative | None = None
+    wall_secs: NotNegative | None = None
 
     model_config = ConfigDict(alias_generator=lambda name: name.removesuffix("_"))
 
@@ -98,7 +109,6 @@ class BuildJob(Named):
     """One job as the service shows it to the caller that started it."""
 
     v: int | None = None
-    state: str | None = None
     outcome: str | None = None
     result: BuildResult | None = None
 
@@ -204,15 +214,42 @@ def _whole_body(answer: http.client.HTTPResponse) -> bytes:
         # It would end wherever the connection does.
         msg = "the service does not say how long its answer is"
         raise NoAnswerError(msg)
-    # A chunked body without its last chunk is an error of its own.
-    body = answer.read(MOST_ANSWER_BYTES + 1)
+    body = _chunks(answer.fp) if answer.chunked else answer.read(MOST_ANSWER_BYTES + 1)
     if len(body) > MOST_ANSWER_BYTES:
         msg = "the answer of the service is too long"
         raise NoAnswerError(msg)
-    if answer.length:
+    if not answer.chunked and answer.length:
         msg = "the answer of the service is shorter than it says"
         raise NoAnswerError(msg)
     return body
+
+
+def _chunks(file: IO[bytes]) -> bytes:
+    """A body in chunks, to its very last line. The HTTP library is content without that one."""
+    body = b""
+    while True:
+        size = re.fullmatch(
+            rb"([0-9a-fA-F]{1,8})[ \t]*(;[^\r\n]*)?\r\n", file.readline(_LONGEST_LINE)
+        )
+        if not size:
+            raise http.client.IncompleteRead(body)
+        length = int(size[1], 16)
+        if length == 0:
+            break
+        if len(body) + length > MOST_ANSWER_BYTES:
+            msg = "the answer of the service is too long"
+            raise NoAnswerError(msg)
+        chunk = file.read(length + 2)
+        if len(chunk) != length + 2 or chunk[-2:] != b"\r\n":
+            raise http.client.IncompleteRead(body)
+        body += chunk[:-2]
+    for _ in range(_MOST_TRAILERS):
+        line = file.readline(_LONGEST_LINE)
+        if line == b"\r\n":
+            return body
+        if not line.endswith(b"\r\n"):
+            break
+    raise http.client.IncompleteRead(body)
 
 
 def _refusal(status: int) -> str:

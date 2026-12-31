@@ -4,11 +4,22 @@ The record (``calls.jsonl``) is the claim, and only the service's own answer is 
 that claims a verdict is PROVEN, CONTRADICTED or UNPROVEN, and so is the whole job. JSON goes to
 stdout, a summary to stderr. Exit code: 0 proven, 3 unproven, 4 contradicted, 2 if nothing was
 checked.
+
+Who is trusted:
+
+- The record is not. Anybody may have written any line of it.
+- The service's own part of an answer is (id, repository, commit, operation, state, outcome), if it
+  is well formed. Nothing here defends against a service that lies.
+- The worker's part (``result``) can be wrong, because the tested code ran where it was made. It has
+  to agree with the service's part, with itself and with the record. That finds a mistake, and not
+  every forgery: what only the worker says, only the worker says.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import re
 import stat
@@ -22,18 +33,20 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import AwareDatetime, Field, StringConstraints, ValidationError
+from pydantic import AwareDatetime, ConfigDict, Field, StringConstraints, ValidationError
 
 # The broker's rules for a report that can count. They must not differ from the ones here.
 from syn_recipe.evals.broker import _REPORTED, _contradicts_itself
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs.build_history import (
+    COMMIT_ID,
     JOB_ID,
     KNOWN_RESULT,
     BuildResult,
     History,
     Loose,
     NoAnswerError,
+    NotNegative,
 )
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict
@@ -49,11 +62,13 @@ MOST_RECORD_BYTES = 16 * 1024 * 1024
 MOST_LINE_BYTES = 256 * 1024
 # Each is a request to the service.
 MOST_CLAIMS = 200
-# For all requests together. What is not reached is unproven.
+# For everything after the record was read. What is not reached is unproven.
 COMMAND_LIMIT_S = 300.0
 _GIT_LIMIT_S = 20.0
 # How far the clocks of the broker and of a worker may be apart. Both also cut off fractions.
 CLOCK_SLACK_S = 5.0
+# Of a sum of times that were rounded one by one.
+_ROUNDING_S = 0.01
 
 # What the service calls an operation of the contract.
 _KINDS = {
@@ -64,6 +79,8 @@ _KINDS = {
     "clippy": "clippy",
     "doc": "doc",
 }
+# What only a build has in its line. The broker leaves these empty for any other tool.
+_OF_A_BUILD = ("commit", "build_job", "build_secs", "crates_compiled", "place")
 _VERDICTS = (ExitClass.PASS, ExitClass.FAIL)
 _WITHOUT_A_VERDICT = ("queued", "running", "failed", "cancelled")
 _NOT_SAID = "the service does not say"
@@ -84,7 +101,7 @@ _EXITS = {Verdict.PROVEN: 0, Verdict.UNPROVEN: 3, Verdict.CONTRADICTED: 4}
 NEEDED = frozenset(
     {
         *("record", "build_job", "form", "repo", "commit", "source", "operation"),
-        *("package", "arguments", "outcome", "cost", "time"),
+        *("package", "arguments", "outcome", "cost", "time", "attempt"),
     }
 )
 
@@ -98,8 +115,19 @@ class _Inputs(Strict):
 
 
 class Claim(Loose):
-    """What a line has to say before it can be compared with anything."""
+    """What a line has to say before it can be compared with anything.
 
+    These are all fields that the broker writes, but for the schema, which was looked at before.
+    With any other, the line could say two things.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Words for people, which nobody confirms, so they are not repeated.
+    detail: str = Field(exclude=True)
+    tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
+    # Where the operator let it run. Records from before that have none.
+    place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
     # When the call had ended, and how long it took.
@@ -107,12 +135,12 @@ class Claim(Loose):
     seconds: Annotated[float, Field(ge=0, le=7 * 86_400)]
     outcome: Literal["pass", "fail"]
     operation: Literal["test", "test-report", "build", "check", "clippy", "doc"]
-    commit: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
+    commit: Annotated[str, StringConstraints(pattern=COMMIT_ID)]
     build_job: Annotated[str, StringConstraints(pattern=JOB_ID)]
     # Another input would change the build in a way that nobody here can compare.
     inputs: _Inputs
-    build_secs: float | None
-    crates_compiled: int | None
+    build_secs: NotNegative | None
+    crates_compiled: Annotated[int, Field(ge=0)] | None
 
 
 class Check(Strict):
@@ -155,13 +183,17 @@ class Record:
 
 @dataclass(frozen=True)
 class Evidence:
-    """Whom to ask. ``tree`` gives the tree of a commit, or None if nobody here has it."""
+    """Whom to ask. ``tree`` gives the tree of a commit, or None if nobody here has it.
+
+    Each can also raise ``NoAnswerError``, and so does ``left``, the seconds that remain, if none do.
+    """
 
     repo: str
     job: Callable[[str], BuildJob]
     tree: Callable[[str], str | None]
     # The contract of the build tool, if the caller named it.
     tool: str | None = None
+    left: Callable[[], float] = lambda: math.inf
 
 
 def _proven(field: str) -> Check:
@@ -218,43 +250,60 @@ def read_record(raw: bytes, tool: str | None = None) -> Record:
     claims: list[tuple[int, Claim]] = []
     unreadable: list[CallProof] = []
     others = 0
-    for number, text in enumerate(raw.removesuffix(b"\n").split(b"\n") if raw else (), 1):
-        try:
-            if not _claims_a_build(_parsed(text), tool):
-                others += 1
-                continue
-            claims.append((number, Claim.model_validate_json(text)))
-        except HookFailure:
+    lines = [_parsed(text) for text in raw.removesuffix(b"\n").split(b"\n")] if raw else []
+    # What the recipe calls the build tool.
+    names = {as_text(x.get("tool")) for x in lines if x and _tool_of(x) == tool}
+    for number, line in enumerate(lines, 1):
+        if line is None:
             unreadable.append(_unreadable(number, {"line"}))
-        except ValidationError as err:
-            # Only the first part of a place is a name of ours. The rest can be anything.
-            places = (error["loc"] for error in err.errors())
-            unreadable.append(_unreadable(number, {str((*place, "line")[0]) for place in places}))
+        elif line.get("outcome") not in [*_VERDICTS] or (
+            tool and _is_of_another(line, tool, names)
+        ):
+            others += 1
+        else:
+            try:
+                claims.append((number, Claim.model_validate_json(json.dumps(line))))
+            except ValidationError as err:
+                unreadable.append(_unreadable(number, _fields_in(err)))
         if len(claims) + len(unreadable) > MOST_CLAIMS:
             msg = f"the record has more than {MOST_CLAIMS} calls to check"
             raise RecordError(msg)
     return Record(tuple(claims), tuple(unreadable), others)
 
 
-def _parsed(text: bytes) -> JsonObject:
+def _parsed(text: bytes) -> JsonObject | None:
+    """The line, or None if it is no tool call."""
     if len(text) > MOST_LINE_BYTES:
-        msg = "the line is too long"
-        raise HookFailure(msg)
-    line = parse_object(text, "the line")
-    if line.get("schema") != "syn137.tool-call/v1" or line.get("outcome") not in [*ExitClass]:
-        msg = "the line is no tool call"
-        raise HookFailure(msg)
-    return line
+        return None
+    try:
+        line = parse_object(text, "the line")
+    except HookFailure:
+        return None
+    is_known = line.pop("schema", None) == "syn137.tool-call/v1"
+    return line if is_known and line.get("outcome") in [*ExitClass] else None
 
 
-def _claims_a_build(line: JsonObject, tool: str | None) -> bool:
-    if line.get("outcome") not in [*_VERDICTS]:
-        return False
+def _fields_in(err: ValidationError) -> set[str]:
+    """The names of our fields that are wrong. Any other name was chosen by whoever wrote the line."""
+    names = {str((*error["loc"], "")[0]) for error in err.errors()}
+    return {name if name in Claim.model_fields else "line" for name in names}
+
+
+def _tool_of(line: JsonObject) -> str:
+    """The id of the contract, if that is a proper one."""
     contract = as_text(line.get("contract"))
-    # Only a line that plainly names another tool, and nothing of a build, is somebody else's.
-    is_named = tool and re.fullmatch(_CONTRACT, contract) and contract.partition("@")[0] != tool
-    is_about_a_build = any(line.get(key) is not None for key in ("build_job", "commit"))
-    return not is_named or is_about_a_build
+    return contract.partition("@")[0] if re.fullmatch(_CONTRACT, contract) else ""
+
+
+def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
+    """Whether everything in the line is about another tool, and nothing about a build."""
+    if any(line.get(key) is not None for key in _OF_A_BUILD):
+        return False
+    contract, name = _tool_of(line), as_text(line.get("tool"))
+    operation = as_text(line.get("operation"))
+    if not (contract and name and operation):
+        return False
+    return contract != tool and name not in names and operation not in _KINDS
 
 
 def _unreadable(number: int, fields: set[str]) -> CallProof:
@@ -283,6 +332,11 @@ def _compare(field: str, claimed: object, *said: object) -> Check:
     return _proven(field)
 
 
+def _lowest(checks: Iterable[Check]) -> Check:
+    order = (Verdict.CONTRADICTED, Verdict.UNPROVEN, Verdict.PROVEN)
+    return min(checks, key=lambda check: order.index(check.verdict))
+
+
 def compare(claim: Claim, evidence: Evidence, job: BuildJob) -> tuple[Check, ...]:
     """Every check that needs the service's answer."""
     result = job.result or BuildResult()
@@ -305,7 +359,17 @@ def compare(claim: Claim, evidence: Evidence, job: BuildJob) -> tuple[Check, ...
         _outcome(claim, job, result),
         _cost(claim, result),
         _time(claim, result),
+        _attempt(job, result),
     )
+
+
+def _attempt(job: BuildJob, result: BuildResult) -> Check:
+    """A job can be tried again, elsewhere too. The result has to be from the try that counts."""
+    pairs = ((job.attempt, result.attempt), (job.worker, result.worker))
+    if any(None not in pair and pair[0] != pair[1] for pair in pairs):
+        return _contradicted("attempt", "the result is from another attempt or worker")
+    # An answer that names them only once cannot disagree with itself.
+    return _proven("attempt")
 
 
 def _commit(claim: Claim, job: BuildJob, result: BuildResult, evidence: Evidence) -> Check:
@@ -316,16 +380,28 @@ def _commit(claim: Claim, job: BuildJob, result: BuildResult, evidence: Evidence
     """
     ways = ("sha", "commit")
     said = {job.sha, *job.said("commit"), result.source.commit, *result.said(*ways)}
-    if None in said:
-        return _unproven("commit", _NOT_SAID)
+    if not all(re.fullmatch(COMMIT_ID, str(one)) for one in said):
+        return _unproven("commit", "the service does not name a whole commit")
     if len(said) > 1:
         return _contradicted("commit", "a worker built another commit than it was asked for")
     is_the_same = said == {claim.commit}
-    wanted = evidence.tree(claim.commit)
+    try:
+        wanted = evidence.tree(claim.commit)
+    except NoAnswerError as err:
+        return _unproven("commit", str(err))
     if wanted is None:
         why = "the service built another commit, and nobody here can say if it has the same files"
         return _proven("commit") if is_the_same else _unproven("commit", why)
     return _compare("commit", wanted, result.source.tree)
+
+
+def possible(kind: str, exit_class: ExitClass) -> tuple[str, ...]:
+    """What a job of this kind can have reported for a call that ended like this.
+
+    The broker's table, without what the build tool takes from no such job. The tool is a program
+    of its own and can import nothing from here, so a test compares the two.
+    """
+    return tuple(o for o in _REPORTED[exit_class] if kind == "test" or o != "TEST_FAIL")
 
 
 def _outcome(claim: Claim, job: BuildJob, result: BuildResult) -> Check:
@@ -333,9 +409,14 @@ def _outcome(claim: Claim, job: BuildJob, result: BuildResult) -> Check:
         return _contradicted("outcome", f"the service says the job is {job.state}")
     if job.state != "done" or job.outcome is None:
         return _unproven("outcome", _NOT_SAID)
-    if job.outcome not in _REPORTED[ExitClass(claim.outcome)]:
+    if job.outcome not in possible(_KINDS[claim.operation], ExitClass(claim.outcome)):
         return _contradicted("outcome", f"the service says {_shown(job.outcome)}")
-    if result.outcome != job.outcome or not _is_supported(job, result):
+    # The worker's word on both, as far as it repeats them.
+    ended = (_compare("outcome", "done", *result.said("state")),)
+    ended += (_compare("outcome", job.outcome, result.outcome),)
+    if bad := [check for check in ended if check.verdict is not Verdict.PROVEN]:
+        return _lowest(bad)
+    if not _is_supported(job, result):
         return _unproven("outcome", "the service's result does not support its own outcome")
     return _proven("outcome")
 
@@ -357,20 +438,24 @@ def _is_supported(job: BuildJob, result: BuildResult) -> bool:
 
 def _cost(claim: Claim, result: BuildResult) -> Check:
     """The broker took both numbers from the same result, so they tie the line to this job."""
-    checks = (
-        _compare("cost", claim.build_secs, result.build_secs),
-        _compare("cost", claim.crates_compiled, result.crates_compiled),
+    return _lowest(
+        (
+            _compare("cost", claim.build_secs, result.build_secs),
+            _compare("cost", claim.crates_compiled, result.crates_compiled),
+        )
     )
-    order = (Verdict.CONTRADICTED, Verdict.UNPROVEN, Verdict.PROVEN)
-    return min(checks, key=lambda check: order.index(check.verdict))
 
 
 def _time(claim: Claim, result: BuildResult) -> Check:
     if result.finished_unix is None or result.wall_secs is None:
         return _unproven("time", _NOT_SAID)
+    parts = (result.build_secs, result.test_secs, result.overhead_secs)
+    if sum(part or 0 for part in parts) > result.wall_secs + _ROUNDING_S:
+        return _unproven("time", "the parts of the job took longer than all of it")
     ended = claim.at.timestamp()
     earliest, latest = ended - claim.seconds - CLOCK_SLACK_S, ended + CLOCK_SLACK_S
-    if earliest <= result.finished_unix - result.wall_secs <= result.finished_unix <= latest:
+    began = result.finished_unix - result.wall_secs
+    if earliest <= began and result.finished_unix <= latest:
         return _proven("time")
     return _contradicted("time", "the service ran the job outside the time of the call")
 
@@ -395,9 +480,12 @@ def check(record: Record, evidence: Evidence) -> JobProof:
             why = "another call claims the same job, and every call starts its own"
             return (_contradicted("build_job", why),)
         try:
-            return compare(claim, evidence, evidence.job(claim.build_job))
+            found = compare(claim, evidence, evidence.job(claim.build_job))
+            # What was compared too late does not count either.
+            evidence.left()
         except NoAnswerError as err:
             return (_unproven("build_job", str(err)),)
+        return found
 
     calls = [*record.unreadable]
     for number, claim in record.claims:
@@ -414,24 +502,36 @@ def check(record: Record, evidence: Evidence) -> JobProof:
 # --- whom to ask ----------------------------------------------------------------
 
 
-def _before(end: float, history: History, job_id: str) -> BuildJob:
+def _left_until(end: float) -> float:
     left = end - time.monotonic()
     if left <= 0:
-        msg = f"not asked: all requests together may take {COMMAND_LIMIT_S:g} s"
+        msg = f"not reached: the whole check may take {COMMAND_LIMIT_S:g} s"
         raise NoAnswerError(msg)
-    return history.job(job_id, left)
+    return left
 
 
-def _tree_in(clone: Path | None, commit: str) -> str | None:
+def _tree_in(clone: Path | None, left: Callable[[], float], commit: str) -> str | None:
     if clone is None:
         return None
-    try:
-        wanted = f"{commit}^{{tree}}"
+
+    def asked(*args: str) -> str:
         # A clone that is not complete must not ask its server.
         offline = {"GIT_NO_LAZY_FETCH": "1"}
-        return git("rev-parse", "--verify", wanted, cwd=clone, env=offline, limit_s=_GIT_LIMIT_S)
-    except (GitError, OSError, subprocess.TimeoutExpired):
+        return git(*args, cwd=clone, env=offline, limit_s=min(_GIT_LIMIT_S, left()))
+
+    try:
+        kind = asked("cat-file", "-t", commit)
+        tree = asked("rev-parse", "--verify", f"{commit}^{{tree}}") if kind == "commit" else ""
+    except subprocess.TimeoutExpired:
+        msg = "git did not answer in time"
+        raise NoAnswerError(msg) from None
+    except (GitError, OSError):
         return None
+    if not tree:
+        # Git also finds the tree of a tag, and of a tree.
+        msg = "what the record names is no commit in the clone"
+        raise NoAnswerError(msg)
+    return tree
 
 
 # --- the answer ---------------------------------------------------------------
@@ -441,8 +541,8 @@ def cleaned(proof: JobProof, clean: Callable[[str], str]) -> JobProof:
     """Every text that somebody else could have chosen. Verdicts, numbers and names stay."""
 
     def claim_of(claim: Claim) -> Claim:
-        texts = {name: clean(getattr(claim, name)) for name in ("job", "contract", "commit")}
-        texts["build_job"] = clean(claim.build_job)
+        names = ("job", "contract", "commit", "tool", "build_job", "place")
+        texts = {name: clean(getattr(claim, name) or "") or None for name in names}
         inputs = claim.inputs.model_copy(update={"package": clean(claim.inputs.package)})
         return claim.model_copy(update=texts | {"inputs": inputs})
 
@@ -508,8 +608,14 @@ def main() -> None:
     except RecipeError as err:
         print(f"refused: {err}", file=sys.stderr)
         sys.exit(EXIT_REFUSED)
-    ask = partial(_before, time.monotonic() + COMMAND_LIMIT_S, history)
-    evidence = Evidence(args.repo, ask, partial(_tree_in, args.clone), args.tool)
+    left = partial(_left_until, time.monotonic() + COMMAND_LIMIT_S)
+    evidence = Evidence(
+        repo=args.repo,
+        job=lambda job_id: history.job(job_id, left()),
+        tree=partial(_tree_in, args.clone, left),
+        tool=args.tool,
+        left=left,
+    )
     # Nothing here repeats the credential. The service or the record could.
     proof = cleaned(check(record, evidence), history.without_credential)
     print(proof.model_dump_json(by_alias=True, indent=2))
