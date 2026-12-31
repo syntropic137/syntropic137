@@ -18,14 +18,13 @@ import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import harness
-from syn_recipe.evals.judge_clis import CLIS, NoJudgementError, environment
+from syn_recipe.evals import evidence, harness
+from syn_recipe.evals.judge_clis import CLIS, NoJudgementError, place
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
     LONGEST_REASON,
@@ -39,6 +38,7 @@ from syn_recipe.evals.judgements import (
     read_judgements,
     to_judge,
 )
+from syn_recipe.evals.logins import NoPlanError
 from syn_recipe.evals.pack import ControlKind
 from syn_recipe.evals.plan_only import api_keys
 from syn_recipe.evals.runner import experiment_of, read_rows
@@ -54,7 +54,9 @@ from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
+    from pathlib import Path
 
+    from syn_recipe.evals.logins import Login
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
 
     # Whether a login can be read in these bytes. The caller knows the logins; nobody here does.
@@ -117,20 +119,29 @@ class _Start:
 
 
 def _ask(judge: Judge, request: _Request) -> str:
-    """One answer from a new process, with a throwaway home for what it writes down."""
+    """One answer from a new process, on a login that is a plan's before and after."""
     cli = CLIS[judge.harness]
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
-        env = environment() | dict(cli.settle(Path(home)))
-        raw, code = _printed(_Start(argv, env, request.data))
+    with place(judge.harness) as its:
+        before = _plan(its.login)
+        raw, code = _printed(_Start(argv, its.env, request.data))
+        if why := its.login.objection(before):
+            raise NoJudgementError(why)
         try:
-            answer = cli.answer(raw, judge.model, Path(home))
+            answer = cli.answer(raw, judge.model, its.home)
         except HookFailure as err:
             msg = f"{judge.harness} exited with {code} and no report"
             raise NoJudgementError(msg) from err
     if code:
         raise NoJudgementError(f"{judge.harness} exited with {code}")
     return answer
+
+
+def _plan(login: Login) -> str:
+    try:
+        return login.kind()
+    except NoPlanError as err:
+        raise JudgeRefusedError(str(err)) from err
 
 
 def _printed(start: _Start) -> tuple[bytes, int]:
@@ -593,7 +604,10 @@ def _judge(which: Harness, model: str, pack: Pack) -> Judge:
     version = _version(which)
     if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
+    with place(which) as its:
+        _plan(its.login)
     return Judge(
+        rules=evidence.RULES,
         harness=which,
         harness_version=version,
         model=model,

@@ -18,8 +18,8 @@ import yaml
 from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
+from syn_recipe.evals import evidence, judge_clis
 from syn_recipe.evals import judge as judge_module
-from syn_recipe.evals import judge_clis
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
@@ -50,7 +50,10 @@ if sys.argv[1:] == ["--version"]:
 control = Path({control!r})
 if sys.argv[1:] == ["auth", "status"]:
     login = control / "login"
-    print(login.read_text() if login.exists() else '{{"authMethod": "claude.ai"}}')
+    said = login.read_text().splitlines() if login.exists() else ['{{"loggedIn": true, "authMethod": "claude.ai"}}']
+    if said[1:]:
+        login.write_text("\\n".join(said[1:]))
+    print(said[0])
     sys.exit()
 model = sys.argv[sys.argv.index("--model") + 1]
 rules = sys.argv[sys.argv.index("--system-prompt") + 1]
@@ -166,6 +169,8 @@ class World:
                 "recipe_sha": "r",
                 "environment_sha": hashlib.sha256(b"e").hexdigest(),
                 "harness_sha": "h",
+                "login": "plan checked",
+                "rules": evidence.RULES,
                 "hooks_enforced": (),
             },
             "started_at": f"2026-12-25T00:00:0{trial}+00:00",
@@ -1454,6 +1459,31 @@ def test_a_judge_that_is_started_in_another_way_is_another_one(
     world.judge()
     assert len(world.calls) == 2
     assert len({j.judge.key for j in read_judgements(world.out, world.pack)}) == 2
+
+
+def test_a_judgement_under_older_rules_is_not_used_again_and_shown_as_one(world: World) -> None:
+    world.submit(SOLVED)
+    world.judge()
+    (path,) = world.out.glob("judgements/*/*.json")
+    said = json.loads(path.read_text())
+    assert said["judge"].pop("rules") == evidence.RULES
+    # Where it was kept before there was a version.
+    as_kept = json.dumps(said["judge"], separators=(",", ":"))
+    old = path.parent.with_name(hashlib.sha256(as_kept.encode()).hexdigest()[:16]) / path.name
+    old.parent.mkdir()
+    old.write_text(json.dumps(said))
+    path.unlink()
+    today = "This model wrote most of what each session wrote"
+    assert "**This judge was checked under older rules (version 0" in world.shown
+    assert today not in world.shown
+    # Another model of today has nothing in common with it.
+    world.judge(SONNET)
+    assert "**Nothing to compare**" in world.shown
+    assert len(world.calls) == 2
+    world.judge()
+    assert len(world.calls) == 3
+    assert path.exists()
+    assert (world.shown.count(today), world.shown.count("older rules")) == (2, 1)
 
 
 def test_the_same_model_is_asked_again_with_another_template(

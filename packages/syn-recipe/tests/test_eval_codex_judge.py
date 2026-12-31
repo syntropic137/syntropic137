@@ -39,7 +39,7 @@ if report.get("answers", True):
     item("agent_message", **last)
 for extra in report.get("after", []):
     print(json.dumps(extra))
-places = keep(report.get("models", [model]), output_tokens=1)
+places = keep(report.get("models", [model]), output_tokens=report.get("written", 1))
 exec(report.get("then", ""))
 if report.get("ends", True):
     say("turn.completed", usage={"input_tokens": 1, "output_tokens": 1})
@@ -172,6 +172,17 @@ SAID = "{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': jso
             "report = {'then': \"(places / 'rollout-9.jsonl').symlink_to('rollout-0.jsonl')\"}",
             "wrote down about the session cannot be read",
         ),
+        (
+            "report = {'then': \"(places / 'rollout-0.jsonl').open('a').write('{}\\\\n')\"}",
+            "cannot be read",
+        ),
+        (
+            "report = {'then': \"(places / 'rollout-9.jsonl').write_text(json.dumps("
+            "{'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant'}}))\"}",
+            "wrote down about the session cannot be read",
+        ),
+        ("report = {'before': ['{}']}", "not one of its events"),
+        ("report = {'written': 0}", "wrote down about the session cannot be read"),
         ("said = ''", ""),
         ("said = json.dumps(answer)[:-9]", ""),
         ("said = 'Good work, 4 of 4!'", ""),
@@ -283,6 +294,32 @@ def test_a_refused_login_stays_and_a_renewed_one_is_kept(
     judged.think(does)
     judged.judge(ASTRA)
     assert (judged.root / "home/.codex/auth.json").read_text() == left
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "API key configured - sk-abc***def",
+        "Logged in using Amazon Bedrock API key",
+        "Not logged in",
+    ],
+)
+def test_codex_on_another_login_is_not_asked(judged: World, status: str) -> None:
+    (judged.root / "bin/codex-login").write_text(status)
+    with pytest.raises(JudgeRefusedError, match="something else than the login of a plan") as said:
+        judged.judge(ASTRA)
+    assert "sk-abc" not in str(said.value)
+    assert not judged.calls
+
+
+def test_a_login_of_codex_that_changes_is_no_judgement(judged: World) -> None:
+    # Before the first request, before the session, and after it.
+    kinds = ("Logged in using ChatGPT", "Logged in using ChatGPT", "Logged in using access token")
+    (judged.root / "bin/codex-login").write_text("\n".join(kinds))
+    # The next try finds one login before and after.
+    assert judged.judge(ASTRA)
+    (kept,) = judged.kept.values()
+    assert (kept.tries, len(judged.calls)) == (2, 2)
 
 
 def test_codex_without_a_login_is_not_asked(judged: World) -> None:

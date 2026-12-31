@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals.differences import differences, unchecked_logins
+from syn_recipe.evals.differences import differences, unproven
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
@@ -201,6 +201,9 @@ def _check_surroundings(scored: Sequence[Row]) -> None:
     if len({r.effective.environment_sha for r in scored}) > 1:
         msg = "the agents did not all have the same environment"
         raise BadRowsError(msg)
+    if len({r.effective.rules for r in scored}) > 1:
+        msg = "the runs were not all checked under the same rules"
+        raise BadRowsError(msg)
     # Also between arms: an upgrade must not look like a better model.
     for harness in {r.effective.harness for r in scored}:
         used = [r.effective for r in scored if r.effective.harness == harness]
@@ -375,7 +378,7 @@ def _dollars(score: ArmScore) -> str:
 def _line(s: ArmScore) -> str:
     share = "-" if s.rate is None else _percent(s.rate)
     return (
-        f"| {s.arm} | {share} ({s.resolved} of {s.runs} runs) "
+        f"| {s.arm} | {share} | {s.resolved} of {s.runs} "
         f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
         f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
     )
@@ -441,10 +444,10 @@ def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> It
 def _table(scores: Sequence[ArmScore]) -> Iterator[str]:
     if inside := [s for s in scores if s.runs]:
         yield (
-            "| Arm | Resolved | 95% range | Value per $ | Cost per solve | Cost | Median time "
+            "| Arm | Mean task resolution | Resolved runs | 95% range | Value per $ | Cost per solve | Cost | Median time "
             "| Median build wait | Invalid (all tasks) |"
         )
-        yield "|---|---|---|---|---|---|---|---|---|"
+        yield "|---|---|---|---|---|---|---|---|---|---|"
         yield from map(_line, inside)
         yield ""
 
@@ -471,10 +474,10 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
         *_coverage(pack, rows, scores),
         *itertools.chain.from_iterable(map(_notes, scores)),
         *differences(pack),
-        *unchecked_logins(pack, rows),
+        *unproven(pack, rows),
         *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
-        "Resolved is the mean of the tasks' own rates. Value per $ is the weight of the resolved tasks divided by the list price of all scored "
+        "Mean task resolution is the mean of the tasks' own rates, and the range is about it. Value per $ is the weight of the resolved tasks divided by the list price of all scored "
         "runs in the table. Ranges come from resampling whole tasks; with few tasks they are too narrow.",
         "",
     ]

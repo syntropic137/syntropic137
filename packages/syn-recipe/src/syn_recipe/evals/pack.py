@@ -236,8 +236,19 @@ class Effective(Strict):
     # The digest of the sandbox, tools and settings that the agent had.
     environment_sha: str
     hooks_enforced: tuple[str, ...]
-    # Whether it is known that a coding plan paid.
-    login: Literal["plan", "not checked"] = "not checked"
+    # Whether a coding plan paid: the harness said so before and after, or only the operator does.
+    login: Literal["plan checked", "plan stated", "unknown"] = "unknown"
+    # The operator's name for it.
+    stated_plan: str = ""
+    # The version of the rules by which the login and the model were checked, see `evidence`.
+    rules: int = 0
+
+    @model_validator(mode="after")
+    def _only_a_stated_plan_has_a_name(self) -> Self:
+        if (self.login == "plan stated") != bool(self.stated_plan):
+            msg = "a stated plan has a name, and no other has one"
+            raise ValueError(msg)
+        return self
 
 
 class Usage(Strict):

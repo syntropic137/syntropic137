@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.bundle import LaunchRefusedError
-from syn_recipe.evals import harness
+from syn_recipe.evals import harness, logins
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
 from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import opinion, read_judgements
@@ -70,6 +70,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--build-secret", action="append", default=[], help="same, for a credential"
+    )
+    parser.add_argument(
+        "--stated-plan",
+        action="append",
+        default=[],
+        help="HARNESS=PLAN, for a harness that does not say which login it has (repeatable)",
     )
     parser.add_argument("--agent-home", type=Path, help="copied into every agent's home")
     parser.add_argument(
@@ -150,6 +156,7 @@ def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
         tuple(args.redact),
         tuple(args.build_env),
         tuple(args.build_secret),
+        tuple(map(logins.stated, args.stated_plan)),
     )
     return Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
 
@@ -167,7 +174,7 @@ def _check(runner: Runner, tasks: list[Task]) -> int:
 
 
 def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int) -> None:
-    harness.refuse_early(arms, runner.recipe, runner.host.handed if runner.host else ())
+    harness.refuse_early(arms, runner.recipe, runner.host)
     # All of them first: a task that cannot be used should not show up between paid sessions.
     for task in tasks:
         if not all(runner.is_done(task, arm, n + 1) for arm in arms for n in range(trials)):

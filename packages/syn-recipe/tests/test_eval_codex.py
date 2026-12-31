@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from syn_recipe.evals.runner import Runner
-    from syn_recipe.runtime.hook_dispatch import JsonObject
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 pytestmark = pytest.mark.unit
 
@@ -153,13 +153,13 @@ def test_the_hooks_are_where_codex_looks_and_read_only(trial: Trial) -> None:
 
     trial.monkeypatch.setattr(kind, "wrap", watched)
     trial.run()
-    (home,) = (trial.runner.out / "trials").glob("*/home")
-    env = trial.seen["env"]
+    (bundle,) = (trial.runner.out / "trials").glob("*/bundle")
+    home, env = bundle.resolve().parent / "home", trial.seen["env"]
     assert isinstance(env, dict)
-    assert env["CODEX_HOME"] == str(home.resolve() / ".codex")
-    assert trial.seen["hooks"] == (home.parent / "bundle/codex-home/hooks.json").read_text()
+    assert env["CODEX_HOME"] == str(home / ".codex")
+    assert trial.seen["hooks"] == (bundle / "codex-home/hooks.json").read_text()
     # Of the check and of the session.
-    assert sum(home.resolve() / ".codex/hooks.json" in paths for paths in shown) >= 2
+    assert sum(home / ".codex/hooks.json" in paths for paths in shown) >= 2
 
 
 def test_an_agent_that_changes_its_hooks_has_broken_a_rule(trial: Trial) -> None:
@@ -313,6 +313,8 @@ UNREADABLE = "some of what codex left cannot be read, so nobody knows if another
         # A turn that has no model is as good as one of another.
         ({"models": [MODEL, None]}, UNREADABLE),
         ({"lines": ["{not json"]}, UNREADABLE),
+        ({"lines": ["{}"]}, UNREADABLE),
+        ({"lines": ['{"type": "model.changed"}']}, UNREADABLE),
         # A second turn that nobody finished.
         (
             {"ends": False, "lines": [{"type": "turn.completed"}, {"type": "turn.started"}]},
@@ -339,6 +341,10 @@ def test_a_program_that_failed_is_invalid_whatever_it_printed(trial: Trial) -> N
         "(kept / 'rollout-0.jsonl').open('a').write('no json\\n')",
         # Only a session that was stopped may end in the middle of a line.
         "(kept / 'rollout-0.jsonl').open('a').write('{\"type\": \"turn_con')",
+        "(kept / 'rollout-0.jsonl').open('a').write('{}\\n')",
+        # A second session, with an answer of nobody.
+        "(kept / 'rollout-1.jsonl').write_text(json.dumps("
+        "{'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant'}}) + '\\n')",
         "(kept / 'rollout-1.jsonl').symlink_to('rollout-0.jsonl')",
         "(kept / 'rollout-1.jsonl').mkdir()\n(kept / 'rollout-1.jsonl/a').symlink_to('/')",
         "(kept / 'rollout-1.jsonl.zst').touch()",
@@ -349,10 +355,9 @@ def test_a_program_that_failed_is_invalid_whatever_it_printed(trial: Trial) -> N
 )
 def test_a_session_file_that_cannot_be_read_makes_a_run_invalid(trial: Trial, agent: str) -> None:
     row = trial.run(f"{SOLVE}\n{agent}")
-    for closed in trial.runner.out.glob("trials/*/home/.codex/sessions/2027"):
-        # Or nobody can remove the directory of this test.
-        closed.chmod(0o700)
     assert (row.outcome, row.detail) == (Outcome.INVALID, UNREADABLE)
+    # Also what the agent has closed, because a login could be in it.
+    assert not list(trial.runner.out.glob("trials/*/home"))
 
 
 @pytest.mark.parametrize(
@@ -381,6 +386,7 @@ def test_the_clock_stops_codex_too(trial: Trial, models: list[str], outcome: Out
     assert row.outcome is outcome, row.detail
     # It never got to print its tokens, but it had written them down.
     assert row.usage.output_tokens == 7
+    assert row.effective.login == "plan checked"
 
 
 def test_the_scorecard_says_what_is_different(trial: Trial) -> None:
@@ -449,6 +455,48 @@ def test_tokens_are_not_lost_when_codex_counts_from_the_start_again(tmp_path: Pa
     found = codex_events.kept(tmp_path)
     # 9 until it began again, 1 after that, and the other session.
     assert (found.tokens.output, found.unreadable) == (9 + 1 + 100, 0)
+
+
+def by(kind: str, **more: JsonValue) -> JsonObject:
+    return {"type": "response_item", "payload": {"type": kind, **more}}
+
+
+@pytest.mark.parametrize(
+    ("lines", "unreadable", "cut"),
+    [
+        # Before a model is named only the runner and the user speak.
+        ((by("message", role="user"), CONTEXT, by("message", role="assistant"), tokens(5)), 0, 0),
+        ((by("message", role="assistant"), tokens(5)), 2, 0),
+        ((by("reasoning"),), 1, 1),
+        ((by("function_call"),), 1, 1),
+        ((CONTEXT, by("message", role="assistant")), 0, 1),
+        ((CONTEXT, by("message", role="assistant"), tokens(0)), 0, 1),
+        ((CONTEXT, {"type": "response.item"}), 1, 0),
+        ((CONTEXT, {}), 1, 0),
+    ],
+)
+def test_each_session_has_to_prove_its_own_answer(
+    tmp_path: Path, lines: tuple[JsonObject, ...], unreadable: int, cut: int
+) -> None:
+    keep(tmp_path, "rollout-a.jsonl", CONTEXT, by("message", role="assistant"), tokens(100))
+    keep(tmp_path, "rollout-b.jsonl", *lines)
+    found = codex_events.kept(tmp_path)
+    assert (found.models, found.unreadable, found.cut) == ({"m"}, unreadable, cut)
+
+
+def test_the_record_of_the_tokens_can_name_another_model(tmp_path: Path) -> None:
+    other: JsonObject = {"type": "token_usage_record", "payload": {"model": "n"}}
+    keep(tmp_path, "rollout-a.jsonl", CONTEXT, other, tokens(5))
+    assert codex_events.kept(tmp_path).models == {"m", "n"}
+
+
+def test_a_session_that_wrote_nothing_is_no_run(trial: Trial) -> None:
+    # Its answer is not in the session file either, so nothing there is incomplete.
+    lines = (CONTEXT | {"payload": {"model": MODEL}}, tokens(0))
+    text = "".join(f"{json.dumps(line)}\n" for line in lines)
+    row = trial.run(f"{SOLVE}\n(kept / 'rollout-0.jsonl').write_text({text!r})")
+    assert row.outcome is Outcome.INVALID
+    assert row.detail == "codex does not say that the model wrote anything"
 
 
 def test_tokens_of_nobody_are_no_evidence(tmp_path: Path) -> None:

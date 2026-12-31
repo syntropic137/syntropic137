@@ -20,6 +20,17 @@ from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.179.0")
     sys.exit()
+# On stderr, as cli/src/login.rs does. It reads no login: the tests say what it is, one line for
+# each time it is asked, of which the last one stays.
+if sys.argv[1:] == ["login", "status"]:
+    assert Path(os.environ["CODEX_HOME"]).is_dir()
+    kinds = Path(__file__).parent / "codex-login"
+    said = kinds.read_text().splitlines() if kinds.exists() else ["Logged in using ChatGPT"]
+    if said[1:]:
+        kinds.write_text("\\n".join(said[1:]))
+    print("WARNING: proceeding, even though we could not update PATH", file=sys.stderr)
+    print(said[0], file=sys.stderr)
+    sys.exit(said[0] == "Not logged in")
 SWITCHES = {
     "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
     "--no-subagents", "--dangerously-bypass-hook-trust",
@@ -71,6 +82,7 @@ def keep(models, **total):
         lines = [
             {"type": "session_meta", "payload": {"cli_version": "0.179.0"}},
             {"type": "turn_context", "payload": {"model": model}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant"}},
             {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
             {"type": "event_msg", "payload": count},
         ]

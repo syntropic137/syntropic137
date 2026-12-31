@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from syn_recipe.evals.pack import Outcome, Pack, Row
+from syn_recipe.evals import evidence
+from syn_recipe.evals.pack import Effective, Outcome, Pack, Row
 from syn_recipe.evals.scorecard import BadRowsError, _percent, compare, render, score_arms
 
 if TYPE_CHECKING:
@@ -87,6 +88,8 @@ def row(
                 "recipe_sha": recipe,
                 "environment_sha": environment,
                 "harness_sha": "the same",
+                "login": "plan checked",
+                "rules": evidence.RULES,
                 "hooks_enforced": (),
             },
             "started_at": "2026-12-25T00:00:00+00:00",
@@ -336,8 +339,8 @@ def test_the_table_is_only_about_tasks_that_every_arm_has_run() -> None:
     # Without the 5 that t6 weighs, which only one of them could win.
     assert first.value_per_usd == second.value_per_usd == pytest.approx(3 / 12)
     page = render(PACK, mine + theirs + lost)
-    assert "| a | 25% (3 of 12 runs) |" in page
-    assert "| b | 25% (3 of 12 runs) |" in page
+    assert "| a | 25% | 3 of 12 |" in page
+    assert "| b | 25% | 3 of 12 |" in page
     assert "about 4 of 6 tasks" in page
     assert "- Left out: t5. No scored run by b (not run)." in page
     assert "- Left out: t6. No scored run by b (1 invalid, 1 waiting for a verdict)." in page
@@ -368,7 +371,7 @@ def test_without_a_shared_task_there_is_no_table() -> None:
 def test_an_arm_that_never_ran_does_not_empty_the_table() -> None:
     page = render(PACK, [*rows("a", ("t1",)), row("b", "t1", 1, Outcome.INVALID)])
     assert "about 6 of 6 tasks" in page
-    assert "| a | 17% (3 of 18 runs) |" in page
+    assert "| a | 17% | 3 of 18 |" in page
     assert "| b |" not in page
     assert "- **b is not compared**: it has no scored run." in page
 
@@ -381,18 +384,33 @@ def test_a_test_that_was_changed_is_named_outside_of_the_table_too() -> None:
 
 def test_what_harnesses_read_by_themselves_is_said() -> None:
     page = render(PACK, [])
-    assert "at most 24,000 bytes of it, and also a `GEMINI.md`, which no other arm gets" in page
+    assert "it may get only a pointer to that file" in page
+    assert "it also reads a `GEMINI.md`, which no other arm gets" in page
     assert "adds the project's `AGENTS.md` to its system prompt, whole" in page
 
 
 def test_a_login_that_nobody_checked_is_said() -> None:
-    known = row("a", "t1", 1)
-    effective = known.effective.model_copy(update={"login": "plan"})
-    page = render(PACK, [known.model_copy(update={"effective": effective}), row("b", "t1", 1)])
-    assert (
-        "Not checked: whether b was logged in with a coding plan. antigravity did not say" in page
-    )
-    assert "whether a was" not in page
+    effective = row("b", "t1", 1).effective
+    pages = [
+        render(PACK, [row("a", "t1", 1), other.model_copy(update={"effective": e})])
+        for other, e in (
+            (row("b", "t1", 1), effective.model_copy(update={"login": "unknown"})),
+            (
+                row("b", "t1", 1),
+                effective.model_copy(update={"login": "plan stated", "stated_plan": "AI Pro"}),
+            ),
+        )
+    ]
+    assert "**Nobody knows whether b was logged in with a coding plan.**" in pages[0]
+    assert "**Only the operator says that b ran on a coding plan**: AI Pro." in pages[1]
+    assert all("whether a was" not in page and "that a ran" not in page for page in pages)
+
+
+@pytest.mark.parametrize(("login", "plan"), [("plan stated", ""), ("plan checked", "AI Pro")])
+def test_only_a_stated_plan_has_a_name(login: str, plan: str) -> None:
+    about = row("a", "t1", 1).effective.model_dump()
+    with pytest.raises(ValueError, match="a stated plan has a name"):
+        Effective.model_validate(about | {"login": login, "stated_plan": plan})
 
 
 def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
@@ -405,8 +423,8 @@ def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
     assert gap is not None
     assert gap.rate == 0
     page = render(PACK, ours + theirs)
-    assert "| a | 50% (3 of 4 runs) |" in page
-    assert "| b | 50% (1 of 4 runs) |" in page
+    assert "| a | 50% | 3 of 4 |" in page
+    assert "| b | 50% | 1 of 4 |" in page
     assert "- a did not run each task equally often (t1 3, t2 1)." in page
     assert "- b did not run each task equally often (t1 1, t2 3)." in page
     assert "equally often" not in render(PACK, rows("a", ("t1",)) + rows("b", ()))
@@ -503,3 +521,10 @@ def test_a_pack_that_treats_arms_differently_is_refused(change: JsonObject, why:
 )
 def test_a_small_gap_is_not_shown_as_none(share: float, shown: str) -> None:
     assert _percent(share, "+") == shown
+
+
+def test_runs_that_were_checked_under_different_rules_are_not_compared() -> None:
+    old = row("a", "t1", 1)
+    old = old.model_copy(update={"effective": old.effective.model_copy(update={"rules": 0})})
+    with pytest.raises(BadRowsError, match="not all checked under the same rules"):
+        render(PACK, [old, row("b", "t1", 1)])

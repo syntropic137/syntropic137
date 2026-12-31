@@ -1,7 +1,8 @@
 """What ``codex exec --json`` prints, and what Codex writes down about a session.
 
 One JSON object in each line. The names are from Codex's own source, tag rust-v0.179.0:
-``exec/src/exec_events.rs`` for what it prints, ``protocol/src/protocol.rs`` for what it keeps.
+``exec/src/exec_events.rs`` for what it prints, ``history/src/rollout_payload.rs`` and
+``protocol/src`` for what it keeps.
 All of it is text from outside, so both a line and the whole have a largest size.
 """
 
@@ -30,6 +31,21 @@ _LONGEST_NAME = 200
 # As exec/src/event_processor_with_jsonl_output.rs writes it, when the provider names another model
 # than the one that was asked for.
 _REROUTED = re.compile(r"model rerouted: .* -> (\S+) \(")
+# All that a line can be. Any other could be about another model, so it is not passed over.
+_PRINTED = frozenset(
+    {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}
+    | {"item.started", "item.updated", "item.completed"}
+)
+_KEPT = frozenset(
+    {"session_meta", "dynamic_tools_updated", "response_item", "compacted", "turn_context"}
+    | {"inter_agent_communication", "inter_agent_communication_metadata", "token_usage_record"}
+    | {"world_state", "retained_context", "security_risk_score", "event_msg", "realtime_item"}
+)
+# Kinds of ``response_item`` that only a model makes. A message is one if its role says so.
+_MADE = frozenset(
+    {"agent_message", "reasoning", "local_shell_call", "function_call", "custom_tool_call"}
+    | {"tool_search_call", "web_search_call", "image_generation_call"}
+)
 # What a session holds that only says something. Every other kind of item is something it did.
 _TALK = ("agent_message", "reasoning", "error")
 
@@ -134,8 +150,9 @@ class Kept:
     # Those it asked for, one for each turn.
     models: set[str] = field(default_factory=set)
     tokens: Tokens = field(default_factory=Tokens)
-    # Lines, files that Codex did not make, and tokens without a model.
+    # Lines, files that Codex did not make, and answers or tokens without a model.
     unreadable: int = 0
+    # Also sessions with an answer whose tokens nobody counted: one that was stopped can be such.
     cut: int = 0
 
 
@@ -177,6 +194,7 @@ def printed(file: IO[bytes], most: int = MOST_BYTES) -> Printed:
             _note_bad(found, event)
             continue
         kind = as_text(event.get("type"))
+        found.unreadable += kind not in _PRINTED
         if kind.startswith("turn."):
             found.last_turn = kind
             found.started += kind == "turn.started"
@@ -254,22 +272,54 @@ def kept(codex_home: Path, most: int = MOST_BYTES) -> Kept:
 
 
 def _note_session(found: Kept, lines: Iterable[JsonObject | _Bad]) -> None:
-    before, has_model = Tokens(), False
+    """By itself: what one session lacks is not made up for by another."""
+    session = _Session(found)
     for line in lines:
         if isinstance(line, _Bad):
             _note_bad(found, line)
-            continue
-        said, kind = as_object(line.get("payload")), as_text(line.get("type"))
+        else:
+            session.note(as_text(line.get("type")), as_object(line.get("payload")))
+    found.cut += session.has_answer and not session.written
+
+
+@dataclass
+class _Session:
+    found: Kept
+    before: Tokens = field(default_factory=Tokens)
+    has_model: bool = False
+    has_answer: bool = False
+    written: int = 0
+
+    def note(self, kind: str, said: JsonObject) -> None:
+        self.found.unreadable += kind not in _KEPT
         if kind == "turn_context":
-            model = as_text(said.get("model"))[:_LONGEST_NAME]
-            has_model = bool(model)
-            found.unreadable += not model
-            found.models |= {model} - {""}
+            self.has_model = self._name(said)
+            self.found.unreadable += not self.has_model
+        elif kind == "token_usage_record":
+            # It may leave the model out.
+            self._name(said)
+        elif kind == "response_item" and _is_made(said):
+            self.has_answer = True
+            self.found.unreadable += not self.has_model
         elif kind == "event_msg" and (now := _total(said)):
-            found.tokens.add(now.since(before))
-            before = now
-            # Somebody was asked for these, and it does not say who.
-            found.unreadable += not has_model
+            self._count(now)
+
+    def _name(self, said: JsonObject) -> bool:
+        model = as_text(said.get("model"))[:_LONGEST_NAME]
+        self.found.models |= {model} - {""}
+        return bool(model)
+
+    def _count(self, now: Tokens) -> None:
+        more = now.since(self.before)
+        self.found.tokens.add(more)
+        self.before, self.written = now, self.written + more.output
+        # Somebody was asked for these, and it does not say who.
+        self.found.unreadable += not self.has_model
+
+
+def _is_made(item: JsonObject) -> bool:
+    kind = as_text(item.get("type"))
+    return kind in _MADE or (kind == "message" and item.get("role") == "assistant")
 
 
 def _total(said: JsonObject) -> Tokens | None:

@@ -129,7 +129,9 @@ def _problem(
         return ""
     if not said.is_complete:
         return f"codex ended with {said.end}"
-    return "" if models else "codex does not say which model ran"
+    if not models:
+        return "codex does not say which model ran"
+    return "" if wrote.tokens.output else "codex does not say that the model wrote anything"
 
 
 def _usage(said: Printed, wrote: Kept) -> Usage:

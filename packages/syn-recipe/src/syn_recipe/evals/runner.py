@@ -31,7 +31,7 @@ from syn_recipe.bundle import (
     tree_digest,
     verify_bundle,
 )
-from syn_recipe.evals import codex_arm, harness
+from syn_recipe.evals import codex_arm, evidence, harness, homes
 from syn_recipe.evals.broker import Builder, Submission, clean, serve
 from syn_recipe.evals.grading import (
     Grade,
@@ -52,7 +52,7 @@ from syn_recipe.evals.pack import (
     Row,
     is_named_like_a_test,
 )
-from syn_recipe.evals.prompts import prompt_for
+from syn_recipe.evals.prompts import prompt_for, refuse_long_instructions
 from syn_recipe.evals.sandbox import (
     Bubblewrap,
     Host,
@@ -395,6 +395,7 @@ class Runner:
         self._refuse_foreign(task)
         self._keep_redacting()
         path = self.out / "references" / f"{task.id}.json"
+        refuse_long_instructions(self.clone, task)
         self._try_operations(task)
         if path.exists():
             kept = Reference.model_validate_json(path.read_text())
@@ -487,7 +488,11 @@ class Runner:
             is_this = (row.task, row.arm, row.trial) == (task.id, arm.id, trial)
             if is_this and row.outcome is Outcome.INFRA:
                 return self._grade(path.parent.resolve(), row, task)
-        return self._new_trial(task, arm, trial)
+        try:
+            return self._new_trial(task, arm, trial)
+        finally:
+            # Also those of trials that were interrupted. They hold a login.
+            homes.clear(self.out)
 
     def _grade(self, home: Path, row: Row, task: Task) -> Row:
         """The agent is done and paid for, and its work is fixed. Only the verdict is missing."""
@@ -679,6 +684,8 @@ class Runner:
                     harness_sha=harness_sha,
                     hooks_enforced=tuple(h.id for h in hooks),
                     login=session.login,
+                    stated_plan=session.stated_plan,
+                    rules=evidence.RULES,
                 ),
                 "started_at": started.isoformat(),
                 "wall_s": round(session.wall_s, 1),

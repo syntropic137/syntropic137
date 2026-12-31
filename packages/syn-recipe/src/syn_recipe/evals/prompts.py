@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from typing import TYPE_CHECKING
+
+from syn_recipe.evals.grading import UnusableTaskError
+from syn_recipe.evals.trees import git
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -11,11 +15,28 @@ if TYPE_CHECKING:
     from syn_recipe.evals.pack import Task
 
 
+# Antigravity cuts off what is longer: antigravity.google/docs/rules. The others take more.
+MOST_INSTRUCTIONS = 24_000
+
+
 def project_instructions(workspace: Path) -> Path | None:
     """The project's AGENTS.md. For an agent, a link out of its workspace leads nowhere."""
     path = workspace / "AGENTS.md"
     is_inside = path.resolve().is_relative_to(workspace.resolve())
     return path if is_inside and path.is_file() and path.stat().st_size else None
+
+
+def refuse_long_instructions(clone: Path, task: Task) -> None:
+    """Some arms would get less of them than others. A link inside of the project is followed."""
+    asked = f"{task.base}:AGENTS.md\n"
+    said = git("cat-file", "--batch-check", "--follow-symlinks", cwd=clone, told=asked)
+    found = re.fullmatch(r"[0-9a-f]+ blob ([0-9]+)\n?", said)
+    if found and int(found[1]) > MOST_INSTRUCTIONS:
+        msg = (
+            f"{task.id}: the project's AGENTS.md has {found[1]} bytes, and more than "
+            f"{MOST_INSTRUCTIONS} do not reach every arm"
+        )
+        raise UnusableTaskError(msg)
 
 
 def prompt_for(task: Task, client: Path, operations: tuple[str, ...]) -> str:

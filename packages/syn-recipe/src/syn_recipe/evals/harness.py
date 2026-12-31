@@ -50,7 +50,9 @@ class Session:
     # As the harness reported them. Empty when it does not say.
     models: tuple[str, ...]
     usage: Usage
-    login: logins.Login = "not checked"
+    login: logins.State = "unknown"
+    # As the operator stated it.
+    stated_plan: str = ""
 
 
 _BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.CODEX: "codex"}
@@ -81,12 +83,11 @@ def installed_version(harness: Harness) -> str:
     return meant.split()[1 if harness is Harness.CODEX else 0]
 
 
-def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, handed: tuple[str, ...]) -> None:
-    """What would stop an arm anyway, before the sessions of the other arms are paid for.
-
-    ``handed`` are the variables that the agents get.
-    """
-    refuse_for_arms(handed)
+def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, host: Host | None) -> None:
+    """What would stop an arm anyway, before the sessions of the other arms are paid for."""
+    refuse_for_arms(host.handed if host else ())
+    for arm in arms:
+        logins.refuse_unknown(arm.harness, host.plan_of(arm.harness) if host else "")
     if any(arm.harness is Harness.CODEX for arm in arms):
         version = installed_version(Harness.CODEX)
         if why := codex_flags.too_old(version):
@@ -147,13 +148,15 @@ def run(
 ) -> Session:
     """``note(True)`` is called before the harness starts, and ``note(False)`` if it cannot."""
     refuse_for_arms(host.handed)
+    logins.refuse_unknown(arm.harness, host.plan_of(arm.harness))
     if arm.harness is Harness.CODEX:
         launch, view = codex_arm.ready(launch, host, view, home, client)
     env = host.env(home) | dict(launch.env)
-    if arm.harness is Harness.CLAUDE:
-        _check_claude_login(host, view, env)
     instructions = project_instructions(view.workspace)
     argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv, instructions), view)
+    # Not in the workspace: the agent can close that, and its files are not the session's settings.
+    login = _login(arm.harness, host, replace(view, workspace=_empty(home)), env)
+    before = _kind(login)
     started = time.monotonic()
     with log.open("wb") as out, log.with_suffix(".stderr").open("wb") as err:
         # Before, because from the start on it can cost money.
@@ -181,19 +184,43 @@ def run(
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
     wall_s = time.monotonic() - started
-    session = replace(
-        _session(arm, log, home, wall_s, timed_out), login=logins.of_an_arm(arm.harness)
-    )
+    session = _session(arm, log, home, wall_s, timed_out)
+    session = _on_a_plan(session, login, before, host.plan_of(arm.harness))
     if process.returncode and not (session.problem or timed_out or session.over_budget):
         # Whatever its report says.
         return replace(session, problem=f"{arm.harness} exited with {process.returncode}")
     return session
 
 
-def _check_claude_login(host: Host, view: View, env: dict[str, str]) -> None:
-    argv = host.sandbox.wrap(["claude", *logins.CLAUDE_STATUS], view)
-    if why := logins.objection_to_claude(argv, env, view.workspace):
-        raise SandboxError(why)
+def _empty(home: Path) -> Path:
+    """Beside the agent's home, where it does not see it."""
+    place = home.with_name("login-check")
+    place.mkdir()
+    return place
+
+
+def _login(which: Harness, host: Host, view: View, env: dict[str, str]) -> logins.Login | None:
+    """None if only the operator can say what it is."""
+    argv = logins.command(which, _BINARIES[which])
+    return logins.Login(which, host.sandbox.wrap(argv, view), env, view.workspace) if argv else None
+
+
+def _kind(login: logins.Login | None) -> str:
+    try:
+        return login.kind() if login else ""
+    except logins.NoPlanError as err:
+        raise SandboxError(str(err)) from err
+
+
+def _on_a_plan(
+    session: Session, login: logins.Login | None, before: str, stated_plan: str
+) -> Session:
+    """Whatever stopped the session: a loss on another login is no loss."""
+    if login is None:
+        return replace(session, login="plan stated", stated_plan=stated_plan)
+    if why := login.objection(before):
+        return replace(session, problem=session.problem or why)
+    return replace(session, login="plan checked")
 
 
 def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) -> Session:

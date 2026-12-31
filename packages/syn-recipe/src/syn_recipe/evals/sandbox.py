@@ -15,9 +15,13 @@ import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals import homes
+
+if TYPE_CHECKING:
+    from syn_recipe.capabilities import Harness
 
 # Programs, their libraries, and what name lookup and TLS read.
 _SYSTEM = (
@@ -189,6 +193,8 @@ class Host:
     build_env: tuple[str, ...] = ()
     # The same for credentials, which are hidden too. They may be renewed, but not come or go.
     build_secrets: tuple[str, ...] = ()
+    # The plan of a harness that cannot say itself which login it has. Only the operator's word.
+    stated_plans: tuple[tuple[Harness, str], ...] = ()
 
     def __post_init__(self) -> None:
         """Names are kept and shown. What is none is not repeated, because it may be NAME=SECRET."""
@@ -213,9 +219,12 @@ class Host:
         """The names of the variables that every agent gets besides the usual ones."""
         return (*self.pass_env, *self.pass_secrets)
 
+    def plan_of(self, harness: Harness) -> str:
+        return dict(self.stated_plans).get(harness, "")
+
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
-        home = tree_digest(self.home) if self.home else None
+        home = homes.describe(self.home) if self.home else None
         env = sorted(map(_setting, {*_VARIABLES, *self.pass_env} - {*self.pass_secrets}))
         secrets = _credentials(self.pass_secrets)
         parts = {"env": env, "secrets": secrets, "home": home, "shows": self.sandbox.describe()}

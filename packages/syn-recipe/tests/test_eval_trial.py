@@ -157,7 +157,7 @@ exec(os.environ["AGENT"])
 report = {
     "subtype": "success", "is_error": False, "total_cost_usd": 0.5,
     "usage": {"input_tokens": 1, "output_tokens": 2},
-    "modelUsage": {"claude-opus-5-6": {"costBasis": "list"}},
+    "modelUsage": {"claude-opus-5-6": {"costBasis": "list", "outputTokens": 2}},
 }
 print(json.dumps(report | json.loads(os.environ.get("REPORT", "{}"))))
 sys.exit(int(os.environ.get("AGENT_EXIT", "0")))
@@ -1965,7 +1965,9 @@ def test_a_capped_session_without_a_list_price_is_no_result(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGENT", SOLVE)
-    monkeypatch.setenv("REPORT", json.dumps({"modelUsage": {"claude-opus-5-6": {"a": 1}}}))
+    monkeypatch.setenv(
+        "REPORT", json.dumps({"modelUsage": {"claude-opus-5-6": {"outputTokens": 2}}})
+    )
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert (row.outcome, "no list price" in row.detail) == (Outcome.INVALID, True)
 
@@ -2903,12 +2905,26 @@ assert not git("remote").stdout and not os.path.exists("tests/fixed.txt")
             {
                 "subtype": "error_max_budget_usd",
                 "is_error": True,
-                "modelUsage": {"claude-opus-5-6": {"costBasis": "subscription"}},
+                "modelUsage": {"claude-opus-5-6": {"costBasis": "subscription", "outputTokens": 2}},
             },
             Outcome.INVALID,
             "no list price",
         ),
         ({"modelUsage": {"other": {}}}, Outcome.INVALID, "asked for claude-opus-5-6, ran other"),
+        # Alone, but nothing says that it wrote anything.
+        (
+            {"modelUsage": {"claude-opus-5-6": {"costBasis": "list"}}},
+            Outcome.INVALID,
+            "asked for claude-opus-5-6",
+        ),
+        (
+            {
+                "usage": {"output_tokens": 0},
+                "modelUsage": {"claude-opus-5-6": {"outputTokens": 0}},
+            },
+            Outcome.INVALID,
+            "asked for claude-opus-5-6",
+        ),
         (
             {"modelUsage": {"claude-opus-5-6": {}, "other": {}}},
             Outcome.INVALID,

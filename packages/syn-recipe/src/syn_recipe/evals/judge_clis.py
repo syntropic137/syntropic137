@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import tempfile
@@ -15,7 +16,7 @@ from syn_recipe.evals.broker import clean
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, parse_object
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
 
 class NoJudgementError(Exception):
@@ -35,6 +36,10 @@ def _no_place(_: Path) -> Mapping[str, str]:
     return {}
 
 
+def _any_version(_: str) -> str:
+    return ""
+
+
 @dataclass(frozen=True)
 class Cli:
     # The model, and the instructions. What it has to judge comes on stdin.
@@ -43,7 +48,7 @@ class Cli:
     # if it is no report.
     answer: Callable[[bytes, str, Path], str]
     # Why this version may not judge on this machine, or empty.
-    objection: Callable[[str], str]
+    objection: Callable[[str], str] = _any_version
     # Prepares the throwaway home, and says which variables lead there.
     settle: Callable[[Path], Mapping[str, str]] = _no_place
 
@@ -60,12 +65,6 @@ def _claude_argv(model: str, instructions: str) -> list[str]:
         # Nothing from the machine, whose settings could also name an API key.
         *("--safe-mode", "--setting-sources", "", "--no-session-persistence"),
     ]
-
-
-def _claude_objection(_: str) -> str:
-    argv = [str(harness.program(Harness.CLAUDE)), *logins.CLAUDE_STATUS]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
-        return logins.objection_to_claude(argv, environment(), Path(empty))
 
 
 def _claude_answer(raw: bytes, model: str, _: Path) -> str:
@@ -112,6 +111,8 @@ def _check_codex_model(model: str, home: Path) -> None:
     if kept.models != {model}:
         ran = ", ".join(sorted(kept.models)) or "nobody knows"
         raise NoJudgementError(f"asked for {model}, ran {ran}")
+    if not kept.tokens.output:
+        raise NoJudgementError(f"nothing says that {model} wrote anything")
 
 
 def _codex_login() -> Path:
@@ -122,7 +123,7 @@ def _codex_objection(version: str) -> str:
     if why := codex_flags.too_old(version):
         return why
     login = _codex_login()
-    # It is not looked into: codex itself refuses any other login than that of a plan.
+    # It is not looked into. Codex itself says which kind it is, see `logins`.
     return "" if login.is_file() else f"codex is not logged in: there is no {login}"
 
 
@@ -141,6 +142,26 @@ def _codex_place(home: Path) -> Mapping[str, str]:
 # those of Codex from its source, see `codex_flags`. Antigravity is missing because `agy --help`
 # (1.6.5) names no switch that takes the tools away.
 CLIS: dict[Harness, Cli] = {
-    Harness.CLAUDE: Cli(_claude_argv, _claude_answer, _claude_objection),
+    Harness.CLAUDE: Cli(_claude_argv, _claude_answer),
     Harness.CODEX: Cli(codex_flags.for_a_judge, _codex_answer, _codex_objection, _codex_place),
 }
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where one answer is made. The login is asked in just this environment."""
+
+    home: Path
+    env: dict[str, str]
+    login: logins.Login
+
+
+@contextlib.contextmanager
+def place(which: Harness) -> Iterator[Place]:
+    """With a throwaway home, for what the program writes down."""
+    program = str(harness.program(which))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+        home = Path(name)
+        env = environment() | dict(CLIS[which].settle(home))
+        argv = logins.command(which, program) or [program]
+        yield Place(home, env, logins.Login(which, argv, env, home))

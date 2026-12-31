@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from syn_recipe.capabilities import Harness
+from syn_recipe.evals import evidence
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -19,8 +20,9 @@ DIFFERENCES: Mapping[Harness, tuple[str, ...]] = {
     ),
     # antigravity.google/docs/rules and cli-reference.
     Harness.ANTIGRAVITY: (
-        "it reads the project's `AGENTS.md` by itself, at most 24,000 bytes of it, and also a "
-        "`GEMINI.md`, which no other arm gets",
+        "it reads the project's `AGENTS.md` by itself. If all its rules together have more than "
+        "20,000 tokens, it may get only a pointer to that file, and nobody sees whether it did",
+        "it also reads a `GEMINI.md`, which no other arm gets",
         "it never says which model ran",
     ),
     Harness.CODEX: (
@@ -51,11 +53,16 @@ def differences(pack: Pack) -> Iterator[str]:
         yield from (f"  - {difference}." for difference in DIFFERENCES.get(which, ()))
 
 
-def unchecked_logins(pack: Pack, rows: Sequence[Row]) -> Iterator[str]:
+def unproven(pack: Pack, rows: Sequence[Row]) -> Iterator[str]:
     """Also for a pack with one harness: a scorecard may not promise what nobody checked."""
     for arm in pack.arms:
-        if any(row.arm == arm.id and row.effective.login != "plan" for row in rows):
+        mine = [row.effective for row in rows if row.arm == arm.id]
+        for old in sorted({evidence.older(e.rules) for e in mine} - {""}):
+            yield f"- **{arm.id} was {old}**."
+        for plan in sorted({e.stated_plan for e in mine} - {""}):
             yield (
-                f"- Not checked: whether {arm.id} was logged in with a coding plan. "
-                f"{arm.harness} did not say."
+                f"- **Only the operator says that {arm.id} ran on a coding plan**: {plan}. "
+                f"{arm.harness} does not say which kind of login it has, so nobody checked."
             )
+        if any(e.login == "unknown" for e in mine):
+            yield f"- **Nobody knows whether {arm.id} was logged in with a coding plan.**"
