@@ -1,7 +1,7 @@
 """The conformance vectors of the standard, through the real broker and a real HTTP server.
 
 ``vectors/http-requests.json`` and ``vectors/http-answers.json`` are unchanged copies from the
-Agent Paradise Standards System, standards/v1/APS-V1-0005-agent-recipe/fixtures at commit 2e4dcb4.
+Agent Paradise Standards System, standards/v1/APS-V1-0005-agent-recipe/fixtures at commit 03484ae.
 Its README describes them. Take new copies from there, and never edit these.
 """
 
