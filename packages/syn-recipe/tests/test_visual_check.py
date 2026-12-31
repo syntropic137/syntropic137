@@ -886,7 +886,8 @@ def test_the_file_and_its_declaration_only_go_together(site: Site) -> None:
         ("crates/engine/README.md", "not visible"),
         (".github/workflows/ci.yml", "not visible"),
         ("crates/engine/tests/a.rs", "not visible"),
-        ("Cargo.lock", "not visible"),
+        ("Cargo.lock", "unclassified"),
+        ("ws_packages/ui/pnpm-lock.yaml", "unclassified"),
     ],
 )
 def test_the_real_recipe_says_what_can_be_seen(path: str, kind: str) -> None:

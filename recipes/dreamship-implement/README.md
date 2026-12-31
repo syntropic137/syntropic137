@@ -44,7 +44,7 @@ leaves behind, and for what this command does not do.
 **Until somebody registers `awehelm.visual-evidence`, every such change ends as `UNMEASURED`, with exit
 code 3.** So does every change of a file that `visual-check.yaml` does not know, with `needed` as
 `"unknown"`. **That is so for the code of the engine**, because it can change every picture and no surface
-shows it yet. Changes of documentation, CI, tests and lock files alone work as before.
+shows it yet. Changes of documentation, CI and tests alone work as before.
 
 The agent takes the pictures itself, so that it can correct what it sees. Then code gives the same
 pictures to a judge. Code knows that the agent got every picture, and not whether it looked at one. So
