@@ -12,7 +12,7 @@ real build service.
 |---|---|
 | `SYSTEM.md` | How to work, how to read a verdict, when the agent is done |
 | `tools/build-service` | The contract the agent asks for. It uploads the files as they are: no push, no GitHub credential |
-| `visual-check.yaml` | Which changes can be seen, and what always has to be true of them. Code reads it after the agent has ended, so no agent can skip it |
+| `visual-check.yaml` | Which changes can be seen, and what always has to be true of them. Code reads it before the agent starts, and compares it with the changed files after it has ended, so no agent can skip it |
 | `tools/visual-evidence` | The contract for the tool that takes the pictures. **No such tool exists yet** |
 | `tools/off-limits`, `hooks/` | Refuses changes to `.github/workflows/` and `harness/sensors/baseline.json`, also those a shell made. During the session it is a reminder, because an agent can rewrite its own history; the check after it ends is the gate, and `jobs run` does not run that yet |
 
@@ -31,7 +31,8 @@ uv run python -m syn_recipe.jobs run recipes/dreamship-implement --agent main \
   -- COMMAND
 ```
 
-For a change that can be seen, add `--visual-criteria FILE` and `--judge PROGRAM`. See
+For a change that can be seen, add `--visual-criteria FILE`, `--judge PROGRAM` and
+`--judge-maker NAME`. See
 [how a change is looked at](../../packages/syn-recipe/README.md#have-a-change-looked-at).
 
 `COMMAND` starts the agent in a copy of the repository, with `tool` on its `PATH`. See
@@ -41,11 +42,14 @@ leaves behind, and for what this command does not do.
 ## Changes that can be seen
 
 **Until somebody registers `awehelm.visual-evidence`, every such change ends as `UNMEASURED`, with exit
-code 3.** All other changes work as before.
+code 3.** So does every change of a file that `visual-check.yaml` does not know, with `needed` as
+`"unknown"`. **That is so for the code of the engine**, because it can change every picture and no surface
+shows it yet. Changes of documentation, CI, tests and lock files alone work as before.
 
 The agent takes the pictures itself, so that it can correct what it sees. Then code gives the same
-pictures to a judge. Whether an agent really opened a picture is something nobody can check, so only the
-judge's look counts, and the judge has to prove that it can see.
+pictures to a judge. Code knows that the agent got every picture, and not whether it looked at one. So
+only the judge's look counts. The judge has to read a number from a picture, which shows that it can see
+pictures, and not that it is right about these.
 
 | Agent | How it opens a picture |
 |---|---|
@@ -65,7 +69,8 @@ What the tool has to do, besides its [contract](tools/visual-evidence/tool.yaml)
 - Its JSON has `outcome` (`PASS` for 0; `BUILD_FAIL` or `CRASH` for 1), `repo`, `commit` and a new
   `job_id`. `effects` is `remote-compute`: it changes nothing but its own job.
 
-To add a surface, name it in `visual-check.yaml` and in `SYSTEM.md`, and teach the tool to open it.
+To add a surface, name it in `visual-check.yaml` and in `SYSTEM.md`, and teach the tool to open it. Only
+what surely cannot be seen belongs under `not_visible`.
 
 ## Check it
 

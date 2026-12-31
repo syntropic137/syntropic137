@@ -196,14 +196,25 @@ and nothing the agent says is read.
 | A stop hook of the recipe | It runs beside the agent, which can change its history, and it cannot reach the broker. `jobs run` runs no hooks yet |
 | **The end of the job** | The broker already knows the commit, each call about it and the bytes that were returned |
 
-**1. Code decides that it is needed.** It compares the paths that differ between the base and the final
-commit with the recipe's list. A file that can be seen and that no surface shows is `UNMEASURED`.
+**1. Code decides that it is needed.** The declaration is read before the agent starts. At the end code
+compares it with the paths that differ between the base and the final commit. There are three kinds:
+
+| A changed file is | Then |
+|---|---|
+| visible: part of a surface, or under `visible` | The check is needed. If no surface shows the file, it is `UNMEASURED` |
+| declared under `not_visible` | It does not matter here. Only if **all** changed files are of this kind, the check is not needed |
+| on no list | `needed` is `"unknown"`, and the outcome cannot be a pass. The record names the file |
+
+A file on both lists is visible. A list of visible kinds alone would take every kind that its author
+forgot for invisible, and nobody would hear of it. The price is that a new kind of file stops a job
+until somebody has said what it is: with a surface that shows it, or under `not_visible`.
 
 **2. The pictures are those the agent was given.** The agent calls the operation itself, so that it can
 look and correct its work. At the end only calls count that are about exactly the final commit, whose
-files were taken, and all of whose files the agent fetched. The alternative was a call of our own after
-the agent has ended. It costs a second remote build for each job, and an agent that never looked would
-get through. The price is that an agent that forgets to look has to be run again.
+files were taken, and all of whose files the agent fetched. **That proves that the agent got the
+pictures, and not that it looked at them.** The alternative was a call of our own after the agent has
+ended. It costs a second remote build for each job, and an agent that never even asked for pictures would
+get through. The price is that an agent that forgets to ask has to be run again.
 
 **3. Asking again does not help.** For each surface the last call about the commit has to be complete.
 Every other complete call counts too, with all its pictures. So nobody can repeat a call until a defect
@@ -218,18 +229,39 @@ point to find out whether it is blank, and there is no decoder for JPEG here.
 **5. A judge says what it sees, code works out what follows.** The operator names a program that brings
 one request to a model. It gets the criteria of the task and the recipe and the pictures, under names
 of ours. It gets no diff, no report and no word of the agent or the tool. It has to speak about every
-picture and every criterion exactly once. **It also has to read a number from a picture that is made
-for this one request.** A harness that cannot look at pictures cannot do that, whatever it claims. This
-is how the rule holds for every harness, without a list of which can see.
+picture and every criterion exactly once. Each criterion and each picture has its surface as data, and an
+answer about one surface has to name a picture of that surface. What the task wants is asked for every
+surface, unless it names one. **The judge also has to read a number from a picture that is made for this
+one request.** That shows that it got this picture and could read it, so a harness that hands over no
+pictures measures nothing, without a list of which can. It does not show that it looked at the others
+with care, or that it is right about them.
+
+The outcome is the first of these that is true:
 
 | Outcome | When |
 |---|---|
+| `FAIL` | The judge saw a defect or a criterion that is not met, or the tool says that a surface broke, in any call about the final commit |
+| `UNMEASURED` | Anything is missing: a word about a changed file, the tool, the criteria, the judge, a picture, its bytes, an answer in the right form, or an answer to "is this met?" |
 | `PASS` | Everything was there, every criterion is met, and no picture shows a defect |
-| `FAIL` | The judge saw a defect or a criterion that is not met, or the tool says that the surface broke |
-| `UNMEASURED` | Anything is missing: the tool, the criteria, the judge, a picture, its bytes, an answer in the right form, or an answer to "is this met?" |
+
+So a known defect is never hidden by something that is missing, and `problems` still says what that is.
+For the same reason the judge is asked about the pictures that there are, also if the answer cannot
+become a pass any more.
 
 The outcome is in `job.json` under `visual`, with the commit and the SHA-256 of each picture and video.
-`jobs run` ends with 0 only if it is `PASS` or the check is not needed.
+`jobs run` ends with 0 only if it is `PASS` or the check is not needed. A recipe without a declaration
+has no such field, and its jobs are as before. If the operator says who made the judge's model, and the
+agent's file who made that of the agent, both are on record, and whether they are the same. This is
+only marked, not refused.
+
+**6. The pictures are hostile.** Code reads every PNG with limits: 4,000,000 points, 16,384 on a side,
+and never more unpacked bytes than its header allows. The judge gets a new file with the same points and
+nothing else, so no text and no colour profile beside them. No name that the tool or the agent chose
+reaches it. Text on a picture reaches it, because that is what it has to look at. Its instructions say
+that this is never an instruction. Code then guarantees only this much: whatever a picture talks the
+judge into, only an answer in the right form counts, about every picture and criterion, and it cannot
+name an outcome. **If a picture gets the judge to say that all is well, in the right form, then code
+cannot tell that from an honest answer.** The pictures are kept, so a person can look at them again.
 
 **The tool may be missing.** D2 refuses a job whose tool is not registered. The tool of the visual check
 is the one exception, or no job of the recipe could run before that tool exists. If it is not registered,
@@ -314,5 +346,5 @@ not applied there yet: those stay what the phase says.
   whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
   today, if the operator says so.
 - The platform does not act on `visual` in `job.json` yet, just as it does not act on `passed`. It also
-  has no setting for a judge or the criteria of a task. So a phase that changes something visible is
-  recorded as `UNMEASURED`, and ends as before.
+  has no setting for a judge or the criteria of a task. So a phase that changes something visible, or a
+  file that the recipe does not know, is recorded as `UNMEASURED`, and ends as before.
