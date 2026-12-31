@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shlex
 import tempfile
 import threading
 import time
@@ -63,7 +64,16 @@ def _cleaned(value: JsonValue, depth: int = 0) -> JsonValue:
         return "[nested too deep]"
     if isinstance(value, list):
         return [_cleaned(item, depth + 1) for item in value]
-    return {clean(name, ()): _cleaned(item, depth + 1) for name, item in value.items()}
+    kept: JsonObject = {}
+    times: dict[str, int] = {}
+    for name, item in value.items():
+        # Two names can be the same once they are clean. Both are shown.
+        shown = plain = clean(name, ())
+        while shown in kept:
+            times[plain] = times.get(plain, 1) + 1
+            shown = f"{plain} ({times[plain]})"
+        kept[shown] = _cleaned(item, depth + 1)
+    return kept
 
 
 @dataclass(frozen=True)
@@ -84,13 +94,13 @@ class Ask:
         )
 
     def in_words(self) -> str:
-        """For the list of what passed. A lone package needs no name."""
+        """For the list of what passed, quoted as in a shell. A lone package needs no name."""
         inputs = dict(self.inputs)
         if [*inputs] == ["package"]:
             said = [inputs["package"]]
         else:
             said = [f"{name}={value}" for name, value in sorted(inputs.items())]
-        return " ".join((self.ref, self.operation, *said))
+        return shlex.join((self.ref, self.operation, *said))
 
 
 @dataclass
@@ -165,6 +175,9 @@ class Desk:
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
     def _carry_out(self, ask: Ask) -> ToolResult:
+        if self.broken:
+            # What the operator installed cannot be trusted any more, and that is not only one tool.
+            return self._failed(ask)
         try:
             if ask.ref not in self.builders:
                 return self._call(ask)
@@ -178,13 +191,14 @@ class Desk:
 
     def _call(self, ask: Ask) -> ToolResult:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
-        if self.submission.is_over.is_set():
-            msg = "the job is over"
-            raise RequestRefusedError(msg)
         grant = self.grants[ask.ref]
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
             # Right before it runs, and again before its answer counts.
             grant.check()
+            # After the check, which can take a while. The end of the job waits for this call.
+            if self.submission.is_over.is_set():
+                msg = "the job is over"
+                raise RequestRefusedError(msg)
             result = call(
                 grant.tool, ask.operation, dict(ask.inputs), cwd=Path(empty), env=grant.env()
             )
@@ -197,10 +211,8 @@ class Desk:
         return replace(said, outcome=ExitClass.UNKNOWN, retry=Retry.INSPECT_FIRST)
 
     def _shown(self, ref: str, result: ToolResult) -> JsonObject:
-        if not result.data:
-            return result.as_json()
         builder = self.builders.get(ref)
-        if builder is None:
+        if builder is None or not result.data:
             data = _cleaned(result.data)
         else:
             data = for_the_agent(result.data, builder.clean)

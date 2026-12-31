@@ -98,8 +98,8 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   `binds: workspace-commit`, the broker commits the files as they are and fills in `repo` and
   `sha`. Every other input in the contract is the agent's.
 - **A tool that builds nothing** is registered with `--binds none`: a search, a ticket, a status.
-  It runs in an empty directory and the agent gets its whole answer, cleaned of what looks like a
-  secret. Its `pass` means that the call worked, so it never appears under `passed`. Its contract
+  It runs in an empty directory and the agent gets its answer, cleaned of what looks like a secret
+  and cut where it is nested deeper than 32 levels. Its `pass` means that the call worked, so it never appears under `passed`. Its contract
   may not have an input named `repo` or `sha`: that would let an agent name a commit of others.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
   could not be read, with what the build cost. **`job.json`** has the

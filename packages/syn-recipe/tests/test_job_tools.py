@@ -21,6 +21,7 @@ from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
+from syn_recipe.jobs.broker import Ask
 from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
@@ -377,11 +378,56 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(setup: Setup) -> No
 
 
 def test_a_tool_without_a_binding_that_changes_ends_the_job(setup: Setup) -> None:
-    _install(setup, _takes(["{query}"], "query"), "none", LOOKUP)
+    ran = setup.root / "control/ran"
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
     script = f"echo x > {setup.installed}/more; tool builder test query=a > {setup.root}/said"
     with pytest.raises(NotSettledError, match="is not what was registered"):
         run(setup.order(script))
     assert setup.said()["detail"] == "the broker failed"
+    assert not ran.exists()
+
+
+def test_after_a_tool_changed_while_it_ran_nothing_runs_any_more(setup: Setup) -> None:
+    ran, more = setup.root / "control/ran", setup.installed / "more"
+    tool = f"open({str(ran)!r}, 'a').write('x')\nopen({str(more)!r}, 'w')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
+    # The change is undone before the second call, so only the first one can tell.
+    ask = f"tool builder test query=a > {setup.root}"
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(f"{ask}/first; rm {more}; {ask}/second"))
+    for name in ("first", "second"):
+        assert (setup.said(name)["outcome"], setup.said(name)["data"]) == ("unknown", {})
+    assert ran.read_text() == "x"
+
+
+def test_what_is_cleaned_away_hides_nothing_else(setup: Setup) -> None:
+    exits = [{"code": 0, "class": "pass", "retry": "never", "meaning": "see https://me:pw1@x.org"}]
+    operation = _takes(["{query}"], "query")
+    (setup.installed / "tool.yaml").write_text(
+        tool_yaml("./build.py", operations=[operation], exit_codes=exits)
+    )
+    setup.ask(operations=[operation], exit_codes=exits)
+    script = """
+import json, sys
+twice = {"x?token=a": "failed", "x?token=b": "ok"}
+print(json.dumps(twice if sys.argv[1] == "twice" else {}))
+"""
+    (setup.installed / "build.py").write_text(f"#!{sys.executable}\n{script}")
+    setup.register(binds="none")
+    ask = "tool builder test query="
+    run(setup.order(f"{ask}twice > {setup.root}/first; {ask}none > {setup.root}/second"))
+    first, second = setup.said("first"), setup.said("second")
+    assert first["data"] == {"x?[removed]": "failed", "x?[removed] (2)": "ok"}
+    assert first["detail"] == second["detail"] == "see https://[removed]@x.org"
+    assert second["data"] == {}
+
+
+def test_what_passed_is_named_without_doubt() -> None:
+    one = Ask("t", "test", (("a", "x b=y"), ("b", "z")))
+    other = Ask("t", "test", (("a", "x"), ("b", "y b=z")))
+    assert one.in_words() == "t test 'a=x b=y' b=z"
+    assert other.in_words() == "t test a=x 'b=y b=z'"
 
 
 def test_an_answer_that_is_nested_too_deep_is_cut(setup: Setup) -> None:
