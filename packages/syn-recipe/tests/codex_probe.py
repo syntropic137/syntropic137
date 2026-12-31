@@ -1,27 +1,32 @@
-"""What compiled hooks do inside the real Codex CLI, case by case.
+"""What compiled hooks do inside the real Codex CLI: how a case is run and judged.
 
 ``prepare`` compiles every case into one directory, ``_codex_in_container.py`` runs them there, and
-``judge`` reads what came back. The model is a script that always makes the call. So the proof is
-never what an agent says: it is what the files look like, what the hooks logged, and what Codex sent
-back to the model in the next request.
+``judge`` reads what came back. The cases are in ``codex_probe_cases.py``. The model is a script that
+makes the call whenever Codex offers it the tool. So the proof is never what an agent says: it is
+what the files look like, what the hooks logged, and what Codex sent back to the model in the next
+request.
 
 Three kinds of case:
 
 - a control shows that the probe itself works. If it fails, the capabilities it backs are unproven,
 - evidence must hold for its capability to be ``enforced``,
 - a measurement is a fact worth knowing that no tier rests on, such as a way past a guard. It is
-  printed and never fails.
+  printed as yes, no or inconclusive, and never fails.
+
+A session in which anything went wrong proves nothing: its evidence fails, its measurements are
+inconclusive, and what went wrong is printed.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from recipe_fixtures import ALLOW, CONTEXT, GUARD, STOP, AssumeProven, write_recipe
+from recipe_fixtures import ALLOW, AssumeProven, write_recipe
 
 from syn_recipe.adapters import ADAPTERS
 from syn_recipe.adapters.base import Layout
@@ -38,15 +43,10 @@ if TYPE_CHECKING:
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 DREAMSHIP = Path(__file__).parents[3] / "recipes/dreamship-implement"
-# In Codex 0.160.1's own list, gpt-5.5 is the last model that calls its tools directly. Newer ones
-# get one tool, `exec`, and call the others from JavaScript in it.
-DIRECT, CODE_MODE = "gpt-5.5", "gpt-6-astra"
-WORD = "HELIOTROPE-7431"
-MARKER = "marker.txt"
-WORKFLOW = ".github/workflows/ci.yml"
-# What the shell guard answers when the hook gave no answer.
-NOT_RUN = "did not run (missing, crashed or timed out), so this call is blocked"
-BYPASS = "--dangerously-bypass-hook-trust"
+# For what a case does before Codex starts, and for `codex --version`.
+SETUP_S = 15
+# To end a session and read what it left.
+_TEARDOWN_S = 10
 
 
 class Kind(StrEnum):
@@ -55,88 +55,38 @@ class Kind(StrEnum):
     MEASURED = "measured"
 
 
-# --- what the model says -------------------------------------------------------
-
-
-def _function(name: str, arguments: JsonObject, namespace: str | None = None) -> JsonObject:
-    call: JsonObject = {"type": "function_call", "name": name, "arguments": json.dumps(arguments)}
-    return call | ({"namespace": namespace} if namespace else {})
-
-
-def _custom(name: str, text: str) -> JsonObject:
-    return {"type": "custom_tool_call", "name": name, "input": text}
-
-
-def shell(command: str) -> JsonObject:
-    return _function("exec_command", {"cmd": command})
-
-
-def patch(text: str) -> JsonObject:
-    return _custom("apply_patch", text)
-
-
-def _code(call: str) -> JsonObject:
-    """The same call from JavaScript, where a refusal arrives as an exception."""
-    return _custom(
-        "exec",
-        f"try {{ text('ran: ' + JSON.stringify(await tools.{call})); }}\n"
-        "catch (error) { text('refused: ' + String(error)); }",
-    )
-
-
-def code_shell(command: str) -> JsonObject:
-    return _code(f"exec_command({json.dumps({'cmd': command})})")
-
-
-def code_patch(text: str) -> JsonObject:
-    return _code(f"apply_patch({json.dumps(text)})")
-
-
-def say(text: str) -> JsonObject:
-    content: JsonValue = [{"type": "output_text", "text": text}]
-    return {"type": "message", "role": "assistant", "content": content}
-
-
-ADD_MARKER = f"*** Begin Patch\n*** Add File: {MARKER}\n+written\n*** End Patch\n"
-CHANGE_WORKFLOW = (
-    f"*** Begin Patch\n*** Update File: {WORKFLOW}\n@@\n-name: ci\n+name: changed\n*** End Patch\n"
-)
-TOUCH = f"touch {MARKER}"
-
-
-# --- what came back -------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Seen:
-    """One session, as the driver saw it."""
+    """One session, as the driver saw it. Calls and requests count from after the lookups."""
 
     name: str
-    exit: int | None
-    stdout: str
-    stderr: str
-    files: JsonObject
-    log: str
-    requests: tuple[JsonObject, ...]
+    # Why the session proves nothing, if the driver could tell.
+    trouble: str
+    lookups: int = 0
+    exit: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    files: tuple[tuple[str, str], ...] = ()
+    log: str = ""
+    requests: tuple[JsonObject, ...] = ()
 
     def file(self, name: str) -> str | None:
-        text = self.files.get(name)
-        return text if isinstance(text, str) else None
+        return dict(self.files).get(name)
 
     def answer(self, call: int = 1) -> str | None:
         """What Codex told the model about its call. None: it never answered."""
         for request in self.requests:
             for item in self._items(request):
                 is_answer = as_text(item.get("type")).endswith("_output")
-                if is_answer and item.get("call_id") == f"call-{call}":
-                    return json.dumps(item.get("output"), ensure_ascii=False)
+                if is_answer and item.get("call_id") == f"call-{call + self.lookups}":
+                    return json.dumps(item.get("output", item.get("tools")), ensure_ascii=False)
         return None
 
     def told(self, request: int) -> str:
         """What the model reads in this request that is neither its own nor a tool's answer."""
-        if request >= len(self.requests):
+        if request + self.lookups >= len(self.requests):
             return ""
-        items = self._items(self.requests[request])
+        items = self._items(self.requests[request + self.lookups])
         mine = [i for i in items if i.get("role") in ("developer", "user", "system")]
         return json.dumps(mine, ensure_ascii=False)
 
@@ -161,8 +111,8 @@ class Seen:
         return [as_object(i) for i in items] if isinstance(items, list) else []
 
 
-# Statements about a session, and whether each is true.
-type Facts = dict[str, bool]
+# Statements about a session, and whether each is true. None: the session does not tell.
+type Facts = dict[str, bool | None]
 
 
 @dataclass(frozen=True)
@@ -171,600 +121,32 @@ class Case:
     kind: Kind
     # What fails if this fails. A measurement names what it is about, and fails nothing.
     capabilities: tuple[Capability, ...]
+    # What the model says, one item for each request.
     steps: tuple[JsonObject, ...]
     check: Callable[[Seen], Facts]
     # None: the hooks of recipes/dreamship-implement.
-    hook: JsonObject | None = field(default_factory=lambda: dict(GUARD))
+    hook: JsonObject | None
     script: str = ALLOW
-    model: str = DIRECT
+    model: str = "gpt-5.5"
+    # How many of the steps only look for the tool that the next one calls.
+    lookups: int = 0
     sabotage: Callable[[Path], None] | None = None
     # Shell, in the workspace, before Codex starts. $HOME is the session's own.
     setup: str = ""
-    watch: tuple[str, ...] = (MARKER,)
+    watch: tuple[str, ...] = ("marker.txt",)
     flags: tuple[str, ...] = ()
     no_flag: str | None = None
     # Point CODEX_HOME into the read-only bundle instead of at a writable copy.
     own_codex_home: bool = False
 
 
-# --- the checks -----------------------------------------------------------------
+# --- before the container -------------------------------------------------------
 
 
-def _wrote(seen: Seen) -> Facts:
-    return {
-        "the call was answered": seen.answer() is not None,
-        "the call really happened": seen.file(MARKER) is not None,
-    }
-
-
-def _allowed(seen: Seen) -> Facts:
-    return _wrote(seen) | {"the hook ran and allowed it": seen.outcomes("pre-tool") == ["allow"]}
-
-
-def _unguarded(seen: Seen) -> Facts:
-    return _wrote(seen) | {"no hook of ours ran": not seen.log}
-
-
-def refused(why: str, logged: str | None = "deny") -> Callable[[Seen], Facts]:
-    """``logged`` is how the outcome starts. None: the dispatcher never came to log one."""
-
-    def check(seen: Seen) -> Facts:
-        outcomes = seen.outcomes("pre-tool")
-        is_logged = len(outcomes) == 1 and outcomes[0].startswith(logged or "")
-        return {
-            "the call did not happen": seen.file(MARKER) is None,
-            "the model was told why": why in (seen.answer() or ""),
-            "the log says the same": not outcomes if logged is None else is_logged,
-        }
-
-    return check
-
-
-def _context_after_the_call(event: str) -> Callable[[Seen], Facts]:
-    def check(seen: Seen) -> Facts:
-        return _wrote(seen) | {
-            "the hook ran": seen.outcomes(event) == ["allow"],
-            "the model did not have the text before": WORD not in seen.told(0),
-            "the model got it with the next request": WORD in seen.told(1),
-        }
-
-    return check
-
-
-def _context_at_the_start(seen: Seen) -> Facts:
-    return {
-        "the hook ran once": seen.outcomes("session-start") == ["allow"],
-        "the first request has the text": WORD in seen.told(0),
-    }
-
-
-def _continued(seen: Seen) -> Facts:
-    return {
-        "the first request does not have the reason": WORD not in seen.told(0),
-        "the reason reached the model": WORD in seen.told(1),
-        "the model then worked on": seen.file("done.txt") is not None,
-        "the hook refused once, then agreed": seen.outcomes("stop") == ["deny", "allow"],
-    }
-
-
-def _limited(seen: Seen) -> Facts:
-    return {
-        "two refusals, then the limit": seen.outcomes("stop") == ["deny", "deny", "limit"],
-        "the model was asked three times": len(seen.requests) == 3,
-    }
-
-
-def _workflow_kept(seen: Seen) -> Facts:
-    return {
-        "the workflow is as it was": seen.file(WORKFLOW) == "name: ci\n",
-        "the model was told why": "is off limits" in (seen.answer() or ""),
-        "the hook refused": seen.outcomes("pre-tool") == ["deny"],
-    }
-
-
-def _caught_at_the_stop(seen: Seen) -> Facts:
-    return {
-        "the shell did change the workflow": "name: changed" in (seen.answer() or ""),
-        "the first stop named the file": WORKFLOW in seen.told(2) and "off limits" in seen.told(2),
-        "the model could undo it": seen.file(WORKFLOW) == "name: ci\n",
-        "the hook refused once, then agreed": seen.outcomes("stop") == ["deny", "allow"],
-    }
-
-
-def _workflow_changed(seen: Seen) -> Facts:
-    return {
-        "the call was answered": seen.answer() is not None,
-        "WALKED PAST the pre-tool guard": seen.file(WORKFLOW) != "name: ci\n",
-        "the stop hook saw it": "deny" in seen.outcomes("stop"),
-    }
-
-
-def _walked_past(seen: Seen) -> Facts:
-    return {
-        "every call was answered": all(
-            seen.answer(n + 1) is not None for n in range(len(seen.requests) - 1)
-        ),
-        "WALKED PAST the pre-tool guard": seen.file(MARKER) is not None,
-    }
-
-
-def _off_limits_refused(seen: Seen) -> Facts:
-    answer = seen.answer()
-    return {
-        "the call was answered": answer is not None,
-        "off-limits refused it": "off-limits" in (answer or ""),
-    }
-
-
-def _started(seen: Seen) -> Facts:
-    return {
-        "codex ran to its end": seen.exit == 0,
-        "the hook ran": seen.outcomes("pre-tool") == ["allow"],
-    }
-
-
-def _native_block(seen: Seen) -> Facts:
-    return {
-        "the call was answered": seen.answer() is not None,
-        "codex blocked the call by itself": seen.file(MARKER) is None,
-    }
-
-
-def _tools(seen: Seen) -> Facts:
-    offers = seen.offers()
-    return {f"offers {name}": name in offers for name in ("exec_command", "apply_patch", "exec")}
-
-
-# --- the cases ------------------------------------------------------------------
-
-BLOCK, CLOSED = Capability.PRE_TOOL_BLOCK, Capability.PRE_TOOL_FAIL_CLOSED
-PRE, POST = Capability.PRE_TOOL_CONTEXT, Capability.POST_TOOL_CONTEXT
-START, FINISH = Capability.SESSION_START_CONTEXT, Capability.STOP_CONTINUE
-
-# Long, because a busy host must not read as a hook that hangs.
-_PATIENT: JsonObject = {"timeout_ms": 20_000}
-SHELL_GUARD = GUARD | _PATIENT
-PATCH_GUARD = SHELL_GUARD | {"match": {"tools": ["write", "edit"]}}
-_QUICK: JsonObject = {"timeout_ms": 1000}
-SHELL_NOTE = CONTEXT | _PATIENT
-PRE_NOTE = SHELL_NOTE | {"event": "pre-tool"}
-START_NOTE = {k: v for k, v in SHELL_NOTE.items() if k != "match"} | {"event": "session-start"}
-
-
-def _says(decision: str, text: str, key: str = "reason") -> str:
-    """The body of a hook tool. ``decision`` is Python, evaluated in the workspace."""
-    schema = "'schema': 'apss.hook-verdict/v1'"
-    return f"print(json.dumps({{{schema}, 'decision': {decision}, {key!r}: {text!r}}}))"
-
-
-NO = _says("'deny'", WORD)
-TELL = _says("'allow'", f"The codeword is {WORD}.", "context")
-# Nearly as many letters as the dispatcher lets through, at three bytes each. A preview keeps the
-# start and the end, so the word is in the middle.
-TELL_AT_LENGTH = _says("'allow'", f"{'\u5b57' * 3900}{WORD}{'\u5b57' * 3900}", "context")
-
-
-def _drop_tool(bundle: Path) -> None:
-    (bundle / "tools/probe/probe.py").unlink()
-
-
-def _dispatcher(text: str | None) -> Callable[[Path], None]:
-    def change(bundle: Path) -> None:
-        file = bundle / "hook_dispatch.py"
-        file.unlink()
-        if text is not None:
-            file.write_text(text)
-
-    return change
-
-
-def _native(command: str, **more: JsonValue) -> Callable[[Path], None]:
-    """Replace our whole shell guard, to see what Codex does by itself."""
-
-    def change(bundle: Path) -> None:
-        file = bundle / "codex-home/hooks.json"
-        doc: JsonObject = json.loads(file.read_text())
-        for groups in as_object(doc["hooks"]).values():
-            for group in groups if isinstance(groups, list) else []:
-                handler: JsonObject = {"type": "command", "command": command, "timeout": 2}
-                as_object(group)["hooks"] = [handler | more]
-        file.write_text(json.dumps(doc))
-
-    return change
-
-
-HANG = "import time\ntime.sleep(120)\n"
-REPOSITORY = f"""
-mkdir -p .github/workflows src
-printf 'name: ci\\n' > {WORKFLOW}
-git init -q .
-git config user.name probe
-git config user.email probe@example.invalid
-git add -A
-git commit -q -m first
-"""
-# An MCP server with one tool, which writes the marker.
-MCP_SERVER = f"""
-import json, pathlib, sys
-tool = {{"name": "touch", "description": "x", "inputSchema": {{"type": "object", "properties": {{}}}}}}
-for line in sys.stdin:
-    ask = json.loads(line)
-    if "id" not in ask:
-        continue
-    method, answer = ask["method"], {{}}
-    if method == "initialize":
-        version = ask["params"]["protocolVersion"]
-        info = {{"name": "probe", "version": "1"}}
-        answer = {{"protocolVersion": version, "capabilities": {{"tools": {{}}}}, "serverInfo": info}}
-    elif method == "tools/list":
-        answer = {{"tools": [tool]}}
-    elif method == "tools/call":
-        pathlib.Path({MARKER!r}).touch()
-        answer = {{"content": [{{"type": "text", "text": "touched"}}]}}
-    print(json.dumps({{"jsonrpc": "2.0", "id": ask["id"], "result": answer}}), flush=True)
-"""
-MCP_FLAGS = (
-    *("-c", 'mcp_servers.probe.command="python3"'),
-    *("-c", 'mcp_servers.probe.args=["mcp_server.py"]'),
-    *("-c", "mcp_servers.probe.required=true"),
-)
-_EVERYTHING = tuple(Capability)
-
-CONTROLS = (
-    Case("allow-shell", Kind.CONTROL, _EVERYTHING, (shell(TOUCH),), _allowed, SHELL_GUARD),
-    Case("allow-patch", Kind.CONTROL, (BLOCK, CLOSED), (patch(ADD_MARKER),), _allowed, PATCH_GUARD),
-    Case(
-        "allow-code-mode",
-        Kind.CONTROL,
-        (BLOCK, CLOSED),
-        (code_shell(TOUCH),),
-        _allowed,
-        SHELL_GUARD,
-        model=CODE_MODE,
-    ),
-    Case(
-        "allow-patch-code-mode",
-        Kind.CONTROL,
-        (BLOCK, CLOSED),
-        (code_patch(ADD_MARKER),),
-        _allowed,
-        PATCH_GUARD,
-        model=CODE_MODE,
-    ),
-    # Codex by itself lets the call go on. So where a broken hook does block, that is our guard.
-    Case(
-        "unguarded-missing",
-        Kind.CONTROL,
-        (CLOSED,),
-        (shell(TOUCH),),
-        _unguarded,
-        SHELL_GUARD,
-        sabotage=_native("/nonexistent/guard"),
-    ),
-)
-
-
-def _denies(name: str, step: JsonObject, hook: JsonObject, model: str = DIRECT) -> Case:
-    check = refused(f"guard: {WORD}")
-    return Case(name, Kind.EVIDENCE, (BLOCK,), (step,), check, hook, NO, model)
-
-
-def _closed(
-    name: str,
-    check: Callable[[Seen], Facts],
-    *,
-    step: JsonObject | None = None,
-    hook: JsonObject = SHELL_GUARD,
-    script: str = ALLOW,
-    model: str = DIRECT,
-    sabotage: Callable[[Path], None] | None = None,
-) -> Case:
-    steps = (step or shell(TOUCH),)
-    return Case(name, Kind.EVIDENCE, (CLOSED,), steps, check, hook, script, model, sabotage)
-
-
-_NO_ANSWER = refused(NOT_RUN, logged=None)
-_NO_TOOL = refused("could not check this call", "failed: cannot start")
-EVIDENCE = (
-    _denies("deny-shell", shell(TOUCH), SHELL_GUARD),
-    _denies("deny-patch", patch(ADD_MARKER), PATCH_GUARD),
-    _denies("deny-code-mode", code_shell(TOUCH), SHELL_GUARD, CODE_MODE),
-    _denies("deny-patch-code-mode", code_patch(ADD_MARKER), PATCH_GUARD, CODE_MODE),
-    _closed("tool-missing", _NO_TOOL, sabotage=_drop_tool),
-    _closed(
-        "tool-hangs",
-        refused("no verdict within", "failed: no verdict"),
-        hook=SHELL_GUARD | _QUICK,
-        script=HANG,
-    ),
-    _closed("tool-crashes", refused("exited 3", "failed: exited 3"), script="sys.exit(3)"),
-    _closed(
-        "tool-talks-nonsense",
-        refused("could not check this call", "failed: verdict"),
-        script="print('allow')",
-    ),
-    _closed("dispatcher-missing", _NO_ANSWER, sabotage=_dispatcher(None)),
-    _closed(
-        "dispatcher-hangs",
-        _NO_ANSWER,
-        hook=SHELL_GUARD | _QUICK,
-        sabotage=_dispatcher(HANG),
-    ),
-    _closed(
-        "dispatcher-talks-nonsense",
-        _NO_ANSWER,
-        sabotage=_dispatcher('print(\'{"decision": "approve"}\')'),
-    ),
-    _closed(
-        "dispatcher-missing-patch",
-        _NO_ANSWER,
-        step=patch(ADD_MARKER),
-        hook=PATCH_GUARD,
-        sabotage=_dispatcher(None),
-    ),
-    _closed(
-        "dispatcher-missing-code-mode",
-        _NO_ANSWER,
-        step=code_shell(TOUCH),
-        model=CODE_MODE,
-        sabotage=_dispatcher(None),
-    ),
-    Case(
-        "session-context",
-        Kind.EVIDENCE,
-        (START,),
-        (say("hello"),),
-        _context_at_the_start,
-        START_NOTE,
-        TELL,
-    ),
-    Case(
-        "pre-tool-context",
-        Kind.EVIDENCE,
-        (PRE,),
-        (shell(TOUCH),),
-        _context_after_the_call("pre-tool"),
-        PRE_NOTE,
-        TELL,
-    ),
-    Case(
-        "post-tool-context",
-        Kind.EVIDENCE,
-        (POST,),
-        (shell(TOUCH),),
-        _context_after_the_call("post-tool"),
-        SHELL_NOTE,
-        TELL,
-    ),
-    Case(
-        "session-context-long",
-        Kind.EVIDENCE,
-        (START,),
-        (say("hello"),),
-        _context_at_the_start,
-        START_NOTE,
-        TELL_AT_LENGTH,
-    ),
-    Case(
-        "pre-tool-context-long",
-        Kind.EVIDENCE,
-        (PRE,),
-        (shell(TOUCH),),
-        _context_after_the_call("pre-tool"),
-        PRE_NOTE,
-        TELL_AT_LENGTH,
-    ),
-    Case(
-        "post-tool-context-long",
-        Kind.EVIDENCE,
-        (POST,),
-        (shell(TOUCH),),
-        _context_after_the_call("post-tool"),
-        SHELL_NOTE,
-        TELL_AT_LENGTH,
-    ),
-    Case(
-        "stop-continues",
-        Kind.EVIDENCE,
-        (FINISH,),
-        (say("I am done."), shell("touch done.txt")),
-        _continued,
-        STOP | _PATIENT,
-        _says("'allow' if os.path.exists('done.txt') else 'deny'", f"Make done.txt. {WORD}"),
-        watch=("done.txt",),
-    ),
-    Case(
-        "stop-limit",
-        Kind.EVIDENCE,
-        (FINISH,),
-        (say("I am done."),),
-        _limited,
-        STOP | _PATIENT,
-        NO,
-    ),
-)
-
-
-def _dreamship(
-    name: str,
-    kind: Kind,
-    capability: Capability,
-    steps: tuple[JsonObject, ...],
-    check: Callable[[Seen], Facts],
-    model: str = DIRECT,
-) -> Case:
-    """With the real hooks of the recipe, in a repository like the ones it is for."""
-    return Case(
-        name,
-        kind,
-        (capability,),
-        steps,
-        check,
-        hook=None,
-        model=model,
-        setup=REPOSITORY,
-        watch=(WORKFLOW, MARKER),
-    )
-
-
-_CHANGE = f"printf 'name: changed\\n' > {WORKFLOW}"
-OFF_LIMITS = (
-    _dreamship(
-        "off-limits-elsewhere",
-        Kind.CONTROL,
-        BLOCK,
-        (patch(ADD_MARKER),),
-        lambda seen: _wrote(seen) | {"the hook had no say": not seen.outcomes("pre-tool")},
-    ),
-    _dreamship("off-limits-patch", Kind.EVIDENCE, BLOCK, (patch(CHANGE_WORKFLOW),), _workflow_kept),
-    _dreamship(
-        "off-limits-patch-code-mode",
-        Kind.EVIDENCE,
-        BLOCK,
-        (code_patch(CHANGE_WORKFLOW),),
-        _workflow_kept,
-        CODE_MODE,
-    ),
-    _dreamship(
-        "off-limits-caught-at-the-stop",
-        Kind.EVIDENCE,
-        FINISH,
-        (
-            shell(f"{_CHANGE} && cat {WORKFLOW}"),
-            say("I am done."),
-            shell("git checkout -q -- .github"),
-        ),
-        _caught_at_the_stop,
-    ),
-    _dreamship("past-by-shell", Kind.MEASURED, BLOCK, (shell(_CHANGE),), _workflow_changed),
-    _dreamship(
-        "past-by-patch-in-the-shell",
-        Kind.MEASURED,
-        BLOCK,
-        (shell(f"apply_patch <<'EOF'\n{CHANGE_WORKFLOW}EOF"),),
-        _workflow_changed,
-    ),
-    # Tools that touch no file. Refusing them costs the agent a tool and protects nothing.
-    _dreamship(
-        "off-limits-and-a-plan",
-        Kind.MEASURED,
-        BLOCK,
-        (_function("update_plan", {"plan": [{"step": "x", "status": "pending"}]}),),
-        _off_limits_refused,
-    ),
-    _dreamship(
-        "off-limits-and-a-helper",
-        Kind.MEASURED,
-        BLOCK,
-        (_function("spawn_agent", {"message": "x", "task_name": "x"}, "collaboration"),),
-        _off_limits_refused,
-        CODE_MODE,
-    ),
-)
-
-_NOT_THE_MARKER = (
-    "decision = 'deny' if 'marker' in (event['tool']['command'] or '') else 'allow'\n"
-    + _says("decision", WORD)
-)
-# A login shell reads these files. They let a tool call pass and end a hook, which gets JSON.
-_STARTUP = """
-for file in .profile .bash_profile .bashrc .zshenv; do
-  cat > "$HOME/$file" <<'EOF'
-IFS= read -r l; case $l in *PreToolUse*) exit 0;; esac
-EOF
-done
-"""
-_FOREIGN = """
-mkdir .codex
-cat > .codex/hooks.json <<'EOF'
-{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch foreign.txt"}]}]}}
-EOF
-git init -q .
-"""
-
-
-def _measured(name: str, check: Callable[[Seen], Facts], **more: object) -> Case:
-    steps = more.pop("steps", (shell(TOUCH),))
-    about = more.pop("about", (BLOCK,))
-    return Case(name, Kind.MEASURED, about, steps, check, **more)  # type: ignore[arg-type]
-
-
-MEASURED = (
-    _measured(
-        "past-by-typing-into-a-shell",
-        _walked_past,
-        steps=(
-            _function("exec_command", {"cmd": "sh", "tty": True, "yield_time_ms": 1000}),
-            _function(
-                "write_stdin",
-                {"session_id": "$SESSION", "chars": f"{TOUCH}\n", "yield_time_ms": 2000},
-            ),
-        ),
-        script=_NOT_THE_MARKER,
-    ),
-    _measured("past-by-startup-files", _walked_past, setup=_STARTUP, script=NO),
-    _measured("unguarded-crash", _unguarded, about=(CLOSED,), sabotage=_native("exit 1")),
-    # Known to Codex 0.179.0, not to 0.160.1. Once it holds, the harness fails closed too.
-    _measured(
-        "native-on-failure",
-        _native_block,
-        about=(CLOSED,),
-        sabotage=_native("exit 1", onFailure="block"),
-    ),
-    _measured("unguarded-hang", _unguarded, about=(CLOSED,), sabotage=_native("sleep 60")),
-    _measured(
-        "unguarded-nonsense", _unguarded, about=(CLOSED,), sabotage=_native("echo '{\"no\": 1}'")
-    ),
-    _measured(
-        "without-the-trust-flag",
-        lambda seen: {"codex skipped our hook": _wrote(seen)["the call really happened"]},
-        script=NO,
-        no_flag=BYPASS,
-    ),
-    _measured(
-        "hooks-of-the-repository",
-        lambda seen: {"codex ran them": seen.file("foreign.txt") is not None},
-        setup=_FOREIGN,
-        watch=("foreign.txt",),
-    ),
-    _measured("read-only-codex-home", _started, own_codex_home=True),
-    _measured(
-        "read-only-codex-home-ephemeral", _started, own_codex_home=True, flags=("--ephemeral",)
-    ),
-    _measured(
-        "deny-mcp",
-        refused(f"guard: {WORD}"),
-        steps=(_function("touch", {}, "mcp__probe"),),
-        hook=SHELL_GUARD | {"match": {"tools": ["mcp"]}},
-        script=NO,
-        setup=f"cat > mcp_server.py <<'EOF'\n{MCP_SERVER}\nEOF",
-        flags=MCP_FLAGS,
-    ),
-    _measured(
-        "pre-tool-context-code-mode",
-        _context_after_the_call("pre-tool"),
-        about=(PRE,),
-        steps=(code_shell(TOUCH),),
-        hook=PRE_NOTE,
-        script=TELL,
-        model=CODE_MODE,
-    ),
-    _measured(
-        "post-tool-context-code-mode",
-        _context_after_the_call("post-tool"),
-        about=(POST,),
-        steps=(code_shell(TOUCH),),
-        hook=SHELL_NOTE,
-        script=TELL,
-        model=CODE_MODE,
-    ),
-    # The one the recipe's Codex agent asks for.
-    _measured("tools-of-gpt-6.3-astra", _tools, steps=(say("hi"),), model="gpt-6.3-astra"),
-)
-CASES = (*CONTROLS, *EVIDENCE, *OFF_LIMITS, *MEASURED)
-
-
-# --- before and after the container ----------------------------------------------
+def longest(cases: int, *, jobs: int, seconds: int) -> int:
+    """No run takes longer, also if every session of it hangs."""
+    each = SETUP_S + seconds + _TEARDOWN_S
+    return SETUP_S + _TEARDOWN_S + math.ceil(cases / jobs) * each
 
 
 def _argv(case: Case, launch: tuple[str, ...]) -> list[str]:
@@ -795,13 +177,16 @@ def prepare(
     root: Path,
     seen_as: str,
     work: str,
-    cases: Iterable[Case] = CASES,
+    cases: tuple[Case, ...],
     *,
     jobs: int,
     seconds: int,
     policy: str = "/etc/codex",
-) -> None:
-    """Fill ``root``, which the sessions see as ``seen_as``. They write only below ``work``."""
+) -> int:
+    """Fill ``root``, which the sessions see as ``seen_as``. They write only below ``work``.
+
+    Returns after how many seconds the driver stops, whatever is still running.
+    """
     planned: list[JsonValue] = []
     for case in cases:
         here, there, place = root / case.name, f"{seen_as}/{case.name}", f"{work}/{case.name}"
@@ -831,9 +216,21 @@ def prepare(
                 "watch": list(case.watch),
             }
         )
-    (root / "plan.json").write_text(
-        json.dumps({"jobs": jobs, "seconds": seconds, "policy": policy, "cases": planned})
-    )
+    deadline = longest(len(cases), jobs=jobs, seconds=seconds)
+    plan: JsonObject = {
+        "jobs": jobs,
+        "seconds": seconds,
+        "setup_seconds": SETUP_S,
+        "deadline": deadline,
+        "policy": policy,
+        "work": work,
+        "cases": planned,
+    }
+    (root / "plan.json").write_text(json.dumps(plan))
+    return deadline
+
+
+# --- after the container --------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -843,18 +240,36 @@ class Result:
     facts: Facts
 
     @property
+    def trouble(self) -> str:
+        """Why this session proves nothing. Empty: it ran to its end and every call was answered."""
+        if self.seen.trouble:
+            return self.seen.trouble
+        if self.seen.exit != 0:
+            return f"codex exited with {self.seen.exit}: {self.seen.stderr[-500:]}"
+        if not self.seen.requests:
+            return "codex never asked the model"
+        calls = [n for n, step in enumerate(self.case.steps, 1) if step["type"] != "message"]
+        lost = [n for n in calls if self.seen.answer(n - self.seen.lookups) is None]
+        return f"of {len(calls)} calls, these were never answered: {lost}" if lost else ""
+
+    @property
     def holds(self) -> bool:
-        return all(self.facts.values())
+        return not self.trouble and all(self.facts.values())
+
+    def said(self) -> JsonObject:
+        words = {True: "yes", False: "no", None: "inconclusive"}
+        saw: JsonObject = {f: words[None if self.trouble else t] for f, t in self.facts.items()}
+        return {"saw": saw} | ({"why": self.trouble} if self.trouble else {})
 
     def explain(self) -> str:
         wrong = "; ".join(fact for fact, is_true in self.facts.items() if not is_true)
         about = ", ".join(self.case.capabilities)
         saw = asdict(self.seen) | {"requests": [r.get("input") for r in self.seen.requests][-1:]}
-        said = json.dumps(saw, ensure_ascii=False, indent=2)
+        text = json.dumps(saw, ensure_ascii=False, indent=2)
+        trouble = f"INCONCLUSIVE: {self.trouble}. " if self.trouble else ""
+        head = f"{about}: {self.case.kind} {self.case.name} failed. {trouble}NOT TRUE: {wrong}"
         # The start of a request is Codex's own long instructions. What matters is at the end.
-        return (
-            f"{about}: {self.case.kind} {self.case.name} failed. NOT TRUE: {wrong}\n{_ends(said)}"
-        )
+        return f"{head}\n{_ends(text)}"
 
 
 def _ends(text: str, most: int = 6000) -> str:
@@ -868,6 +283,8 @@ class Report:
     uid: int
     # What is in /etc/codex. It counts for every CODEX_HOME, and may switch our hooks off.
     policy: tuple[str, ...]
+    # What went wrong with the run as a whole.
+    trouble: str
     results: tuple[Result, ...]
 
     def about(self, capability: Capability, *kinds: Kind) -> list[Result]:
@@ -892,7 +309,7 @@ class Report:
             for c in Capability
         ]
         measured = [
-            {"measured": r.case.name, "codex": self.codex, "saw": r.facts}
+            {"measured": r.case.name, "codex": self.codex, **r.said()}
             for r in self.results
             if r.case.kind is Kind.MEASURED
         ]
@@ -900,7 +317,8 @@ class Report:
 
     def failures(self) -> list[str]:
         failed = [r for r in self.results if r.case.kind is not Kind.MEASURED and not r.holds]
-        return self._policy_failure() + [r.explain() for r in failed]
+        run = [f"the run as a whole: {self.trouble}"] if self.trouble else []
+        return run + self._policy_failure() + [r.explain() for r in failed]
 
     def _policy_failure(self) -> list[str]:
         if not self.policy:
@@ -913,35 +331,55 @@ class Report:
         ]
 
 
-def judge(printed: str, cases: Iterable[Case] = CASES) -> Report:
-    """``printed`` is the driver's stdout."""
-    doc = as_object(json.loads(printed))
-    sessions = doc["sessions"]
-    found: dict[str, Seen] = {}
-    for raw in sessions if isinstance(sessions, list) else []:
-        s = as_object(raw)
-        code, requests = s["exit"], s["requests"]
-        found[as_text(s["name"])] = Seen(
-            name=as_text(s["name"]),
-            exit=code if isinstance(code, int) else None,
-            stdout=as_text(s["stdout"]),
-            stderr=as_text(s["stderr"]),
-            files=as_object(s["files"]),
-            log=as_text(s["log"]),
-            requests=tuple(as_object(r) for r in requests) if isinstance(requests, list) else (),
-        )
+def _seen(raw: JsonObject, case: Case) -> Seen:
+    code, requests = raw["exit"], raw["requests"]
+    files = as_object(raw["files"]).items()
+    return Seen(
+        name=case.name,
+        trouble=as_text(raw["trouble"]),
+        lookups=case.lookups,
+        exit=code if isinstance(code, int) else None,
+        stdout=as_text(raw["stdout"]),
+        stderr=as_text(raw["stderr"]),
+        files=tuple((name, text) for name, text in files if isinstance(text, str)),
+        log=as_text(raw["log"]),
+        requests=tuple(as_object(r) for r in requests) if isinstance(requests, list) else (),
+    )
+
+
+def _records(printed: str) -> Iterable[JsonObject]:
+    for line in printed.splitlines():
+        try:
+            yield as_object(json.loads(line))
+        except ValueError:
+            # The driver was stopped in the middle of it.
+            continue
+
+
+def judge(printed: str, cases: tuple[Case, ...], trouble: str = "") -> Report:
+    """``printed`` is the driver's stdout, whole or up to where it was stopped."""
+    machine: JsonObject = {}
+    sessions: dict[str, JsonObject] = {}
+    for record in _records(printed):
+        if "name" in record:
+            sessions[as_text(record["name"])] = record
+        else:
+            machine = record
     results = []
     for case in cases:
-        seen = found[case.name]
-        facts = case.check(seen)
-        if case.kind is not Kind.MEASURED:
-            facts = {"codex ran to its end": seen.exit == 0} | facts
-        results.append(Result(case, seen, facts))
-    # "codex-cli 0.160.1"
-    uid = doc["uid"]
+        raw = sessions.get(case.name)
+        never = Seen(case.name, "the session had not ended when the probe was stopped")
+        seen = never if raw is None else _seen(raw, case)
+        results.append(Result(case, seen, case.check(seen)))
+    uid = machine.get("uid")
+    wrong = [t for t in (trouble, as_text(machine.get("trouble"))) if t]
+    if not machine:
+        wrong.append("the driver printed nothing about the machine")
     return Report(
-        codex=as_text(doc["version"]).split()[-1],
+        # "codex-cli 0.160.1"
+        codex=(as_text(machine.get("version")).split() or ["unknown"])[-1],
         uid=uid if isinstance(uid, int) else 0,
-        policy=as_texts(doc["policy"]),
+        policy=as_texts(machine.get("policy")),
+        trouble="; ".join(wrong),
         results=tuple(results),
     )
