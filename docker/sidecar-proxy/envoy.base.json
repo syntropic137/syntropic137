@@ -131,6 +131,9 @@
                   ],
                   "route_config": {
                     "name": "local_route",
+                    "request_headers_to_remove": [
+                      "x-syn-tools-listener"
+                    ],
                     "virtual_hosts": [
                       {
                         "name": "anthropic",
@@ -362,6 +365,15 @@
                             },
                             {
                               "remove": "x-syn-tools-generation"
+                            },
+                            {
+                              "append": {
+                                "header": {
+                                  "key": "x-syn-tools-listener",
+                                  "value": "workspace"
+                                },
+                                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"
+                              }
                             }
                           ]
                         }
@@ -385,6 +397,9 @@
                                 },
                                 {
                                   "exact": "x-syn-tools-generation"
+                                },
+                                {
+                                  "exact": "x-syn-tools-listener"
                                 }
                               ]
                             }

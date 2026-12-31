@@ -17,6 +17,10 @@ case "$(printf '%s' "${SYN_PLATFORM_ACCESS_ENABLED:-false}" | tr '[:upper:]' '[:
   *) rm -f "$switch" ;;
 esac
 
+# Where Envoy listens for the broker of a job (ADR-080 D9). A volume in every compose file;
+# without one the socket is in this container alone, and nobody can reach it.
+mkdir -p /run/syn-tool-broker
+
 rendered=/var/lib/syn-envoy-runtime/envoy.json
 python3 /usr/local/lib/syn-proxy/render_envoy.py \
   --base /etc/envoy/envoy.base.json \

@@ -102,6 +102,24 @@ def tools_env(tmp_path_factory: pytest.TempPathFactory, injector: ModuleType) ->
                         },
                     },
                     {
+                        "name": "broker-tool",
+                        "upstream": {"class": "public_https", "url": "https://b.example.com"},
+                        "allowed_paths": ["/v1"],
+                        "allowed_methods": ["GET"],
+                        "timeout_seconds": 10,
+                        "auth": {"type": "bearer", "secret_file": "build-service"},
+                        "access": "broker",
+                    },
+                    {
+                        "name": "open-broker-tool",
+                        "upstream": {"class": "public_https", "url": "https://o.example.com"},
+                        "allowed_paths": ["/v1"],
+                        "allowed_methods": ["GET"],
+                        "timeout_seconds": 10,
+                        "auth": {"type": "none"},
+                        "access": "broker",
+                    },
+                    {
                         "name": "open-tool",
                         "upstream": {"class": "public_https", "url": "https://open.example.com"},
                         "allowed_paths": ["/v1/ping"],
@@ -414,6 +432,49 @@ def test_external_tool_method_path_and_broken_secret_fail_closed(
         )
         assert resp_broken.status == 403
         assert resp_broken.getheader("authorization") is None
+
+
+@pytest.mark.parametrize("tool", ["broker-tool", "open-broker-tool"])
+@pytest.mark.parametrize("said", [[], ["workspace"], [""], ["Broker"], ["workspace", "broker"]])
+def test_a_brokers_tool_is_denied_on_any_other_listener(
+    server: tuple[tuple[str, int], str], tool: str, said: list[str]
+) -> None:
+    """One wrong route in Envoy is not enough to get its credential (ADR-080 D9)."""
+    addr, generation = server
+    conn = http.client.HTTPConnection(*addr, timeout=5)
+    conn.putrequest("GET", "/v1", skip_host=True)
+    conn.putheader("Host", f"{tool}.tool.syn")
+    conn.putheader("x-syn-tools-generation", generation)
+    for value in said:
+        conn.putheader("x-syn-tools-listener", value)
+    conn.endheaders()
+    resp = conn.getresponse()
+    assert (resp.status, resp.getheader("authorization")) == (403, None)
+
+
+def test_a_brokers_tool_gets_its_credential_on_its_listener(
+    server: tuple[tuple[str, int], str],
+) -> None:
+    addr, generation = server
+    ours = {"x-syn-tools-generation": generation, "x-syn-tools-listener": "broker"}
+    resp = _check(addr, "GET", "broker-tool.tool.syn", path="/v1/a%20b?q=c%2Fd", extra_headers=ours)
+    assert (resp.status, resp.getheader("authorization")) == (200, f"Bearer {TOOL_SECRET}")
+    resp = _check(addr, "GET", "open-broker-tool.tool.syn", path="/v1", extra_headers=ours)
+    assert (resp.status, resp.getheader("authorization")) == (200, None)
+    # The other rules hold there too.
+    for method, path in (("POST", "/v1"), ("GET", "/v2")):
+        resp = _check(addr, method, "broker-tool.tool.syn", path=path, extra_headers=ours)
+        assert resp.status == 403
+
+
+@pytest.mark.parametrize("listener", ["workspace", "broker"])
+def test_a_workspaces_tool_does_not_depend_on_the_listener(
+    server: tuple[tuple[str, int], str], listener: str
+) -> None:
+    addr, generation = server
+    said = {"x-syn-tools-generation": generation, "x-syn-tools-listener": listener}
+    resp = _check(addr, "GET", "build-service.tool.syn", path="/v1/health", extra_headers=said)
+    assert resp.status == 200
 
 
 # ---------------------------------------------------------------------------

@@ -41,6 +41,10 @@ MAX_HEADER_NAME_LENGTH = 64
 
 TOOL_HOST_SUFFIX = ".tool.syn"
 GENERATION_HEADER = "x-syn-tools-generation"
+# Which of Envoy's listeners a request came in on. Envoy overwrites it on both, so
+# what a client says never counts.
+LISTENER_HEADER = "x-syn-tools-listener"
+BROKER_LISTENER = "broker"
 ABSENT_GENERATION = "none"
 
 DEFAULT_TOOLS_DIR = Path("/etc/syn-tools")
@@ -193,6 +197,7 @@ class ToolConfig:
     allowed_methods: tuple[str, ...]
     timeout_seconds: int
     auth: ToolAuth
+    access: Literal["workspace", "broker"] = "workspace"
 
     @property
     def synthetic_host(self) -> str:
@@ -602,6 +607,13 @@ def _validate_auth(raw: JsonValue, field_path: str) -> ToolAuth:
     )
 
 
+def _validate_access(raw: JsonValue, field_path: str) -> Literal["workspace", "broker"]:
+    access = _expect_str(raw, field_path)
+    if access not in ("workspace", "broker"):
+        raise ToolsSchemaError(f"{field_path} must be 'workspace' or 'broker' (got {access!r})")
+    return access
+
+
 def _validate_tool(raw: JsonValue, idx: int) -> ToolConfig:
     field_path = f"tools[{idx}]"
     obj = _expect_object(
@@ -610,6 +622,7 @@ def _validate_tool(raw: JsonValue, idx: int) -> ToolConfig:
         required_keys=frozenset(
             {"name", "upstream", "allowed_paths", "allowed_methods", "timeout_seconds", "auth"}
         ),
+        optional_keys=frozenset({"access"}),
     )
     name = _expect_str(obj["name"], f"{field_path}.name")
     if not _TOOL_NAME_RE.fullmatch(name):
@@ -629,6 +642,7 @@ def _validate_tool(raw: JsonValue, idx: int) -> ToolConfig:
             f"{MIN_TIMEOUT_SECONDS}..{MAX_TIMEOUT_SECONDS} (got {timeout_seconds})"
         )
     auth = _validate_auth(obj["auth"], f"{field_path}.auth")
+    access = _validate_access(obj.get("access", "workspace"), f"{field_path}.access")
     return ToolConfig(
         name=name,
         upstream=upstream,
@@ -636,6 +650,7 @@ def _validate_tool(raw: JsonValue, idx: int) -> ToolConfig:
         allowed_methods=allowed_methods,
         timeout_seconds=timeout_seconds,
         auth=auth,
+        access=access,
     )
 
 

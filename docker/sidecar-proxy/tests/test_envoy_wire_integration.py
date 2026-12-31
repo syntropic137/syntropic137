@@ -469,6 +469,24 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
                     "timeout_seconds": 2,
                     "auth": {"type": "bearer", "secret_file": "build-service"},
                 },
+                {
+                    "name": "job-only",
+                    "upstream": {"class": "tailscale_http", "url": f"http://{upstream_ip}:7878"},
+                    "allowed_paths": ["/v1/jobs"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 10,
+                    "auth": {"type": "bearer", "secret_file": "build-service"},
+                    "access": "broker",
+                },
+                {
+                    "name": "job-without-secret",
+                    "upstream": {"class": "tailscale_http", "url": f"http://{upstream_ip}:7878"},
+                    "allowed_paths": ["/v1/jobs"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 10,
+                    "auth": {"type": "bearer", "secret_file": "not-there"},
+                    "access": "broker",
+                },
             ],
         }
         (tools_dir / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
@@ -717,6 +735,63 @@ def test_agent_curl_proxy_invocation_and_header_hygiene(wire_stack: dict[str, ob
     assert "cookie" not in headers
     assert "x-syn-tools-generation" not in headers
     assert "x-forwarded-host" not in headers
+
+
+def _over_the_brokers_socket(
+    wire_stack: dict[str, object], url: str, *more: str
+) -> tuple[int, dict[str, str], str]:
+    """As the user that the api runs as, who does not own the socket."""
+    ran = _docker(
+        *("exec", "--user", "1000:1000", str(wire_stack["envoy_ctr"]), "curl", "-sS", "-i"),
+        *("--max-time", "15", "--unix-socket", "/run/syn-tool-broker/broker.sock", *more, url),
+    )
+    # Text mode has made \n of every \r\n.
+    head, _, body = ran.stdout.partition("\n\n")
+    first, *lines = head.split("\n")
+    headers = dict(line.lower().split(": ", 1) for line in lines if ": " in line)
+    return int(first.split(" ")[1]), headers, body
+
+
+def test_a_brokers_tool_is_only_on_its_socket(wire_stack: dict[str, object]) -> None:
+    """ADR-080 D9: not on the workspaces' port, whatever a workspace says about itself."""
+    status, headers, body = _over_the_brokers_socket(
+        wire_stack,
+        "http://job-only.tool.syn/v1/jobs/a%20b?q=c%2Fd",
+        *("-H", "X-Syn-Tools-Listener: workspace"),
+    )
+    assert (status, "x-syn-tools-refused" in headers) == (200, False)
+    echo = json.loads(body)
+    assert echo["path"] == "/v1/jobs/a%20b?q=c%2Fd"
+    assert echo["headers"]["authorization"] == [f"Bearer {_TOOL_SECRET}"]
+    assert not [name for name in echo["headers"] if name.startswith("x-syn-")]
+
+    port = int(str(wire_stack["envoy_proxy_port"]))
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    for listener in ("", "X-Syn-Tools-Listener: broker\r\n"):
+        request = f"GET /v1/jobs HTTP/1.1\r\nHost: job-only.tool.syn\r\n{listener}"
+        status, _, reply = _raw_http(port, f"{request}Connection: close\r\n\r\n".encode())
+        assert (status, _TOOL_SECRET.encode() in reply) == (403, False)
+    assert _upstream_request_count(upstream) == before
+
+
+def test_the_brokers_socket_has_nothing_else_and_marks_its_refusals(
+    wire_stack: dict[str, object],
+) -> None:
+    """The broker takes no answer of Envoy itself for a word of the service."""
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    for url, method, expected in (
+        ("http://build-service.tool.syn/v1/health", "GET", 403),
+        ("http://envoy-proxy:8081/v1/messages", "GET", 403),
+        ("http://job-only.tool.syn/v2", "GET", 404),
+        ("http://job-only.tool.syn/v1/jobs", "DELETE", 405),
+        # Envoy has a route for it, and token-injector has no credential.
+        ("http://job-without-secret.tool.syn/v1/jobs", "GET", 403),
+    ):
+        status, headers, _ = _over_the_brokers_socket(wire_stack, url, "-X", method)
+        assert (status, headers.get("x-syn-tools-refused")) == (expected, "1"), url
+    assert _upstream_request_count(upstream) == before
 
 
 def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str, object]) -> None:

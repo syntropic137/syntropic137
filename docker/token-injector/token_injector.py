@@ -52,9 +52,11 @@ for _candidate in (_HERE, _HERE.parent):
 
 from syn_tools_schema import (  # noqa: E402
     ABSENT_GENERATION,
+    BROKER_LISTENER,
     DEFAULT_SECRETS_DIR,
     DEFAULT_TOOLS_JSON_PATH,
     GENERATION_HEADER,
+    LISTENER_HEADER,
     TOOL_HOST_SUFFIX,
     SecretLoadError,
     ToolConfig,
@@ -581,6 +583,15 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
             return self._handle_check
         raise AttributeError(name)
 
+    def _came_in_where_it_may(self, tool: ToolConfig) -> bool:
+        """A broker's tool only through the broker's listener (ADR-080 D9).
+
+        Envoy has no route for it on the other one. This holds also if that is ever wrong.
+        """
+        if tool.access != "broker":
+            return True
+        return self.headers.get_all(LISTENER_HEADER) == [BROKER_LISTENER]
+
     def _handle_external_tool(self, host: str, state: InjectorState) -> None:
         tool_entry = state.tools_by_host.get(host)
         if tool_entry is None:
@@ -600,6 +611,14 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
                 tool_entry.config.name,
             )
             self._deny("External tool generation mismatch")
+            return
+
+        if not self._came_in_where_it_may(tool_entry.config):
+            logger.warning(
+                "External tool is for the broker only: tool=%s",
+                tool_entry.config.name,
+            )
+            self._deny("External tool not allowed")
             return
 
         if self.command not in tool_entry.config.allowed_methods:
