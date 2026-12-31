@@ -247,7 +247,8 @@ class KeptProgram:
         """The keeper ends the tool, and whatever that started, before it ends itself.
 
         If the keeper was killed, the tool is not our child, so we can kill it and not wait for its
-        end. It may need a moment more. That is enough, because this call has no verdict and no file.
+        end. Its last write may still come, also into a directory that is being deleted. This call has
+        no verdict and no file, and whoever deletes the directory has to bear with that.
         """
         if not self._has_gone(0):
             self._keeper.terminate()

@@ -398,7 +398,10 @@ class Desk:
         grant = self.grants[ask.ref]
         if isinstance(grant.contract, HttpContract):
             return self._request(grant, grant.contract, ask, attempt)
-        with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
+        # Whoever the tool left behind may still write there. That must not end the job.
+        with tempfile.TemporaryDirectory(
+            prefix="call-", dir=self.record.parent, ignore_cleanup_errors=True
+        ) as empty:
             self._still_good(grant.check)
             result = call(
                 grant.tool,

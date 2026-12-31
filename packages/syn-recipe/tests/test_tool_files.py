@@ -1170,13 +1170,14 @@ def test_a_keeper_that_is_told_to_stop_waits_until_the_tool_has_ended(
     forger: Forger, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """As with any other tool. So nothing is written any more while the directory is deleted."""
-    # A tool that ends only 1 s after it was killed.
+    # A tool that ends only 1 s after it was killed. Without adoption, which would hide on Linux
+    # that nobody waits: there the keeper ends everybody else as well.
     _keeper(
         tmp_path,
         monkeypatch,
         '    # macOS says "not permitted" of a group that has only just ended.\n',
-        "os.killpg = lambda group, _: "
-        "subprocess.Popen(['/bin/sh', '-c', f'sleep 1; kill -9 -{group}'])",
+        "is_adopting, end = False, 'import os, sys, time; time.sleep(1); os.killpg(int(sys.argv[1]), 9)'; "
+        "os.killpg = lambda group, _: subprocess.Popen([sys.executable, '-c', end, str(group)])",
     )
     program = forger.start("sleep 60", 30)
     program._keeper.terminate()

@@ -123,8 +123,8 @@ tool issues list page:=2 closed:=true   # := for a number, true or false; = is a
   `/run/syn-tool-broker/broker.sock`, or where `--connectors` says. The answer of the API is
   under `data.body`.
 - **A program can return pictures and video** (ADR-082 D9), if its operation says
-  `returns_files: true` and you register it with `--may-return-files`. With that flag you state that nothing it shows can be a
-  secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
+  `returns_files: true` and you register it with `--may-return-files`. With that flag you state that
+  nothing it shows can be a secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
   files there, at most 20 of 16 MiB each and 64 MiB together, with names such as `home-1.png` and no
   subdirectories. At 128 MiB or 1000 entries it is stopped while it runs. It has to finish writing
   before it ends: what it left running is killed first. **Only Linux can make sure of that, so on
