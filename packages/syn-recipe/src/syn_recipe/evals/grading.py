@@ -196,7 +196,9 @@ def _reports(pack: Pack, task: Task, builder: Builder, commit: str, kept: Path) 
 
     while len(reports) < pack.protocol.builds_per_verdict:
         try:
-            result = builder.build(pack.report_operation, task.package, commit, keep)
+            result = builder.build(
+                pack.report_operation, (("package", task.package),), commit, keep
+            )
         except InvalidCallError as err:
             raise NoVerdictError(str(err)) from err
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):

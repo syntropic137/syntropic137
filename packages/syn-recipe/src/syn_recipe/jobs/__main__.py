@@ -27,6 +27,12 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("directory", type=Path)
     add.add_argument("--program", action="append", default=[], help="on PATH, that it starts")
     add.add_argument("--env", action="append", default=[], help="variable that it gets")
+    add.add_argument(
+        "--binds",
+        choices=("workspace-commit", "none"),
+        default="workspace-commit",
+        help="workspace-commit: it builds the job's files; none: it only answers",
+    )
     start = sub.add_parser("run", help="run a command with the tools of a recipe's agent")
     start.add_argument("recipe", type=Path)
     start.add_argument("--agent", default="main")
@@ -56,7 +62,7 @@ def _register(args: argparse.Namespace) -> int:
         "directory": str(tool.directory),
         "digest": tree_digest(tool.directory),
         "programs": {name: file_digest(Path(str(found))) for name, found in programs.items()},
-        "binds": "workspace-commit",
+        "binds": args.binds,
         "env": args.env,
     }
     # JSON is YAML too, so this can be the whole registry or a part of one.

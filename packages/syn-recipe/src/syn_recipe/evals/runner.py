@@ -613,9 +613,8 @@ class Runner:
             hidden=hidden,
         )
         builder = self.builder(home, f"trial {home.name}")
-        submission = Submission(
-            workspace, task.base, ours, task.package, self.pack.agent_operations
-        )
+        package = (("package", task.package),)
+        submission = Submission(workspace, task.base, ours, package, self.pack.agent_operations)
 
         def note(starts: bool) -> None:
             with (self.out / _SESSIONS).open("a") as sessions:
