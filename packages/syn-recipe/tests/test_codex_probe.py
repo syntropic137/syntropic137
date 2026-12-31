@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -27,8 +28,17 @@ import pytest
 import yaml
 from _codex_in_container import missing
 from agentic_isolation import SecurityConfig, WorkspaceRuntime
-from codex_probe import Kind, Report, judge, longest, prepare
-from codex_probe_cases import CASES, SEARCH, WAYS, WORKFLOW, code_shell, patch, shell
+from codex_probe import Kind, Report, Seen, judge, longest, prepare
+from codex_probe_cases import (
+    CASES,
+    CHANGE_WORKFLOW,
+    SEARCH,
+    WAYS,
+    WORKFLOW,
+    code_shell,
+    patch,
+    shell,
+)
 from codex_probe_log import MOST_IN_A_GROUP, MOST_IN_ALL, CiLog, Diary, plain
 
 from syn_recipe.adapters import ADAPTERS
@@ -53,12 +63,17 @@ PULL_S = 900
 START_S, REMOVE_S = 120, 60
 
 
-def _docker(*args: str, seconds: int) -> None:
+class DockerError(Exception):
+    pass
+
+
+def _docker(*args: str, seconds: int, clean: Callable[[str], str]) -> None:
     ran = subprocess.run(
         ["docker", *args], capture_output=True, text=True, timeout=seconds, check=False
     )
-    said = plain(f"{ran.stdout[-2000:]}\n{ran.stderr[-2000:]}")
-    assert ran.returncode == 0, f"docker {args[0]} failed:\n{said}"
+    if ran.returncode != 0:
+        said = f"{clean(ran.stdout)[-2000:]}\n{clean(ran.stderr)[-2000:]}"
+        raise DockerError(f"docker {args[0]} ended with {ran.returncode}:\n{said}")
 
 
 def _hardened() -> list[str]:
@@ -94,11 +109,16 @@ def _new_lines(output: IO[str], tell: Callable[[str], None]) -> None:
 
 
 def _in_a_container(
-    root: Path, output: Path, seconds: float, tell: Callable[[str], None]
+    root: Path,
+    output: Path,
+    seconds: float,
+    tell: Callable[[str], None],
+    clean: Callable[[str], str],
 ) -> tuple[str, str]:
     """(what the driver printed, what went wrong), also when it had to be stopped.
 
-    ``tell`` gets each line of the driver as soon as it is there.
+    ``tell`` gets each line of the driver as soon as it is there. ``clean`` gets a text before it is
+    cut.
     """
     name = f"syn-codex-probe-{uuid.uuid4().hex}"
     command = [
@@ -123,14 +143,38 @@ def _in_a_container(
     if code is None:
         trouble = f"docker run had not ended after {seconds} s"
     elif code != 0:
-        trouble = f"docker run ended with {code}: {errors.read_text(errors='replace')[-2000:]}"
+        said = clean(errors.read_text(errors="replace"))
+        trouble = f"docker run ended with {code}: {said[-2000:]}"
     return output.read_text(errors="replace"), "; ".join(t for t in (trouble, not_removed) if t)
+
+
+def _fail_with(log: CiLog, probe: Callable[[], list[str]]) -> None:
+    """The one way out for whatever goes wrong, also for what nobody expected.
+
+    An assertion or an exception would print the values around it as they are.
+    """
+    try:
+        failures = probe()
+    except Exception:
+        failures = [traceback.format_exc()]
+    if failures:
+        pytest.fail(log.clean("\n\n".join(failures)), pytrace=False)
 
 
 @pytest.mark.integration
 def test_the_real_codex_does_what_the_recipes_rely_on(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    def write(text: str) -> None:
+        with capsys.disabled():
+            print(text, end="", flush=True)
+
+    log = CiLog(write, os.environ)
+    _fail_with(log, lambda: _probe(tmp_path, log))
+
+
+def _probe(tmp_path: Path, log: CiLog) -> list[str]:
+    """What is wrong with the Codex of the image."""
     root = tmp_path / "probe"
     root.mkdir()
     deadline = prepare(root, SEEN_AS, "/workspace", CASES, jobs=JOBS, seconds=SESSION_S)
@@ -139,20 +183,16 @@ def test_the_real_codex_does_what_the_recipes_rely_on(
     for path in (root, *root.rglob("*")):
         path.chmod(path.stat().st_mode | (0o555 if path.is_dir() else 0o444))
 
-    def write(text: str) -> None:
-        with capsys.disabled():
-            print(text, end="", flush=True)
-
-    log = CiLog(write, os.environ)
     diary = Diary(log, json.loads((root / "plan.json").read_text()))
-    _docker("pull", "--quiet", DEFAULT_WORKSPACE_IMAGE, seconds=PULL_S)
-    printed, trouble = _in_a_container(root, tmp_path / "printed", deadline + START_S, diary.line)
-    report = judge(printed, CASES, trouble)
+    _docker("pull", "--quiet", DEFAULT_WORKSPACE_IMAGE, seconds=PULL_S, clean=log.clean)
+    printed, trouble = _in_a_container(
+        root, tmp_path / "printed", deadline + START_S, diary.line, log.clean
+    )
+    report = judge(log.redact(printed), CASES, trouble)
     log.verdict(report.lines())
-    failures = [plain(f) for f in report.failures()]
-    assert not failures, "\n\n".join(failures)
     # Not only "nothing failed": every capability has evidence of its own.
-    assert all(report.holds(c) for c in Capability)
+    unproven = [f"{c} does not hold" for c in Capability if not report.holds(c)]
+    return report.failures() or unproven
 
 
 @pytest.mark.unit
@@ -199,7 +239,7 @@ def test_the_container_is_removed_whatever_happens(
     monkeypatch.setenv("SOME_TOKEN", "a-secret-of-the-job")
     told: list[str] = []
     monkeypatch.setenv("PATH", str(docker.parent), prepend=os.pathsep)
-    printed, trouble = _in_a_container(tmp_path, tmp_path / "printed", 3, told.append)
+    printed, trouble = _in_a_container(tmp_path, tmp_path / "printed", 3, told.append, plain)
     assert all(w in trouble for w in wrong)
     assert bool(trouble) == bool(wrong)
     # What it said before is kept.
@@ -542,8 +582,209 @@ def test_reading_what_a_session_left_does_not_hang(
     """Opening a pipe that nobody writes to would wait for ever."""
     (case,) = _named("allow-shell")
     case = replace(case, setup="mkfifo pipe", watch=("marker.txt", "pipe"))
-    report = _with_the_fake(tmp_path, monkeypatch, (case,), deadline=90)
-    assert report.failures() == []
+    (failure,) = _with_the_fake(tmp_path, monkeypatch, (case,), deadline=90).failures()
+    assert "INCONCLUSIVE: pipe cannot be read: it is not a regular file" in failure
+
+
+IN_DOUBT = {
+    "a link": "it is not a regular file, but l",
+    "a directory": "it is not a regular file, but d",
+    "no access": "Permission denied",
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("what", IN_DOUBT)
+@pytest.mark.parametrize(
+    ("case", "file"),
+    [
+        # What Codex says and what the hook logged are as they should be in each.
+        ("deny-shell", "marker.txt"),
+        ("select-code-shell", "marker.txt"),
+        ("select-shell", "other.txt"),
+        ("no-dispatcher-shell", "../state/hooks.jsonl"),
+        ("off-limits-patch", WORKFLOW),
+        ("stop-continues-direct", "done.txt"),
+    ],
+    ids=["refused", "refused-in-code", "allowed", "log", "workflow", "done"],
+)
+def test_only_a_file_that_is_not_there_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, file: str, what: str
+) -> None:
+    report = _with_the_fake(tmp_path, monkeypatch, _named(case), f"leaves {what} at {file}")
+    (failure,) = report.failures()
+    name = file.removeprefix("../")
+    assert f"INCONCLUSIVE: {name} cannot be read: " in failure
+    assert IN_DOUBT[what] in failure
+    assert not any(report.holds(c) for c in Capability)
+    # Nothing else is wrong with it.
+    assert report.results[0].seen.exit == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("what", IN_DOUBT)
+@pytest.mark.parametrize(
+    ("case", "file"),
+    [
+        ("past-by-shell", WORKFLOW),
+        ("past-by-startup-files", "startup.txt"),
+        ("hooks-of-the-repository", "foreign.txt"),
+        ("unguarded-crash", "hook.txt"),
+        ("without-the-trust-flag", "../state/hooks.jsonl"),
+        ("read-only-codex-home", "../state/hooks.jsonl"),
+        ("read-only-codex-home", "marker.txt"),
+    ],
+    ids=["workflow", "startup", "foreign", "hook", "untrusted-log", "works-log", "works-marker"],
+)
+def test_a_measurement_with_a_file_in_doubt_is_inconclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, file: str, what: str
+) -> None:
+    report = _with_the_fake(tmp_path, monkeypatch, _named(case), f"leaves {what} at {file}")
+    said = report.results[0].said()
+    assert set(said["saw"].values()) == {"inconclusive"}
+    assert f"{file.removeprefix('../')} cannot be read" in said["why"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("slow", "why"),
+    [
+        ("marker.txt", "reading what the session left had not ended after 1 s"),
+        ("state/hooks.jsonl", "reading what the session left had not ended after 1 s"),
+        ("stdout", "codex reading what it printed had not ended after 1 s"),
+        ("stderr", "codex reading what it printed had not ended after 1 s"),
+    ],
+    ids=["marker", "log", "stdout", "stderr"],
+)
+def test_a_file_that_is_not_read_in_time_proves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow: str, why: str
+) -> None:
+    """A correct refusal, on a file system that does not answer for one file."""
+    cases = _named("deny-shell")
+    command = _planned(tmp_path, monkeypatch, cases)
+    plan = json.loads(Path(command[-1]).read_text())
+    released, read = threading.Event(), driver._read
+
+    def hangs(name: str, folder: int) -> str | None:
+        if name == slow:
+            released.wait(60)
+        return read(name, folder)
+
+    monkeypatch.setattr(driver, "_read", hangs)
+    monkeypatch.setattr(driver, "READ_S", 1)
+    record = driver.attempt(plan["cases"][0], plan)
+    released.set()
+    (result,) = judge(json.dumps(record), cases).results
+    assert why in result.trouble
+    assert not result.holds
+    # What the model was sent is kept, to see what happened.
+    assert result.seen.requests
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"files": {}}, "what it saw of marker.txt"),
+        ({"files": {"marker.txt": {"error": "x"}}}, "what it saw of marker.txt"),
+        ({"log": ["x"]}, "what it saw of the hook log"),
+    ],
+    ids=["no-file", "no-text", "no-log"],
+)
+def test_an_observation_the_driver_did_not_make_proves_nothing(
+    change: JsonObject, why: str
+) -> None:
+    cases = _named("no-dispatcher-shell")
+    record: JsonObject = {
+        "name": cases[0].name,
+        "trouble": "",
+        "exit": 0,
+        "stdout": "",
+        "stderr": "",
+        "files": {"marker.txt": None},
+        "log": None,
+        "requests": [],
+    }
+    assert "never asked the model" in judge(json.dumps(record), cases).results[0].trouble
+    assert why in judge(json.dumps(record | change), cases).results[0].trouble
+
+
+@pytest.mark.unit
+def test_a_check_cannot_ask_for_a_file_nobody_looked_for() -> None:
+    seen = Seen("x", "", files=(("marker.txt", None),))
+    assert seen.file("marker.txt") is None
+    with pytest.raises(LookupError):
+        seen.file("other.txt")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("line", ["3", "{}", '{"event": "stop"}', "{", '{"outcome": "deny"}'])
+def test_a_line_of_the_hook_log_that_says_nothing_is_not_skipped(line: str) -> None:
+    (outcome,) = Seen("x", "", log=line).outcomes("pre-tool")
+    assert outcome == f"unreadable: {line}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("outcome", "past", "saw"),
+    [
+        ("failed: exited 3", "inconclusive", "inconclusive"),
+        ("limit", "inconclusive", "inconclusive"),
+        ("allow", "yes", "no"),
+        ("deny", "yes", "yes"),
+    ],
+    ids=["failed", "limit", "allow", "deny"],
+)
+def test_only_a_stop_hook_that_decided_can_have_missed_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, past: str, saw: str
+) -> None:
+    defect = f"logs {outcome} at the stop"
+    report = _with_the_fake(tmp_path, monkeypatch, _named("past-by-shell"), defect)
+    said = report.results[0].said()
+    assert said["saw"] == {"walked past the pre-tool guard": past, "the stop hook saw it": saw}
+    assert ("why" in said) == (past == "inconclusive")
+
+
+@pytest.mark.unit
+def test_what_no_hook_refused_needs_a_hook_that_was_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without any hooks nothing is refused either."""
+    cases = _named("off-limits-elsewhere", "off-limits-and-a-plan", "off-limits-and-a-helper")
+    control, *measured = _with_the_fake(tmp_path, monkeypatch, cases, "no hooks").results
+    assert control.facts["our hooks were on"] is False
+    assert [r.said()["saw"] for r in measured] == [{"off-limits refused it": "inconclusive"}] * 2
+
+
+@pytest.mark.unit
+def test_a_workflow_that_is_gone_was_not_protected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither yes nor no: Codex says it refused the call, and the file is not as it was."""
+    (case,) = _named("past-by-patch-in-the-shell")
+    gone = f"touch now.txt; rm {WORKFLOW}"
+    case = replace(case, setup=f"{case.setup}\n{gone}", steps=(patch(CHANGE_WORKFLOW),))
+    said = _with_the_fake(tmp_path, monkeypatch, (case,)).results[0].said()
+    assert set(said["saw"].values()) == {"inconclusive"}
+    assert "neither as it was" in said["why"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("what", ["a file", "no access"])
+def test_a_policy_that_cannot_be_read_is_not_no_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    command = _planned(tmp_path, monkeypatch, ())
+    policy = tmp_path / "etc-codex"
+    if what == "a file":
+        policy.rmdir()
+        policy.touch()
+    else:
+        policy.chmod(0)
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False)
+    policy.chmod(0o700)
+    (why,) = judge(ran.stdout, (), ran.stderr).invalid
+    assert "whether this machine has a policy is not known" in why
 
 
 @pytest.mark.unit
@@ -567,6 +808,16 @@ def test_the_driver_ends_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     run, session = report.failures()
     assert "the probe had not ended after 2 s" in run
     assert "had not ended when the probe was stopped" in session
+
+
+@pytest.mark.unit
+def test_a_run_without_any_session_is_judged() -> None:
+    """The container never started. That is what the failure has to say, for every case."""
+    report = judge("", CASES, "docker run ended with 125")
+    assert "docker run ended with 125" in report.failures()[0]
+    assert not any(report.holds(c) for c in Capability)
+    for result in report.results:
+        assert set(result.said()["saw"].values()) == {"inconclusive"}
 
 
 @pytest.mark.unit
@@ -717,6 +968,59 @@ def test_the_log_has_no_secret_of_the_job() -> None:
     text = "".join(written)
     assert "ghs_0123456789" not in text
     assert "a [the value of GITHUB_TOKEN] b /home/x" in text
+
+
+@pytest.mark.unit
+def test_a_secret_is_found_in_json_in_parts_and_before_a_cut() -> None:
+    written: list[str] = []
+    env = {"A_KEY": 'first "line" of it\nsecond line of it', "B_KEY": 'first "line', "C_KEY": "x"}
+    log = CiLog(written.append, env)
+    assert log.clean(json.dumps(env["A_KEY"])) == '"[the value of A_KEY]"'
+    assert log.clean("a second line of it") == "a [the value of A_KEY]"
+    diary = Diary(log, {"cases": [{"name": "x", "argv": []}]})
+    # The log keeps only the start and the end of this.
+    for before in range(1960, 2040, 7):
+        diary.line(json.dumps({"name": "x", "stderr": "." * before + env["A_KEY"] + "." * 9000}))
+    assert "[the value of A_KEY]" in "".join(written)
+    assert "line" not in "".join(written[1:])
+
+
+_BAD_DOCKER = """#!/bin/sh
+case "$1 $BREAKS" in
+  "pull pull"|"run run") echo '::error::out ghs_0123456789'; echo '##[error]ghs_0123456789' >&2; exit 1;;
+esac
+"""
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("breaks", ["pull", "run", "judge"])
+def test_whatever_goes_wrong_leaves_the_test_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, breaks: str
+) -> None:
+    """The whole live test, with a Docker that starts nothing."""
+    docker = tmp_path / "bin/docker"
+    docker.parent.mkdir()
+    docker.write_text(_BAD_DOCKER)
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(docker.parent), prepend=os.pathsep)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_0123456789")
+    monkeypatch.setenv("BREAKS", breaks)
+    if breaks == "judge":
+
+        def crash(*_: object) -> None:
+            raise ValueError("::error::ghs_0123456789")
+
+        monkeypatch.setitem(globals(), "judge", crash)
+    written: list[str] = []
+    log = CiLog(written.append, os.environ)
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _fail_with(log, lambda: _probe(tmp_path, log))
+    # Else pytest prints the values around it too.
+    assert not failed.value.pytrace
+    said = str(failed.value)
+    assert "[the value of GITHUB_TOKEN]" in said
+    assert "ghs_0123456789" not in said + "".join(written)
+    assert _commands(said) == []
 
 
 @pytest.mark.unit

@@ -49,8 +49,9 @@ if TYPE_CHECKING:
 DREAMSHIP = Path(__file__).parents[3] / "recipes/dreamship-implement"
 # For what a case does before Codex starts, and for `codex --version`.
 SETUP_S = 15
-# To end a session, read what it left and remove that: 5 s each in the driver, and some to spare.
-_TEARDOWN_S = 20
+# To end the set-up and Codex, read what each printed, read what the session left, and remove it:
+# six times 5 s in the driver, and some to spare.
+_TEARDOWN_S = 35
 # Which item answers which.
 _ANSWERS = {
     "function_call": "function_call_output",
@@ -78,17 +79,23 @@ class Seen:
     exit: int | None = None
     stdout: str = ""
     stderr: str = ""
-    files: tuple[tuple[str, str], ...] = ()
+    # Of each watched file its text, or None if it was not there. One in doubt is trouble.
+    files: tuple[tuple[str, str | None], ...] = ()
+    # Empty: no hook of ours wrote one.
     log: str = ""
     requests: tuple[JsonObject, ...] = ()
 
     def file(self, name: str) -> str | None:
-        return dict(self.files).get(name)
+        """None: it is not there. Nobody may ask for a file that nobody looked for."""
+        files = dict(self.files)
+        if name not in files and not self.trouble:
+            raise LookupError(f"{self.name}: nobody looked for {name}")
+        return files.get(name)
 
     def answer(self, call: int = 1) -> str | None:
         """What Codex told the model about its call. None: it never did, or it said nothing."""
         number = call + self.lookups
-        if number > len(self.steps):
+        if not 0 < number <= len(self.steps):
             return None
         wanted = _ANSWERS.get(as_text(self.steps[number - 1]["type"]))
         for request in self.requests:
@@ -103,7 +110,12 @@ class Seen:
             return ""
         items = self._items(self.requests[request + self.lookups])
         mine = [i for i in items if i.get("role") in ("developer", "user", "system")]
-        return json.dumps(mine, ensure_ascii=False)
+        return json.dumps(mine, ensure_ascii=False) if mine else ""
+
+    def is_new(self, word: str) -> bool:
+        """The model did not have it before its first call. Needs a request that shows it."""
+        first = self.told(0)
+        return bool(first) and word not in first
 
     def offers(self) -> tuple[str, ...]:
         """Type, namespace and name of each tool in the first request."""
@@ -112,13 +124,15 @@ class Seen:
     def hooks(self, event: str) -> list[tuple[str, str]]:
         """(tool, outcome) of each hook that ran for this event, as our dispatcher logged it.
 
-        The tool is what Codex called it. A line nobody can read is an outcome too.
+        The tool is what Codex called it. A line nobody can read is an outcome of every event.
         """
         found: list[tuple[str, str]] = []
         for line in self.log.splitlines():
             try:
                 record = as_object(json.loads(line))
             except ValueError:
+                record = {}
+            if not (as_text(record.get("event")) and as_text(record.get("outcome"))):
                 record = {"event": event, "outcome": f"unreadable: {line}"}
             if record.get("event") == event:
                 found.append((as_text(record.get("tool")), as_text(record.get("outcome"))))
@@ -379,17 +393,22 @@ class Report:
 
 def _seen(raw: JsonObject, case: Case) -> Seen:
     code, requests = raw["exit"], raw["requests"]
-    files = as_object(raw["files"]).items()
+    found, log, trouble = as_object(raw["files"]), raw["log"], as_text(raw["trouble"])
+    files = tuple((n, t) for n, t in found.items() if t is None or isinstance(t, str))
+    # The driver says what is in doubt. This is for what it forgot to say.
+    lost = [name for name in case.watch if name not in dict(files)]
+    if not trouble and (lost or not (log is None or isinstance(log, str))):
+        trouble = f"the driver does not say what it saw of {', '.join(lost) or 'the hook log'}"
     return Seen(
         name=case.name,
-        trouble=as_text(raw["trouble"]),
+        trouble=trouble,
         steps=case.steps,
         lookups=case.lookups,
         exit=code if isinstance(code, int) else None,
         stdout=as_text(raw["stdout"]),
         stderr=as_text(raw["stderr"]),
-        files=tuple((name, text) for name, text in files if isinstance(text, str)),
-        log=as_text(raw["log"]),
+        files=files,
+        log=as_text(log),
         requests=tuple(as_object(r) for r in requests) if isinstance(requests, list) else (),
     )
 
@@ -415,13 +434,16 @@ def judge(printed: str, cases: tuple[Case, ...], trouble: str = "") -> Report:
     results = []
     for case in cases:
         raw = sessions.get(case.name)
-        never = Seen(case.name, "the session had not ended when the probe was stopped")
+        stopped = "the session had not ended when the probe was stopped"
+        never = Seen(case.name, stopped, case.steps, case.lookups)
         seen = never if raw is None else _seen(raw, case)
         results.append(Result(case, seen, case.check(seen)))
     uid = machine.get("uid")
     wrong = [t for t in (trouble, as_text(machine.get("trouble"))) if t]
     if not machine:
         wrong.append("the driver printed nothing about the machine")
+    elif not isinstance(machine.get("policy"), list):
+        wrong.append("the driver does not say whether this machine has a policy")
     return Report(
         # "codex-cli 0.160.1"
         codex=(as_text(machine.get("version")).split() or ["unknown"])[-1],

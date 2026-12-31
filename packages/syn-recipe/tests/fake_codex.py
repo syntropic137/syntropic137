@@ -19,6 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DEFECT = os.environ.get("FAKE_CODEX_DEFECT", "")
+# "leaves a link at marker.txt": what is in the place of that file in the end.
+LEAVES = re.fullmatch(r"leaves (a link|a directory|no access) at (.+)", DEFECT)
+# "logs X at the stop": in place of the outcome of that hook.
+LOGS = re.fullmatch(r"logs (.+) at the stop", DEFECT)
 # Codex takes an answer with any other key for a failed hook, and then the call goes on.
 KNOWN_KEYS = {"decision", "reason", "hookSpecificOutput"}
 KNOWN_SPECIFIC = {
@@ -69,6 +73,11 @@ class Codex:
 
     def _hook(self, handler, payload):
         """A hook that fails in any way has no objection."""
+        if LOGS and payload["hook_event_name"] == "Stop":
+            Path("../state").mkdir(exist_ok=True)
+            with Path("../state/hooks.jsonl").open("a") as log:
+                log.write(json.dumps({"event": "stop", "outcome": LOGS[1]}) + "\n")
+            return {}
         try:
             ran = subprocess.run(
                 ["/bin/sh", "-c", handler["command"]],
@@ -311,6 +320,19 @@ class Codex:
             self.input.append({"type": "message", "role": "user", "content": reasons[0]})
 
 
+def leave(what, path):
+    """All the rest of the session is as it should be, also what it said about this file."""
+    if path.exists():
+        path.unlink()
+    path.parent.mkdir(exist_ok=True)
+    if what == "a link":
+        path.symlink_to("nowhere")
+    elif what == "a directory":
+        path.mkdir()
+    else:
+        path.touch(mode=0)
+
+
 if __name__ == "__main__":
     is_version = sys.argv[1:] == ["--version"]
     if ("hangs at its version" if is_version else "hangs") == DEFECT:
@@ -319,6 +341,8 @@ if __name__ == "__main__":
         print("codex-cli 0.0.1", flush=True)
     else:
         Codex(sys.argv[1:]).run()
+    if LEAVES and not is_version:
+        leave(LEAVES[1], Path(LEAVES[2]))
     if DEFECT == "leaves a process":
         # It has our output, and is in no group that anybody would kill.
         subprocess.Popen(["sleep", "100"], start_new_session=True)

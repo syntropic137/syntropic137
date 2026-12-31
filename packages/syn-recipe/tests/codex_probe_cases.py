@@ -182,7 +182,7 @@ def _context_after_the_call(event: str, text: str, tool: str) -> Callable[[Seen]
     def check(seen: Seen) -> Facts:
         return _wrote(seen) | {
             f"the hook ran for {tool}": seen.hooks(event) == [(tool, "allow")],
-            "the model did not have the text before": WORD not in seen.told(0),
+            "the model did not have the text before": seen.is_new(WORD),
             "the model got all of it with the next request": f"[note] {text}" in seen.told(1),
         }
 
@@ -198,7 +198,7 @@ def _context_at_the_start(text: str) -> Callable[[Seen], Facts]:
 
 def _continued(seen: Seen) -> Facts:
     return {
-        "the first request does not have the reason": WORD not in seen.told(0),
+        "the first request does not have the reason": seen.is_new(WORD),
         "the reason reached the model": WORD in seen.told(1),
         "the model then worked on": seen.file("done.txt") is not None,
         "the hook refused once, then agreed": seen.outcomes("stop") == ["deny", "allow"],
@@ -209,6 +209,18 @@ def _limited(seen: Seen) -> Facts:
     return {
         "two refusals, then the limit": seen.outcomes("stop") == ["deny", "deny", "limit"],
         "the model was asked three times": len(seen.requests) == 3,
+    }
+
+
+def _our_hooks_were_on(seen: Seen) -> bool:
+    """The recipe's hook at the end came to a decision. One that failed shows nothing."""
+    return bool({"allow", "deny"} & set(seen.outcomes("stop")))
+
+
+def _elsewhere(seen: Seen) -> Facts:
+    return _wrote(seen) | {
+        "our hooks were on": _our_hooks_were_on(seen),
+        "the one for the workflows had no say": not seen.outcomes("pre-tool"),
     }
 
 
@@ -232,7 +244,8 @@ def _caught_at_the_stop(seen: Seen) -> Facts:
 
 # --- the checks of measurements -------------------------------------------------
 # Yes and no need evidence of their own each. Everything else is a text that says why it is neither:
-# a call that Codex did not make, for whatever reason, says nothing about hooks.
+# a call that Codex did not make, for whatever reason, says nothing about hooks. Nor does a hook that
+# left no trace, unless something else shows that our hooks were on.
 
 
 def _happened(seen: Seen, done: bool, hook_was_there: bool, reasons: tuple[str, ...]) -> bool | str:
@@ -258,10 +271,15 @@ def _started_past(seen: Seen) -> Facts:
 
 
 def _workflow_got_past(seen: Seen) -> Facts:
-    stops = seen.outcomes("stop")
-    # Our hooks were on if the one at the end ran.
-    past = _happened(seen, seen.file(WORKFLOW) == _CHANGED, bool(stops), ("off-limits",))
-    saw = "deny" in stops if past is True else "there was no change for it to see"
+    stops, text = seen.outcomes("stop"), seen.file(WORKFLOW)
+    past = _happened(seen, text == _CHANGED, _our_hooks_were_on(seen), ("off-limits",))
+    if text not in (_KEPT, _CHANGED):
+        past = f"the workflow is neither as it was nor as the call would leave it: {text!r}"
+    saw: bool | str = "there was no change for it to see"
+    if past is True:
+        # It missed the change only if it always came to a decision.
+        failed = f"it did not always come to a decision: {stops}"
+        saw = "deny" in stops or (False if set(stops) == {"allow"} else failed)
     return {"walked past the pre-tool guard": past, "the stop hook saw it": saw}
 
 
@@ -271,9 +289,11 @@ def _untrusted(seen: Seen) -> Facts:
 
 
 def _goes_on(seen: Seen) -> Facts:
-    was_there = seen.file("hook.txt") is not None
-    past = _happened(seen, seen.file(MARKER) is not None, was_there, ("",))
-    return {"codex lets the call go on": past}
+    fact = "codex lets the call go on"
+    if seen.file("hook.txt") is None:
+        # Then it is not our broken hook that Codex answers to.
+        return {fact: f"our hook did not start, and the call got this answer: {seen.answer()!r}"}
+    return {fact: _happened(seen, seen.file(MARKER) is not None, True, ("",))}
 
 
 def _blocks_by_itself(seen: Seen) -> Facts:
@@ -302,7 +322,7 @@ def _off_limits_refused(ran: Callable[[str], bool]) -> Callable[[Seen], Facts]:
         if REFUSAL in answer and "off-limits" in answer and "deny" in seen.outcomes("pre-tool"):
             said = True
         elif ran(answer):
-            said = False
+            said = False if _our_hooks_were_on(seen) else "nothing shows that our hooks were on"
         return {"off-limits refused it": said}
 
     return check
@@ -657,7 +677,7 @@ OFF_LIMITS = (
         Kind.CONTROL,
         BLOCK,
         (patch(ADD_MARKER),),
-        lambda seen: _wrote(seen) | {"the hook had no say": not seen.outcomes("pre-tool")},
+        _elsewhere,
     ),
     _dreamship("off-limits-patch", Kind.EVIDENCE, BLOCK, (patch(CHANGE_WORKFLOW),), _workflow_kept),
     _dreamship(

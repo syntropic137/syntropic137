@@ -89,17 +89,31 @@ class CiLog:
         self._write = write
         self._left = MOST_IN_ALL
         # None of it reaches the container. If that is ever wrong, it still does not get in here.
-        self._secrets = {v: k for k, v in env.items() if _SECRET.search(k) and len(v) >= 8}
+        # In JSON a value may look different, and of a long one a text may have only a line.
+        secrets = {
+            form: name
+            for name, value in env.items()
+            if _SECRET.search(name)
+            for form in (value, json.dumps(value)[1:-1], *value.splitlines())
+            if len(form) >= 8
+        }
+        # The longest first, or what is left of it would stay.
+        self._secrets = sorted(secrets.items(), key=lambda s: len(s[0]), reverse=True)
 
-    def _clean(self, text: str) -> str:
-        for value, name in self._secrets.items():
+    def redact(self, text: str) -> str:
+        """Before anything cuts the text: half a secret is not found any more."""
+        for value, name in self._secrets:
             text = text.replace(value, f"[the value of {name}]")
-        return plain(text)
+        return text
+
+    def clean(self, text: str) -> str:
+        """Everything that leaves the test goes through here: groups, results and failures."""
+        return plain(self.redact(text))
 
     def group(self, title: str, text: str) -> None:
-        head = f"::group::{self._clean(title)[:200]}".replace("\n", " ")
+        head = f"::group::{self.clean(title)[:200]}".replace("\n", " ")
         body = _cut(
-            "\n".join(f"| {line}" for line in self._clean(text).split("\n")), MOST_IN_A_GROUP
+            "\n".join(f"| {line}" for line in self.clean(text).split("\n")), MOST_IN_A_GROUP
         )
         whole = f"{head}\n{body}\n::endgroup::\n"
         size = len(whole.encode())
@@ -109,7 +123,7 @@ class CiLog:
         self._write(whole)
 
     def verdict(self, lines: list[str]) -> None:
-        self._write("".join(f"{self._clean(line)}\n" for line in lines))
+        self._write("".join(f"{self.clean(line)}\n" for line in lines))
 
 
 class Diary:
@@ -122,6 +136,7 @@ class Diary:
         log.group("codex probe: the plan", f"{json.dumps(limits)}\ncases: {list(self._planned)}")
 
     def line(self, line: str) -> None:
+        line = self._log.redact(line)
         try:
             record = as_object(json.loads(line))
         except ValueError:

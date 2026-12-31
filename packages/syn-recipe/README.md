@@ -216,9 +216,13 @@ Codex in the image says of itself:
 A capability holds only if it holds on every way to a tool that a recipe can guard: the shell,
 `apply_patch` and MCP, each called directly and from code mode, and if the hook is told which tool it
 is. None holds in a run that does not count: the version is not known, it ran as root, or the machine
-has a policy of its own. Then `valid_run` is false and `invalid_because` says why. A measurement says
-`yes`, `no`, or `inconclusive` with a `why`. The scripted model calls only tools that Codex offers it. So when Codex
-renames or drops a tool, its cases are inconclusive, and a capability that needs them does not hold.
+has a policy of its own, or may have one. Then `valid_run` is false and `invalid_because` says why. A
+measurement says `yes`, `no`, or `inconclusive` with a `why`.
+
+A case is inconclusive, and a capability that needs it does not hold, when something could not be
+observed. The scripted model calls only tools that Codex offers it, so that is what happens when
+Codex renames or drops a tool. It also happens when a file that shows whether a call went through is
+unreadable, or not a regular file: only "not found" means that it is not there.
 
 Above those lines the log has a group for each session, written when that session ends: the tools
 Codex offered, each request, the hook log, the exit status, and the ends of stdout and stderr. A
