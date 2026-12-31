@@ -132,7 +132,8 @@ class Claim(Loose):
     detail: str = Field(exclude=True)
     tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     # Where the operator let it run, not where it ran. Records from before that have none.
-    place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")] | None = None
+    # Names are what the build tool accepts (`places_in`), which sets no limit on their length.
+    place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
     # When the call had ended, and how long it took.

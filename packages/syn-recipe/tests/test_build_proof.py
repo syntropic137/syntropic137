@@ -908,6 +908,8 @@ def test_a_build_of_a_whole_job_is_proven_from_end_to_end(
         ({}, tested(), 0, "no place was recorded"),
         ({"place": None}, tested(), 0, "no place was recorded"),
         ({"place": "near"}, tested(), 0, "asked for place near, which nothing here confirms"),
+        # The build tool accepts a name of any length, so this has to as well.
+        ({"place": "n" * 101}, tested(), 0, "which nothing here confirms"),
         # An old record cannot be wrong about it.
         ({}, tested(place="near"), 0, "no place was recorded"),
         ({"place": "near"}, tested(place="near"), 0, "asked for place near, compared with"),
