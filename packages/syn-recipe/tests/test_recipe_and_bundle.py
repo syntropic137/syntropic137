@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from recipe_fixtures import ALLOW, DENY, GUARD, STOP, compile_for, write_recipe
+from recipe_fixtures import ALLOW, CONTEXT, DENY, GUARD, STOP, compile_for, write_recipe
 
 from syn_recipe import bundle
 from syn_recipe.adapters import ADAPTERS
@@ -287,6 +287,16 @@ def test_enforced_cannot_be_claimed_without_a_probe() -> None:
 
 
 # --- bundle --------------------------------------------------------------------
+
+
+def test_codex_is_told_to_block_and_to_keep_a_long_context_whole(tmp_path: Path) -> None:
+    compile_for(tmp_path, Harness.CODEX, [GUARD, CONTEXT])
+    hooks = json.loads((tmp_path / "bundle/codex-home/hooks.json").read_text())["hooks"]
+    ((guard,), (note,)) = (hooks[event][0]["hooks"] for event in ("PreToolUse", "PostToolUse"))
+    assert guard["onFailure"] == "block"
+    assert "additionalContextLimit" not in guard
+    # Above about 2,500 tokens the model would get only a preview.
+    assert note["additionalContextLimit"] == 0
 
 
 def test_an_existing_agy_hooks_file_is_never_overwritten(tmp_path: Path) -> None:

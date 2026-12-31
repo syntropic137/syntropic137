@@ -154,9 +154,34 @@ The workspace needs `/bin/sh`, `sleep` and Python 3.11 or newer. With an older `
 
 1. `compile_recipe(...)`, then keep `bundle_digest(...)` somewhere the agent cannot write.
 2. Mount the bundle read-only and the state directory writable.
-3. `verify_bundle(...)`, then start the harness with the printed flags and environment.
+3. `verify_bundle(...)`, then start the harness with the printed flags and environment. For Codex,
+   see below.
 4. After it exits: `verify_bundle(...)` again, then `run_exit_gates(...)`. Those gates, not the
    agent's own word, say whether the work is done.
+
+Codex also writes to its `CODEX_HOME`, and the printed environment points that into the read-only
+bundle. So give every start a new writable copy, and override `CODEX_HOME` after you have applied
+the printed environment. With `$BUNDLE` as the compiled bundle, and the whole `codex` command as the
+arguments of this script:
+
+```sh
+set -e
+CODEX_HOME=$(mktemp -d)
+export CODEX_HOME
+cp "$BUNDLE/codex-home/hooks.json" "$CODEX_HOME/hooks.json"
+# A login goes into the copy here, if the run needs one.
+cmp "$BUNDLE/codex-home/hooks.json" "$CODEX_HOME/hooks.json"
+exec "$@"
+```
+
+Never use a copy twice: the agent of the last run could write to it. `verify_bundle` looks at the
+bundle and not at the copy, so the comparison is what says that the hooks Codex is about to read are
+the compiled ones.
+
+A recipe that requires hooks cannot run with Codex on a machine whose
+`/etc/codex/requirements.toml` says `allow_managed_hooks_only = true`. Codex then drops every hook
+that is not the owner's own, whatever `CODEX_HOME` says. That is the owner's decision: run the
+recipe somewhere else, and do not go around it.
 
 ## Compare harnesses and models
 
@@ -169,7 +194,49 @@ already merged changes, and get a scorecard computed from named test results.
 uv run python conformance/probe.py claude --model MODEL
 uv run python conformance/probe.py antigravity
 uv run python conformance/probe.py pi          # real Pi, scripted local model
+uv run pytest tests/test_codex_probe.py -m integration   # real Codex, scripted local model
 ```
 
-This starts real agent sessions, so it is not part of CI. Run it when a harness pin moves, then
-update `_PROBED` in that harness's adapter.
+The first three are not part of CI, because they need a login or a program CI does not have. Run
+one when its harness pin moves, then update `_PROBED` in that harness's adapter. What each needs,
+and the versions the tiers rest on, is in
+[ADR-081 D3](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md#d3-enforced-means-seen).
+
+The Codex probe runs in CI with the other integration tests: on `main`, once a week, on release
+PRs, and by hand (`gh workflow run ci.yml --ref BRANCH`). It starts the Codex of the pinned
+workspace image in a container without a network. It fails, and does not skip, without Docker or
+Codex. It prints one line of JSON per capability, and one per measurement. `VERSION` is what the
+Codex in the image says of itself:
+
+```json
+{"capability": "pre_tool_block", "codex": "VERSION", "valid_run": true, "holds": true, "cases": {"deny-shell": true}}
+{"measured": "past-by-shell", "codex": "VERSION", "valid_run": true, "saw": {"walked past the pre-tool guard": "yes"}}
+```
+
+A capability holds only if it holds on every way to a tool that a recipe can guard: the shell,
+`apply_patch` and MCP, each called directly and from code mode, and if the hook is told which tool it
+is. None holds in a run that does not count: the version is not known, it ran as root, or the machine
+has a policy of its own, or may have one. Then `valid_run` is false and `invalid_because` says why. A
+measurement says `yes`, `no`, or `inconclusive` with a `why`.
+
+A case is inconclusive, and a capability that needs it does not hold, when something could not be
+observed. The scripted model calls only tools that Codex offers it, so that is what happens when
+Codex renames or drops a tool. It also happens when a file that shows whether a call went through is
+unreadable, or not a regular file: only "not found" means that it is not there.
+
+Above those lines the log has a group for each session, written when that session ends: the tools
+Codex offered, each request, the hook log, the exit status, and the ends of stdout and stderr. A
+group has at most 40 kB, and all of them 4 MB. The probe runs before the other integration tests,
+because CI stops at the first failure.
+
+The probe expects no version. What a newer Codex can do shows in what it prints: `native-on-failure`
+says `yes` where Codex knows `onFailure: block`.
+
+To turn a green run into tiers, change these together:
+
+1. In `CodexAdapter`, set `_CODEX_PROBED` to the version in those lines, and give every capability
+   with `"holds": true` the tier `ENFORCED` and `probed_on=_CODEX_PROBED`. The others stay
+   `ADVISORY`, with what was seen as the reason.
+2. The expectation of `test_no_codex_tier_is_claimed_without_a_live_run`, with a link to the run.
+3. The two tables in ADR-081 D3, and the first paragraph of this file.
+4. Read the measurements too. A way past a guard belongs in the capability's `how`.
