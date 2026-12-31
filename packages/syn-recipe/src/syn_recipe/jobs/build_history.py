@@ -30,11 +30,11 @@ COMMIT_ID = r"^[0-9a-f]{40}$"
 # No time here is longer, also since 1970. A number without a limit could not be counted.
 _LONGEST_S = 1e11
 # Rounded to thousandths once, when it is read. Then two that are written alike are alike, and
-# ``thousandths`` can add and compare them without the errors of fractions in base two.
-Seconds = Annotated[
-    float, Field(ge=-_LONGEST_S, le=_LONGEST_S), AfterValidator(lambda s: round(s, 3))
-]
-NotNegative = Annotated[Seconds, Field(ge=0)]
+# ``thousandths`` can add and compare them without the errors of fractions in base two. A limit has
+# to stand before this, or rounding could bring a number inside that was outside.
+ROUNDED = AfterValidator(lambda seconds: round(seconds, 3))
+Seconds = Annotated[float, Field(ge=-_LONGEST_S, le=_LONGEST_S), ROUNDED]
+NotNegative = Annotated[float, Field(ge=0, le=_LONGEST_S), ROUNDED]
 # The service accepts results of up to 2 MiB, and adds little to them.
 MOST_ANSWER_BYTES = 4 * 1024 * 1024
 # Of the lines around the chunks of a body, and how many may follow the last chunk.

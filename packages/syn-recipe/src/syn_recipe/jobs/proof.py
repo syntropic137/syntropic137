@@ -42,6 +42,7 @@ from syn_recipe.jobs.build_history import (
     COMMIT_ID,
     JOB_ID,
     KNOWN_RESULT,
+    ROUNDED,
     BuildResult,
     History,
     Loose,
@@ -136,7 +137,7 @@ class Claim(Loose):
     contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
     # When the call had ended, and how long it took.
     at: AwareDatetime
-    seconds: Annotated[NotNegative, Field(le=7 * 86_400)]
+    seconds: Annotated[float, Field(ge=0, le=7 * 86_400), ROUNDED]
     outcome: Literal["pass", "fail"]
     operation: Literal["test", "test-report", "build", "check", "clippy", "doc"]
     commit: Annotated[str, StringConstraints(pattern=COMMIT_ID)]
@@ -255,17 +256,15 @@ def read_record(raw: bytes, tool: str | None = None) -> Record:
     unreadable: list[CallProof] = []
     others = 0
     lines = [_parsed(text) for text in raw.removesuffix(b"\n").split(b"\n")] if raw else []
-    # What the recipe calls the build tool.
-    names = {as_text(x.get("tool")) for x in lines if x and _tool_of(x) == tool}
+    names = _names_of(tool, lines)
     for number, line in enumerate(lines, 1):
-        if line is None:
-            unreadable.append(_unreadable(number, {"line"}))
-        elif not _has_a_verdict(line) or (tool and _is_of_another(line, tool, names)):
+        found = {"line"} if line is None else _claim_in(line, tool, names)
+        if found is None:
             others += 1
-        elif isinstance(claim := _claim_in(line), Claim):
-            claims.append((number, claim))
+        elif isinstance(found, Claim):
+            claims.append((number, found))
         else:
-            unreadable.append(_unreadable(number, claim))
+            unreadable.append(_unreadable(number, found))
         if len(claims) + len(unreadable) > MOST_CLAIMS:
             msg = f"the record has more than {MOST_CLAIMS} calls to check"
             raise RecordError(msg)
@@ -284,12 +283,16 @@ def _parsed(text: bytes) -> JsonObject | None:
     return line if is_known and line.get("outcome") in [*ExitClass] else None
 
 
-def _has_a_verdict(line: JsonObject) -> bool:
-    return line.get("outcome") in [*_VERDICTS]
+def _names_of(tool: str | None, lines: list[JsonObject | None]) -> set[str]:
+    """What the recipe calls the build tool."""
+    return {as_text(x.get("tool")) for x in lines if x and _tool_of(x) == tool}
 
 
-def _claim_in(line: JsonObject) -> Claim | set[str]:
-    """What it claims, or the fields that are wrong."""
+def _claim_in(line: JsonObject, tool: str | None, names: set[str]) -> Claim | set[str] | None:
+    """What it claims, or the fields that are wrong, or None if it claims nothing of a build."""
+    has_a_verdict = line.get("outcome") in [*_VERDICTS]
+    if not has_a_verdict or (tool and _is_of_another(line, tool, names)):
+        return None
     try:
         return Claim.model_validate_json(json.dumps(line))
     except ValidationError as err:
