@@ -242,6 +242,15 @@ def _rates(scored: Sequence[Row]) -> dict[str, Fraction]:
     return {task: _mean([_resolved(r) for r in runs]) for task, runs in _by_task(scored).items()}
 
 
+def _rate(rates: Sequence[Fraction]) -> float | None:
+    return float(_mean(rates)) if rates else None
+
+
+def _rate_range(rates: Sequence[Fraction], *, is_complete: bool) -> Interval | None:
+    """Before that, tasks differ in their number of runs, and the exact count explodes."""
+    return _exact_interval(rates) if rates and is_complete else None
+
+
 def _uneven(scored: Sequence[Row]) -> str:
     times = Counter(r.task for r in scored)
     is_even = len(set(times.values())) < 2
@@ -267,13 +276,12 @@ def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> Ar
         arm=arm.id,
         runs=len(scored),
         resolved=len(solved),
-        rate=float(_mean(rates)) if rates else None,
+        rate=_rate(rates),
         uneven=_uneven(scored),
         all_runs=len(every),
         expected_runs=expected,
         further=_further([r for r in every if r.task not in shared]),
-        # Before that, tasks differ in their number of runs, and the exact count explodes.
-        interval=_exact_interval(rates) if rates and len(every) == expected else None,
+        interval=_rate_range(rates, is_complete=len(every) == expected),
         cost_usd=cost,
         value_per_usd=_weight(pack, solved) / cost if cost else None,
         median_wall_s=_median([r.wall_s for r in scored]),

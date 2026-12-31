@@ -154,10 +154,14 @@ def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | _Bad]:
             continue
         if is_part or not line.strip():
             continue
-        try:
-            yield parse_object(line, "a line")
-        except HookFailure:
-            yield _Bad.WRONG if line.endswith(b"\n") else _Bad.CUT
+        yield _object(line)
+
+
+def _object(line: bytes) -> JsonObject | _Bad:
+    try:
+        return parse_object(line, "a line")
+    except HookFailure:
+        return _Bad.WRONG if line.endswith(b"\n") else _Bad.CUT
 
 
 def _note_bad(found: Printed | Kept, line: _Bad) -> None:
