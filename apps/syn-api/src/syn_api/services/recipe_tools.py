@@ -160,7 +160,7 @@ class RecipeTools:
             until.callback(shutil.rmtree, place / "clone", ignore_errors=True)
             try:
                 base = copy_history(shared / "repos" / name, url, place / "clone")
-                hooks = self._apply(chosen, request, plan, name, base)
+                hooks = self._compile(chosen, request, plan, name, base)
                 if (known := applied(request, hooks)) is not None:
                     write_record(place, known, intact_at_the_end=None)
                 live = Live(
@@ -191,7 +191,7 @@ class RecipeTools:
                     logger.error("The hooks of recipe job %s were changed while it ran", job)
 
     @staticmethod
-    def _apply(
+    def _compile(
         chosen: _Chosen, request: RecipeRequest, plan: HooksPlan | None, repository: str, base: str
     ) -> PhaseHooks | None:
         from syn_recipe.phase import compile_for_phase

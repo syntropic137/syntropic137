@@ -559,6 +559,7 @@ reason = "History: names the command removed in v0.32, in a callout that says it
 "packages/syn-adapters/src/syn_adapters/workspace_backends/dependency_seed.py" = { reason = "Platform-owned dependency seed store: prunes seeds it published, and scratch copies it made." }
 "packages/syn-adapters/src/syn_adapters/workspace_backends/docker/docker_container_ops.py" = { reason = "Workspace provider teardown of the container it created." }
 "packages/syn-adapters/src/syn_adapters/workspace_backends/reclaim_delete.py" = { reason = "delete_tree_until: descriptor-relative delete of a .deleting- directory whose identity-bound authorization the reclaimer wrote after proving it lossless (#1983)." }
+"packages/syn-adapters/src/syn_adapters/workspace_backends/recipe_hooks_dir.py" = { reason = "Removes the directory it made for one workspace (ADR-081 D7): <workspaces root>/.recipe-hooks/<new uuid>, which holds only the compiled copy of a recipe's hooks. The agent sees it read-only, so no work can be in there, and rmtree follows no link." }
 "packages/syn-adapters/src/syn_adapters/workspace_backends/orphaned.py" = { reason = "ShutilWorkspaceDirRemover: deletes only a ReclaimableDir, which only a guard produces (#1560, #1983)." }
 
 [os_walk_without_onerror]
