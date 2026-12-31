@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from syn_adapters.workspace_backends.service.managed_workspace import ManagedWorkspace
     from syn_domain.contexts.orchestration.ports.RecipeToolsPort import ServedRecipe
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 pytestmark = [
     pytest.mark.unit,
@@ -100,7 +101,7 @@ class _Phase:
     def serve(self, request: RecipeRequest = REQUEST) -> AbstractAsyncContextManager[ServedRecipe]:
         return self.tools.serve(request, cast("ManagedWorkspace", self))
 
-    def ask(self, served: ServedRecipe, event: str, payload: dict[str, object]) -> str:
+    def ask(self, served: ServedRecipe, event: str, payload: JsonObject) -> str:
         """Start the hook as Claude Code would, from the file that it is given."""
         flag, file = served.arguments
         assert flag == "--settings"
@@ -116,7 +117,7 @@ class _Phase:
         )
         return done.stdout
 
-    def record(self) -> dict[str, object]:
+    def record(self) -> JsonObject:
         (file,) = self.records.glob("*/hooks.json")
         return json.loads(file.read_text())
 
@@ -147,7 +148,7 @@ async def test_the_agent_works_under_the_hooks_of_its_recipe(phase: _Phase) -> N
         assert not list(phase.shared.rglob("*settings*"))
         assert git("status", "--porcelain", cwd=phase.project) == before
         baseline = phase.project / "harness/sensors/baseline.json"
-        edit = {"tool_name": "Edit", "tool_input": {"file_path": str(baseline)}}
+        edit: JsonObject = {"tool_name": "Edit", "tool_input": {"file_path": str(baseline)}}
         assert "off limits" in phase.ask(served, "PreToolUse", edit)
         assert phase.ask(served, "Stop", {}) == ""
         # What a shell wrote, and committed.
