@@ -33,6 +33,7 @@ from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoActio
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
     AgentExecutionHandler,
 )
+from syn_shared.agents import AgentRunner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -115,6 +116,7 @@ async def test_the_engine_launches_an_agent_on_e2b(
                 session_id="s1",
                 agent_model="claude-haiku",
                 timeout_seconds=30,
+                runner=AgentRunner.CLAUDE,
                 on_launch=launched,
             )
 

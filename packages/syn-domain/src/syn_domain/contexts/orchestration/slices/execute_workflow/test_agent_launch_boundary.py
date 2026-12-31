@@ -43,6 +43,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExe
 from syn_domain.contexts.orchestration.slices.execute_workflow.SessionLifecycleManager import (
     SessionLifecycleManager,
 )
+from syn_shared.agents import AgentRunner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -176,6 +177,7 @@ async def _run_phase(
             session_id="sess-1",
             agent_model="claude-haiku",
             timeout_seconds=300,
+            runner=AgentRunner.CLAUDE,
             on_launch=session_mgr.mark_launched,
         )
 

@@ -23,6 +23,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExe
 from syn_domain.contexts.orchestration.slices.execute_workflow.ObservabilityCollector import (
     ObservabilityCollector,
 )
+from syn_shared.agents import AgentRunner
 from syn_shared.events import GIT_CREDENTIAL_LAPSED, VALID_EVENT_TYPES
 
 if TYPE_CHECKING:
@@ -108,6 +109,7 @@ class TestTheKeeperSpansTheAgentsRun:
             session_id="sess-1",
             agent_model="claude-opus-4-20250514",
             timeout_seconds=3600,
+            runner=AgentRunner.CLAUDE,
             collector=None,
         )
 

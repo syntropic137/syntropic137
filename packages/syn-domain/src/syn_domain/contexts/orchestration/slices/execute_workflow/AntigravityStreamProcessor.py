@@ -68,6 +68,7 @@ from syn_shared.antigravity_stream import (
     AntigravityToolParameters,
     AntigravityUsage,
     load_antigravity_json,
+    may_be_antigravity_event,
     parse_antigravity_line,
 )
 from syn_shared.observed_model import RecordedModel
@@ -306,7 +307,7 @@ class AntigravityStreamProcessor:
         return True, over
 
     async def _process_line(self, line: str) -> None:
-        if not line.lstrip().startswith("{"):
+        if not may_be_antigravity_event(line):
             return
         event = parse_antigravity_line(line)
         if event is not None and event.init is not None:

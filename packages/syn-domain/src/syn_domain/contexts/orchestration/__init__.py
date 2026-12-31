@@ -59,6 +59,7 @@ from syn_domain.contexts.orchestration._shared.file_transfer import (
 )
 from syn_domain.contexts.orchestration._shared.offered_providers import (
     ProviderNotOfferedError,
+    require_offered_provider,
     require_offered_providers,
     require_runnable_phases,
 )
@@ -720,6 +721,7 @@ __all__ = [
     "require_antigravity_can_honour",
     "require_consistent_phase_kind",
     "require_memory_within_cap",
+    "require_offered_provider",
     "require_offered_providers",
     "require_phases_within_cap",
     "require_pids_within_cap",

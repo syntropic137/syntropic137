@@ -507,8 +507,8 @@ class AgentExecutionHandler:
         session_id: str,
         agent_model: str | None,
         timeout_seconds: int,
+        runner: AgentRunner,
         collector: ObservabilityCollector | None = None,
-        runner: AgentRunner = AgentRunner.CLAUDE,
         on_launch: AgentLaunchObserver | None = None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
@@ -531,8 +531,8 @@ class AgentExecutionHandler:
         still bind its verdict to the right session (#859).
         """
         assert todo.phase_id is not None
-        # Before the process starts, whoever called. The argv is not searched for
-        # a CLI: the command builder asks the same gate, so it makes none to find.
+        # Before the process starts, whoever called. The argv is not searched for a
+        # CLI: ``build_antigravity_command`` asks the same gate, so it makes none.
         require_offered_provider(runner, phase_id=todo.phase_id)
 
         tokens = TokenAccumulator()

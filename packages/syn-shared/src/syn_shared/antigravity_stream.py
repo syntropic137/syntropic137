@@ -163,9 +163,18 @@ def _no_key_twice(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
+def _no_such_number(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
 def load_antigravity_json(line: str) -> object:
     """The JSON on ``line``. ValueError if it is not JSON, or an object names a key twice."""
-    return json.loads(line, object_pairs_hook=_no_key_twice)
+    return json.loads(line, object_pairs_hook=_no_key_twice, parse_constant=_no_such_number)
+
+
+def may_be_antigravity_event(line: str) -> bool:
+    """Whether ``line`` is not plain text: an object, or an event with something before it."""
+    return line.lstrip().startswith("{") or '"event"' in line
 
 
 def parse_antigravity_line(line: str) -> AntigravityLine | None:

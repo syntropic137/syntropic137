@@ -177,7 +177,7 @@ def gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
     launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), 'say "hi"')
 
-    assert _harness(launch) == build_antigravity_command(_AGY_SLUG)
+    assert _harness(launch) == build_antigravity_command(_AGY_SLUG, phase_id="phase-1")
     message = json.loads(launch.environment[PROMPT_ENV])
     assert message["event"] == "user"
     assert 'say "hi"' in message["message"]["content"]

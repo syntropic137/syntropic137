@@ -27,6 +27,7 @@ from syn_domain.contexts.agent_sessions.slices.list_sessions.projection import (
 from syn_domain.contexts.orchestration.slices.execute_workflow.SessionLifecycleManager import (
     SessionLifecycleManager,
 )
+from syn_shared.agents import AgentRunner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -242,6 +243,7 @@ async def test_a_streaming_agent_is_active_only_while_it_works(
                     session_id=SESSION_ID,
                     agent_model=None,
                     timeout_seconds=300,
+                    runner=AgentRunner.CLAUDE,
                     on_launch=lifecycle.mark_launched,
                 )
             )
