@@ -6,8 +6,10 @@ looks like one that passed. No real login and no real provider is involved.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -27,6 +29,7 @@ from syn_recipe.evals.gate import Limits
 from syn_recipe.evals.login_proxy import serve
 from syn_recipe.evals.model_calls import CLAUDE
 from syn_recipe.evals.sandbox import SandboxError
+from syn_recipe.evals.trial_login import LeakError, Login
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -37,8 +40,9 @@ IMAGE = "python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec2
 # An address that can never exist.
 FAKE = replace(CLAUDE, host="provider.test")
 MODEL = "claude-opus-5-6"
-# What the probe sends. The proxy lets only this one through.
-LOGIN = "placeholder"
+# Not a real one. The proxy lets only this one through.
+TOKEN = "placeholder-of-a-login"
+LOGIN = Login("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
 
 # Runs in the container and tells what worked.
 PROBE = (Path(__file__).parent / "_container_probe.py").read_text()
@@ -118,13 +122,13 @@ def test_the_model_is_all_an_agent_can_reach(
             FAKE,
             frozenset({MODEL}),
             Limits(requests=10, tokens=100_000),
-            LOGIN,
+            TOKEN,
             tmp_path / "trial",
             calls.append,
             connect=lambda: http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10),
         ) as shown,
     ):
-        ran = Container(image, shown).run(["python3", "-c", PROBE, *target], timeout_s=180)
+        ran = Container(image, shown).run(["python3", "-c", PROBE, *target], 180, LOGIN)
     assert (ran.returncode, ran.stderr) == (0, b"")
     found = json.loads(ran.stdout)
     assert (found["reached"], found["resolved"]) == ([], False)
@@ -141,10 +145,9 @@ def test_the_model_is_all_an_agent_can_reach(
     assert (status, json.loads(answer)["type"]) == (200, "message")
     assert (found["search"], found["other_login"]) == (403, 403)
     assert found["tunnels"] == ["403"] * 3
-    assert logins == [f"Bearer {LOGIN}"]
+    assert logins == [f"Bearer {TOKEN}"]
     assert found["files"] == ["/run/model/ca.pem"]
-    assert "PRIVATE KEY" not in found["sees"]
-    assert "the-hosts-password" not in found["sees"]
+    assert found["secrets"] == []
     assert [call.status for call in calls] == [200, 403, 403, 403, 403, 403]
 
 
@@ -173,12 +176,20 @@ def test_an_image_cannot_start_something_else(image: str, tmp_path: Path) -> Non
 
 @pytest.mark.integration
 def test_nothing_runs_on_when_a_trial_is_cut_off(image: str, tmp_path: Path) -> None:
-    with Container(image, tmp_path)._ready(["sleep", "600"]) as command:
+    program = ["sh", "-c", "echo started; exec sleep 600"]
+    with Container(image, tmp_path)._ready(program) as command:
         alive = ("ps", "--quiet", "--no-trunc", "--filter", f"id={command[-1]}")
-        with subprocess.Popen(command) as client:
-            end = time.monotonic() + 60
-            while not _docker(*alive) and time.monotonic() < end:
-                time.sleep(0.2)
+        pipe = subprocess.PIPE
+        with subprocess.Popen(command, stdin=pipe, stdout=pipe) as client:
+            assert client.stdin is not None
+            assert client.stdout is not None
+            client.stdin.write(b"LOGIN=placeholder\n")
+            client.stdin.flush()
+            # If it never starts, this ends the wait and the test fails.
+            limit = threading.Timer(60, client.kill)
+            limit.start()
+            assert client.stdout.readline() == b"started\n"
+            limit.cancel()
             client.kill()
         # This is why it has to be removed.
         assert _docker(*alive)
@@ -212,9 +223,31 @@ def test_a_trial_that_does_not_end_is_ended(
 
     monkeypatch.setattr(containers, "_docker", watched)
     with pytest.raises(SandboxError, match=problem):
-        Container(image, tmp_path).run(["python3", "-c", program], timeout_s, most=1_000_000)
+        Container(image, tmp_path).run(["python3", "-c", program], timeout_s, LOGIN, 1_000_000)
     (container,) = made
     assert not _docker("ps", "--all", "--quiet", "--filter", f"id={container}")
+
+
+@pytest.mark.integration
+def test_the_agent_has_a_login_that_docker_never_shows(
+    image: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown: list[str] = []
+    check = containers._check_mounts
+
+    def look(container: str) -> None:
+        shown.append(_docker("inspect", container))
+        check(container)
+
+    monkeypatch.setattr(containers, "_check_mounts", look)
+    container = Container(image, tmp_path)
+    program = "import os, sys; v = os.environ['CLAUDE_CODE_OAUTH_TOKEN']; "
+    # Backwards, because that is not looked for.
+    ran = container.run(["python3", "-c", program + "print(v[::-1], sys.stdin.read())"], 60, LOGIN)
+    assert (ran.returncode, ran.stdout.split(), ran.stderr) == (0, [TOKEN[::-1].encode()], b"")
+    assert (len(shown), TOKEN in shown[0]) == (1, False)
+    with pytest.raises(LeakError):
+        container.run(["python3", "-c", program + "print(v)"], 60, LOGIN)
 
 
 @pytest.mark.integration
@@ -287,7 +320,7 @@ def test_removing_is_tried_again_until_docker_says_it_is_gone(
 ) -> None:
     docker.problems = {"rm": [SLOW, (1, "busy")], "ps": [SLOW]}
     with Container(IMAGE, tmp_path)._ready(["agent"]) as command:
-        assert command == ["docker", "start", "--attach", "ours"]
+        assert command == ["docker", "start", "--attach", "--interactive", "ours"]
     assert docker.there == []
     assert [call[-1] for call in docker.calls if call[0] == "rm"] == ["ours"] * 3
 
@@ -296,7 +329,7 @@ def test_removing_is_tried_again_until_docker_says_it_is_gone(
 def test_a_container_that_cannot_be_removed_is_an_error(
     docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.5)
     docker.problems = {"rm": [SLOW] * 10_000}
     with (
         pytest.raises(SandboxError, match="may still be running"),
@@ -375,6 +408,8 @@ from pathlib import Path
 # Whoever started the tests may have turned interrupts off, as a shell does in the background.
 signal.signal(signal.SIGINT, signal.default_int_handler)
 from syn_recipe.evals import container as c
+from syn_recipe.evals.trial_login import Login
+login = Login("LOGIN", "placeholder-of-a-login")
 there = []
 def docker(*args):
     if args[0] == "create": there.append("ours")
@@ -388,7 +423,7 @@ def slow(command, *more):
     print("started", flush=True)
     return capture([sys.executable, "-c", program], *more)
 c._capture = slow
-trial = lambda: c.Container({IMAGE!r}, Path({str(tmp_path)!r})).run(["agent"], 60)
+trial = lambda: c.Container({IMAGE!r}, Path({str(tmp_path)!r})).run(["agent"], 60, login)
 {after}
 """
 
@@ -514,7 +549,7 @@ def _python(program: str) -> list[str]:
 
 
 def _captured(command: list[str], timeout_s: float, most: int) -> Output:
-    return containers._capture(command, timeout_s, most, lambda: False)
+    return containers._capture(command, timeout_s, most, lambda: False, LOGIN)
 
 
 @pytest.mark.unit
@@ -607,15 +642,120 @@ def test_a_trial_that_was_ended_leaves_no_container(
     capture = containers._capture
 
     def printing(
-        command: list[str], timeout_s: float, most: int, is_over: Callable[[], bool]
+        command: list[str],
+        timeout_s: float,
+        most: int,
+        is_over: Callable[[], bool],
+        login: Login,
     ) -> Output:
         assert (command[-1], docker.there) == ("ours", ["ours"])
-        return capture(_python("while True: print('x' * 1000)"), timeout_s, most, is_over)
+        return capture(_python("while True: print('x' * 1000)"), timeout_s, most, is_over, login)
 
     monkeypatch.setattr(containers, "_capture", printing)
     with pytest.raises(SandboxError, match="more than"):
-        Container(IMAGE, tmp_path).run(["agent"], 30, most=1000)
+        Container(IMAGE, tmp_path).run(["agent"], 30, LOGIN, most=1000)
     assert docker.there == []
+
+
+def _forwarded(monkeypatch: pytest.MonkeyPatch, program: str) -> None:
+    """Runs what is inside of the container on the host instead."""
+    capture = containers._capture
+    command = [sys.executable, containers.forward.__file__, "none", "0", *_python(program)]
+    monkeypatch.setattr(containers, "_capture", lambda _, *more: capture(command, *more))
+
+
+@pytest.mark.unit
+def test_only_the_input_carries_the_login(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forwarded(
+        monkeypatch,
+        "import os; print(os.environ['CLAUDE_CODE_OAUTH_TOKEN'][::-1], repr(sys.stdin.read()))",
+    )
+    ran = Container(IMAGE, tmp_path).run(["agent"], 30, LOGIN)
+    assert ran == Output(0, f"{TOKEN[::-1]} ''\n".encode(), b"")
+    assert TOKEN not in repr(docker.calls)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_nobody_gets_the_output_of_a_trial_that_shows_its_login(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: str
+) -> None:
+    shows = f"sys.{stream}.write('s3' + 'cret' + os.environ['CLAUDE_CODE_OAUTH_TOKEN'])"
+    _forwarded(monkeypatch, f"import os; {shows}")
+    with pytest.raises(LeakError, match=f"in {stream} of the trial") as caught:
+        Container(IMAGE, tmp_path).run(["agent"], 30, LOGIN)
+    assert docker.there == []
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    known = [f.f_locals for f in frames if "syn_recipe" in f.f_code.co_filename]
+    outputs = [v for names in known for v in names.values() if isinstance(v, (Output, bytes))]
+    assert (len(known) > 2, outputs) == (True, [])
+    assert "s3cret" not in repr(known)
+    assert TOKEN not in repr(known) + str(caught.value)
+
+
+@pytest.mark.unit
+def test_a_container_that_stays_does_not_keep_the_output(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(containers, "_REMOVE_TIMEOUT_S", 0.05)
+    docker.problems = {"rm": [SLOW] * 10_000}
+    _forwarded(monkeypatch, "print('s3' + 'cret')")
+    with pytest.raises(SandboxError, match="may still be running") as caught:
+        Container(IMAGE, tmp_path).run(["agent"], 30, LOGIN)
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    values = [v for frame in frames for v in frame.f_locals.values()]
+    assert [v for v in values if isinstance(v, Output)] == []
+    assert "s3cret" not in repr(values)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_over", [False, True])
+def test_a_docker_that_never_reads_does_not_stop_the_host(is_over: bool) -> None:
+    ours, theirs = os.pipe()
+    os.set_blocking(theirs, False)
+    for size in (4096, 1):
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(theirs, b"x" * size)
+    os.set_blocking(theirs, True)
+    # Only so that a write that waits for good fails this test instead of stopping it.
+    rescue = threading.Timer(10, os.close, [ours])
+    rescue.start()
+    problem = "interrupted" if is_over else "too long"
+    with pytest.raises(SandboxError, match=problem) as caught:
+        containers._hand_over(LOGIN, os.fdopen(theirs, "wb"), time.monotonic() + 1, lambda: is_over)
+    rescue.cancel()
+    os.close(ours)
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    assert TOKEN not in repr([f.f_locals for f in frames])
+
+
+@pytest.mark.unit
+def test_a_long_login_arrives_whole(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forwarded(monkeypatch, "import os; print(len(os.environ['LOGIN']))")
+    ran = Container(IMAGE, tmp_path).run(["agent"], 30, Login("LOGIN", "x" * 16_384))
+    assert ran == Output(0, b"16384\n", b"")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "line", ["", "\n", "LOGIN=\n", "LOGIN=\r\n", "LOGIN= \n", "=x\n", "LOGIN=cut off"]
+)
+def test_nothing_starts_without_a_login(line: str) -> None:
+    command = [sys.executable, containers.forward.__file__, "none", "0", *_python("print('ran')")]
+    ran = subprocess.run(
+        command, input=line, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert (ran.returncode, ran.stdout, ran.stderr) == (1, "", "forward: no login came\n")
+
+
+@pytest.mark.unit
+def test_a_program_that_does_not_take_the_login_ends_as_usual() -> None:
+    assert _captured(_python("sys.exit(4)"), 30, 1000).returncode == 4
 
 
 @pytest.mark.unit
