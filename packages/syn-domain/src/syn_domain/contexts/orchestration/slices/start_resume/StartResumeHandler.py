@@ -19,7 +19,7 @@ from event_sourcing import StreamAlreadyExistsError
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
 from syn_domain.contexts.orchestration._shared.offered_providers import (
-    require_offered_providers,
+    require_runnable_phases,
 )
 from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.resume_withdrawal import ResumeWithdrawnError
@@ -190,7 +190,7 @@ class StartResumeHandler:
 
     async def _require_startable(self, command: StartResumeCommand) -> None:
         phases = phases_the_resume_runs(command)
-        require_offered_providers(phases)
+        require_runnable_phases(phases)
         await require_recipes(self._recipe_tools, phases, len(command.source_commits))
 
     async def _read_remote_branches(self, command: StartResumeCommand) -> list[RemoteBranchReading]:

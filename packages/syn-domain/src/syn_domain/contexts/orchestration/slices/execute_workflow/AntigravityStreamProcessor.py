@@ -90,7 +90,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MISSING_RESULT_REASON: Final[str] = "antigravity stream ended without a result event"
-BROKEN_STREAM_REASON: Final[str] = "antigravity stream held an event that is not valid JSON"
+BROKEN_STREAM_REASON: Final[str] = "antigravity stream held an event that could not be read"
 
 _MAX_PREVIEW_LEN = 500
 _MAX_FAULT_LEN = 160
@@ -147,12 +147,17 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
     return exit_line is not None and int(exit_line.group(1)) == 0, output
 
 
-def _is_json(line: str) -> bool:
+def _loses_an_outcome(line: str) -> bool:
+    """Whether an unreadable line may have said how the run went.
+
+    One that is not JSON may have been any event. A ``result`` in an unknown
+    shape may have reported a failure, which a later success must not hide.
+    """
     try:
-        json.loads(line)
+        event = json.loads(line)
     except ValueError:
-        return False
-    return True
+        return True
+    return isinstance(event, dict) and event.get("event") == AntigravityEvent.RESULT
 
 
 def antigravity_fault_reason(message: str) -> str:
@@ -303,16 +308,15 @@ class AntigravityStreamProcessor:
         event = parse_antigravity_line(line)
         if event is not None and event.event == AntigravityEvent.INIT:
             self._note_init(event)
-        elif event is not None and event.event == AntigravityEvent.RESULT:
-            if event.result is not None:
-                self._handle_result(event.result)
+        elif event is not None and event.result is not None:
+            self._handle_result(event.result)
         elif event is not None and event.step_update is not None:
             await self._handle_step(event.step_update)
         else:
             # It may be a tool call in a shape a newer agy uses, so a restart on
             # another agent must not assume that nothing happened.
             self._collector.note_agent_activity(outside=True)
-            self._broken |= not _is_json(line)
+            self._broken |= _loses_an_outcome(line)
             logger.warning("Unreadable antigravity line: %s", line[:100])
 
     def _note_init(self, event: AntigravityLine) -> None:
@@ -429,9 +433,9 @@ class AntigravityStreamProcessor:
         if self._failed is not None:
             said = self._failed.error or f"status {self._failed.status or 'missing'}"
             return antigravity_fault_reason(said)
-        if self._result is None:
-            return MISSING_RESULT_REASON
-        return BROKEN_STREAM_REASON if self._broken else None
+        if self._broken:
+            return BROKEN_STREAM_REASON
+        return MISSING_RESULT_REASON if self._result is None else None
 
     def _pricing_model(self) -> str | None:
         return RecordedModel(

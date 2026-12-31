@@ -38,25 +38,32 @@ def require_unmixed_antigravity(
 def require_antigravity_can_honour(phase: object) -> None:
     """Raise if ``phase`` may run on antigravity and declares what that cannot do.
 
-    The one check for the API, a phase edit and a start, none of which passes
-    the YAML validators.
+    The one check for an install, a phase edit, a start and a pinned phase, none
+    of which passes the YAML validators. A pinned phase carries its declarations
+    in ``agent_config``, a stored one on itself.
     """
     phase_id: str | None = getattr(phase, "phase_id", None)
-    provider: str | None = getattr(phase, "provider", None)
+    own = getattr(phase, "agent_config", phase)
+    provider: str | None = getattr(own, "provider", None)
     fallback = getattr(phase, "fallback_agent", None)
     require_unmixed_antigravity(
         provider, fallback.provider if fallback is not None else None, phase_id=phase_id
     )
     if provider != AgentProvider.ANTIGRAVITY:
         return
-    if tools := getattr(phase, "allowed_tools", ()):
+    for agent in (own, fallback):
+        if agent is not None:
+            _require_agent_can_honour(agent, phase_id)
+
+
+def _require_agent_can_honour(agent: object, phase_id: str | None) -> None:
+    if tools := getattr(agent, "allowed_tools", ()):
         raise UnsupportedOnAntigravityError(
             f"Phase {phase_id!r}: provider 'antigravity' cannot honour allowed_tools "
             f"({', '.join(map(str, tools))}). Its CLI takes no tool list, so one would be "
             "accepted and never applied. Remove allowed_tools, or run this phase on 'claude'."
         )
-    if getattr(phase, "allow_delegation", False) or getattr(phase, "require_delegation", False):
+    provider = AgentProvider.ANTIGRAVITY
+    if getattr(agent, "allow_delegation", False) or getattr(agent, "require_delegation", False):
         require_delegation_support(provider, phase_id=phase_id)
-    for agent in (phase, fallback):
-        if agent is not None:
-            require_phase_model(provider, getattr(agent, "model", None), phase_id=phase_id)
+    require_phase_model(provider, getattr(agent, "model", None), phase_id=phase_id)

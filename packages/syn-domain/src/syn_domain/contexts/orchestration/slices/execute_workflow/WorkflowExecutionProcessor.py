@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
-from syn_domain.contexts.orchestration._shared.offered_providers import require_offered_providers
+from syn_domain.contexts.orchestration._shared.offered_providers import require_runnable_phases
 from syn_domain.contexts.orchestration._shared.shipped_ledger import ShippedLedgerProvider
 from syn_domain.contexts.orchestration._shared.shipped_recorder import shipped_recorder
 from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
@@ -400,7 +400,7 @@ class WorkflowExecutionProcessor:
         start is durable and the run is ``admitted``, with status
         ``"admitted"``, and an Executor drains it through `run_claimed`.
         """
-        require_offered_providers(phases)
+        require_runnable_phases(phases)
         # PromptBuilder reads ``inputs["repos"]`` for ``{{repos}}`` template substitution.
         # ADR-063: write the canonical HTTPS form of typed RepositoryRef so the prompt
         # never sees un-normalized slugs. TODO(#712): replace this with typed access
@@ -438,7 +438,7 @@ class WorkflowExecutionProcessor:
         the child with its inherited phases complete, and their outputs are
         handed forward from the parent's artifacts.
         """
-        require_offered_providers(phases_the_resume_runs(command))
+        require_runnable_phases(phases_the_resume_runs(command))
         aggregate = WorkflowExecutionAggregate()
         aggregate.start_resume(command)
         return await self._run_started(

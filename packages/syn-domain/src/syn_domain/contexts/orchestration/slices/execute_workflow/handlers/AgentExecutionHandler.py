@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from syn_domain.contexts.artifacts import ContentType
+from syn_domain.contexts.orchestration._shared.offered_providers import require_offered_provider
 from syn_domain.contexts.orchestration.domain.aggregate_execution.WorkflowExecutionAggregate import (
     AgentExecutionCompletedCommand,
 )
@@ -530,6 +531,8 @@ class AgentExecutionHandler:
         still bind its verdict to the right session (#859).
         """
         assert todo.phase_id is not None
+        # Before the process starts, whoever called.
+        require_offered_provider(runner, phase_id=todo.phase_id)
 
         tokens = TokenAccumulator()
         subagents = SubagentTracker()

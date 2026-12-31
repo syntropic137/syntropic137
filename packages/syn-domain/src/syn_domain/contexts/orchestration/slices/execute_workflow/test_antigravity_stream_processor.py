@@ -309,6 +309,23 @@ async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
         assert result.error_reason != BROKEN_STREAM_REASON, recording.name
 
 
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        '{"event": "result", "result": {"status": "ERROR", "usage": "invalid"}}',
+        '{"event": "result", "result": null}',
+        '{"event": "result"}',
+    ],
+)
+async def test_a_result_in_an_unknown_shape_is_not_hidden_by_a_later_success(
+    unreadable: str,
+) -> None:
+    result, _, _ = await _run([unreadable, *_recorded("tools_and_failures")])
+    assert result.error_reason == BROKEN_STREAM_REASON
+    result, _, _ = await _run([unreadable])
+    assert result.error_reason == BROKEN_STREAM_REASON
+
+
 async def test_a_later_success_does_not_take_back_a_failed_result() -> None:
     success = _recorded("tools_and_failures")
     result, _, _ = await _run([*_recorded("not_logged_in"), *success, success[-1]])

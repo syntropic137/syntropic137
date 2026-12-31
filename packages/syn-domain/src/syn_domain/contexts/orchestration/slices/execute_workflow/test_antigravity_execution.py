@@ -44,6 +44,9 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.ExecuteWorkflowHa
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers import (
     test_1376_the_handler_hands_the_limit_to_the_stream as streams,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.AgentExecutionHandler import (
+    AgentExecutionHandler,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.test_handlers import (
     _CODEX_GLOBAL,
     _REPO_AGENTS,
@@ -233,6 +236,55 @@ async def test_antigravity_is_never_mixed_even_with_the_gate_open(
         await _provision(replace(first, fallback_agent=second.agent_config))
 
 
+# -- a phase built by a caller, which no validator has seen --------------------
+
+
+def _pinned_with(declared: AgentConfiguration) -> ExecutablePhase:
+    return replace(_executable(), agent_config=declared)
+
+
+_OWN = AgentConfiguration(provider=_AGY, model=_SLUG)
+
+
+@pytest.mark.parametrize(
+    ("phase", "error"),
+    [
+        pytest.param(
+            _pinned_with(replace(_OWN, allow_delegation=True)),
+            DelegationNotSupportedError,
+            id="delegation",
+        ),
+        pytest.param(
+            _pinned_with(replace(_OWN, allowed_tools=("Read",))),
+            UnsupportedOnAntigravityError,
+            id="tool-list",
+        ),
+        pytest.param(
+            _pinned_with(AgentConfiguration(provider=_AGY)), PhaseModelRequiredError, id="no-model"
+        ),
+        pytest.param(
+            replace(_executable(), fallback_agent=replace(_OWN, allow_delegation=True)),
+            DelegationNotSupportedError,
+            id="fallback-delegation",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("gate_open")
+async def test_past_the_gate_a_pinned_phase_is_held_to_the_same_rules(
+    phase: ExecutablePhase, error: type[Exception]
+) -> None:
+    """Delegation would stage the codex login and hand over the claude credential."""
+    executions = resumes._Executions()
+    processor = resumes._processor(
+        executions, FakeAgentExecutionHandler.scripted(), resumes._Provisioned()
+    )
+    with pytest.raises(error):
+        await processor.run("wf", "Direct", [phase], {}, "exec-direct")
+    assert executions.streams == {}
+    with pytest.raises(error):
+        await _provision(phase)
+
+
 # -- what a stored phase may not declare --------------------------------------
 
 _TOOLS = UnsupportedOnAntigravityError
@@ -326,6 +378,24 @@ def _recorded(name: str) -> list[str]:
     return (_FIXTURES / f"{name}.ndjson").read_text().splitlines()
 
 
+async def test_behind_the_gate_no_agent_process_starts() -> None:
+    workspace = MagicMock()
+    with pytest.raises(ProviderNotOfferedError, match="review"):
+        await AgentExecutionHandler(controller=None).handle(
+            todo=TodoItem(execution_id="e", action=TodoAction.RUN_AGENT, phase_id="review"),
+            workspace=workspace,
+            agent_env={},
+            claude_cmd=["agy"],
+            session_id="sess",
+            agent_model=_SLUG,
+            timeout_seconds=60,
+            collector=MagicMock(),
+            runner=AgentRunner.ANTIGRAVITY,
+        )
+    assert workspace.mock_calls == []
+
+
+@pytest.mark.usefixtures("gate_open")
 async def test_its_own_processor_reads_its_stream() -> None:
     result, workspace = await streams._run(
         AgentRunner.ANTIGRAVITY, _recorded("tools_and_failures"), _SLUG, None
@@ -334,12 +404,14 @@ async def test_its_own_processor_reads_its_stream() -> None:
     assert not workspace.interrupted
 
 
+@pytest.mark.usefixtures("gate_open")
 async def test_a_failed_result_fails_the_phase_whatever_the_process_exits_with() -> None:
     """The scripted process exits 0; what ``agy`` exits with here is not measured."""
     result, _ = await streams._run(AgentRunner.ANTIGRAVITY, _recorded("not_logged_in"), _SLUG, None)
     assert result.exit_code == 1
 
 
+@pytest.mark.usefixtures("gate_open")
 async def test_a_cost_limit_stops_it() -> None:
     _, workspace = await streams._run(
         AgentRunner.ANTIGRAVITY,
