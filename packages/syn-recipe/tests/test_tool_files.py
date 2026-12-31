@@ -5,11 +5,13 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tracemalloc
@@ -36,9 +38,12 @@ from syn_recipe.jobs.run import run
 from syn_recipe.loader import load_tool
 from syn_recipe.manifest import Operation
 from syn_recipe.runtime import tool_keeper
+from syn_recipe.tool_files import Outbox, StoppedError, start
 from syn_recipe.tools import InvalidCallError, call
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from syn_recipe.jobs.files import Drop, Returned
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -505,6 +510,60 @@ def test_a_job_keeps_no_more_than_its_limit_and_the_same_bytes_once(tmp_path: Pa
     assert len(_left(place, a=PNG).files) == 1
 
 
+def _failing(monkeypatch: pytest.MonkeyPatch, what: str, digest: str) -> None:
+    """``Path.replace`` or ``Path.unlink`` fails for this one file of the job."""
+    real = getattr(Path, what)
+
+    def fails(self: Path, *args: Path, **kwargs: bool) -> object:
+        if digest in {self.name, *(path.name for path in args)}:
+            raise OSError(errno.EIO, "broken")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, what, fails)
+
+
+def _stored(place: Files) -> set[str]:
+    return {path.name for path in place.place.iterdir()}
+
+
+def test_files_that_were_stored_before_an_error_are_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old, new, bad = PNG + b"old", PNG + b"new", PNG + b"bad"
+    place = Files(tmp_path / "files", Limits(job_bytes=3 * len(old)))
+    place.offer(_left(place, a=old))
+    with monkeypatch.context() as broken:
+        _failing(broken, "replace", _sha(bad))
+        # One that is new, one that was there before, and one that fails.
+        refused = _left(place, a=new, b=old, c=bad)
+    assert refused.refused == "the broker could not keep the files"
+    # The old one belongs to an earlier call.
+    assert _stored(place) == {_sha(old)}
+    found = place.find(_sha(old))
+    assert found is not None
+    with found.file as file:
+        assert file.read() == old
+    # Exactly the room is left that was there before.
+    assert len(_left(place, a=new, b=bad).files) == 2
+    assert "no room" in _left(place, a=PNG + b"one").refused
+
+
+def test_a_file_that_cannot_be_removed_after_an_error_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new, bad = PNG + b"new", PNG + b"bad"
+    place = Files(tmp_path / "files", Limits(job_bytes=2 * len(new)))
+    with monkeypatch.context() as broken:
+        _failing(broken, "replace", _sha(bad))
+        _failing(broken, "unlink", _sha(new))
+        assert _left(place, a=new, b=bad).refused
+    assert _stored(place) == {_sha(new)}
+    # It was returned by no call.
+    assert place.find(_sha(new)) is None
+    assert "no room" in _left(place, a=PNG + b"one", b=PNG + b"two").refused
+    assert len(_left(place, a=PNG + b"one").files) == 1
+
+
 def test_a_name_that_is_replaced_after_it_was_opened_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -652,6 +711,92 @@ def test_a_system_that_cannot_say_whether_all_have_ended_returns_no_files(studio
 def test_only_a_clear_answer_of_the_keeper_counts(last: str | None) -> None:
     assert REAL_IS_OVER("ended")
     assert not REAL_IS_OVER(last)
+
+
+def _ends_after(
+    seconds: float, timeout_s: float, scan_s: float, place: Path, patch: pytest.MonkeyPatch
+) -> tuple[int, str]:
+    """How a tool ended, if one look into its directory takes until ``scan_s`` after the timeout."""
+    scans: list[float] = []
+
+    def slow(_: Outbox, until: float) -> bool:
+        scans.append(until)
+        time.sleep(max(0.0, until - time.monotonic()) + scan_s)
+        return False
+
+    patch.setattr(Outbox, "is_too_full", slow)
+    outbox = Outbox(place, 10**6, 100)
+    with tempfile.TemporaryFile() as stdout:
+        program = start(("/bin/sleep", str(seconds)), stdout, None, None, outbox)
+        try:
+            return program.wait(timeout_s), outbox.problem
+        finally:
+            assert len(scans) == 1
+
+
+def test_a_tool_that_ended_in_time_is_not_punished_for_our_slow_look(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _ends_after(1, 4, 0.5, tmp_path, monkeypatch) == (0, "")
+
+
+def test_a_tool_that_ended_too_late_does_not_count_though_we_looked_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(StoppedError, match="no answer within 1 s"):
+        _ends_after(2, 1, 3, tmp_path, monkeypatch)
+
+
+def test_the_look_into_the_directory_ends_when_the_time_is_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a").touch()
+    (entry,) = os.scandir(tmp_path)
+
+    def endless(_: Path) -> Iterator[os.DirEntry[str]]:
+        for _ in range(3000):
+            time.sleep(0.01)
+            yield entry
+
+    monkeypatch.setattr(tool_files, "_entries", endless)
+    started = time.monotonic()
+    assert not Outbox(tmp_path, 0, 2000).is_too_full(started + 0.2)
+    assert time.monotonic() - started < 10
+
+
+def test_a_long_directory_is_not_read_to_its_end(tmp_path: Path) -> None:
+    (tmp_path / "d").mkdir()
+    for n in range(50):
+        (tmp_path / "d" / str(n)).touch()
+    read = tool_files._entries(tmp_path)
+    assert next(read).name == "d"
+    assert Outbox(tmp_path, 10**9, 50).is_too_full(math.inf)
+    assert not Outbox(tmp_path, 10**9, 51).is_too_full(math.inf)
+
+
+@pytest.mark.parametrize("line", ["", "code", "code 0", "code x 1.0", "ended", "code 0 1.0 2"])
+def test_a_report_that_nobody_can_read_is_no_code(line: str) -> None:
+    with pytest.raises(StoppedError, match="nobody saw how it ended"):
+        tool_files._how_it_ended(line)
+
+
+@pytest.mark.parametrize("ended", [1, 100])
+def test_the_keeper_looks_for_processes_once_for_all_that_have_ended(
+    ended: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # All of them have ended, one is still there until it is killed, and then nobody is.
+    left = [*range(1, ended + 1), 0, ended + 1]
+    looks: list[int] = []
+
+    def waitpid(*_: int) -> tuple[int, int]:
+        if not left:
+            raise ChildProcessError
+        return left.pop(0), 0
+
+    monkeypatch.setattr(tool_keeper.os, "waitpid", waitpid)
+    monkeypatch.setattr(tool_keeper, "children", lambda *_: looks.append(1) or [])
+    assert tool_keeper.end_all()
+    assert len(looks) == 1
 
 
 def test_a_tool_that_kills_its_keeper_returns_no_files(studio: Studio) -> None:

@@ -226,10 +226,22 @@ class Files:
                 if sum(self._kept.values()) + sum(new.values()) > self.limits.job_bytes:
                     msg = "this job has no room for more files"
                     raise _NotTakenError(msg)
-                for file in kept:
-                    Path(tmp, file.name).replace(self.place / file.digest)
+                try:
+                    for file in kept:
+                        Path(tmp, file.name).replace(self.place / file.digest)
+                except OSError:
+                    self._remove(new)
+                    raise
                 self._kept |= new
         return tuple(kept)
+
+    def _remove(self, new: dict[str, int]) -> None:
+        """What a call placed that then failed. What stays all the same still takes room."""
+        for digest, size in new.items():
+            try:
+                (self.place / digest).unlink(missing_ok=True)
+            except OSError:
+                self._kept[digest] = size
 
     def offer(self, returned: Returned) -> None:
         """Only once the call is on record."""
