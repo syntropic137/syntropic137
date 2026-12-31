@@ -37,7 +37,9 @@ if TYPE_CHECKING:
 
     from syn_recipe.evals.broker import Builder, Submission
     from syn_recipe.http_inputs import HttpInput
+    from syn_recipe.http_manifest import HttpOperation
     from syn_recipe.jobs.registry import Grant
+    from syn_recipe.manifest import Operation
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 # What a build says about its own cost. For the record, not for the agent.
@@ -254,10 +256,11 @@ class Desk:
             return (
                 f"{operation.name} is {operation.effects.value}, which the operator does not allow"
             )
-        free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
-        return self._misfit(operation.name, free, ask)
+        return self._misfit(operation, ask)
 
-    def _misfit(self, name: str, free: Mapping[str, ToolInput | HttpInput], ask: Ask) -> str:
+    def _misfit(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        name = operation.name
+        free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
         if {*ask.values} != set(free):
             takes = [_how_to_say(n, free[n]) for n in sorted(free)]
             return f"{name} takes exactly: {', '.join(takes) or 'nothing'}"

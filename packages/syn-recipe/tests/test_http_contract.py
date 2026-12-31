@@ -184,7 +184,7 @@ def test_any_other_path_is_refused(tmp_path: Path, path: str) -> None:
         (one("POST", json={"x": {"y": ["to {a}"]}}), "fills a whole"),
         (one("POST", json={"{a}": "{a}"}), "cannot be a name"),
         (one("POST", json={"x": [{"{a}": "{a}"}]}), "cannot be a name"),
-        (one("POST", json={"a": "{a}", "n": float("nan")}), "JSON"),
+        (one("POST", json={"a": "{a}", "n": float("nan")}), "not the same for every reader"),
         (one("GET", json={"a": "{a}"}), "a GET has no json"),
         (one("DELETE", json={"a": "{a}"}), "a DELETE has no json"),
         (one(query={"a": "{a}", "b": "{b}"}), "the same set"),
