@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,16 @@ class NoJudgementError(Exception):
     """The message says why, the kind of problem first. It is never turned into a score."""
 
 
-def _no_place(_: Path, __: Mapping[str, str]) -> Mapping[str, str]:
+# HOME, because the login of the coding plan is there. Every other variable stays here.
+VARIABLES = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ")
+
+
+def environment() -> dict[str, str]:
+    """What a judge's program gets."""
+    return {name: os.environ[name] for name in VARIABLES if name in os.environ}
+
+
+def _no_place(_: Path) -> Mapping[str, str]:
     return {}
 
 
@@ -32,10 +42,10 @@ class Cli:
     # All that it printed, the model that had to answer, and its throwaway home. Raises HookFailure
     # if it is no report.
     answer: Callable[[bytes, str, Path], str]
-    # Why this version may not judge with this environment, or empty.
-    objection: Callable[[str, Mapping[str, str]], str]
+    # Why this version may not judge on this machine, or empty.
+    objection: Callable[[str], str]
     # Prepares the throwaway home, and says which variables lead there.
-    settle: Callable[[Path, Mapping[str, str]], Mapping[str, str]] = _no_place
+    settle: Callable[[Path], Mapping[str, str]] = _no_place
 
 
 # --- Claude Code ------------------------------------------------------------------------
@@ -52,10 +62,10 @@ def _claude_argv(model: str, instructions: str) -> list[str]:
     ]
 
 
-def _claude_objection(_: str, env: Mapping[str, str]) -> str:
+def _claude_objection(_: str) -> str:
     argv = [str(harness.program(Harness.CLAUDE)), *logins.CLAUDE_STATUS]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
-        return logins.objection_to_claude(argv, env, Path(empty))
+        return logins.objection_to_claude(argv, environment(), Path(empty))
 
 
 def _claude_answer(raw: bytes, model: str, _: Path) -> str:
@@ -104,26 +114,26 @@ def _check_codex_model(model: str, home: Path) -> None:
         raise NoJudgementError(f"asked for {model}, ran {ran}")
 
 
-def _codex_login(env: Mapping[str, str]) -> Path:
-    return Path(env.get("HOME", "/")) / ".codex/auth.json"
+def _codex_login() -> Path:
+    return Path(os.environ.get("HOME", "/")) / ".codex/auth.json"
 
 
-def _codex_objection(version: str, env: Mapping[str, str]) -> str:
+def _codex_objection(version: str) -> str:
     if why := codex_flags.too_old(version):
         return why
-    login = _codex_login(env)
+    login = _codex_login()
     # It is not looked into: codex itself refuses any other login than that of a plan.
     return "" if login.is_file() else f"codex is not logged in: there is no {login}"
 
 
-def _codex_place(home: Path, env: Mapping[str, str]) -> Mapping[str, str]:
+def _codex_place(home: Path) -> Mapping[str, str]:
     """Nothing of the user's own but the login, so no AGENTS.md, settings or skills.
 
     A link and not a copy, because renewing a login ends the old one. Codex follows a link when it
     writes a renewed login, and removes only the link when it refuses one: ``storage_file.rs`` and
     ``storage.rs`` in ``login/src/auth``.
     """
-    (home / "auth.json").symlink_to(_codex_login(env).resolve())
+    (home / "auth.json").symlink_to(_codex_login().resolve())
     return {"HOME": str(home), "CODEX_HOME": str(home)}
 
 

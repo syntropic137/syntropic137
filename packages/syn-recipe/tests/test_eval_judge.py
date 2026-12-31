@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import judge as judge_module
+from syn_recipe.evals import judge_clis
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
@@ -1025,7 +1026,7 @@ def test_the_judge_has_no_tools_no_files_and_none_of_our_variables(
     assert "runner-secret" not in json.dumps(call)
     # Python and macOS add some of their own.
     added = {"LC_CTYPE", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
-    assert set(call["env"]) - added <= set(judge_module._VARIABLES)
+    assert set(call["env"]) - added <= set(judge_clis.VARIABLES)
 
 
 def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:

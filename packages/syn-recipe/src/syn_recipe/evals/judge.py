@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import harness
-from syn_recipe.evals.judge_clis import CLIS, NoJudgementError
+from syn_recipe.evals.judge_clis import CLIS, NoJudgementError, environment
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
     LONGEST_REASON,
@@ -83,9 +83,6 @@ def _shortened(text: str, most: int) -> str:
 
 # --- The vendors' programs ----------------------------------------------------------
 
-# HOME, because the login of the coding plan is there. Every other variable stays here.
-_VARIABLES = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ")
-
 
 def _refuse_api_keys() -> None:
     """None is handed over anyway. But who has one set may believe that it is used."""
@@ -112,17 +109,20 @@ def _refuse_another_version(judge: Judge) -> None:
         raise JudgeRefusedError(msg)
 
 
-def _env() -> dict[str, str]:
-    return {name: os.environ[name] for name in _VARIABLES if name in os.environ}
+@dataclass(frozen=True)
+class _Start:
+    argv: Sequence[str]
+    env: Mapping[str, str]
+    data: str
 
 
 def _ask(judge: Judge, request: _Request) -> str:
     """One answer from a new process, with a throwaway home for what it writes down."""
-    cli, env = CLIS[judge.harness], _env()
+    cli = CLIS[judge.harness]
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
-        env |= cli.settle(Path(home), env)
-        raw, code = _printed(argv, env, request.data)
+        env = environment() | dict(cli.settle(Path(home)))
+        raw, code = _printed(_Start(argv, env, request.data))
         try:
             answer = cli.answer(raw, judge.model, Path(home))
         except HookFailure as err:
@@ -133,19 +133,19 @@ def _ask(judge: Judge, request: _Request) -> str:
     return answer
 
 
-def _printed(argv: Sequence[str], env: Mapping[str, str], data: str) -> tuple[bytes, int]:
+def _printed(start: _Start) -> tuple[bytes, int]:
     """All that it printed in an empty directory, and how it ended."""
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty,
         tempfile.TemporaryFile() as given,
         tempfile.TemporaryFile() as said,
     ):
-        given.write(data.encode())
+        given.write(start.data.encode())
         given.seek(0)
         process = subprocess.Popen(
-            argv,
+            start.argv,
             cwd=empty,
-            env=env,
+            env=start.env,
             stdin=given,
             stdout=said,
             stderr=subprocess.DEVNULL,
@@ -591,7 +591,7 @@ def _runs(
 
 def _judge(which: Harness, model: str, pack: Pack) -> Judge:
     version = _version(which)
-    if why := CLIS[which].objection(version, _env()):
+    if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
     return Judge(
         harness=which,
