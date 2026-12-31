@@ -24,10 +24,17 @@ from test_resume_refuses_a_request_above_todays_ceiling import (  # pyright: ign
 from syn_api.routes.executions import commands
 from syn_api.routes.executions.resume import ResumeRequest, resume
 from syn_api.routes.workflows.commands import _build_phase_defs
-from syn_domain.contexts.orchestration import ProviderNotOfferedError
+from syn_domain.contexts.orchestration import (
+    ExecuteWorkflowHandler,
+    ProviderNotOfferedError,
+    UnsupportedOnAntigravityError,
+)
 from syn_domain.contexts.orchestration._shared.offered_providers import NOT_OFFERED_YET
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
+)
+from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
+    FallbackAgent,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.test_removed_provider_execution import (
     WORKFLOW_ID,
@@ -79,6 +86,16 @@ async def test_a_start_is_a_422_that_says_why(monkeypatch: pytest.MonkeyPatch) -
     assert _WHY in str(refused.detail)
 
 
+def test_a_mixed_phase_is_a_422_past_the_gate() -> None:
+    workflow = _rehydrate("codex")
+    fallback = FallbackAgent(provider=_AGY, model=_SLUG)
+    workflow._phases = [p.model_copy(update={"fallback_agent": fallback}) for p in workflow.phases]
+    with pytest.raises(HTTPException) as refused:
+        commands._check_phase_declarations(workflow)
+    assert refused.value.status_code == 422
+    assert "codex credential" in str(refused.value.detail)
+
+
 @pytest.mark.usefixtures("gate_open")
 async def test_past_the_gate_a_start_still_needs_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """The stored template names none, and there is no default to give it."""
@@ -92,12 +109,17 @@ async def test_past_the_gate_a_start_still_needs_a_model(monkeypatch: pytest.Mon
 
 @pytest.fixture
 def on_antigravity(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _Phase(triggers._Phase):
-        def __init__(self, phase_id: str, skill_name: str, recipe: str | None) -> None:
-            super().__init__(phase_id, skill_name, recipe)
-            self.provider = _AGY
+    """A stored phase that is valid but for the gate, behind the real declaration check."""
+    workflow = _rehydrate(_AGY)
+    workflow._phases = [p.model_copy(update={"model": _SLUG}) for p in workflow.phases]
+    real = ExecuteWorkflowHandler.__new__(ExecuteWorkflowHandler)
+    real._workflow_repo = triggers._Workflows(workflow)  # type: ignore[assignment]
 
-    monkeypatch.setattr(triggers, "_Phase", _Phase)
+    async def _validate(_self: object, workflow_id: str) -> None:
+        await real.validate_stored_declarations(workflow_id)
+
+    monkeypatch.setattr(triggers, "_Workflow", lambda _skill, _recipe: workflow)
+    monkeypatch.setattr(triggers._Handler, "validate_stored_declarations", _validate)
 
 
 @pytest.mark.usefixtures("on_antigravity")
@@ -175,7 +197,7 @@ async def test_a_resume_admitted_earlier_is_refused_when_it_would_start(
 # -- the API's create path ----------------------------------------------------
 
 
-def test_the_api_stores_such_a_phase_but_not_with_delegation() -> None:
+def test_the_api_stores_such_a_phase_but_not_what_it_cannot_honour() -> None:
     phase = {
         "phase_id": "review",
         "name": "Review",
@@ -189,3 +211,17 @@ def test_the_api_stores_such_a_phase_but_not_with_delegation() -> None:
     for permission in ("allow_delegation", "require_delegation"):
         with pytest.raises(DelegationNotSupportedError, match="review"):
             _build_phase_defs([{**phase, "allow_delegation": True, permission: True}])
+    with pytest.raises(UnsupportedOnAntigravityError, match="allowed_tools"):
+        _build_phase_defs([{**phase, "allowed_tools": ["Read"]}])
+    fallback = {"provider": "antigravity", "model": _SLUG}
+    with pytest.raises(UnsupportedOnAntigravityError, match="fallback_agent"):
+        _build_phase_defs([{**phase, "provider": "claude", "fallback_agent": fallback}])
+    with pytest.raises(UnsupportedOnAntigravityError, match="allowed_tools"):
+        _build_phase_defs([{**phase, "allowed_tools": ["Read"], "fallback_agent": fallback}])
+
+
+def test_what_the_api_accepts_for_codex_is_unchanged() -> None:
+    phase = {"phase_id": "p", "name": "P", "order": 1, "prompt_template": "x"}
+    tools = {"allowed_tools": ["Read"]}
+    _build_phase_defs([{**phase, **tools, "provider": "codex"}])
+    _build_phase_defs([{**phase, **tools, "fallback_agent": {"provider": "codex"}}])

@@ -6,6 +6,7 @@ production yet. They are tested here so that opening it connects tested code.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -13,11 +14,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from syn_domain.contexts.orchestration import AgentLaunch
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    UnsupportedOnAntigravityError,
+)
 from syn_domain.contexts.orchestration._shared.offered_providers import (
     NOT_OFFERED_YET,
     ProviderNotOfferedError,
     require_offered_providers,
 )
+from syn_domain.contexts.orchestration._shared.TodoValueObjects import TodoAction, TodoItem
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     AgentConfiguration,
     ExecutablePhase,
@@ -33,6 +38,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.errors import (
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.ExecuteWorkflowHandler import (
     _build_agent_config_from_phase,
+    _fallback_agent_config,
     validate_phase_declarations,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers import (
@@ -56,6 +62,8 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.test_removed_prov
     _make_handler,
     _rehydrate,
 )
+from syn_domain.contexts.orchestration.slices.start_resume import test_start_resume as resumes
+from syn_domain.testing.fake_agent_handler import FakeAgentExecutionHandler
 from syn_shared.agents import (
     ANTIGRAVITY_MODEL_SLUGS,
     AgentProvider,
@@ -115,6 +123,11 @@ def _executable(provider: str = _AGY, model: str | None = _SLUG) -> ExecutablePh
     )
 
 
+@pytest.fixture
+def gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(NOT_OFFERED_YET, _AGY)
+
+
 # -- the gate -----------------------------------------------------------------
 
 
@@ -124,9 +137,7 @@ def _executable(provider: str = _AGY, model: str | None = _SLUG) -> ExecutablePh
         pytest.param(_stored(), id="stored"),
         pytest.param(_executable(), id="pinned"),
         pytest.param(
-            _stored(
-                provider="claude", model=None, fallback_agent={"provider": _AGY, "model": _SLUG}
-            ),
+            _stored(fallback_agent={"provider": _AGY, "model": _SLUG}, provider="claude"),
             id="fallback",
         ),
     ],
@@ -158,9 +169,73 @@ async def test_the_execution_handler_refuses_before_a_run_exists() -> None:
     spies.workspace_service.create_workspace.assert_not_called()
 
 
+async def test_the_processor_refuses_before_a_run_is_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executions = resumes._Executions()
+    processor = resumes._processor(
+        executions, FakeAgentExecutionHandler.scripted(), resumes._Provisioned()
+    )
+    with pytest.raises(ProviderNotOfferedError):
+        await processor.run("wf", "Direct", [_executable()], {}, "exec-direct")
+    assert executions.streams == {}
+
+    # A resume that reaches the processor with a pinned antigravity phase.
+    pinned = [*resumes._pinned()[:2], replace(_executable(), phase_id="implement", order=3)]
+    with monkeypatch.context() as opened:
+        opened.delitem(NOT_OFFERED_YET, _AGY)
+        opened.setattr(resumes, "_pinned", lambda: pinned)
+        parent = await resumes._resumed(executions)
+    command = parent.resume_start_command()
+    with pytest.raises(ProviderNotOfferedError):
+        await processor.run_resume(command)
+    assert resumes.RESUME not in executions.streams
+
+
+async def _provision(phase: ExecutablePhase) -> MagicMock:
+    service = MagicMock()
+    handler = WorkspaceProvisionHandler(service, AsyncMock(), MagicMock())
+    todo = TodoItem(
+        execution_id="e", action=TodoAction.PROVISION_WORKSPACE, phase_id=phase.phase_id
+    )
+    try:
+        await handler.handle(todo, phase, "wf", "sess")
+    finally:
+        service.create_workspace.assert_not_called()
+    return service
+
+
+async def test_provisioning_refuses_before_a_workspace_exists() -> None:
+    with pytest.raises(ProviderNotOfferedError):
+        await _provision(_executable())
+
+
+# -- one workspace never holds antigravity and another agent ------------------
+
+
+@pytest.mark.parametrize("other", [AgentProvider.CODEX, AgentProvider.CLAUDE])
+@pytest.mark.parametrize("antigravity_first", [True, False])
+@pytest.mark.usefixtures("gate_open")
+async def test_antigravity_is_never_mixed_even_with_the_gate_open(
+    other: AgentProvider, antigravity_first: bool
+) -> None:
+    """Refused at a start and again before a credential is staged."""
+    agy = {"provider": _AGY, "model": _SLUG}
+    if antigravity_first:
+        stored = _stored(fallback_agent={"provider": other})
+        first, second = _executable(), _executable(other, None)
+    else:
+        stored = _stored(provider=other, model=None, fallback_agent=agy)
+        first, second = _executable(other, None), _executable()
+    with pytest.raises(UnsupportedOnAntigravityError, match=f"{other} credential"):
+        validate_phase_declarations(_workflow_of(stored))
+    with pytest.raises(UnsupportedOnAntigravityError, match=f"{other} credential"):
+        await _provision(replace(first, fallback_agent=second.agent_config))
+
+
 # -- what a stored phase may not declare --------------------------------------
 
-_TOOLS = UnsupportedToolPolicyForProviderError
+_TOOLS = UnsupportedOnAntigravityError
 _DELEGATION = DelegationNotSupportedError
 _MODEL = PhaseModelRequiredError
 
@@ -172,6 +247,7 @@ _MODEL = PhaseModelRequiredError
         pytest.param(_stored(allow_delegation=True), _DELEGATION, id="allow-delegation"),
         pytest.param(_stored(require_delegation=True), _DELEGATION, id="require-delegation"),
         pytest.param(_stored(model=None), _MODEL, id="no-model"),
+        pytest.param(_stored(fallback_agent={"provider": _AGY}), _MODEL, id="fallback-no-model"),
     ],
 )
 def test_a_stored_phase_it_cannot_honour_is_refused(
@@ -183,23 +259,17 @@ def test_a_stored_phase_it_cannot_honour_is_refused(
         _build_agent_config_from_phase(phase)
 
 
-def _with_fallback(model: str | None = _SLUG, **declared: object) -> PhaseDefinition:
-    fallback = {"provider": _AGY, "model": model}
-    return _stored(provider="claude", model=None, fallback_agent=fallback, **declared)
-
-
-@pytest.mark.parametrize(
-    ("phase", "error"),
-    [
-        pytest.param(_with_fallback(allowed_tools=("Read",)), _TOOLS, id="tool-list"),
-        pytest.param(_with_fallback(allow_delegation=True), _DELEGATION, id="allow-delegation"),
-        pytest.param(_with_fallback(require_delegation=True), _DELEGATION, id="require-delegation"),
-        pytest.param(_with_fallback(model=None), _MODEL, id="no-model"),
-    ],
-)
-def test_so_is_a_stored_fallback(phase: PhaseDefinition, error: type[Exception]) -> None:
-    with pytest.raises(error, match="review"):
-        validate_phase_declarations(_workflow_of(phase))
+def test_a_stored_claude_phase_with_a_codex_fallback_is_admitted_as_before() -> None:
+    """Its tool list is refused where it always was: when the fallback is built."""
+    phase = _stored(
+        provider="claude",
+        model=None,
+        allowed_tools=("Read",),
+        fallback_agent={"provider": "codex"},
+    )
+    validate_phase_declarations(_workflow_of(phase))
+    with pytest.raises(UnsupportedToolPolicyForProviderError):
+        _fallback_agent_config(phase, _build_agent_config_from_phase(phase))
 
 
 # -- the workspace ------------------------------------------------------------
@@ -239,6 +309,7 @@ async def test_the_agent_gets_no_claude_or_codex_credential(every_credential: li
     assert [c for c in every_credential if c in launched] == []
 
 
+@pytest.mark.usefixtures("gate_open")
 async def test_it_gets_the_instructions_themselves_not_an_import() -> None:
     files = await _provisioned_files(
         {_REPO_AGENTS: "RULE_7c1d\n"}, agent=AgentConfiguration(provider=_AGY, model=_SLUG)
@@ -246,16 +317,6 @@ async def test_it_gets_the_instructions_themselves_not_an_import() -> None:
     assert "RULE_7c1d" in files["AGENTS.md"]
     assert "RULE_7c1d" not in files["CLAUDE.md"]
     assert _CODEX_GLOBAL not in files
-
-
-async def test_beside_codex_each_gets_them_where_it_can_read_them() -> None:
-    files = await _provisioned_files(
-        {_REPO_AGENTS: "RULE_7c1d\n"},
-        agent=AgentConfiguration(provider=AgentProvider.CODEX),
-        fallback=AgentConfiguration(provider=_AGY, model=_SLUG),
-    )
-    assert "RULE_7c1d" in files["AGENTS.md"]
-    assert "RULE_7c1d" in files[_CODEX_GLOBAL]
 
 
 # -- the stream ---------------------------------------------------------------

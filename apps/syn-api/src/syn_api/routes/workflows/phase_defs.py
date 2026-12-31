@@ -16,7 +16,6 @@ from syn_shared.agents import (
     require_enforceable_cost_limit,
     require_runnable_sandbox,
 )
-from syn_shared.delegation import require_delegation_support
 from syn_shared.platform_access import PlatformScope
 
 if TYPE_CHECKING:
@@ -195,6 +194,18 @@ def _command_steps(declared: object) -> tuple[CommandStep, ...]:
     return tuple(CommandStep.model_validate(step) for step in declared)
 
 
+def _require_its_providers_can_honour(phase: PhaseDefinition) -> None:
+    """Raise if the phase asks for what its provider, or its fallback's, cannot do."""
+    from syn_domain.contexts.orchestration import require_antigravity_can_honour
+
+    for agent in (phase, phase.fallback_agent):
+        if agent is not None:
+            require_enforceable_cost_limit(
+                agent.provider, phase.max_cost_usd, phase_id=phase.phase_id
+            )
+    require_antigravity_can_honour(phase)
+
+
 def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefinition]:
     from syn_domain.contexts.orchestration import (
         PhaseDefinition,
@@ -283,11 +294,7 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         for d in defs:
             require_consistent_phase_kind(d)
             require_servable_recipe(d)
-            fallback = (d.fallback_agent.provider,) if d.fallback_agent is not None else ()
-            for provider in (d.provider, *fallback):
-                require_enforceable_cost_limit(provider, d.max_cost_usd, phase_id=d.phase_id)
-                if d.allow_delegation or d.require_delegation:
-                    require_delegation_support(provider, phase_id=d.phase_id)
+            _require_its_providers_can_honour(d)
         return defs
     return [
         PhaseDefinition(

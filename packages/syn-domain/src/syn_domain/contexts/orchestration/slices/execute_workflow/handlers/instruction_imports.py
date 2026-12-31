@@ -203,18 +203,17 @@ async def instruction_files(
     """The files that give every agent that may run here the repos' instructions.
 
     ``context`` is the @-import form, right for an agent that expands it. Codex
-    gets the content in its global file (``install_codex_instructions``). Any
-    other agent in ``inline_for`` has no such place that we know of, so it gets
-    the content in /workspace/AGENTS.md itself; a codex beside it then reads it
-    twice, which is better than one of them not at all. That ``agy`` reads
-    AGENTS.md is NOT MEASURED.
+    gets the content in its global file (``install_codex_instructions``).
+    Antigravity, which never shares a phase with another provider, gets it in
+    /workspace/AGENTS.md itself. That ``agy`` reads that file is NOT MEASURED.
     """
     agents_md = context
     files = [("CLAUDE.md", context)]
     if inline_for:
         inlined = await inline_instruction_files(workspace, imports, notice=notice)
-        agents_md = CODEX_POINTER if inline_for == {AgentProvider.CODEX} else inlined
+        agents_md = inlined
         if AgentProvider.CODEX in inline_for:
+            agents_md = CODEX_POINTER
             files.append((CODEX_INSTRUCTIONS_STAGED, inlined))
     return [(name, text.encode()) for name, text in (("AGENTS.md", agents_md), *files)]
 

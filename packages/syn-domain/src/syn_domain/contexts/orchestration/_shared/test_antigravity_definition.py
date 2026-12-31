@@ -32,7 +32,6 @@ def test_it_is_stored_and_read_back_as_itself() -> None:
     assert (replayed.provider, replayed.model) == (AgentProvider.ANTIGRAVITY, _SLUG)
 
 
-@pytest.mark.parametrize("as_fallback", [False, True])
 @pytest.mark.parametrize(
     ("tools", "allow", "require", "why"),
     [
@@ -42,13 +41,22 @@ def test_it_is_stored_and_read_back_as_itself() -> None:
     ],
 )
 def test_what_it_cannot_honour_is_refused(
-    as_fallback: bool, tools: list[str], allow: bool, require: bool, why: str
+    tools: list[str], allow: bool, require: bool, why: str
 ) -> None:
-    primary = _CLAUDE if as_fallback else _AGY
-    agent = {**primary, "allow_delegation": allow, "require_delegation": require}
+    agent = {**_AGY, "allow_delegation": allow, "require_delegation": require}
     with pytest.raises(ValidationError, match=why) as refused:
-        _phase(agent=agent, allowed_tools=tools, fallback_agent=_AGY if as_fallback else None)
+        _phase(agent=agent, allowed_tools=tools)
     assert "antigravity" in str(refused.value)
+
+
+@pytest.mark.parametrize("other", ["codex", "claude"])
+def test_it_is_not_combined_with_another_provider(other: str) -> None:
+    for agent, fallback in ((_AGY, {"provider": other}), ({"provider": other}, _AGY)):
+        with pytest.raises(ValidationError, match=f"could read the {other} credential"):
+            _phase(agent=agent, fallback_agent=fallback)
+    with pytest.raises(ValidationError, match="could read the claude credential"):
+        _phase(fallback_agent=_AGY)
+    _phase(agent=_AGY, fallback_agent=_AGY)
 
 
 @pytest.mark.parametrize("model", [None, ModelAlias.OPUS.value])

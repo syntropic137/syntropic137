@@ -23,6 +23,9 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    require_unmixed_antigravity,
+)
 from syn_domain.contexts.orchestration._shared.claude_plugin_ref import (
     ClaudePluginRef,  # noqa: TC001 - needed at runtime for Pydantic field validation
 )
@@ -662,6 +665,13 @@ class PhaseYamlDefinition(BaseModel):
         """Refuse ``max_cost_usd`` on a provider that cannot be stopped by it (#1376)."""
         for provider in self._declared_providers():
             require_enforceable_cost_limit(provider, self.max_cost_usd, phase_id=self.id)
+        return self
+
+    @model_validator(mode="after")
+    def validate_antigravity_is_not_mixed(self) -> PhaseYamlDefinition:
+        """Refuse a phase whose two agents would show antigravity another's credential."""
+        own, *fallback = self._declared_providers()
+        require_unmixed_antigravity(own, fallback[0] if fallback else None, phase_id=self.id)
         return self
 
     @model_validator(mode="after")

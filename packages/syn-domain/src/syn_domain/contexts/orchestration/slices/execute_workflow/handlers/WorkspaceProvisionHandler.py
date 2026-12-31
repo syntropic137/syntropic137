@@ -20,7 +20,11 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    require_unmixed_antigravity,
+)
 from syn_domain.contexts.orchestration._shared.command_phase import PhaseKind
+from syn_domain.contexts.orchestration._shared.offered_providers import require_offered_providers
 from syn_domain.contexts.orchestration._shared.skill_errors import SkillInstallFailed
 from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
     ExecutablePhase,
@@ -399,6 +403,12 @@ class WorkspaceProvisionHandler:
                 ``eval`` phase's platform token can write (#1744).
         """
         assert todo.phase_id is not None
+        # Before any workspace or credential exists, whoever called.
+        require_offered_providers([phase])
+        if phase.fallback_agent is not None:
+            require_unmixed_antigravity(
+                phase.agent_config.provider, phase.fallback_agent.provider, phase_id=phase.phase_id
+            )
 
         outputs = phase_outputs if phase_outputs is not None else PhaseOutputCache()
         effective_repos = repos or []

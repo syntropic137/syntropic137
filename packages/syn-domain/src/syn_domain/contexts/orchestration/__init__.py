@@ -12,6 +12,10 @@ Usage:
     )
 """
 
+from syn_domain.contexts.orchestration._shared.antigravity_phase import (
+    UnsupportedOnAntigravityError,
+    require_antigravity_can_honour,
+)
 from syn_domain.contexts.orchestration._shared.claude_plugin_errors import (
     ClaudePluginError,
     ClaudePluginInvalidName,
@@ -652,6 +656,7 @@ __all__ = [
     "TriggerDispatchStreakCheck",
     "UnservableRecipeError",
     "UnsupportedExecutionTypeError",
+    "UnsupportedOnAntigravityError",
     "UnsupportedToolPolicyForProviderError",
     "UpdateEvalHandler",
     "UpdatePhasePromptCommand",
@@ -711,6 +716,7 @@ __all__ = [
     "render_workspace_prompt",
     "replays_generic",
     "repository_key",
+    "require_antigravity_can_honour",
     "require_consistent_phase_kind",
     "require_memory_within_cap",
     "require_offered_providers",
