@@ -243,16 +243,22 @@ _SECRET_TEXT = tuple(
         r"(?<=://)[^/\s@]+(?=@)",
         # The value is only looked at: it can be the name in front of the next one.
         r"((?:bearer|basic)[ \t]+)(?=(\S+))",
-        # If what follows a name ends with the same name, the secret is what follows that.
-        r"authorization:[ \t]*(?:(?:\S+[ \t]+)?\S*authorization:[ \t]+)*\S+(?:[ \t]+\S+)?",
-        r"\bpassword[ \t]*[:=][ \t]*(?:\S*password[ \t]*[:=][ \t]+)*\S+",
-        r"-(?:key|token):[ \t]*(?:\S*-(?:key|token):[ \t]+)*\S+",
         r"\b[a-z0-9_]*(?:_token|_secret|_password|_key)=\S+",
         # In the query of a URL: from the start of the name on, which is after "&" or the first "?".
         # Looked for once in each word, or a long run of "?" would be read again for each of them.
         # The value is only looked at: another URL can begin in it, right after a quote.
         r"((?<=&)|(?<![^=&\s])[^=&?\s]*\?)"
         r"[^=&\s]*(?:token|key|secret|sig|signature|password|credential)=(?=([^&\s\"']+))",
+    )
+)
+
+# A name with a secret after it. What follows can be such a name again, so each is found by itself.
+_SECRET_AFTER = tuple(
+    (re.compile(name, re.IGNORECASE), re.compile(value))
+    for name, value in (
+        (r"authorization:[ \t]*", r"(\S+)(?:[ \t]+\S+)?"),
+        (r"\bpassword[ \t]*[:=][ \t]*", r"(\S+)"),
+        (r"-(?:key|token):[ \t]*", r"(\S+)"),
     )
 )
 
@@ -392,12 +398,25 @@ def without(values: set[str], text: str) -> str:
     text = printable(text)
     text = _cut(text, [_places(text, value) for value in values])
     # Each rule by itself: what one removes can be how another one finds a secret.
-    return _cut(text, [_matches(text, rule) for rule in _SECRET_TEXT])
+    found = [_matches(text, rule) for rule in _SECRET_TEXT]
+    return _cut(text, found + [_named(text, *rule) for rule in _SECRET_AFTER])
 
 
 def _matches(text: str, rule: re.Pattern[str]) -> Iterator[tuple[int, int]]:
     for match in rule.finditer(text):
         yield match.end(1) if rule.groups else match.start(), match.end(rule.groups)
+
+
+def _named(text: str, name: re.Pattern[str], value: re.Pattern[str]) -> Iterator[tuple[int, int]]:
+    word = stop = 0
+    for match in name.finditer(text):
+        # Names in one word have the same end. It is looked for once, as there can be a million.
+        if match.end() >= word:
+            follows = value.match(text, match.end())
+            if follows is None:
+                continue
+            word, stop = follows.end(1), follows.end()
+        yield match.start(), stop
 
 
 def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
