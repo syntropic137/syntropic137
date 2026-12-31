@@ -56,7 +56,8 @@ class Attempt:
 
     # By the monotonic clock. The time that the contract gives begins here.
     started: float
-    # Set right before the first byte. Until then nobody can have seen the request.
+    # Set when the broker begins to send. Until then nobody can have seen the request. From then on
+    # some of it may have left, also if the first write fails.
     is_sent: bool = False
 
 
@@ -190,6 +191,9 @@ def call_http(
 
     ``starting`` is held until the request is sent, and raises if it may not be. It gets the end of
     the whole call, by the monotonic clock, and raises TimeoutError if it has to wait longer.
+
+    The call ends when the whole answer is here. What is known then stays true, however long our own
+    work on it takes, so the time is not looked at again.
     """
 
     def result(

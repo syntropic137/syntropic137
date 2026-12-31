@@ -14,9 +14,10 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
     from io import BufferedIOBase
 
-_LENGTH = re.compile(r"[0-9]{1,18}")
+# Zeros in front mean nothing, and they do not count towards the most digits.
+_LENGTH = re.compile(r"0*([0-9]{1,18})")
 # Of a chunk. An extension after it means nothing to us.
-_SIZE = re.compile(rb"([0-9A-Fa-f]{1,15})[ \t]*(;.*)?")
+_SIZE = re.compile(rb"0*([0-9A-Fa-f]{1,15})[ \t]*(;.*)?")
 _LONGEST_LINE = 64 * 1024
 _MOST_TRAILERS = 100
 
@@ -35,10 +36,11 @@ def read_whole(response: HTTPResponse, longest: int) -> bytes:
         return _chunks(response.fp, longest)
     # Two different lengths are one text with a comma here, and so no number.
     length = response.getheader("Content-Length", "").strip()
-    if not _LENGTH.fullmatch(length):
+    match = _LENGTH.fullmatch(length)
+    if match is None:
         msg = "the answer does not say how long it is"
         raise NotWholeError(msg)
-    return _exactly(response.fp, _allowed(int(length), longest))
+    return _exactly(response.fp, _allowed(int(match[1]), longest))
 
 
 def _allowed(size: int, longest: int) -> int:
@@ -55,7 +57,8 @@ def _chunks(source: BufferedIOBase, longest: int) -> bytes:
         if _line(source):
             msg = "a chunk of the answer is longer than it says"
             raise NotWholeError(msg)
-    for _ in range(_MOST_TRAILERS):
+    # One more, for the empty line.
+    for _ in range(_MOST_TRAILERS + 1):
         if not _line(source):
             return bytes(body)
     msg = "the answer has too many trailers"

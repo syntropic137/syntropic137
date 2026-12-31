@@ -113,7 +113,8 @@ tool issues list page:=2 closed:=true   # := for a number, true or false; = is a
   `/run/syn-tool-broker/broker.sock`, or where `--connectors` says. The answer of the API is
   under `data.body`.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
-  could not be read, with what the build cost, and for `protocol: http` with the `status`, and with the inputs only if something was sent.
+  could not be read, with what the build cost, and for `protocol: http` with the `status`, and with
+  the inputs from the moment the broker begins to send.
   **`job.json`** has the final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.

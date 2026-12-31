@@ -246,6 +246,7 @@ class Desk:
             if is_known:
                 kept["operation"] = ask.operation
             if is_sent:
+                # Whoever has to look what became of it needs them.
                 kept["inputs"] = ask.values
             return kept
         if not is_accepted:

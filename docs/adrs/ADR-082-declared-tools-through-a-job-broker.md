@@ -154,7 +154,7 @@ for an input, next to `path` and `json`.
   An operation may also take nothing.
 - **What the contract does not list is no verdict.** Another status, or an answer that is not one
   JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
-  A timeout or a broken connection is `unknown` too, once a byte was sent: the service may
+  A timeout or a broken connection is `unknown` too, once the broker began to send: the service may
   have acted, and the advice is to look first.
 - **An answer has to be whole.** It has a length that is reached, or chunks up to the empty line
   after the last one. The broker checks that itself, because Python's client does not. Without
@@ -166,8 +166,11 @@ for an input, next to `path` and `json`.
 - **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
   proxy variable is read. A compressed answer and one over 4 MiB are not accepted.
 - **One deadline for the whole call.** It begins when the broker takes the call, and waiting for
-  other calls to start counts. If it is over before a byte was sent, the call is `refused` with
-  `retry: after-change`: nothing happened, the request is not wrong, and it can be asked again.
+  other calls to start counts. If it is over before the broker begins to send, the call is `refused`
+  with `retry: after-change`: nothing happened, the request is not wrong, and it can be asked again.
+  The call ends when the whole answer has arrived. A whole answer that arrived in time keeps its
+  class, even if the broker's own work on it afterwards is slow. Calling a change `unknown` that is
+  known to be done would lose the truth. An answer whose last byte comes too late is `unknown`.
 - **The contract says if a credential is added**, and the connector refuses if that is not so
   (ADR-080 D9). Recipe and registry have to agree on the JSON too: `false` is not `0`, and `1` is
   not `1.0`.
@@ -182,8 +185,9 @@ for an input, next to `path` and `json`.
   `012` or `0b11`, and so is a tag: write it in quotes, or as a plain number. The file of a program is read as before.
 - **It proves nothing about the files.** Only `binds: none` is allowed.
 - The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`. It has the
-  inputs only if something was sent. Else it has the tool and the operation, and an operation that the
-  contract does not have is left out, because it is only the agent's text.
+  inputs from the moment the broker begins to send, also if that fails: something may have left, and
+  whoever looks what became of it needs them. Before that it has only the tool and the operation, and
+  an operation that the contract does not have is left out, because it is only the agent's text.
 
 ## The first tool: a build service and its cache
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from test_http_contract import described
@@ -38,6 +40,12 @@ pytestmark = pytest.mark.unit
 __all__ = ["service", "setup"]  # the fixtures
 
 CHUNKS = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+PRIVATE = "private words"
+FINE: JsonObject = {"id": "7", "text": PRIVATE}
+KEPT = {"tool": "issues", "operation": "comment"}
+# What the service says if a test does not change that.
+BODY: JsonObject = {"found": []}
 
 # --- where an answer ends -----------------------------------------------------
 
@@ -93,6 +101,19 @@ def test_an_answer_that_is_cut_off_anywhere_is_unknown(service: Service, whole: 
 )
 def test_an_end_that_is_not_clear_is_unknown(service: Service, raw: bytes) -> None:
     assert _says(service, raw) == ("unknown", "inspect-first")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Length: " + b"0" * 5000 + b"2\r\n\r\n{}",
+        CHUNKS + b"0" * 5000 + b"2\r\n{}\r\n" + b"0" * 5000 + b"\r\n\r\n",
+        CHUNKS + b"2\r\n{}\r\n0\r\n" + b"X: a\r\n" * 100 + b"\r\n",
+    ],
+    ids=["length", "chunks", "trailers"],
+)
+def test_an_unusual_end_that_is_clear_counts(service: Service, raw: bytes) -> None:
+    assert _says(service, raw) == ("pass", "never")
 
 
 # --- when a call is over ------------------------------------------------------
@@ -159,11 +180,52 @@ def test_every_step_counts(
     is_refused_in_time(setup, service, desk)
 
 
-# --- what is kept -------------------------------------------------------------
+def _slow_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = http_call.parse_json
 
-PRIVATE = "private words"
-FINE: JsonObject = {"id": "7", "text": PRIVATE}
-KEPT = {"tool": "issues", "operation": "comment"}
+    def late(raw: bytes, what: str) -> JsonValue:
+        time.sleep(1.1)
+        return real(raw, what)
+
+    monkeypatch.setattr(http_call, "parse_json", late)
+
+
+def _slow_second_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits = iter([0, 1.1])
+    monkeypatch.setattr(Grant, "check", lambda _: time.sleep(next(waits)))
+
+
+@pytest.mark.parametrize("slow", [_slow_parsing, _slow_second_check])
+def test_an_answer_in_time_keeps_its_class_if_our_own_work_is_slow(
+    setup: HttpSetup,
+    service: Service,
+    monkeypatch: pytest.MonkeyPatch,
+    slow: Callable[[pytest.MonkeyPatch], None],
+) -> None:
+    """The change is known to be done."""
+    setup.describe(described(timeout_s=1))
+    setup.sign(allows=["mutating"])
+    desk = desk_of(setup, service)
+    slow(monkeypatch)
+    said, record = comment(desk, FINE)
+    assert (said["outcome"], said["retry"], said["data"]) == ("pass", "never", {"body": BODY})
+    assert cast("float", record["seconds"]) > 1
+
+
+def test_an_answer_whose_last_byte_is_late_is_unknown(setup: HttpSetup, service: Service) -> None:
+    def say(to: BaseHTTPRequestHandler) -> None:
+        to.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}")
+        time.sleep(1.3)
+        to.wfile.write(b" ")
+
+    service.say = say
+    setup.describe(described(timeout_s=1))
+    setup.sign(allows=["mutating"])
+    said, _ = comment(desk_of(setup, service), FINE)
+    assert (said["outcome"], said["retry"]) == ("unknown", "inspect-first")
+
+
+# --- what is kept -------------------------------------------------------------
 
 
 def _of_the_request(record: JsonObject) -> JsonObject:
@@ -278,6 +340,24 @@ def test_what_was_sent_is_kept(
     service.say = say
     _, record = comment(desk_of(setup, service), FINE)
     assert record["outcome"] == outcome
+    assert _of_the_request(record) == KEPT | {"inputs": FINE}
+
+
+def test_inputs_are_kept_if_the_first_write_fails(
+    setup: HttpSetup, service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From when the broker begins to send, nobody can say that nothing has left."""
+
+    def connect(self: http_call._Socket, _: str) -> None:
+        ours, theirs = socket.socketpair()
+        os.dup2(ours.fileno(), self.fileno())
+        ours.close()
+        theirs.close()
+
+    monkeypatch.setattr(http_call._Socket, "connect", connect)
+    setup.sign(allows=["mutating"])
+    said, record = comment(desk_of(setup, service), FINE)
+    assert (said["outcome"], said["retry"]) == ("unknown", "inspect-first")
     assert _of_the_request(record) == KEPT | {"inputs": FINE}
 
 
