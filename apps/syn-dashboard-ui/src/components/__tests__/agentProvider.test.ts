@@ -29,5 +29,6 @@ describe('agentProviderLabel', () => {
   it('still names the known providers', () => {
     expect(agentProviderLabel('claude')).toBe('Claude')
     expect(agentProviderLabel('codex')).toBe('Codex')
+    expect(agentProviderLabel('antigravity')).toBe('Antigravity')
   })
 })

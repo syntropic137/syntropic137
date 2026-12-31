@@ -174,6 +174,9 @@ describe('detail', () => {
     expect(phaseHarness(phase({ model: null, requested_model: 'gpt-5.6-sol' }))).toBe('codex')
     expect(phaseHarness(phase({ model: 'gpt-5', pinned_at_start: { provider: 'claude' } }))).toBe('claude')
     expect(phaseHarness(phase({ model: null, requested_model: null }))).toBe('')
+    const agy = phase({ model: null, requested_model: 'gemini-4-neon-high', pinned_at_start: { provider: 'antigravity' } })
+    expect(phaseHarness(agy)).toBe('antigravity')
+    expect(phaseModelChip(agy)).toBe('Antigravity · gemini-4-neon-high requested')
   })
 
   it('reads the kit from start pins', () => {

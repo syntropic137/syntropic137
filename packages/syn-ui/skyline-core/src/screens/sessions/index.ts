@@ -354,7 +354,7 @@ export function agentKind(provider: string | null | undefined): 'claude' | 'code
   return 'other'
 }
 
-const PROVIDER_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', anthropic: 'Claude', openai: 'Codex' }
+const PROVIDER_LABEL: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', anthropic: 'Claude', openai: 'Codex' }
 
 export const MODEL_NOT_REPORTED = 'model not reported'
 

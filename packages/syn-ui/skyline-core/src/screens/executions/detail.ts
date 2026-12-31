@@ -106,9 +106,10 @@ export function timelineCaption(phases: readonly PhaseLike[]): string | null {
 }
 
 /** "claude" / "codex" from a model id or provider. */
-export function agentOf(value: string | null | undefined): 'Claude' | 'Codex' | null {
+export function agentOf(value: string | null | undefined): 'Claude' | 'Codex' | 'Antigravity' | null {
   if (!value) return null
   const v = value.toLowerCase()
+  if (v === 'antigravity') return 'Antigravity'
   if (v.includes('claude') || v.includes('anthropic') || ['haiku', 'sonnet', 'opus'].some((k) => v.includes(k))) return 'Claude'
   if (v.includes('codex') || v.includes('gpt') || v.includes('openai')) return 'Codex'
   return null
@@ -130,7 +131,7 @@ export function phaseModelChip(p: PhaseLike): string {
   return p.model_display && !/^unknown\b/i.test(p.model_display) ? p.model_display : 'model not reported'
 }
 
-/** The phase's harness for its HarnessChip ("claude", "codex"): the pinned provider, else the observed or requested model; "" when unknown. */
+/** The phase's harness for its HarnessChip ("claude", "codex", "antigravity"): the pinned provider, else the observed or requested model; "" when unknown. */
 export function phaseHarness(p: PhaseLike): string {
   const agent = agentOf(p.pinned_at_start?.provider) ?? agentOf(p.model ?? p.requested_model ?? p.pinned_at_start?.requested_model)
   return agent?.toLowerCase() ?? ''

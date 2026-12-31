@@ -10,6 +10,7 @@
 export const AGENT_PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   codex: 'Codex',
+  antigravity: 'Antigravity',
 }
 
 export function agentProviderLabel(provider: string | null): string | null {
