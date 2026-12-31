@@ -1013,8 +1013,8 @@ def test_a_job_with_an_incomplete_report_grades_nothing_later(
         grading.read_report(result, "a test")
 
     with pytest.raises(NoVerdictError, match="did not list the tests"):
-        builder._checked(bare, "c", "pkg", keep)
-    checked = builder._checked(bare, "c", "pkg", None)
+        builder._checked(bare, "c", (("package", "pkg"),), keep)
+    checked = builder._checked(bare, "c", (("package", "pkg"),), None)
     assert (checked.outcome, checked.retry) == (ExitClass.NO_VERDICT, Retry.INSPECT_FIRST)
 
 
