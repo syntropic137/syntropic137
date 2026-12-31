@@ -25,7 +25,12 @@ GOOD = {"repo": "octo/repo", "sha": SHA, "package": "core"}
 FAKE_BS = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-_, remote, operation, _, store, target, package = sys.argv
+if sys.argv[1:] == ["remote", "--help"]:
+    print("usage: bs remote test|build [--store <dir>] " + os.environ["FAKE_PLACES"], file=sys.stderr)
+    sys.exit(2)
+with open(os.environ["FAKE_ASKED"], "a") as asked:
+    print(*sys.argv[1:], file=asked)
+_, remote, operation, _, place, _, store, target, package = sys.argv
 print("test two ... FAILED")
 code = int(os.environ["FAKE_EXIT"])
 repo, _, commit = target.rpartition("@")
@@ -65,6 +70,9 @@ def build_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tool:
     fake.write_text(FAKE_BS)
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_PLACES", "[--place any|near|not-near] [--base <sha>]")
+    monkeypatch.setenv("FAKE_ASKED", str(tmp_path / "asked"))
+    monkeypatch.setenv("BS_PLACE", "not-near")
     return load_recipe(EXAMPLE).tool("build-service")
 
 
@@ -90,6 +98,53 @@ def test_the_exit_code_says_what_happened(
     result = call(build_service, "test", GOOD)
     assert (result.outcome, result.retry, result.exit_code) == (outcome, retry, exit_code)
     assert result.contract == "example.build-service@1.0.0"
+
+
+@pytest.mark.parametrize("operation", ["test", "test-report", "build", "check", "clippy", "doc"])
+def test_every_build_asks_for_the_place_of_the_operator(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    result = call(build_service, operation, GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "not-near")
+    (asked,) = (tmp_path / "asked").read_text().splitlines()
+    assert asked.split()[2:4] == ["--place", "not-near"]
+
+
+@pytest.mark.parametrize(
+    ("place", "places", "why"),
+    [
+        (None, "[--place any|near]", "has not said"),
+        ("", "[--place any|near]", "has not said"),
+        ("far", "[--place any|near]", "no place that this bs knows"),
+        ("any|near", "[--place any|near]", "no place that this bs knows"),
+        ("--follow", "[--place any|near]", "no place that this bs knows"),
+        # An older client.
+        ("any", "[--base <sha>]", "lists no --place"),
+    ],
+)
+def test_without_a_place_that_bs_knows_nothing_is_built(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    place: str | None,
+    places: str,
+    why: str,
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", places)
+    if place is None:
+        monkeypatch.delenv("BS_PLACE")
+    else:
+        monkeypatch.setenv("BS_PLACE", place)
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.exit_code) == (ExitClass.REFUSED, 2)
+    assert why in str(result.data["reason"])
+    # The operator sees the possible places. They can name machines, so the agent does not.
+    assert "refused: " in capfd.readouterr().err
+    assert "near" not in str(result.data)
+    assert not (tmp_path / "asked").exists()
 
 
 def test_a_failure_carries_what_the_agent_needs_to_fix_it(

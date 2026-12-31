@@ -57,7 +57,7 @@ passed = "good" in Path("value.txt").read_text()
 print(json.dumps({{
     "outcome": "PASS" if passed else "BUILD_FAIL", "repo": repo, "commit": sha,
     "packages": [package], "job_id": f"job-{{len(turn.read_text())}}",
-    "build_secs": 1.5, "crates_compiled": 7, "log_tail": " ".join(sorted(os.environ)),
+    "build_secs": 1.5, "crates_compiled": 7, "place": "near", "log_tail": " ".join(sorted(os.environ)),
 }}))
 sys.exit(0 if passed else 1)
 """
@@ -189,7 +189,7 @@ def test_every_call_is_one_record_with_its_cost(setup: Setup) -> None:
     run(setup.order(script))
     real, refused = setup.calls()
     assert (real["operation"], real["inputs"]) == ("test", {"package": "core"})
-    assert (real["build_secs"], real["crates_compiled"]) == (1.5, 7)
+    assert (real["build_secs"], real["crates_compiled"], real["place"]) == (1.5, 7, "near")
     assert (real["outcome"], real["build_job"]) == ("fail", "job-1")
     # What it cost is not for the agent, and what the agent made up is not for the record.
     assert "crates_compiled" not in json.dumps(setup.said())

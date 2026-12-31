@@ -36,8 +36,9 @@ if TYPE_CHECKING:
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
-# What a build says about its own cost. For the record, not for the agent.
-_COST = ("build_secs", "crates_compiled")
+# What a build says about its own cost, and where it was asked to run. For the record, not for the
+# agent.
+_COST = ("build_secs", "crates_compiled", "place")
 # An answer that is nested deeper than this is cut there.
 _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
