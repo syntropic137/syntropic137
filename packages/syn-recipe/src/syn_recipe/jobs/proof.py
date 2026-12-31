@@ -131,7 +131,7 @@ class Claim(Loose):
     # Words for people, which nobody confirms, so they are not repeated.
     detail: str = Field(exclude=True)
     tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    # Where the operator let it run. Records from before that have none.
+    # Where the operator let it run, not where it ran. Records from before that have none.
     place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
@@ -218,7 +218,7 @@ def judge(checks: tuple[Check, ...]) -> Verdict:
     found = {one.verdict for one in checks}
     if Verdict.CONTRADICTED in found:
         return Verdict.CONTRADICTED
-    is_complete = {one.field for one in checks} == NEEDED
+    is_complete = {one.field for one in checks} >= NEEDED
     return Verdict.PROVEN if is_complete and found == {Verdict.PROVEN} else Verdict.UNPROVEN
 
 
@@ -376,7 +376,19 @@ def compare(claim: Claim, evidence: Evidence, job: BuildJob) -> tuple[Check, ...
         _cost(claim, result),
         _time(claim, result),
         _attempt(job, result),
+        *_place(claim, job, result),
     )
+
+
+def _place(claim: Claim, job: BuildJob, result: BuildResult) -> tuple[Check, ...]:
+    """Only if both sides name one. It is not needed, because the service names none today."""
+    if claim.place is None:
+        return ()
+    said = [place for place in (job.place, result.place) if place is not None]
+    compared = _compare("place", claim.place, *said)
+    # That the worker alone says the same is nothing to show.
+    is_worth_saying = job.place is not None or compared.verdict is not Verdict.PROVEN
+    return (compared,) if is_worth_saying else ()
 
 
 def _attempt(job: BuildJob, result: BuildResult) -> Check:
@@ -619,7 +631,17 @@ def in_words(proof: JobProof) -> str:
         about = f"{claim.operation} {claim.inputs.package}: {claim.outcome}" if claim else ""
         said.append(f"  line {call.line}: {call.verdict}  {about}".rstrip())
         said += [f"    {one.field}: {one.verdict}, {one.why}" for one in call.checks if one.why]
+        if claim:
+            said.append(f"    {_asked_for(claim, call.checks)}")
     return "\n".join(said)
+
+
+def _asked_for(claim: Claim, checks: tuple[Check, ...]) -> str:
+    if claim.place is None:
+        return "no place was recorded"
+    if any(one.field == "place" for one in checks):
+        return f"asked for place {claim.place}, compared with the service's answer"
+    return f"asked for place {claim.place}, which nothing here confirms"
 
 
 def _parser() -> argparse.ArgumentParser:

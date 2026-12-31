@@ -6,6 +6,7 @@ import copy
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -637,6 +638,8 @@ def test_calls_of_two_jobs_are_not_one_job(service: Service, checker: Checker) -
         (call(build_secs=-1.5), {"build_secs"}),
         (call(tool=None), {"tool"}),
         (call(place=7), {"place"}),
+        (call(place=""), {"place"}),
+        (call(place="near\nPROVEN"), {"place"}),
         # Something that no broker writes, also if it says the same. Its name is not repeated.
         (call(repo="example/other"), {"line"}),
         (call(sha=OTHER_COMMIT), {"line"}),
@@ -819,6 +822,116 @@ def test_a_line_of_the_broker_can_be_checked(
     # It ran long ago, and that is all that is wrong.
     code, out = checker.run(record)
     assert (code, bad_fields(out)) == (4, {"time": "CONTRADICTED"})
+
+
+# Stands in for the real client. It answers with the result that the service will show, about the
+# commit it finds, and leaves that here for the service.
+FAKE_BS = """#!{python}
+import json, subprocess, sys, time
+from pathlib import Path
+if sys.argv[1:] == ["remote", "--help"]:
+    print("usage: bs remote test [--place any|near|not-near]")
+    sys.exit(2)
+def git(name):
+    return subprocess.check_output(["git", "rev-parse", name], text=True).strip()
+here = Path({here!r})
+job = json.loads((here / "answer.json").read_text())
+job["sha"] = git("HEAD")
+job["result"]["source"] |= {{"commit": git("HEAD"), "tree": git("HEAD^{{tree}}")}}
+job["result"]["finished_unix"] = time.time()
+(here / "answer.json").write_text(json.dumps(job))
+store = Path(sys.argv[sys.argv.index("--store") + 1], "1-remote-1")
+store.mkdir()
+told = {{"job_id": job["job_id"], "repo": job["repo"]}}
+(store / "result.json").write_text(json.dumps(job["result"] | told))
+"""
+
+
+@pytest.mark.parametrize("operation", ["test", "test-report"])
+def test_a_build_of_a_whole_job_is_proven_from_end_to_end(
+    service: Service,
+    checker: Checker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """Every field of the line is what the build tool and the broker write now.
+
+    If either adds one, it has to be known to the check too, or no build could be proven any more.
+    """
+    tests = ["cart::one", "cart::two"]
+    result: JsonObject = {"build_secs": 0.01, "test_secs": 0.01, "overhead_secs": 0.0}
+    result |= {"wall_secs": 0.02, "counts": {"passed": len(tests), "failed": 0, "ignored": 0}}
+    answer = tmp_path / "answer.json"
+    answer.write_text(json.dumps(tested(result)))
+    listed = "".join(
+        json.dumps({"type": "test", "event": event, "name": name}) + "\n"
+        for name in tests
+        for event in ("started", "ok")
+    )
+    program = FAKE_BS.format(python=sys.executable, here=str(tmp_path))
+    program += f"(store / 'tests.jsonl').write_text({listed!r})\n"
+    fake = tmp_path / "bin/bs"
+    fake.parent.mkdir()
+    fake.write_text(program)
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{Path(sys.executable).parent}:/usr/bin:/bin")
+    monkeypatch.setenv("BS_PLACE", "not-near")
+    recipe, clone = tmp_path / "recipe", tmp_path / "clone"
+    shutil.copytree(TOOL.parents[1], recipe)
+    (recipe / "agents/main.yaml").write_text("name: main\ntools: [build-service]\n")
+    clone.mkdir()
+    git("init", "-q", cwd=clone)
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=clone)
+
+    def jobs(*args: str | Path) -> str:
+        command = [sys.executable, "-m", "syn_recipe.jobs", *args]
+        return subprocess.run(command, capture_output=True, text=True, check=False).stdout
+
+    registry, out = tmp_path / "registry.yaml", tmp_path / "out"
+    registry.write_text(jobs("register", TOOL, "--program", "bs", "--env", "BS_PLACE"))
+    order = ("--registry", registry, "--repo", REPO, "--clone", clone, "--base", "HEAD")
+    agent = f"tool build-service {operation} package=cart"
+    jobs("run", recipe, *order, "--out", out, "--", "/bin/sh", "-c", agent)
+
+    service.knows(as_object(json.loads(answer.read_text())))
+    code, said = checker.run(out / "calls.jsonl")
+    assert (code, bad_fields(said)) == (0, {}), checker.text
+    (line,) = (out / "calls.jsonl").read_text().splitlines()
+    assert json.loads(line)["place"] == "not-near"
+    assert "asked for place not-near, which nothing here confirms" in checker.text
+
+
+@pytest.mark.parametrize(
+    ("claimed", "answer", "code", "shown"),
+    [
+        ({}, tested(), 0, "no place was recorded"),
+        ({"place": None}, tested(), 0, "no place was recorded"),
+        ({"place": "near"}, tested(), 0, "asked for place near, which nothing here confirms"),
+        # An old record cannot be wrong about it.
+        ({}, tested(place="near"), 0, "no place was recorded"),
+        ({"place": "near"}, tested(place="near"), 0, "asked for place near, compared with"),
+        ({"place": "near"}, tested(place="far"), 4, "place: CONTRADICTED, the service says far"),
+        ({"place": "near"}, tested({"place": "far"}), 4, "place: CONTRADICTED"),
+        ({"place": "near"}, tested({"place": "far"}, place="near"), 4, "place: CONTRADICTED"),
+        # The worker's word is not the service's.
+        ({"place": "near"}, tested({"place": "near"}), 0, "which nothing here confirms"),
+        # It takes the place of no other check.
+        ({"place": "near"}, tested({"wall_secs": None}, place="near"), 3, "time: UNPROVEN"),
+    ],
+)
+def test_a_place_is_what_was_asked_for(
+    service: Service,
+    checker: Checker,
+    claimed: JsonObject,
+    answer: JsonObject,
+    code: int,
+    shown: str,
+) -> None:
+    service.knows(answer)
+    got, out = checker.on(call(**claimed))
+    assert (got, shown in checker.text) == (code, True), checker.text
+    assert json.loads(out)["calls"][0]["claim"]["place"] == claimed.get("place")
 
 
 def test_every_operation_of_the_build_tool_is_known() -> None:

@@ -78,6 +78,8 @@ class Named(Loose):
     # Which try it was, and who did it.
     attempt: int | None = None
     worker: str | None = None
+    # Where the caller let it run. The service does not say so today.
+    place: str | None = None
 
     def said(self, *names: str) -> tuple[str | None, ...]:
         """The values of those names that are there, also an empty one or a null."""

@@ -167,7 +167,10 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - That the list of a `test-report` had every test. The record does not say what was in it.
 - The name of the job, the version of the contract, the exact `at` and `seconds` (only that the
   tests ran between them, give or take 5 s), and lines without a verdict. The number of tests, the
-  place, the worker and the toolchain are compared with no claim.
+  worker and the toolchain are compared with no claim.
+- Where a build ran. The summary says which `place` the record asked for, or that none was recorded,
+  and never that it ran there. The service names the worker, and only the operator knows which
+  workers a place stands for. If the service's answer names a place itself, the two are compared.
 
 - **Only tests can be proven today.** That is what the service reports now, not a rule here: for
   `build`, `check`, `clippy` and `doc`, and for a test whose code did not compile, it names no
