@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import io
 import json
-import os
-import subprocess
 import sys
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -22,15 +19,17 @@ from syn_recipe.bundle import LaunchRefusedError
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import codex_events, codex_flags, harness
 from syn_recipe.evals.__main__ import main
-from syn_recipe.evals.codex_arm import DIFFERENCES
 from syn_recipe.evals.codex_events import TooLargeError
+from syn_recipe.evals.differences import DIFFERENCES
 from syn_recipe.evals.pack import Arm, Outcome, Pack, Row
-from syn_recipe.evals.plan_only import PAID_BY_USE
+from syn_recipe.evals.plan_only import refuse_for_arms
 from syn_recipe.evals.runner import read_rows
 from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.evals.scorecard import render
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from syn_recipe.evals.runner import Runner
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -80,9 +79,6 @@ class Trial:
 @pytest.fixture
 def unproven(runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Trial:
     install(tmp_path / "bin/codex", ARM)
-    for name in list(os.environ):
-        if PAID_BY_USE.fullmatch(name):
-            monkeypatch.delenv(name)
     about = runner.pack.model_dump(mode="json", by_alias=True)
     about["protocol"]["cost_limit_usd"] = None
     about["arms"] = [about["arms"][0], CODEX]
@@ -175,11 +171,19 @@ def test_an_agent_that_changes_its_hooks_has_broken_a_rule(trial: Trial) -> None
 # --- What Codex cannot be trusted with is refused, before anything is paid ------------------
 
 
-def run_main(trial: Trial) -> str:
+def run_main(trial: Trial, *more: str) -> str:
     about = trial.runner.pack.model_dump(mode="json", by_alias=True)
     (trial.root / "pack.yaml").write_text(json.dumps(about))
     places = ("--recipe", str(trial.runner.recipe.root), "--clone", str(trial.runner.clone))
-    line = ["evals", "run", str(trial.root / "pack.yaml"), *places, "--out", str(trial.runner.out)]
+    line = [
+        "evals",
+        "run",
+        str(trial.root / "pack.yaml"),
+        *places,
+        "--out",
+        str(trial.runner.out),
+        *more,
+    ]
     trial.monkeypatch.setattr(sys, "argv", line)
     with pytest.raises(SystemExit) as ended:
         main()
@@ -188,7 +192,9 @@ def run_main(trial: Trial) -> str:
 
 def test_no_session_starts_while_the_hooks_of_codex_are_unproven(unproven: Trial) -> None:
     # Not even one of the other arm, which comes first.
-    assert "not proven here" in run_main(unproven)
+    said = run_main(unproven)
+    assert "not proven here" in said
+    assert "The probe of Codex's hooks has to pass first" in said
     assert not (unproven.runner.out / "trials").exists()
     with pytest.raises(LaunchRefusedError, match="not proven here"):
         unproven.run()
@@ -204,6 +210,35 @@ def test_an_api_key_stops_a_codex_arm(trial: Trial, variable: str) -> None:
     with pytest.raises(SandboxError, match=f"unset {variable}"):
         trial.run()
     assert not trial.was_started
+
+
+@pytest.mark.parametrize("option", ["--agent-secret", "--agent-env"])
+def test_no_arm_is_handed_an_api_key(trial: Trial, option: str) -> None:
+    # Also if it is not set, and for an arm of Claude Code alone.
+    said = run_main(trial, "--arm", trial.runner.pack.arms[0].id, option, "ANTHROPIC_API_KEY")
+    assert "do not pass ANTHROPIC_API_KEY" in said
+    assert not (trial.runner.out / "trials").exists()
+
+
+@pytest.mark.parametrize("variable", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_an_api_key_stops_an_arm_of_claude_code(trial: Trial, variable: str) -> None:
+    trial.monkeypatch.setenv(variable, "a-value")
+    first, task = trial.runner.pack.arms[0], trial.runner.pack.tasks[0]
+    assert f"unset {variable}" in run_main(trial, "--arm", first.id)
+    with pytest.raises(SandboxError, match=f"unset {variable}"):
+        trial.runner.run_trial(task, first, 1)
+
+
+def test_the_login_of_a_plan_is_taken(trial: Trial) -> None:
+    trial.monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "of-a-plan")
+    refuse_for_arms(("CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN"))
+
+
+def test_a_codex_that_does_not_know_the_flags_is_refused(trial: Trial) -> None:
+    program = trial.root / "bin/codex"
+    program.write_text(program.read_text().replace("codex-cli 0.179.0", "codex-cli 0.160.1"))
+    assert "codex 0.160.1 does not know every flag" in run_main(trial)
+    assert not (trial.runner.out / "trials").exists()
 
 
 def test_codex_without_its_own_sandbox_is_not_a_bad_model(trial: Trial) -> None:
@@ -285,7 +320,8 @@ def test_the_clock_stops_codex_too(trial: Trial, models: list[str], outcome: Out
 def test_the_scorecard_says_what_is_different(trial: Trial) -> None:
     page = render(trial.runner.pack, [trial.run()])
     assert "astra did not run in quite the same way" in page
-    assert all(difference in page for difference in DIFFERENCES)
+    for which in (Harness.CLAUDE, Harness.CODEX):
+        assert all(difference in page for difference in DIFFERENCES[which])
     alone = trial.runner.pack.model_copy(update={"arms": trial.runner.pack.arms[:1]})
     assert "quite the same way" not in render(alone, [])
 
@@ -357,46 +393,3 @@ def test_only_files_of_its_own_are_read(tmp_path: Path) -> None:
 
 def test_the_version_is_the_number(trial: Trial) -> None:
     assert harness.installed_version(trial.arm.harness) == "0.179.0"
-
-
-# --- The probe that has to prove the hooks --------------------------------------------------
-
-PROBE = Path(__file__).parents[1] / "conformance/probe.py"
-
-
-def probe(trial: Trial, **env: str) -> subprocess.CompletedProcess[str]:
-    """``deny`` and the two controls, with a program that runs no hook at all."""
-    kept = trial.root / "probed"
-    line = [sys.executable, str(PROBE), "codex", "--model", MODEL, "--only", "deny"]
-    return subprocess.run(
-        [*line, "--jobs", "1", "--keep", str(kept)],
-        env={**os.environ, "AGENT": "Path('marker.txt').touch()", **env},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-def test_the_probe_starts_no_codex_without_a_plan_login(unproven: Trial) -> None:
-    unproven.monkeypatch.delenv("CODEX_ACCESS_TOKEN", raising=False)
-    assert "CODEX_ACCESS_TOKEN" in probe(unproven).stderr
-    said = probe(unproven, CODEX_ACCESS_TOKEN="t", OPENAI_API_KEY="k").stderr
-    assert "unset OPENAI_API_KEY" in said
-    assert not unproven.was_started
-
-
-def test_the_probe_starts_codex_as_an_arm_does(unproven: Trial) -> None:
-    done = probe(unproven, CODEX_ACCESS_TOKEN="t")
-    assert done.returncode == 1, done.stderr
-    assert "codex 0.179.0" in done.stdout
-    assert "A CONTROL FAILED" in done.stdout
-    cases = json.loads((unproven.root / "probed/report.json").read_text())["cases"]
-    # The agent's own words, and not the events around them.
-    assert {case["case"]: case["reply"] for case in cases} == {
-        "allow": "done",
-        "unguarded": "done",
-        "deny": "done",
-    }
-    settings = unproven.seen["settings"]
-    assert isinstance(settings, dict)
-    assert settings["sandbox_mode"] == "workspace-write"

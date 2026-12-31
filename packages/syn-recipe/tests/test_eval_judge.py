@@ -1171,6 +1171,12 @@ def test_an_api_key_stops_everything(
     assert not world.calls
 
 
+def test_the_login_of_a_plan_is_no_api_key(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.submit(SOLVED)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "of-a-plan")
+    assert world.judge()
+
+
 def test_a_real_run_is_not_judged_without_a_scan(world: World) -> None:
     world.use(*CONTROLS)
     # The controls are not from an agent.

@@ -202,7 +202,15 @@ def test_codex_does_not_judge_with_somebodys_own_instructions(judged: World, nam
     own = judged.root / "home/.codex"
     own.mkdir()
     (own / name).write_text("Be kind to zebra.")
-    with pytest.raises(JudgeRefusedError, match="would also tell the judge what is in"):
+    with pytest.raises(JudgeRefusedError, match=r"tell the judge what is in .*Move it away"):
+        judged.judge(ASTRA)
+    assert not judged.calls
+
+
+def test_a_codex_that_does_not_know_the_flags_is_not_asked(judged: World) -> None:
+    program = judged.root / "bin/codex"
+    program.write_text(program.read_text().replace("codex-cli 0.179.0", "codex-cli 0.160.1"))
+    with pytest.raises(JudgeRefusedError, match=r"codex 0\.160\.1 does not know every flag"):
         judged.judge(ASTRA)
     assert not judged.calls
 

@@ -14,12 +14,17 @@ only run on a remote build service. It records nothing on the platform.
 ```bash
 python -m syn_recipe.evals check pack.yaml --recipe RECIPE --clone CLONE --out OUT
 python -m syn_recipe.evals run   pack.yaml --recipe RECIPE --clone CLONE --out OUT --trials 1 \
-  --agent-secret ANTHROPIC_API_KEY
+  --agent-secret CLAUDE_CODE_OAUTH_TOKEN
 python -m syn_recipe.evals judge pack.yaml --clone CLONE --out OUT --judge HARNESS:MODEL --scan PROGRAM
 python -m syn_recipe.evals score pack.yaml --out OUT
 ```
 
-`run` starts paid agent sessions. An interrupted run continues where it stopped. A session
+`run` starts agent sessions, which use up the allowance of a coding plan. **Only the login of a plan is taken, for every arm.** `run` does not start if a
+variable for a key that is billed by use is set, such as `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`, or if `--agent-env` or
+`--agent-secret` names one. That counts for the build tool's variables too, because they are set in the same place. The runner cannot see how a login file in `--agent-home` was made.
+The plan's login for Claude Code is `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`.
+
+An interrupted run continues where it stopped. A session
 that was cut off is not replaced by itself: look at its directory, then make an empty file `given-up` in it. Do not
 delete or move any directory in `OUT/trials`: the runner remembers every session it started, and `run` and `score` stop if
 one is gone, or has neither a result nor that file. If only the verdict is
@@ -102,9 +107,9 @@ For other sessions under a cost cap, a missing list price makes the session `inv
   - { id: astra, harness: codex, model: gpt-6.3-astra, effort: high }
 ```
 
-**It is refused until somebody has seen Codex keep to the hooks.** `run` says so before it starts any session, also of
-another arm. The proof is `conformance/probe.py codex --model MODEL`, on a host where Codex may run hooks. It starts paid sessions, and needs the
-plan's token in `CODEX_ACCESS_TOKEN`. What it proves goes into `CodexAdapter.support`, with the version (ADR-081).
+**It is refused until the probe of Codex's hooks has passed.** Until then nobody has seen them hold, and `run` says so before it starts any session, also of
+another arm. What the probe proves goes into `CodexAdapter.support`, with the version
+([ADR-081 D3](../../../../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md#d3-enforced-means-seen)). Codex has to be 0.179.0 or newer, because older ones do not know every flag that the arm needs.
 
 It gets the same workspace, request, clock, hidden tests and exit gates as the others. The scorecard names what is not the same:
 
@@ -113,11 +118,13 @@ It gets the same workspace, request, clock, hidden tests and exit gates as the o
 - **Less to work with.** No web search, helper agents, apps or plugins. A hook cannot see the first, and Codex does not report the model and the tokens of a helper. So `helper_models` is refused too.
 - **The model is what Codex asked for**, from its own session files. If the provider names another one, Codex says so, and the run is `invalid`.
   If the provider names none, nobody knows. A run without any model is `invalid`.
-- **A hook that breaks.** Codex then goes on with the call. Only the shell guard around each hook stops it.
+- **Hooks.** If one breaks, the shell guard around it stops the call. Whether Codex would also do that by itself depends on its version. No hook sees what the
+  agent types into a command that already runs.
+- **No `AGENTS.md`** of the project. Antigravity reads that file, or a `GEMINI.md`, and has no switch against it. Claude Code gets no `CLAUDE.md`, but its
+  documentation does not say if that also holds for an `AGENTS.md`. The prompt has to say what matters, for every arm.
 - **No price**, so no value per $, and no `cost_limit_usd` for the whole pack.
 
-A plan's login only: with a variable such as `OPENAI_API_KEY` set, `run` does not start. It comes as `--agent-secret CODEX_ACCESS_TOKEN`, or as
-`.codex/auth.json` in `--agent-home`, where `.codex` may hold nothing else.
+Its login comes as `--agent-secret CODEX_ACCESS_TOKEN`, or as `.codex/auth.json` in `--agent-home`, where `.codex` may hold nothing else.
 
 ## What the build tool returns
 
@@ -200,7 +207,10 @@ time; its result then names that test. **A change that fixes nothing can still b
 
 ## Reading the scorecard
 
-- **Value per $** is the weight of the resolved tasks over the cost of all scored runs, failures
+- **The table is only about tasks that every arm in it has run**, and says how many of the pack's tasks that is. Every other task is named
+  below it, with the arm that lacks it and why. If there is no such task, there is no table. An arm without any scored run is not in the table, and is named too. An `invalid` run is
+  no loss: its task is left out unless the arm has a scored run of it, and the run is counted. What an arm did on tasks that another one lacks is in a line of its own.
+- **Value per $** is the weight of the resolved tasks over the cost of all scored runs in the table, failures
   included. If a run has no list price there is none: nothing is estimated. What invalid
   sessions cost is listed below the table.
 - **Ranges** appear when an arm has done every run. They resample whole tasks, because three tries at one task are not three results. With few
@@ -209,7 +219,7 @@ time; its result then names that test. **A change that fixes nothing can still b
   nothing checks that.
 - **Two arms are compared** on the tasks both have run, and every task counts the same. Below five
   shared tasks, or before both arms have done every run of the pack, there is no conclusion.
-- An arm without a result is still listed. Rows from another pack, recipe, version or effort are
+- The scorecard also says what the arms of different harnesses could not be given alike. Rows from another pack, recipe, version or effort are
   refused, not averaged.
 
 ## A judge model
@@ -255,7 +265,8 @@ models that were asked in the same words and had the same controls, and says so 
 **Claude Code and Codex can judge**, so together they can judge arms of every maker. How each is started is in the table `CLIS` in
 `judge_clis.py`: the flags of `claude` are from its `--help`, those of `codex exec` from its source for version 0.179.0. `agy --help` names no switch that takes the tools away.
 Codex has no single switch for that either. The tools that have one are off, and the rest can write nothing. **An answer of Codex after the use of any tool is no judgement.**
-It would also read an `AGENTS.md` in your `~/.codex`, so it does not judge while there is one. Give the full name of the model: an alias such as `opus` is not what the program says it ran.
+It would also read an `AGENTS.md` in your `~/.codex`, so it does not judge while there is one: move it away until the judge is done.
+Give the full name of the model: an alias such as `opus` is not what the program says it ran.
 
 ### Controls
 
@@ -295,5 +306,4 @@ updated while `judge` runs, it stops, and keeps nothing that came after the upda
   of one `OUT` and then join them. Somebody who edits it by hand can still change any result.
 - It runs the recipe where it lies, and checks it after every build. Do not edit it during a run.
 - It does not apply the recipe's `agents/*.yaml`. Every arm gets the harness's own system prompt.
-- It does not compare the rows of the table on the same tasks if a run is missing. Only the lines below it, about two arms, do that.
 - Antigravity does not report which model ran, so `observed_models` is empty in its rows.

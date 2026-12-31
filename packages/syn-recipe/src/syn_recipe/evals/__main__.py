@@ -167,7 +167,7 @@ def _check(runner: Runner, tasks: list[Task]) -> int:
 
 
 def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int) -> None:
-    harness.refuse_early(arms, runner.recipe)
+    harness.refuse_early(arms, runner.recipe, runner.host.handed if runner.host else ())
     # All of them first: a task that cannot be used should not show up between paid sessions.
     for task in tasks:
         if not all(runner.is_done(task, arm, n + 1) for arm in arms for n in range(trials)):

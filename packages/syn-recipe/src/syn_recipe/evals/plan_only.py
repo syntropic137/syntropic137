@@ -4,14 +4,39 @@ from __future__ import annotations
 
 import os
 import re
+from typing import TYPE_CHECKING
+
+from syn_recipe.evals.sandbox import SandboxError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 PAID_BY_USE = re.compile(
-    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY|AZURE|VERTEX)\w*(API_?KEY|AUTH_TOKEN)"
-    r"|CLAUDE_CODE_USE_\w+|GOOGLE_APPLICATION_CREDENTIALS",
+    # The login of a plan, whose name also ends in AUTH_TOKEN.
+    r"(?!CLAUDE_CODE_OAUTH_TOKEN$)"
+    r"((ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY|AZURE|VERTEX)\w*(API_?KEY|AUTH_TOKEN)"
+    r"|CLAUDE_CODE_USE_\w+|GOOGLE_APPLICATION_CREDENTIALS)",
     re.IGNORECASE,
 )
 
 
+def _paid_by_use(names: Iterable[str]) -> list[str]:
+    return sorted({name for name in names if PAID_BY_USE.fullmatch(name)})
+
+
 def api_keys() -> list[str]:
     """The names of those that are set, and never a value."""
-    return sorted(name for name in os.environ if PAID_BY_USE.fullmatch(name))
+    return _paid_by_use(os.environ)
+
+
+def refuse_for_arms(handed: Iterable[str]) -> None:
+    """``handed`` are the variables that the agents would get, set or not."""
+    if found := _paid_by_use(handed):
+        msg = (
+            f"an arm runs on a coding plan, never on an API key; do not pass {', '.join(found)} "
+            "to the agent, but the login of a plan"
+        )
+        raise SandboxError(msg)
+    if found := api_keys():
+        msg = f"an arm runs on a coding plan, never on an API key; unset {', '.join(found)}"
+        raise SandboxError(msg)

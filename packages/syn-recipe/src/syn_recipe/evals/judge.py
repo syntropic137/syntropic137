@@ -579,11 +579,12 @@ def _runs(
 
 
 def _judge(which: Harness, model: str, pack: Pack) -> Judge:
-    if why := CLIS[which].objection():
+    version = _version(which)
+    if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
     return Judge(
         harness=which,
-        harness_version=_version(which),
+        harness_version=version,
         model=model,
         flags_sha=_flags_sha(which),
         template_sha=_template_sha(pack),

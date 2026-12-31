@@ -23,6 +23,7 @@ from syn_recipe.evals import broker, grading, harness
 from syn_recipe.evals.broker import Submission, clean, serve
 from syn_recipe.evals.grading import NoVerdictError, UnusableTaskError
 from syn_recipe.evals.pack import Outcome, Pack
+from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, Runner, exclusive, read_rows, unfinished
 from syn_recipe.evals.sandbox import (
     Bubblewrap,
@@ -208,6 +209,10 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
     (tmp_path / "control").mkdir()
     monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
     monkeypatch.setenv("AGENT", "pass")
+    # One on this machine must not decide a test.
+    for name in list(os.environ):
+        if PAID_BY_USE.fullmatch(name):
+            monkeypatch.delenv(name)
 
     pack = Pack.model_validate(
         {

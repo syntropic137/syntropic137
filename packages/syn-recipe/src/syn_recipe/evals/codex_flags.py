@@ -9,10 +9,14 @@ it ignores a setting that it does not know. So read those again before a newer v
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+# 0.160.1 does not know all of them.
+_READ_IN = (0, 179, 0)
 
 # Nothing from the machine: neither its settings nor its command rules. The login stays.
 _ALONE = ("--ignore-user-config", "--ignore-rules")
@@ -53,6 +57,13 @@ _NOT_FOR_JUDGES = (
     *("shell_tool", "view_image", "image_generation", "sleep_tool", "tool_suggest", "hooks"),
     *("goals", "model_catalog_lookup", "browser_use", "computer_use"),
 )
+
+
+def too_old(version: str) -> str:
+    """Why this Codex cannot be started like this, or empty."""
+    if tuple(int(part) for part in re.findall(r"\d+", version)[:3]) >= _READ_IN:
+        return ""
+    return f"codex {version} does not know every flag it would get; use {'.'.join(map(str, _READ_IN))} or newer"
 
 
 def _set(settings: Mapping[str, str | bool | int]) -> list[str]:

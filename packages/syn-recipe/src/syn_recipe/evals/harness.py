@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.adapters import ADAPTERS
-from syn_recipe.bundle import refuse_unproven
+from syn_recipe.bundle import LaunchRefusedError, refuse_unproven
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import codex_arm, codex_flags
 from syn_recipe.evals.counts import count, is_count
 from syn_recipe.evals.pack import Usage
+from syn_recipe.evals.plan_only import refuse_for_arms
 from syn_recipe.runtime.hook_dispatch import (
     HookFailure,
     JsonObject,
@@ -77,11 +78,21 @@ def installed_version(harness: Harness) -> str:
     return meant.split()[1 if harness is Harness.CODEX else 0]
 
 
-def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions) -> None:
-    """What would stop a Codex arm anyway, before the sessions of the other arms are paid for."""
+def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, handed: tuple[str, ...]) -> None:
+    """What would stop an arm anyway, before the sessions of the other arms are paid for.
+
+    ``handed`` are the variables that the agents get.
+    """
+    refuse_for_arms(handed)
     if any(arm.harness is Harness.CODEX for arm in arms):
-        codex_arm.refuse_api_keys()
-        refuse_unproven(recipe, ADAPTERS[Harness.CODEX], installed_version(Harness.CODEX))
+        version = installed_version(Harness.CODEX)
+        if why := codex_flags.too_old(version):
+            raise LaunchRefusedError(why)
+        try:
+            refuse_unproven(recipe, ADAPTERS[Harness.CODEX], version)
+        except LaunchRefusedError as err:
+            msg = f"{err}. The probe of Codex's hooks has to pass first, see ADR-081 D3"
+            raise LaunchRefusedError(msg) from err
 
 
 def _argv(arm: Arm, prompt: str, budget_usd: float | None, recipe: tuple[str, ...]) -> list[str]:
@@ -122,6 +133,7 @@ def run(
     note: Callable[[bool], None],
 ) -> Session:
     """``note(True)`` is called before the harness starts, and ``note(False)`` if it cannot."""
+    refuse_for_arms(host.handed)
     if arm.harness is Harness.CODEX:
         launch, view = codex_arm.ready(launch, host, view, home, client)
     argv = host.sandbox.wrap(_argv(arm, prompt, budget_usd, launch.argv), view)

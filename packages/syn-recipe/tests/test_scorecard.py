@@ -174,7 +174,10 @@ def test_infrastructure_trouble_is_counted_but_not_scored() -> None:
     assert (a.runs, a.reruns, a.waiting, a.rate) == (1, 1, 1, 1.0)
     # An arm that never got a result is still shown.
     assert (b.runs, b.reruns, b.waiting, b.rate) == (0, 0, 1, None)
-    assert "| b | 0/0 |" in render(PACK, failed)
+    page = render(PACK, failed)
+    assert "There is no table**: no arm has a scored run" in page
+    assert "a also cost" in page
+    assert "b has 1 submissions waiting" in page
 
 
 @pytest.mark.parametrize("first", [Outcome.RESOLVED, Outcome.INFRA])
@@ -322,6 +325,64 @@ def test_arms_are_compared_on_shared_tasks_only() -> None:
     assert found is not None
     assert (found.tasks, found.rate) == (1, 1.0)
     assert compare(PACK, [mine[0], theirs[1]], "a", "b") is None
+
+
+def test_the_table_is_only_about_tasks_that_every_arm_has_run() -> None:
+    mine = rows("a", ("t1", "t6"))
+    theirs = [r for r in rows("b", ("t1",)) if r.task not in ("t5", "t6")]
+    lost = [row("b", "t6", 1, Outcome.INVALID), row("b", "t6", 2, Outcome.INFRA)]
+    first, second = score_arms(PACK, mine + theirs + lost)
+    assert (first.runs, first.resolved, first.cost_usd) == (12, 3, 12.0)
+    # Without the 5 that t6 weighs, which only one of them could win.
+    assert first.value_per_usd == second.value_per_usd == pytest.approx(3 / 12)
+    page = render(PACK, mine + theirs + lost)
+    assert "| a | 3/12 (25%) |" in page
+    assert "| b | 3/12 (25%) |" in page
+    assert "about 4 of 6 tasks" in page
+    assert "- Left out: t5. No scored run by b (not run)." in page
+    assert "- Left out: t6. No scored run by b (1 invalid, 1 waiting for a verdict)." in page
+    assert "- Not in the table: a also ran t5, t6, which another arm lacks. 3 of 6 runs" in page
+    assert "resolved, $6.00." in page
+    # It is no loss, and still counted.
+    assert "b also cost $1.00 in 1 invalid sessions" in page
+    assert "**a is incomplete**" not in page
+    assert "**b is incomplete**: 12 of 18 runs" in page
+
+
+def test_all_tasks_are_in_the_table_if_every_arm_has_run_them() -> None:
+    page = render(PACK, rows("a", ("t1",)) + rows("b", ()))
+    assert "about 6 of 6 tasks" in page
+    assert "Left out" not in page
+    assert "Not in the table" not in page
+
+
+def test_without_a_shared_task_there_is_no_table() -> None:
+    page = render(PACK, [row("a", "t1", 1), row("b", "t2", 1)])
+    assert "**Nothing to compare, so there is no table**" in page
+    assert "| Arm |" not in page
+    assert "- Left out: t1. No scored run by b (not run)." in page
+    assert "a also ran t1, which another arm lacks. 1 of 1 runs resolved, $1.00." in page
+    assert "Left out: t3. No scored run by a (not run), b (not run)." in page
+
+
+def test_an_arm_that_never_ran_does_not_empty_the_table() -> None:
+    page = render(PACK, [*rows("a", ("t1",)), row("b", "t1", 1, Outcome.INVALID)])
+    assert "about 6 of 6 tasks" in page
+    assert "| a | 3/18" in page
+    assert "| b |" not in page
+    assert "- **b is not compared**: it has no scored run." in page
+
+
+def test_a_test_that_was_changed_is_named_outside_of_the_table_too() -> None:
+    odd = row("a", "t2", 1).model_copy(update={"changed_tests": ("tests/x.rs",)})
+    page = render(PACK, [row("a", "t1", 1), odd, row("b", "t1", 1)])
+    assert "- Look at a t2 #1: tests/x.rs." in page
+
+
+def test_what_harnesses_read_by_themselves_is_said() -> None:
+    page = render(PACK, [])
+    assert "it reads the project's `AGENTS.md` or `GEMINI.md`" in page
+    assert "it does not get the project's `CLAUDE.md`" in page
 
 
 def test_the_page_says_what_it_cannot_show() -> None:

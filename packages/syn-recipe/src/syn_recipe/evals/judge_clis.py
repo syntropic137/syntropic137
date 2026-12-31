@@ -24,7 +24,7 @@ class NoJudgementError(Exception):
     """The message says why, the kind of problem first. It is never turned into a score."""
 
 
-def _nothing() -> str:
+def _nothing(_: str) -> str:
     return ""
 
 
@@ -34,8 +34,8 @@ class Cli:
     argv: Callable[[str, str], list[str]]
     # All that it printed, and the model that had to answer. Raises HookFailure if it is no report.
     answer: Callable[[bytes, str], str]
-    # Why it may not judge on this machine, or empty.
-    objection: Callable[[], str] = _nothing
+    # Why this version may not judge on this machine, or empty.
+    objection: Callable[[str], str] = _nothing
 
 
 # --- Claude Code ------------------------------------------------------------------------
@@ -89,13 +89,20 @@ def _codex_answer(raw: bytes, model: str) -> str:
     return said.answer
 
 
-def _codex_objection() -> str:
+def _codex_objection(version: str) -> str:
+    if why := codex_flags.too_old(version):
+        return why
     # They are given to the model, and no flag prevents it.
     own = Path(os.environ.get("HOME", "/")) / ".codex"
     found = [
         str(own / name) for name in ("AGENTS.md", "AGENTS.override.md") if (own / name).exists()
     ]
-    return f"codex would also tell the judge what is in {' and '.join(found)}" if found else ""
+    if not found:
+        return ""
+    return (
+        f"codex would also tell the judge what is in {' and '.join(found)}, and no flag prevents "
+        "that. Move it away until the judge is done, or name another judge"
+    )
 
 
 # The one place that says who can judge. Claude Code's flags are from its own --help, 2.1.358, and

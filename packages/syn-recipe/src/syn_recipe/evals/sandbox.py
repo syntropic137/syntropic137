@@ -194,6 +194,11 @@ class Host:
     def hidden_names(self) -> tuple[str, ...]:
         return (*self.pass_secrets, *self.redact, *self.build_secrets)
 
+    @property
+    def handed(self) -> tuple[str, ...]:
+        """The names of the variables that every agent gets besides the usual ones."""
+        return (*self.pass_env, *self.pass_secrets)
+
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
         home = tree_digest(self.home) if self.home else None
