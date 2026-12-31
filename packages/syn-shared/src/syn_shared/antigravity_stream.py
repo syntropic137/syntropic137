@@ -155,7 +155,7 @@ class AntigravityLine(_Payload):
         return line
 
 
-def _no_key_twice(pairs: list[tuple[str, object]]) -> object:
+def _no_key_twice[V](pairs: list[tuple[str, V]]) -> dict[str, V]:
     """JSON lets the last of two equal keys win, which would lose what the first said."""
     fields = dict(pairs)
     if len(fields) != len(pairs):
