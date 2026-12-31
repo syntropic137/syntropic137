@@ -7,6 +7,7 @@ The agent only reads it.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,6 +20,7 @@ from syn_shared.workspace_paths import (
     RECIPE_HOOKS_MOUNT,
     RECIPE_HOOKS_STATE_DIR,
     WORKSPACE_REPOS_DIR,
+    WORKSPACE_TMPDIR,
 )
 
 if TYPE_CHECKING:
@@ -27,15 +29,32 @@ if TYPE_CHECKING:
     from syn_recipe.loader import RecipeExtensions
     from syn_recipe.phase import Container, PhaseHooks
 
+logger = logging.getLogger(__name__)
+
 _PROBE_LIMIT_S = 60
 
 # The directories of PATH that this user cannot write to, and the Python in them. The user is
 # the agent's too, so what is left is what the agent cannot replace.
+#
+# The first line is where the agent could put another program of the harness's name ($1) before
+# the real one, or nothing. It is asked once, and it holds for the whole phase: the agent of a
+# first attempt could otherwise leave a program for the second one.
 _OUT_OF_REACH = """
-set -f; IFS=:; safe=
-for d in $PATH; do case $d in (/*) [ -d "$d" ] && [ ! -w "$d" ] && safe=$safe:$d;; esac; done
+is_open() {
+  case $1 in (/*) p=$1;; (*) return 0;; esac
+  while [ -n "$p" ] && [ ! -e "$p" ]; do p=${p%/*}; done
+  [ -w "${p:-/}" ]
+}
+set -f; IFS=:; safe=; open=; found=
+for d in $PATH; do
+  if is_open "$d"; then [ -n "$found" ] || open=${open:-${d:-.}}; continue; fi
+  [ ! -d "$d" ] || safe=$safe:$d
+  if [ -z "$found" ] && [ -f "$d/$1" ] && [ -x "$d/$1" ]; then
+    found=$d/$1; [ ! -w "$found" ] || open=${open:-$d}
+  fi
+done
 unset IFS; PATH=${safe#:}
-printf '%s\\n' "$PATH"; command -v python3
+printf '%s\\n' "$open" "$PATH"; command -v python3
 """
 
 
@@ -59,6 +78,7 @@ class HooksPlan:
             state=str(RECIPE_HOOKS_STATE_DIR),
             project=str(WORKSPACE_REPOS_DIR / repository),
             base=base,
+            temporary=str(WORKSPACE_TMPDIR),
         )
 
 
@@ -81,30 +101,57 @@ async def plan_hooks(
             "that the agent cannot write to"
         )
         raise RecipeUnavailableError(msg)
-    asked = await workspace.execute([request.provider, "--version"], timeout_seconds=_PROBE_LIMIT_S)
-    # "2.1.358 (Claude Code)". What is no version is refused by whoever compares it.
-    words = asked.stdout.split() if asked.exit_code == 0 else []
-    found = await workspace.execute(["sh", "-c", _OUT_OF_REACH], timeout_seconds=_PROBE_LIMIT_S)
-    programs, _, python = found.stdout.strip().partition("\n")
+    look = ["sh", "-c", _OUT_OF_REACH, "sh", request.provider]
+    found = await workspace.execute(look, timeout_seconds=_PROBE_LIMIT_S)
+    where_open, programs, python = (*found.stdout.split("\n"), "", "")[:3]
+    if where_open:
+        msg = (
+            f"the agent could put another `{request.provider}` into {where_open}, which its PATH "
+            "names before the real one, and that would run without the hooks"
+        )
+        raise RecipeUnavailableError(msg)
     if found.exit_code != 0 or not python:
         msg = "the workspace has no python3 that the agent cannot replace, which hooks need"
         raise RecipeUnavailableError(msg)
+    # By its name, as the agent is started.
+    asked = await workspace.execute([request.provider, "--version"], timeout_seconds=_PROBE_LIMIT_S)
+    # "2.1.358 (Claude Code)". What is no version is refused by whoever compares it.
+    words = asked.stdout.split() if asked.exit_code == 0 else []
     return HooksPlan(Path(directory), words[0] if words else "no version", programs, python)
 
 
-def applied(request: RecipeRequest, hooks: PhaseHooks | None) -> AppliedHooks | None:
-    if hooks is None:
-        return None
-    return AppliedHooks(
-        recipe=request.recipe,
-        harness_version=hooks.version,
-        digest=hooks.digest,
-        hooks=hooks.hooks,
-        exit_gates_not_run=hooks.exit_gates,
-    )
+class HooksRecord:
+    """``hooks.json`` beside the job's other records: which hooks, and how far the job got.
 
+    ``compiled``, then ``agent_started``, then ``ended``. An agent that never started did nothing
+    to its hooks, so there is no answer then to whether they stayed intact.
+    """
 
-def write_record(place: Path, hooks: AppliedHooks, *, intact_at_the_end: bool | None) -> None:
-    """Beside the job's other records. ``intact_at_the_end`` is None while the agent may run."""
-    record = asdict(hooks) | {"intact_at_the_end": intact_at_the_end}
-    (place / "hooks.json").write_text(json.dumps(record) + "\n")
+    def __init__(self, place: Path, request: RecipeRequest, hooks: PhaseHooks) -> None:
+        self.bundle = hooks
+        self.applied = AppliedHooks(
+            recipe=request.recipe,
+            harness_version=hooks.version,
+            digest=hooks.digest,
+            hooks=hooks.hooks,
+            exit_gates_not_run=hooks.exit_gates,
+        )
+        self._file = place / "hooks.json"
+        self._has_agent = False
+        self._write({"stage": "compiled"})
+
+    async def agent_started(self) -> None:
+        """Once for each attempt, when its process has been seen."""
+        self._has_agent = True
+        self._write({"stage": "agent_started"})
+
+    def ended(self) -> None:
+        if not self._has_agent:
+            return
+        is_intact = self.bundle.is_intact()
+        self._write({"stage": "ended", "intact_at_the_end": is_intact})
+        if not is_intact:
+            logger.error("The hooks of a phase were changed while it ran, see %s", self._file)
+
+    def _write(self, reached: dict[str, str | bool]) -> None:
+        self._file.write_text(json.dumps(asdict(self.applied) | reached) + "\n")

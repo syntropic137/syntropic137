@@ -20,6 +20,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects 
     IsolationConfig,
 )
 from syn_shared.settings.session_store import SessionStoreSettings
+from syn_shared.workspace_paths import WORKSPACE_TMPDIR
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -169,6 +170,13 @@ async def test_a_real_container_reads_what_is_written_later_and_cannot_change_it
         ):
             assert (await sh(change))[0] != 0, change
         assert (mounted / "bundle/guard").read_text() == "guard\n"
+        # A hook is a program in there, and may write one of its own and run it (`just` does).
+        (mounted / "bundle/start").write_text("#!/bin/sh\necho started\n")
+        (mounted / "bundle/start").chmod(0o755)
+        assert await sh("/opt/syn-recipe/bundle/start") == (0, "started")
+        run = "cp /opt/syn-recipe/bundle/start {0}/x && {0}/x"
+        assert await sh(run.format(WORKSPACE_TMPDIR)) == (0, "started")
+        assert (await sh(run.format("/tmp")))[0] == 126
     finally:
         # The container's root made these, and we may not be root.
         await sh("chmod -R a+rwX /workspace")

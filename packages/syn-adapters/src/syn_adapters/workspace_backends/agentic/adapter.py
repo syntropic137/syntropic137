@@ -85,6 +85,7 @@ from syn_shared.env_constants import (
 )
 from syn_shared.settings import get_settings
 from syn_shared.settings.workspace_images import DEFAULT_WORKSPACE_IMAGE
+from syn_shared.workspace_paths import WORKSPACE_TMPDIR
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -129,7 +130,7 @@ __all__ = ["AgenticIsolationAdapter", "WorkspaceProvisionError"]
 #:     SHEBANG_RAN_OK
 #:
 #: `/workspace` is writable and executable; `/var/tmp` and `/dev/shm` are not.
-_EXECUTABLE_TMPDIR = "/workspace/.tmp"
+_EXECUTABLE_TMPDIR = str(WORKSPACE_TMPDIR)
 
 #: Where tool caches go instead of `$HOME`.
 #:

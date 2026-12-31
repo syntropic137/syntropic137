@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -205,6 +207,24 @@ async def test_a_workspace_that_cannot_reach_the_socket_gets_no_agent(
     with pytest.raises(RecipeUnavailableError, match="cannot reach the tools"):
         async with host.serve():
             pytest.fail("the agent started")
+
+
+async def test_an_image_with_a_tool_of_its_own_gets_no_agent(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The instructions say `tool`, and what is in the image comes first."""
+    (tmp_path / "image").mkdir()
+    other = tmp_path / "image/tool"
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{other.parent}:{os.environ['PATH']}")
+    with pytest.raises(RecipeUnavailableError, match=f"`tool` is {other} in the workspace"):
+        async with host.serve():
+            pytest.fail("the agent started")
+    other.unlink()
+    shutil.rmtree(host.workspace.shared / ".tools", ignore_errors=True)
+    async with host.serve():
+        pass
 
 
 async def test_a_workspace_elsewhere_is_refused(host: _Host) -> None:

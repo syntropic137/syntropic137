@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_api.services.recipe_hooks import applied, plan_hooks, write_record
+from syn_api.services.recipe_hooks import HooksRecord, plan_hooks
 from syn_domain.contexts.orchestration import (
     phases_the_resume_runs,
     require_recipe,
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     )
     from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeRequest
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.phase import PhaseHooks
 
 logger = logging.getLogger(__name__)
 
@@ -109,15 +108,17 @@ class RecipeTools:
         # In a thread, because git, builds and the end of the job take minutes.
         opening = asyncio.create_task(asyncio.to_thread(serving.__enter__))
         try:
-            hooks = await asyncio.shield(opening)
-            await _require_an_answer(workspace)
+            record = await asyncio.shield(opening)
+            # Last: the agent can write there, and must not put a `claude` before the real one.
+            search_path = f"{search_path}:{_IN_WORKSPACE}"
+            await _require_an_answer(workspace, search_path)
             logger.info("Serving recipe %s to phase %s", request.recipe, request.phase_id)
             yield ServedRecipe(
                 f"{chosen.instructions.strip()}\n\n`tool` is `{_IN_WORKSPACE}/tool`.",
-                # Last: the agent can write there, and must not put a `claude` before the real one.
-                f"{search_path}:{_IN_WORKSPACE}",
-                hooks.arguments if hooks else (),
-                applied(request, hooks),
+                search_path,
+                record.bundle.arguments if record else (),
+                record.applied if record else None,
+                record.agent_started if record else None,
             )
         finally:
             # Whoever is cancelled goes on to remove the workspace, which the job still reads.
@@ -125,8 +126,8 @@ class RecipeTools:
 
     async def _end(
         self,
-        opening: asyncio.Task[PhaseHooks | None],
-        serving: contextlib.AbstractContextManager[PhaseHooks | None],
+        opening: asyncio.Task[HooksRecord | None],
+        serving: contextlib.AbstractContextManager[HooksRecord | None],
         job: str,
     ) -> None:
         # A phase can be cancelled while its tools are still being opened.
@@ -144,7 +145,7 @@ class RecipeTools:
         job: str,
         about: dict[str, str],
         plan: HooksPlan | None,
-    ) -> Iterator[PhaseHooks | None]:
+    ) -> Iterator[HooksRecord | None]:
         from syn_recipe.bundle import LaunchRefusedError
         from syn_recipe.evals.trees import GitError
         from syn_recipe.jobs.live import Live, copy_history, opened
@@ -160,9 +161,7 @@ class RecipeTools:
             until.callback(shutil.rmtree, place / "clone", ignore_errors=True)
             try:
                 base = copy_history(shared / "repos" / name, url, place / "clone")
-                hooks = self._compile(chosen, request, plan, name, base)
-                if (known := applied(request, hooks)) is not None:
-                    write_record(place, known, intact_at_the_end=None)
+                record = self._compile(chosen, request, plan, name, base, place)
                 live = Live(
                     recipe=chosen.recipe,
                     agent=chosen.agent,
@@ -183,26 +182,29 @@ class RecipeTools:
             except (GitError, RecipeError, OSError) as err:
                 msg = f"the tools of recipe '{request.recipe}' cannot be served: {err}"
                 raise RecipeUnavailableError(msg) from err
-            yield hooks
-            if hooks is not None and known is not None:
-                is_intact = hooks.is_intact()
-                write_record(place, known, intact_at_the_end=is_intact)
-                if not is_intact:
-                    logger.error("The hooks of recipe job %s were changed while it ran", job)
+            yield record
+            if record is not None:
+                record.ended()
 
     @staticmethod
     def _compile(
-        chosen: _Chosen, request: RecipeRequest, plan: HooksPlan | None, repository: str, base: str
-    ) -> PhaseHooks | None:
+        chosen: _Chosen,
+        request: RecipeRequest,
+        plan: HooksPlan | None,
+        repository: str,
+        base: str,
+        place: Path,
+    ) -> HooksRecord | None:
         from syn_recipe.phase import compile_for_phase
 
         if plan is None:
             return None
         container = plan.container(repository, base)
-        return compile_for_phase(chosen.recipe, request.provider, container, plan.directory)
+        hooks = compile_for_phase(chosen.recipe, request.provider, container, plan.directory)
+        return HooksRecord(place, request, hooks) if hooks is not None else None
 
     def _close(
-        self, serving: contextlib.AbstractContextManager[PhaseHooks | None], job: str
+        self, serving: contextlib.AbstractContextManager[HooksRecord | None], job: str
     ) -> None:
         """The phase has ended either way, so what goes wrong now is for the operator to read."""
         try:
@@ -224,11 +226,23 @@ async def _look_inside(workspace: ManagedWorkspace) -> tuple[str, str]:
     return python, search_path.strip()
 
 
-async def _require_an_answer(workspace: ManagedWorkspace) -> None:
-    """Some container runtimes do not let a socket through. Better known now than by the agent."""
+async def _require_an_answer(workspace: ManagedWorkspace, search_path: str) -> None:
+    """Better known now than by the agent, whose instructions say `tool`.
+
+    Some container runtimes do not let a socket through, and an image can have a `tool` of its own.
+    """
     said = await workspace.execute([f"{_IN_WORKSPACE}/tool"], timeout_seconds=_PROBE_LIMIT_S)
     if said.exit_code != 0:
         msg = "the workspace cannot reach the tools of its recipe from inside"
+        raise RecipeUnavailableError(msg)
+    script = 'PATH=$1; command -v tool; [ "$(command -v tool)" = "$2/tool" ]'
+    ask = ["sh", "-c", script, "sh", search_path, _IN_WORKSPACE]
+    said = await workspace.execute(ask, timeout_seconds=_PROBE_LIMIT_S)
+    if said.exit_code != 0:
+        msg = (
+            f"`tool` is {said.stdout.strip() or 'nothing'} in the workspace, and not the program "
+            f"of the recipe, {_IN_WORKSPACE}/tool"
+        )
         raise RecipeUnavailableError(msg)
 
 

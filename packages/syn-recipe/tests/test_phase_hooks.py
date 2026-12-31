@@ -6,14 +6,18 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
-from recipe_fixtures import CONTEXT, DENY, GUARD, STOP, denial, run_hook, write_recipe
+from recipe_fixtures import CONTEXT, DENY, GUARD, STOP, denial, write_recipe
 
 from syn_recipe.bundle import LaunchRefusedError
 from syn_recipe.capabilities import Harness
 from syn_recipe.loader import load_recipe
 from syn_recipe.phase import Container, PhaseHooks, compile_for_phase, require_enforceable
+
+if TYPE_CHECKING:
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 pytestmark = pytest.mark.unit
 
@@ -38,8 +42,9 @@ class _Phase:
         self.project.mkdir(parents=True)
         self.directory = root / "hooks"
         self.directory.mkdir()
-        self.programs = root / "programs"
+        self.programs, self.temporary = root / "programs", root / "temporary"
         self.programs.mkdir()
+        self.temporary.mkdir()
         (self.programs / "python3").symlink_to(sys.executable)
         _git(self.project, "init", "-q")
         self.commit("old.txt")
@@ -60,6 +65,7 @@ class _Phase:
             state=str(self.root / "state"),
             project=str(self.project),
             base=_git(self.project, "rev-parse", "HEAD"),
+            temporary=str(self.temporary),
         )
         hooks = compile_for_phase(load_recipe(recipe), provider, found, self.directory)
         assert hooks is not None
@@ -70,7 +76,18 @@ class _Phase:
         settings = json.loads((self.directory / "bundle/claude-settings.json").read_text())
         ((group,),) = [settings["hooks"][event]]
         (hook,) = group["hooks"]
-        return run_hook(hook["command"], payload, self.root)
+        # With ``args`` there is no shell, so no variable of a project's settings names one.
+        assert hook["args"] == []
+        done = subprocess.run(
+            [hook["command"]],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            cwd=self.root,
+            timeout=90,
+            check=True,
+        )
+        return done.stdout
 
 
 @pytest.fixture
@@ -111,25 +128,47 @@ def test_a_hook_uses_nothing_the_agent_can_replace(
     look = (
         'print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": "deny",'
         ' "reason": os.environ["PATH"] + " " + os.environ["HOME"]'
-        ' + " " + str("TMPDIR" in os.environ)}))'
+        ' + " " + os.environ["TMPDIR"]}))'
     )
     phase.compile(write_recipe(phase.root / "recipe", [GUARD], look))
     planted = phase.root / "planted"
     planted.mkdir()
-    (planted / "python3").write_text("#!/bin/sh\necho planted\n")
-    (planted / "python3").chmod(0o755)
+    # A `sleep` that ends at once would end every check at once.
+    for program in ("python3", "sleep"):
+        (planted / program).write_text("#!/bin/sh\necho planted\n")
+        (planted / program).chmod(0o755)
     monkeypatch.setenv("PATH", f"{planted}:/usr/bin:/bin")
-    # In a workspace it is below /workspace.
     monkeypatch.setenv("TMPDIR", str(planted))
     call: dict[str, object] = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/"}
     said = denial(Harness.CLAUDE, phase.ask("PreToolUse", call))
-    assert said == f"guard: {phase.programs}:/usr/bin:/bin /nonexistent False"
+    assert said == f"guard: {phase.programs}:/usr/bin:/bin /nonexistent {phase.temporary}"
+
+
+def test_a_hook_can_run_a_file_from_its_temporary_directory(
+    phase: _Phase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As `just` does. /tmp of a workspace is noexec, so the bundle names another directory."""
+    build = (
+        "import tempfile\n"
+        "made = tempfile.mkdtemp() + '/recipe'\n"
+        "open(made, 'w').write('#!/bin/sh\\necho ran in $0\\n')\n"
+        "os.chmod(made, 0o700)\n"
+        "said = subprocess.run([made], capture_output=True, text=True, check=True).stdout\n"
+        'print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": "deny", "reason": said}))'
+    )
+    phase.compile(write_recipe(phase.root / "recipe", [GUARD], build))
+    monkeypatch.setenv("TMPDIR", "/nowhere")
+    call: JsonObject = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/"}
+    said = denial(Harness.CLAUDE, phase.ask("PreToolUse", call)) or ""
+    assert said.startswith(f"guard: ran in {phase.temporary}/")
 
 
 def test_a_file_of_the_project_cannot_switch_the_hooks_off(phase: _Phase) -> None:
     phase.compile(write_recipe(phase.root / "recipe", [GUARD, STOP]))
     settings = json.loads((phase.directory / "bundle/claude-settings.json").read_text())
     assert settings["disableAllHooks"] is False
+    # Either one at "1" would start Claude Code without these hooks.
+    assert settings["env"] == {"CLAUDE_CODE_SIMPLE": "0", "CLAUDE_CODE_SAFE_MODE": "0"}
     assert set(settings["hooks"]) == {"PreToolUse", "Stop"}
 
 
@@ -164,7 +203,7 @@ def test_a_recipe_without_hooks_needs_no_harness_that_has_them(tmp_path: Path) -
     (root / "hooks").rmdir()
     recipe = load_recipe(root)
     require_enforceable(recipe, "codex")
-    found = Container("", "", "", "/b", "/s", "/p", "HEAD")
+    found = Container("", "", "", "/b", "/s", "/p", "HEAD", "/t")
     assert compile_for_phase(recipe, "codex", found, tmp_path) is None
 
 

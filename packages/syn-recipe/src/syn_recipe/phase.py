@@ -7,11 +7,12 @@ it writes the bundle there after it has measured the harness inside.
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from syn_recipe.adapters import ADAPTERS
-from syn_recipe.adapters.base import Layout, NativeConfig, as_json
+from syn_recipe.adapters.base import Layout, NativeConfig, NativeFile, Root, as_json
 from syn_recipe.bundle import (
     BundleChangedError,
     LaunchRefusedError,
@@ -23,18 +24,23 @@ from syn_recipe.capabilities import Harness, refusals
 from syn_recipe.runtime.hook_dispatch import as_object
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from syn_recipe.adapters.base import HarnessAdapter
     from syn_recipe.capabilities import Support
     from syn_recipe.loader import RecipeExtensions
     from syn_recipe.manifest import Capability, Hook
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 # The bundle is renamed into its place, which a mount point does not allow.
 _BUNDLE = "bundle"
+_START = "start"
 _NO_HOME = "/nonexistent"
 _ANY_VERSION = "999999999"
+# Claude Code runs no hook of ``--settings`` with one of these, and does not say that a project's
+# ``env`` may not set them. The ``env`` of ``--settings`` comes before a project's and a user's.
+_HOOKS_STAY_ON: JsonObject = {"CLAUDE_CODE_SIMPLE": "0", "CLAUDE_CODE_SAFE_MODE": "0"}
 
 
 @dataclass(frozen=True)
@@ -43,9 +49,15 @@ class BesideOtherSettings:
 
     Hooks of all levels are added up, but one ``disableAllHooks`` in a project's file would switch
     every one off. What ``--settings`` says comes before those files.
+
+    A hook with ``args`` is started without a shell. Else ``CLAUDE_CODE_SHELL_PREFIX`` in a
+    project's ``env`` would name the program that gets the hook's command, and need not run it.
     """
 
     real: HarnessAdapter
+    # The PATH of the shell that waits for a hook. Without it, a project's ``env`` could give it
+    # another ``sleep``.
+    programs: str = ""
 
     @property
     def harness(self) -> Harness:
@@ -58,13 +70,29 @@ class BesideOtherSettings:
     def compile(self, hooks: tuple[Hook, ...], layout: Layout) -> NativeConfig:
         native = self.real.compile(hooks, layout)
         (file,) = native.files
-        settings = as_object(json.loads(file.content)) | {"disableAllHooks": False}
-        return replace(native, files=(replace(file, content=as_json(settings)),))
+        settings = as_object(json.loads(file.content))
+        starts: list[NativeFile] = []
+        for handler in _handlers(settings):
+            name = f"{_START}/{len(starts)}"
+            script = (
+                f"#!/bin/sh\nPATH={shlex.quote(self.programs)}; export PATH\n{handler['command']}\n"
+            )
+            starts.append(NativeFile(Root.BUNDLE, name, script))
+            handler.update(command=f"{layout.bundle}/{name}", args=[])
+        settings |= {"disableAllHooks": False, "env": _HOOKS_STAY_ON}
+        return replace(native, files=(replace(file, content=as_json(settings)), *starts))
+
+
+def _handlers(settings: JsonObject) -> Iterator[JsonObject]:
+    for groups in as_object(settings["hooks"]).values():
+        for group in groups if isinstance(groups, list) else ():
+            handlers = as_object(group)["hooks"]
+            yield from map(as_object, handlers if isinstance(handlers, list) else ())
 
 
 # Only what a phase can hand over: arguments, and files of the bundle. The others also need an
 # environment or files in the workspace.
-_IN_A_PHASE: Mapping[Harness, HarnessAdapter] = {
+_IN_A_PHASE: Mapping[Harness, BesideOtherSettings] = {
     Harness.CLAUDE: BesideOtherSettings(ADAPTERS[Harness.CLAUDE]),
 }
 
@@ -83,6 +111,8 @@ class Container:
     project: str
     # The commit that is checked out before the agent starts.
     base: str
+    # Where a hook may write a file and run it.
+    temporary: str
 
 
 @dataclass(frozen=True)
@@ -129,20 +159,28 @@ def compile_for_phase(
     bundle = directory / _BUNDLE
     launch = compile_recipe(
         recipe,
-        _IN_A_PHASE[Harness(provider)],
+        replace(_IN_A_PHASE[Harness(provider)], programs=container.programs),
         Layout(
             bundle=f"{container.seen_at}/{_BUNDLE}",
             state=container.state,
             workspace=container.project,
             python=container.python,
             # Else the agent could put its own git, or a start-up file of Python, before a check.
-            start=("/usr/bin/env", "-i", f"PATH={container.programs}", f"HOME={_NO_HOME}"),
+            start=(
+                "/usr/bin/env",
+                "-i",
+                f"PATH={container.programs}",
+                f"HOME={_NO_HOME}",
+                f"TMPDIR={container.temporary}",
+            ),
             base=container.base,
         ),
         installed_version=container.version,
         bundle_dir=bundle,
         workspace_dir=bundle,
     )
+    for start in (bundle / _START).iterdir():
+        start.chmod(0o755)
     _let_everybody_read(bundle)
     return PhaseHooks(
         arguments=launch.argv,

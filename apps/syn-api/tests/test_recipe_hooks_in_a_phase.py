@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -107,8 +108,9 @@ class _Phase:
         assert flag == "--settings"
         ((group,),) = [json.loads(Path(file).read_text())["hooks"][event]]
         (hook,) = group["hooks"]
+        assert hook["args"] == []
         done = subprocess.run(
-            ["/bin/sh", "-c", hook["command"]],
+            [hook["command"]],
             input=json.dumps({"session_id": "s", "cwd": str(self.shared)} | payload),
             capture_output=True,
             text=True,
@@ -130,14 +132,20 @@ def phase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Phase]:
     monkeypatch.setattr(recipe_hooks, "RECIPE_HOOKS_MOUNT", PurePosixPath(phase.hooks))
     monkeypatch.setattr(recipe_hooks, "RECIPE_HOOKS_STATE_DIR", PurePosixPath(tmp_path / "state"))
     monkeypatch.setattr(recipe_hooks, "WORKSPACE_REPOS_DIR", PurePosixPath(phase.shared / "repos"))
-    # One directory that the agent can write to, and one that it cannot.
-    mine, image = tmp_path / "mine", tmp_path / "image"
-    for place in (mine, image):
+    monkeypatch.setattr(recipe_hooks, "WORKSPACE_TMPDIR", PurePosixPath(tmp_path))
+    # Two directories that the agent cannot write to, and one between them that it can.
+    first, mine, image = (tmp_path / name for name in ("first", "mine", "image"))
+    for place in (first, mine, image):
         place.mkdir()
+    for place in (mine, image):
         (place / "python3").symlink_to(sys.executable)
+    (first / "claude").write_text("#!/bin/sh\nexit 99\n")
+    (first / "claude").chmod(0o555)
+    first.chmod(0o555)
     image.chmod(0o555)
-    monkeypatch.setenv("PATH", f"{mine}:{image}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{first}:{mine}:{image}:/usr/bin:/bin")
     yield phase
+    first.chmod(0o755)
     image.chmod(0o755)
 
 
@@ -157,7 +165,10 @@ async def test_the_agent_works_under_the_hooks_of_its_recipe(phase: _Phase) -> N
         git("add", "-A", cwd=phase.project)
         git("commit", "-q", "-m", "mine", cwd=phase.project)
         assert "baseline.json" in phase.ask(served, "Stop", {})
-        assert phase.record()["intact_at_the_end"] is None
+        assert phase.record()["stage"] == "compiled"
+        await _started(served)
+        assert phase.record()["stage"] == "agent_started"
+        assert "intact_at_the_end" not in phase.record()
     assert served.hooks is not None
     assert phase.record() == {
         "recipe": "recipe",
@@ -165,19 +176,70 @@ async def test_the_agent_works_under_the_hooks_of_its_recipe(phase: _Phase) -> N
         "digest": served.hooks.digest,
         "hooks": ["off-limits", "off-limits-at-the-end"],
         "exit_gates_not_run": ["off-limits-at-the-end"],
+        "stage": "ended",
         "intact_at_the_end": True,
     }
+
+
+async def _started(served: ServedRecipe) -> None:
+    assert served.on_launch is not None
+    await served.on_launch()
+
+
+async def test_without_an_agent_the_record_claims_nothing_about_one(phase: _Phase) -> None:
+    async with phase.serve():
+        pass
+    shutil.rmtree(phase.shared / ".tools", ignore_errors=True)
+    assert phase.record()["stage"] == "compiled"
+    assert "intact_at_the_end" not in phase.record()
+
+
+async def test_tools_that_do_not_open_leave_a_record_without_an_agent(
+    phase: _Phase, tmp_path: Path
+) -> None:
+    (tmp_path / "mine/tool").symlink_to("/bin/sh")
+    with pytest.raises(RecipeUnavailableError, match=r"`tool` is .*/mine/tool in the workspace"):
+        async with phase.serve():
+            pytest.fail("the agent started")
+    assert phase.record()["stage"] == "compiled"
+    assert "intact_at_the_end" not in phase.record()
+
+
+@pytest.mark.parametrize("before", ["mine", "mine/not/there/yet", "relative", ""])
+async def test_no_agent_that_could_put_another_claude_before_the_checked_one(
+    phase: _Phase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, before: str
+) -> None:
+    """The one that was asked for its version is the one that every attempt starts."""
+    before = f"{tmp_path}/{before}" if before.startswith("mine") else before
+    monkeypatch.setenv("PATH", f"{before}:{os.environ['PATH']}")
+    says = f"could put another `claude` into {before or '.'}, which"
+    with pytest.raises(RecipeUnavailableError, match=re.escape(says)):
+        async with phase.serve():
+            pytest.fail("the agent started")
+    if before.startswith("/"):
+        # Without hooks there is nothing to get around.
+        shutil.rmtree(phase.recipe / "hooks")
+        async with phase.serve():
+            pass
+
+
+async def test_no_agent_that_could_write_to_claude_itself(phase: _Phase, tmp_path: Path) -> None:
+    (tmp_path / "first/claude").chmod(0o755)
+    with pytest.raises(RecipeUnavailableError, match="could put another `claude`"):
+        async with phase.serve():
+            pytest.fail("the agent started")
 
 
 async def test_a_program_the_agent_can_replace_runs_no_hook(
     phase: _Phase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async with phase.serve() as served:
-        settings = Path(served.arguments[1]).read_text()
-        assert f"PATH={tmp_path}/image:/usr/bin:/bin" in settings
+        settings = (phase.hooks / "bundle/start/0").read_text()
+        assert served.arguments[1] == f"{phase.hooks}/bundle/claude-settings.json"
+        assert f"PATH={tmp_path}/first:{tmp_path}/image:/usr/bin:/bin" in settings
         assert f"{tmp_path}/mine" not in settings
     (tmp_path / "mine/sh").symlink_to("/bin/sh")
-    monkeypatch.setenv("PATH", f"{tmp_path}/mine")
+    monkeypatch.setenv("PATH", f"{tmp_path}/first:{tmp_path}/mine")
     phase.hooks.joinpath("bundle").rename(tmp_path / "old")
     with pytest.raises(RecipeUnavailableError, match="no python3 that the agent cannot replace"):
         async with phase.serve():
@@ -233,7 +295,8 @@ async def test_a_changed_bundle_is_in_the_record(
     phase: _Phase, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.ERROR):
-        async with phase.serve():
+        async with phase.serve() as served:
+            await _started(served)
             (phase.hooks / "bundle/hooks.json").write_text("{}")
     assert phase.record()["intact_at_the_end"] is False
     assert "were changed while it ran" in caplog.text
