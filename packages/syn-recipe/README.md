@@ -153,14 +153,23 @@ such as `cargo`, `pytest` or `bun`, would hand them to whatever the agent wrote.
 it is up to you. The digest in the registry only proves that a program is still the one you registered.
 
 The hooks are compiled for the harness that is found in the phase's container
-([ADR-081 D7](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md)). If that version is not
-proven to enforce what the recipe requires, the phase ends before its agent starts, and the message
-names the capability, the proven version and the found one. `hooks.json` in the job's record says
-which hooks applied and which exit gates were not run. The bundle is in `.recipe-hooks` in the
-workspaces directory while the phase runs. If the API is killed in that time, that small folder
-stays, and you can delete it.
+([ADR-081 D7](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md)). Each capability has the
+version it was probed on, and that is the minimum. If the found version is older, the phase ends before
+its agent starts, and the message names the capability, the probed version and the found one. A newer
+version is accepted without a probe of its own. `hooks.json` in the job's record has the found version,
+the hooks, the exit gates that were not run, and how far the job got (`stage`).
 
-What `jobs run` does not do yet, and in a phase only the first and the second point are different:
+A hook program in a phase gets `PATH`, `TMPDIR` and a `HOME` that does not exist, and nothing else of the
+environment. Only below `TMPDIR` can it run a file that it wrote, because `/tmp` is mounted `noexec`.
+
+The bundle is in `.recipe-hooks` in the workspaces directory while the phase runs, and it is removed with
+the container. If that fails, or the API is killed, it goes when the old workspace directory is
+reclaimed. ADR-081 D7 has the two cases in which it stays and you can delete it.
+
+A phase keeps its own model and allowed tools. Those of the recipe are not applied there.
+
+What `jobs run` does not do yet. In a phase, the first point does not hold, because the agent runs in a
+container, and of the second one the hooks and the instructions are applied, the model is not:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,
   and show the sandbox `NEW_DIRECTORY/workspace` and, read-only, `NEW_DIRECTORY/bin`, nothing else in

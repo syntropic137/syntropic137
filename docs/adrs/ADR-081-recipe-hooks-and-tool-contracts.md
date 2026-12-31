@@ -102,30 +102,85 @@ start.
 The container sees it at `/opt/syn-recipe`, mounted read-only when the container is created, and
 it is empty until the version is known. It is not under `/workspace`, so it is in no diff and in no
 output. The counters and the log of the hooks (`/var/agentic/recipe-hooks`) are in memory and go
-with the container. The log has hook names, tool names, outcomes and times, no arguments. The
-directory is removed with the workspace, however the phase ends.
+with the container. The log has hook names, tool names, outcomes and times, no arguments.
+
+**When the bundle's directory goes.** After the container's teardown has succeeded, however the
+phase ended. It stays if the teardown fails or holds the container back, and if the API is killed.
+Then the reclaimer of old workspaces removes it together with the workspace's own directory, after
+the same proofs: no container has the workspace mounted, and nothing in it is lost. Two leftovers
+stay until an operator deletes them: a directory that the file system refuses to remove (a warning in
+the log), and one whose workspace directory is not there, because the API was killed just before the
+one was made or just after it was removed. Neither holds more than a copy of the recipe's hooks.
+
+**What the record says.** `hooks.json` beside the job's other records has a `stage`: `compiled`, then
+`agent_started`, once the agent's process has been seen, then `ended`. Only `ended` has
+`intact_at_the_end`. Without an agent the stage stays `compiled`.
 
 **What is refused**, each time before the agent starts and with the reason:
 
 | Situation | Refused |
 |---|---|
 | The harness does not enforce a capability that the recipe requires on any version (Codex today) | When the workflow is started |
-| The version in the container is older than the proven one, or cannot be read | When the workspace is ready |
+| The version in the container is older than the one a capability was proven on, or cannot be read | When the workspace is ready |
+| The agent could put another program of the harness's name before the real one on its `PATH` | When the workspace is ready |
 | The workspace backend cannot mount the bundle read-only | When the workspace is ready |
 | The phase may delegate to the other CLI, which would run without these hooks | When the workspace is ready |
+
+The proven version is the lowest one that is accepted. A newer one is accepted too, although nobody
+probed that very version: the record has the version that was found, so a later finding can be
+traced to the phases it concerns.
+
+A recipe with tools is also refused, with or without hooks, if the bare name `tool` is another program
+on the agent's `PATH` than the recipe's client.
+
+**The checked harness is the one that runs.** The version is asked by the bare name, with the `PATH`
+of the container, and the agent is started by the same name and `PATH`, with the client's directory
+added at the end. In front of the harness that `PATH` may have no directory that the container's user
+can write to or create, and the harness's file may not be writable. So a first attempt cannot
+leave another program for the second one, which runs in the same container with the same command.
 
 **Beside the platform's own hooks.** Claude Code takes one `--settings` file, and the platform
 passed none before, so the bundle's file has that place. Its documentation says that hooks of all
 settings levels and plugins are added up, and that `--settings` comes before the user's, the
 project's and the local file. So the platform's hooks (user settings, managed settings, plugins)
-stay, and the bundle's file says `disableAllHooks: false`, because a project could otherwise switch
-the hooks off with a file of its own. The tests here check what is passed. That the CLI adds the
-hooks up this way in the workspace image needs a run with a login.
+stay.
+
+**What settings of the repository or of the agent could do to the hooks.** The repository has
+`.claude/settings.json`. The agent can also write `.claude/settings.local.json` and the user's file.
+The CLI reads all three again while it runs. A second attempt in the same container finds what the
+first one wrote. Attempts are only repeated if the first did nothing that a repetition would redo,
+but a phase that delivers no repository changes may have written such a file.
+
+| Attempt to stop or replace the hooks | Answer | Ground |
+|---|---|---|
+| `disableAllHooks: true` | The bundle's file says `false` | Documented: `--settings` comes before these files, and the value that is left counts |
+| A hook of its own that allows the call | Has no effect on a refusal | Documented: `deny` comes before `allow` |
+| `env` with `CLAUDE_CODE_SHELL_PREFIX`, a program that gets each hook's command and need not run it | The bundle's hooks have `args`, so they are started without a shell and without the prefix | Documented |
+| `env` with `PATH` or `BASH_ENV` | A hook is a script in the bundle with `/bin/sh` and its own `PATH` | Follows from the script |
+| `env` with `CLAUDE_CODE_SIMPLE` or `CLAUDE_CODE_SAFE_MODE`, with which no hook of `--settings` runs | The bundle's file sets both to `0` | Documented: its `env` comes first. Assumed: `0` means off, as the documentation says of most such variables |
+| `env` with `CLAUDE_CONFIG_DIR` | It moves the user's file, not `--settings`. A project cannot set it | Documented |
+| Plugins of the project or the user | They add hooks and take none away | Documented for hooks. For plugins that change the CLI itself nothing was found |
+| The bundle's file itself | Read-only mount | Tested with a real container in CI |
+
+Three things are left open. A hook of the project or the user can change a call's input
+(`updatedInput`), and it is not documented whether the guard sees the changed one. At worst that gets as
+far as a shell command does. `env` can also set variables of
+the operating system such as `LD_PRELOAD`, which reach every process that the CLI starts, a hook
+too. And a user's file can set variables that are refused in a project's. All three are for the exit gate.
+
+The tests here check what is passed, and that a hook answers when it is started that way. What the CLI
+does with it comes from its documentation as of 2026-12-31. The probe that proved 2.1.358 passed the
+hooks as shell commands, not with `args`, and in a repository without settings. So before
+the first real phase, this table needs a run in the workspace image with a login.
 
 **What a hook runs with.** A clean environment: a `PATH` with only directories that the agent cannot
-write to, a `HOME` that does not exist, and no `TMPDIR`, which is in the workspace. The agent could
-otherwise put its own `git` or a Python start-up file in the way of a check. The directory of the recipe's client is last on the
-agent's `PATH`, so nothing in it can stand in for `claude` or `sleep`.
+write to, a `HOME` that does not exist, and `TMPDIR=/workspace/.tmp`. The agent could otherwise put its
+own `git` or a Python start-up file in the way of a check. `/tmp` is mounted `noexec`, so a hook program
+that writes a file and runs it, as `just` does, has to use `TMPDIR`. The path is in the read-only bundle, so
+no setting redirects it. Every place that is both writable and executable in the container is writable for
+the agent too, this one included: a hook program should make its own directory there with `mktemp -d`,
+and not use a fixed name. The directory of the recipe's client is last on the agent's `PATH`, so
+nothing in it can stand in for `claude` or `sleep`.
 
 **Where a stop hook starts counting.** From the commit that was checked out when the phase began. The
 platform writes it into the bundle, and the hook's event carries it as `base`. In a clone with its
