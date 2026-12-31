@@ -154,9 +154,16 @@ The workspace needs `/bin/sh`, `sleep` and Python 3.11 or newer. With an older `
 
 1. `compile_recipe(...)`, then keep `bundle_digest(...)` somewhere the agent cannot write.
 2. Mount the bundle read-only and the state directory writable.
+   Codex also writes to its `CODEX_HOME`, so there copy the bundle's `codex-home` to a writable
+   place and point `CODEX_HOME` at the copy.
 3. `verify_bundle(...)`, then start the harness with the printed flags and environment.
 4. After it exits: `verify_bundle(...)` again, then `run_exit_gates(...)`. Those gates, not the
    agent's own word, say whether the work is done.
+
+A recipe that requires hooks cannot run with Codex on a machine whose
+`/etc/codex/requirements.toml` says `allow_managed_hooks_only = true`. Codex then drops every hook
+that is not the owner's own, whatever `CODEX_HOME` says. That is the owner's decision: run the
+recipe somewhere else, and do not go around it.
 
 ## Compare harnesses and models
 
@@ -169,7 +176,29 @@ already merged changes, and get a scorecard computed from named test results.
 uv run python conformance/probe.py claude --model MODEL
 uv run python conformance/probe.py antigravity
 uv run python conformance/probe.py pi          # real Pi, scripted local model
+uv run pytest tests/test_codex_probe.py -m integration   # real Codex, scripted local model
 ```
 
-This starts real agent sessions, so it is not part of CI. Run it when a harness pin moves, then
-update `_PROBED` in that harness's adapter.
+The first three are not part of CI, because they need a login or a program CI does not have. Run
+one when its harness pin moves, then update `_PROBED` in that harness's adapter. What each needs,
+and the versions the tiers rest on, is in
+[ADR-081 D3](../../docs/adrs/ADR-081-recipe-hooks-and-tool-contracts.md#d3-enforced-means-seen).
+
+The Codex probe runs in CI with the other integration tests: on `main`, once a week, on release
+PRs, and by hand (`gh workflow run ci.yml --ref BRANCH`). It starts the Codex of the pinned
+workspace image in a container without a network. It fails, and does not skip, without Docker or
+Codex. It prints one line of JSON per capability, and one per measurement:
+
+```json
+{"capability": "pre_tool_block", "codex": "0.160.1", "holds": true, "cases": {"deny-shell": true}}
+{"measured": "past-by-shell", "codex": "0.160.1", "saw": {"WALKED PAST the pre-tool guard": true}}
+```
+
+To turn a green run into tiers, change these together:
+
+1. In `CodexAdapter`, set `_CODEX_PROBED` to the version in those lines, and give every capability
+   with `"holds": true` the tier `ENFORCED` and `probed_on=_CODEX_PROBED`. The others stay
+   `ADVISORY`, with what was seen as the reason.
+2. The expectation of `test_no_codex_tier_is_claimed_without_a_live_run`, with a link to the run.
+3. The two tables in ADR-081 D3, and the first paragraph of this file.
+4. Read the measurements too. A way past a guard belongs in the capability's `how`.
