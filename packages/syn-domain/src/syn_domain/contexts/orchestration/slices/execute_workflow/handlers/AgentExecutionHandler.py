@@ -193,7 +193,7 @@ async def _exit_code_after_stream_verdict(
     """``exit_code``, overridden to 1 when the stream itself says the run failed.
 
     For codex and antigravity. The antigravity parser gives an ``error_reason``
-    for any ``result`` that is not a success, and for a stream without one;
+    for any ``result`` that is not a success, and for a broken stream;
     what ``agy`` exits with then is not measured, so it is not relied on.
 
     The codex parser reserves ``error_reason`` for a BROKEN stream (malformed

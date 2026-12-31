@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     )
 
 from syn_domain.contexts.orchestration.slices.execute_workflow.AntigravityStreamProcessor import (
+    BROKEN_STREAM_REASON,
     MISSING_RESULT_REASON,
     AntigravityStreamProcessor,
 )
@@ -295,8 +296,28 @@ async def test_a_subagent_does_not_speak_for_the_phase() -> None:
     assert result.last_agent_message == "TASK DONE\n"
 
 
+async def test_an_event_that_is_not_valid_json_breaks_the_stream() -> None:
+    """It was an event, and what it said is lost: a failure, or work nobody saw.
+
+    This used to count as noise. None of the recorded streams has such a line.
+    """
+    whole = _recorded("tools_and_failures")
+    result, _, _ = await _run([*whole[:3], whole[3][:-5], *whole[4:]])
+    assert result.error_reason == BROKEN_STREAM_REASON
+    for recording in _FIXTURES.glob("*.ndjson"):
+        result, _, _ = await _run(_recorded(recording.stem))
+        assert result.error_reason != BROKEN_STREAM_REASON, recording.name
+
+
+async def test_a_later_success_does_not_take_back_a_failed_result() -> None:
+    success = _recorded("tools_and_failures")
+    result, _, _ = await _run([*_recorded("not_logged_in"), *success, success[-1]])
+    assert result.error_reason is not None
+    assert "authentication failed" in result.error_reason
+
+
 async def test_other_text_on_stdout_is_ignored() -> None:
-    noise = ["", "warning: something", "{ not json", "[]", '{"event": 3}', '{"event": "init"}']
+    noise = ["", "warning: something", "[]", '{"event": 3}', '{"event": "init"}']
     result, _, _ = await _run([*noise, *_recorded("tools_and_failures"), *noise])
     assert result.error_reason is None
     assert result.announced_model == "gemini-4-neon-low"

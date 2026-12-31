@@ -23,6 +23,7 @@ What the real recordings under ``tests/fixtures/antigravity`` establish:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import re
 import time
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MISSING_RESULT_REASON: Final[str] = "antigravity stream ended without a result event"
+BROKEN_STREAM_REASON: Final[str] = "antigravity stream held an event that is not valid JSON"
 
 _MAX_PREVIEW_LEN = 500
 _MAX_FAULT_LEN = 160
@@ -145,6 +147,14 @@ def _tool_outcome(call: _ToolCall, step: AntigravityStep) -> tuple[bool, str]:
     return exit_line is not None and int(exit_line.group(1)) == 0, output
 
 
+def _is_json(line: str) -> bool:
+    try:
+        json.loads(line)
+    except ValueError:
+        return False
+    return True
+
+
 def antigravity_fault_reason(message: str) -> str:
     """The reason text agy's own words about a failed run are reported under."""
     said = message.strip()[:_MAX_FAULT_LEN]
@@ -187,6 +197,9 @@ class AntigravityStreamProcessor:
         self._last_agent_message: str | None = None
         self._verdict_reader = VerdictReader()
         self._result: AntigravityResult | None = None
+        #: The first failed result. A later success does not take it back.
+        self._failed: AntigravityResult | None = None
+        self._broken = False
 
     @property
     def leader_native_session_id(self) -> str | None:
@@ -299,6 +312,7 @@ class AntigravityStreamProcessor:
             # It may be a tool call in a shape a newer agy uses, so a restart on
             # another agent must not assume that nothing happened.
             self._collector.note_agent_activity(outside=True)
+            self._broken |= not _is_json(line)
             logger.warning("Unreadable antigravity line: %s", line[:100])
 
     def _note_init(self, event: AntigravityLine) -> None:
@@ -405,17 +419,19 @@ class AntigravityStreamProcessor:
             # A call whose own line was lost still spent from the phase's budget.
             self._spend(result.usage.beyond(self._observed))
         self._result = result
+        if self._failed is None and result.status != ANTIGRAVITY_STATUS_SUCCESS:
+            self._failed = result
         # Repeats the last response, so reading it again changes nothing. It is
         # the only copy if that step's own lines were lost.
         self._take_message(result.response or "")
 
     def _error_reason(self) -> str | None:
+        if self._failed is not None:
+            said = self._failed.error or f"status {self._failed.status or 'missing'}"
+            return antigravity_fault_reason(said)
         if self._result is None:
             return MISSING_RESULT_REASON
-        status = self._result.status
-        if status == ANTIGRAVITY_STATUS_SUCCESS:
-            return None
-        return antigravity_fault_reason(self._result.error or f"status {status or 'missing'}")
+        return BROKEN_STREAM_REASON if self._broken else None
 
     def _pricing_model(self) -> str | None:
         return RecordedModel(
