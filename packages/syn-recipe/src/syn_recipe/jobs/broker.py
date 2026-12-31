@@ -74,11 +74,9 @@ class _Cleaning:
             return self.clean(value)
         if isinstance(value, float) and not math.isfinite(value):
             # 1e400 is one for Python, and JSON has no way to write it.
-            return str(value)
-        if value is None or isinstance(value, bool):
-            return value
-        if isinstance(value, int | float):
-            # A secret can be a number. Any other number stays one.
+            return self.clean(str(value))
+        if not isinstance(value, dict | list):
+            # A secret can be a number, or a word like false. Anything else stays what it is.
             plain = json.dumps(value)
             shown = self.clean(plain)
             return value if shown == plain else shown

@@ -241,12 +241,12 @@ _SECRET_TEXT = tuple(
     re.compile(rule, re.IGNORECASE)
     for rule in (
         r"(?<=://)[^/\s@]+(?=@)",
-        r"(?<=bearer )\S+",
-        r"(?<=basic )\S+",
+        # The value is only looked at: it can be the name in front of the next one.
+        r"((?:bearer|basic)[ \t]+)(?=(\S+))",
         # If what follows a name ends with the same name, the secret is what follows that.
-        r"authorization: ?(?:(?:\S+ )?\S*authorization: )*\S+(?: \S+)?",
-        r"\bpassword ?[:=] ?(?:\S*password ?[:=] )*\S+",
-        r"-(?:key|token): ?(?:\S*-(?:key|token): )*\S+",
+        r"authorization:[ \t]*(?:(?:\S+[ \t]+)?\S*authorization:[ \t]+)*\S+(?:[ \t]+\S+)?",
+        r"\bpassword[ \t]*[:=][ \t]*(?:\S*password[ \t]*[:=][ \t]+)*\S+",
+        r"-(?:key|token):[ \t]*(?:\S*-(?:key|token):[ \t]+)*\S+",
         r"\b[a-z0-9_]*(?:_token|_secret|_password|_key)=\S+",
         # In the query of a URL: from the start of the name on, which is after "&" or the first "?".
         # Looked for once in each word, or a long run of "?" would be read again for each of them.

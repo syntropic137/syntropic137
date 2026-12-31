@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from syn_recipe.evals.broker import Builder
-    from syn_recipe.runtime.hook_dispatch import JsonObject
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tools import ToolResult
 
 pytestmark = pytest.mark.unit
@@ -486,7 +486,12 @@ def test_a_door_that_closes_waits_for_who_is_in_it_and_lets_nobody_else_in(setup
     closing = threading.Thread(target=close)
     with door.held():
         closing.start()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 30
+        while door._why is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        closing.join(0.2)
+        assert closing.is_alive(), "it does not wait"
         order.append("started")
     closing.join()
     assert order == ["started", "closed"]
@@ -592,6 +597,11 @@ def test_nothing_starts_if_the_job_ends_during_the_check(
         ("https://me:pw@h/p?token=abc", "https://[removed]@h/p?[removed]"),
         ("p?a=1&b=2 token=c", "p?a=1&b=2 token=c"),
         ("password: password: pw1 rest", "[removed] rest"),
+        ("Authorization: Bearer  pw1 rest", "[removed] rest"),
+        ("Authorization:\t  Basic \t pw1 rest", "[removed] rest"),
+        ("bearer \t pw1 rest", "bearer \t [removed] rest"),
+        ("password  :  pw1 rest", "[removed] rest"),
+        ("x-api-key:   pw1 rest", "x-api[removed] rest"),
         ("Authorization: x Authorization: Bearer pw1 rest", "[removed] rest"),
         (
             '["https://a/p?token=first","https://b/p?signature=second"]',
@@ -639,10 +649,16 @@ print(odd if sys.argv[1] == "wide" else '{"a": "' + "?" * 3000000 + '"}')
     assert long == {"a": "?" * 3000000}
 
 
-def test_a_secret_that_is_a_number_is_removed_too() -> None:
-    cleaning = _Cleaning(partial(without, {"827391"}))
-    answer: JsonObject = {"a": [827391, "827391", 5, 0.5, True, None]}
-    assert cleaning.of(answer) == {"a": ["[removed]", "[removed]", 5, 0.5, True, None]}
+@pytest.mark.parametrize("secret", [False, True, None, 827391, 0.25])
+def test_a_secret_that_is_no_text_in_json_is_removed_too(secret: JsonValue) -> None:
+    cleaning = _Cleaning(partial(without, {json.dumps(secret)}))
+    assert cleaning.of([secret, json.dumps(secret), 5]) == ["[removed]", "[removed]", 5]
+
+
+def test_what_is_no_secret_stays_what_it_is() -> None:
+    answer: JsonObject = {"a": [5, 0.5, True, False, None, "x"]}
+    shown = _Cleaning(partial(without, {"827391"})).of(answer)
+    assert json.dumps(shown) == json.dumps(answer)
 
 
 def test_the_mark_of_a_cut_replaces_nothing() -> None:
