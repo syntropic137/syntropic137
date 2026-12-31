@@ -45,6 +45,9 @@ GENERATION_HEADER = "x-syn-tools-generation"
 # what a client says never counts.
 LISTENER_HEADER = "x-syn-tools-listener"
 BROKER_LISTENER = "broker"
+# What the contract of a broker's tool says about the credential. It counts on the listener of the
+# broker only, and leaves Envoy on none.
+DELIVERY_HEADER = "x-syn-tools-delivery"
 ABSENT_GENERATION = "none"
 
 DEFAULT_TOOLS_DIR = Path("/etc/syn-tools")

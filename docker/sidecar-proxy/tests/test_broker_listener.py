@@ -110,11 +110,13 @@ def test_the_injector_is_told_and_nobody_else() -> None:
         if name not in ("http_proxy", "tools_broker"):
             continue
         hcm = _hcm(listener)
-        assert schema.LISTENER_HEADER in hcm["route_config"]["request_headers_to_remove"]
+        removed = hcm["route_config"]["request_headers_to_remove"]
+        assert {schema.LISTENER_HEADER, schema.DELIVERY_HEADER} <= {*removed}
         (ext_authz,) = (f for f in hcm["http_filters"] if f["name"] == _EXT_AUTHZ)
         config = ext_authz["typed_config"]
         told = config["http_service"]["authorization_request"]["allowed_headers"]["patterns"]
         assert {"exact": schema.LISTENER_HEADER} in told
+        assert {"exact": schema.DELIVERY_HEADER} in told
         assert config["failure_mode_allow"] is False
 
 
@@ -149,19 +151,55 @@ def test_what_envoy_answers_itself_is_marked() -> None:
     assert mapper["headers_to_add"] == _MARK
     flags = mapper["filter"]["response_flag_filter"]["flags"]
     assert flags == ["UAEX", "RL", "NR", "UH", "UF"]
-    # Nothing new for a workspace.
-    assert "x-syn-tools-refused" not in json.dumps(listeners["http_proxy"])
+    # A workspace gets no such mark.
+    assert json.dumps(_MARK[0]) not in json.dumps(listeners["http_proxy"])
+
+
+def test_no_service_can_say_that_envoy_refused() -> None:
+    listeners = _listeners(_render(_tool("open"), _tool("closed", access="broker")))
+    theirs = [render_envoy.REFUSED_HEADER]
+    config = _hcm(listeners["http_proxy"])["route_config"]
+    assert config["response_headers_to_remove"] == theirs
+    # Here for each route that asks a service: for all of them it would also remove our own mark.
+    assert "response_headers_to_remove" not in _hcm(listeners["tools_broker"])["route_config"]
+    routes = [r for h in _hosts(listeners["tools_broker"]).values() for r in h["routes"]]
+    assert {"route" in r for r in routes} == {True, False}
+    for route in routes:
+        assert route.get("response_headers_to_remove", []) == (theirs if "route" in route else [])
+
+
+def test_only_the_broker_is_believed_about_the_credential() -> None:
+    listeners = _listeners(_render(_tool("closed", access="broker")))
+    remove = {"remove": schema.DELIVERY_HEADER}
+    found = {}
+    for name in ("http_proxy", "tools_broker"):
+        (config,) = (
+            f["typed_config"]
+            for f in _hcm(listeners[name])["http_filters"]
+            if f["name"] == "envoy.filters.http.header_mutation"
+        )
+        found[name] = config["mutations"]["request_mutations"]
+    assert remove in found["http_proxy"]
+    # Nothing else is let through for it.
+    named = {"key": schema.LISTENER_HEADER, "value": "broker"}
+    ours = [m for m in found["http_proxy"] if m != remove and "append" not in m]
+    assert found["tools_broker"][:-1] == ours
+    assert found["tools_broker"][-1]["append"]["header"] == named
 
 
 def test_without_a_broker_tool_there_is_no_second_listener() -> None:
     assert "tools_broker" not in _listeners(_render(_tool("open")))
-    said = _render(_tool("open", access="workspace"))
-    unsaid = _render(_tool("open"))
-    assert "tools_broker" not in _listeners(said)
-    # The digest of tools.json is all that differs.
-    hosts = [_hosts(_listeners(config)["http_proxy"])["tool_open"] for config in (said, unsaid)]
-    assert [len(host["routes"]) for host in hosts] == [3, 3]
-    assert hosts[0]["domains"] == hosts[1]["domains"]
+    said, unsaid = _tool("open", access="workspace"), _tool("open")
+    assert "tools_broker" not in _listeners(_render(said))
+    # The digest of tools.json is all that differs, in the whole configuration.
+    plain = []
+    for tool in (said, unsaid):
+        raw = json.dumps({"version": 1, "tools": [tool]}).encode()
+        digest = schema.parse_tools_json_bytes(raw).generation_sha256
+        text = json.dumps(_render(tool))
+        assert digest in text
+        plain.append(json.loads(text.replace(digest, "digest")))
+    assert plain[0] == plain[1]
 
 
 @pytest.mark.parametrize(
@@ -189,6 +227,9 @@ def test_only_envoy_and_the_api_have_the_socket(file: str) -> None:
 
 def test_broker_and_connector_agree_on_the_place() -> None:
     source = _REPO_ROOT / "packages/syn-recipe/src/syn_recipe/jobs/http_call.py"
-    assert f'CONNECTORS = Path("{render_envoy.BROKER_SOCKET_PATH}")' in source.read_text()
+    text = source.read_text(encoding="utf-8")
+    assert f'CONNECTORS = Path("{render_envoy.BROKER_SOCKET_PATH}")' in text
+    assert f'_CONNECTOR_REFUSED = "{render_envoy.REFUSED_HEADER}"' in text
+    assert f'_DELIVERY = "{schema.DELIVERY_HEADER.title()}"' in text
     entrypoint = (_SIDECAR_DIR / "entrypoint.sh").read_text(encoding="utf-8")
     assert f"mkdir -p {Path(render_envoy.BROKER_SOCKET_PATH).parent}\n" in entrypoint

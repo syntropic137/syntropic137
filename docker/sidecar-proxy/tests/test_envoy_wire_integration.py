@@ -115,8 +115,12 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
+        # Without a length, the end of the connection is the end of the body.
+        if not self.path.endswith("/no-length"):
+            self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
+        # Only Envoy may say this, so it has to be gone from every answer.
+        self.send_header("X-Syn-Tools-Refused", "1")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -738,9 +742,13 @@ def test_agent_curl_proxy_invocation_and_header_hygiene(wire_stack: dict[str, ob
 
 
 def _over_the_brokers_socket(
-    wire_stack: dict[str, object], url: str, *more: str
+    wire_stack: dict[str, object],
+    url: str,
+    *more: str,
+    delivery: tuple[str, ...] = ("proxy-injected",),
 ) -> tuple[int, dict[str, str], str]:
     """As the user that the api runs as, who does not own the socket."""
+    more += tuple(part for said in delivery for part in ("-H", f"X-Syn-Tools-Delivery: {said}"))
     ran = _docker(
         *("exec", "--user", "1000:1000", str(wire_stack["envoy_ctr"]), "curl", "-sS", "-i"),
         *("--max-time", "15", "--unix-socket", "/run/syn-tool-broker/broker.sock", *more, url),
@@ -773,6 +781,41 @@ def test_a_brokers_tool_is_only_on_its_socket(wire_stack: dict[str, object]) -> 
         status, _, reply = _raw_http(port, f"{request}Connection: close\r\n\r\n".encode())
         assert (status, _TOOL_SECRET.encode() in reply) == (403, False)
     assert _upstream_request_count(upstream) == before
+
+
+@pytest.mark.parametrize("delivery", [(), ("none",), ("proxy-injected", "proxy-injected")])
+def test_a_contract_that_does_not_fit_the_connector_is_refused(
+    wire_stack: dict[str, object], delivery: tuple[str, ...]
+) -> None:
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    status, headers, _ = _over_the_brokers_socket(
+        wire_stack, "http://job-only.tool.syn/v1/jobs", delivery=delivery
+    )
+    assert (status, headers.get("x-syn-tools-refused")) == (403, "1")
+    assert _upstream_request_count(upstream) == before
+
+
+def test_an_answer_without_a_length_gets_an_end(wire_stack: dict[str, object]) -> None:
+    """The broker accepts only an answer that says where it ends (ADR-082 D7)."""
+    url = "http://job-only.tool.syn/v1/jobs/no-length"
+    status, headers, body = _over_the_brokers_socket(wire_stack, url)
+    assert (status, headers.get("transfer-encoding")) == (200, "chunked")
+    assert json.loads(body)["path"] == "/v1/jobs/no-length"
+
+
+def test_no_service_can_say_that_envoy_refused(wire_stack: dict[str, object]) -> None:
+    """The service of these tests says so in every answer."""
+    status, headers, _ = _over_the_brokers_socket(wire_stack, "http://job-only.tool.syn/v1/jobs")
+    assert (status, "x-syn-tools-refused" in headers) == (200, False)
+    port = int(str(wire_stack["envoy_proxy_port"]))
+    request = (
+        "GET /v1/health HTTP/1.1\r\nHost: build-service.tool.syn\r\n"
+        "X-Syn-Tools-Delivery: none\r\nConnection: close\r\n\r\n"
+    )
+    status, headers, reply = _raw_http(port, request.encode())
+    assert (status, "x-syn-tools-refused" in {name.lower() for name in headers}) == (200, False)
+    assert b"x-syn-tools-delivery" not in reply.lower()
 
 
 def test_the_brokers_socket_has_nothing_else_and_marks_its_refusals(

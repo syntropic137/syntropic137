@@ -29,6 +29,7 @@ for _candidate in (_HERE, _HERE.parent):
 from syn_tools_schema import (  # noqa: E402
     BROKER_LISTENER,
     DEFAULT_TOOLS_JSON_PATH,
+    DELIVERY_HEADER,
     GENERATION_HEADER,
     LISTENER_HEADER,
     ToolConfig,
@@ -69,8 +70,9 @@ _STRIPPED_CLIENT_HEADERS: tuple[str, ...] = (
 
 # On what Envoy answers itself on the broker's listener. Without it, "path not allowed" (404)
 # would look like the service's own "no such thing", which a contract can call a verdict.
+REFUSED_HEADER = "x-syn-tools-refused"
 _REFUSAL_MARK: dict[str, JsonValue] = {
-    "header": {"key": "x-syn-tools-refused", "value": "1"},
+    "header": {"key": REFUSED_HEADER, "value": "1"},
     "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
 }
 # The same for what Envoy answers because of one of these: token-injector refused or cannot be
@@ -346,11 +348,22 @@ def _extend_ext_authz_allowed_headers(
             existing.add(header_name)
 
 
-def _name_listener(hcm: dict[str, JsonValue], name: str) -> None:
-    """Make this listener overwrite ``LISTENER_HEADER`` with ``name`` on every request."""
+def _request_mutations(hcm: dict[str, JsonValue]) -> list[JsonValue]:
+    """What a listener changes on every request, before token-injector is asked."""
     config = _locate_filter_config(hcm, "envoy.filters.http.header_mutation")
     mutations = _require_dict(config.get("mutations"), "header_mutation.mutations")
-    for mutation in _require_list(mutations.get("request_mutations"), "request_mutations"):
+    return _require_list(mutations.get("request_mutations"), "request_mutations")
+
+
+def _believe_the_broker(hcm: dict[str, JsonValue]) -> None:
+    """The other listener removes ``DELIVERY_HEADER``. Here the injector gets it."""
+    mutations = _request_mutations(hcm)
+    mutations[:] = [item for item in mutations if item != {"remove": DELIVERY_HEADER}]
+
+
+def _name_listener(hcm: dict[str, JsonValue], name: str) -> None:
+    """Make this listener overwrite ``LISTENER_HEADER`` with ``name`` on every request."""
+    for mutation in _request_mutations(hcm):
         append = mutation.get("append") if isinstance(mutation, dict) else None
         header = append.get("header") if isinstance(append, dict) else None
         if isinstance(header, dict) and header.get("key") == LISTENER_HEADER:
@@ -370,6 +383,9 @@ def _for_the_broker(virtual_host: dict[str, JsonValue]) -> dict[str, JsonValue]:
             # Also a tool without a credential is checked by token-injector here, so that one
             # wrong route is not enough to reach it from a workspace.
             per_filter.pop("envoy.filters.http.ext_authz", None)
+            # Only Envoy may say this. Not for the whole listener: that would come after the
+            # mark of a direct response, and take it off again.
+            route["response_headers_to_remove"] = [REFUSED_HEADER]
     return virtual_host
 
 
@@ -389,6 +405,7 @@ def _build_broker_listener(
     hcm = _hcm_of(listener)
     hcm["stat_prefix"] = "tools_broker"
     _name_listener(hcm, BROKER_LISTENER)
+    _believe_the_broker(hcm)
     hcm["local_reply_config"] = {
         "mappers": [
             {
@@ -399,6 +416,7 @@ def _build_broker_listener(
     }
     route_config = _require_dict(hcm.get("route_config"), "route_config")
     route_config["name"] = "tools_broker"
+    route_config.pop("response_headers_to_remove", None)
     hosts = [_build_tool_virtual_host(tool, generation_sha256) for tool in tools]
     hosts.append(_require_dict(copy.deepcopy(blocked), "blocked"))
     route_config["virtual_hosts"] = [_for_the_broker(host) for host in hosts]

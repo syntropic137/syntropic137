@@ -132,7 +132,11 @@
                   "route_config": {
                     "name": "local_route",
                     "request_headers_to_remove": [
-                      "x-syn-tools-listener"
+                      "x-syn-tools-listener",
+                      "x-syn-tools-delivery"
+                    ],
+                    "response_headers_to_remove": [
+                      "x-syn-tools-refused"
                     ],
                     "virtual_hosts": [
                       {
@@ -367,6 +371,9 @@
                               "remove": "x-syn-tools-generation"
                             },
                             {
+                              "remove": "x-syn-tools-delivery"
+                            },
+                            {
                               "append": {
                                 "header": {
                                   "key": "x-syn-tools-listener",
@@ -400,6 +407,9 @@
                                 },
                                 {
                                   "exact": "x-syn-tools-listener"
+                                },
+                                {
+                                  "exact": "x-syn-tools-delivery"
                                 }
                               ]
                             }

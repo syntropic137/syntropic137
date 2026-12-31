@@ -435,7 +435,10 @@ def test_external_tool_method_path_and_broken_secret_fail_closed(
 
 
 @pytest.mark.parametrize("tool", ["broker-tool", "open-broker-tool"])
-@pytest.mark.parametrize("said", [[], ["workspace"], [""], ["Broker"], ["workspace", "broker"]])
+@pytest.mark.parametrize(
+    "said",
+    [[], ["workspace"], [""], ["Broker"], ["workspace", "broker"], ["broker", "broker"]],
+)
 def test_a_brokers_tool_is_denied_on_any_other_listener(
     server: tuple[tuple[str, int], str], tool: str, said: list[str]
 ) -> None:
@@ -445,6 +448,8 @@ def test_a_brokers_tool_is_denied_on_any_other_listener(
     conn.putrequest("GET", "/v1", skip_host=True)
     conn.putheader("Host", f"{tool}.tool.syn")
     conn.putheader("x-syn-tools-generation", generation)
+    # So this cannot be the reason.
+    conn.putheader("x-syn-tools-delivery", "none" if "open" in tool else "proxy-injected")
     for value in said:
         conn.putheader("x-syn-tools-listener", value)
     conn.endheaders()
@@ -452,14 +457,46 @@ def test_a_brokers_tool_is_denied_on_any_other_listener(
     assert (resp.status, resp.getheader("authorization")) == (403, None)
 
 
+@pytest.mark.parametrize("tool", ["broker-tool", "open-broker-tool"])
+@pytest.mark.parametrize(
+    "said",
+    [
+        [],
+        [""],
+        ["None"],
+        ["none"],
+        ["proxy-injected"],
+        ["none", "none"],
+        ["proxy-injected", "proxy-injected"],
+        ["none", "proxy-injected"],
+    ],
+)
+def test_contract_and_connector_agree_on_the_credential(
+    server: tuple[tuple[str, int], str], tool: str, said: list[str]
+) -> None:
+    addr, generation = server
+    conn = http.client.HTTPConnection(*addr, timeout=5)
+    conn.putrequest("GET", "/v1", skip_host=True)
+    conn.putheader("Host", f"{tool}.tool.syn")
+    conn.putheader("x-syn-tools-generation", generation)
+    conn.putheader("x-syn-tools-listener", "broker")
+    for value in said:
+        conn.putheader("x-syn-tools-delivery", value)
+    conn.endheaders()
+    fits = said == (["none"] if "open" in tool else ["proxy-injected"])
+    assert conn.getresponse().status == (200 if fits else 403)
+
+
 def test_a_brokers_tool_gets_its_credential_on_its_listener(
     server: tuple[tuple[str, int], str],
 ) -> None:
     addr, generation = server
     ours = {"x-syn-tools-generation": generation, "x-syn-tools-listener": "broker"}
+    ours["x-syn-tools-delivery"] = "proxy-injected"
     resp = _check(addr, "GET", "broker-tool.tool.syn", path="/v1/a%20b?q=c%2Fd", extra_headers=ours)
     assert (resp.status, resp.getheader("authorization")) == (200, f"Bearer {TOOL_SECRET}")
-    resp = _check(addr, "GET", "open-broker-tool.tool.syn", path="/v1", extra_headers=ours)
+    bare = ours | {"x-syn-tools-delivery": "none"}
+    resp = _check(addr, "GET", "open-broker-tool.tool.syn", path="/v1", extra_headers=bare)
     assert (resp.status, resp.getheader("authorization")) == (200, None)
     # The other rules hold there too.
     for method, path in (("POST", "/v1"), ("GET", "/v2")):
@@ -473,6 +510,8 @@ def test_a_workspaces_tool_does_not_depend_on_the_listener(
 ) -> None:
     addr, generation = server
     said = {"x-syn-tools-generation": generation, "x-syn-tools-listener": listener}
+    # And nobody asks what it says about the credential.
+    said["x-syn-tools-delivery"] = "none"
     resp = _check(addr, "GET", "build-service.tool.syn", path="/v1/health", extra_headers=said)
     assert resp.status == 200
 

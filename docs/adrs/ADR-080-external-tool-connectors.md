@@ -277,16 +277,21 @@ works as before.
    the header is there once and says `broker`. So one wrong route in Envoy does not give a workspace
    the credential. On this listener the injector is also asked about a tool with `auth.type: none`.
    The header is removed before the request leaves.
-4. **A refusal is marked.** What Envoy answers on this listener without the service has the header
+4. **Contract and connector agree on the credential.** The broker sends `x-syn-tools-delivery` with
+   the `credential.delivery` of the contract. `token-injector` allows a broker tool only if the
+   header is there once and fits: `none` for `auth.type: none`, else `proxy-injected`. The
+   workspaces' listener removes the header, and no listener lets it out.
+5. **A refusal is marked.** What Envoy answers on this listener without the service has the header
    `x-syn-tools-refused`: a path or method that is not allowed, a refusal of the injector, the rate
    limit, no connection. A contract can call a `404` of the service a verdict, and the `404` of a
-   wrong `allowed_paths` is none. A timeout has no mark: the service may have acted.
+   wrong `allowed_paths` is none. A timeout has no mark: the service may have acted. Every listener
+   removes the header from what a service answers, so no service can set it.
 
 The `executor` service of the `run-queue` profile does not mount the volume. A phase that runs
 there gets no answer from a broker tool.
 
 `docker/sidecar-proxy/tests/test_broker_listener.py` checks the configuration and the mounts, and
-`test_envoy_wire_integration.py` checks points 1, 3 and 4 against a real Envoy.
+`test_envoy_wire_integration.py` checks points 1, 3, 4 and 5 against a real Envoy.
 
 ## Consequences
 

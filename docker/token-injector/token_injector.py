@@ -55,6 +55,7 @@ from syn_tools_schema import (  # noqa: E402
     BROKER_LISTENER,
     DEFAULT_SECRETS_DIR,
     DEFAULT_TOOLS_JSON_PATH,
+    DELIVERY_HEADER,
     GENERATION_HEADER,
     LISTENER_HEADER,
     TOOL_HOST_SUFFIX,
@@ -592,6 +593,13 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
             return True
         return self.headers.get_all(LISTENER_HEADER) == [BROKER_LISTENER]
 
+    def _is_what_the_contract_says(self, tool: ToolConfig) -> bool:
+        """A broker says whether its contract expects a credential to be added (ADR-080 D9)."""
+        if tool.access != "broker":
+            return True
+        added = "none" if tool.auth.auth_type == "none" else "proxy-injected"
+        return self.headers.get_all(DELIVERY_HEADER) == [added]
+
     def _handle_external_tool(self, host: str, state: InjectorState) -> None:
         tool_entry = state.tools_by_host.get(host)
         if tool_entry is None:
@@ -616,6 +624,14 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
         if not self._came_in_where_it_may(tool_entry.config):
             logger.warning(
                 "External tool is for the broker only: tool=%s",
+                tool_entry.config.name,
+            )
+            self._deny("External tool not allowed")
+            return
+
+        if not self._is_what_the_contract_says(tool_entry.config):
+            logger.warning(
+                "External tool and contract disagree on the credential: tool=%s",
                 tool_entry.config.name,
             )
             self._deny("External tool not allowed")
