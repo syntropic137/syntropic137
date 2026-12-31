@@ -70,6 +70,9 @@ A registration can bind inputs. For a build tool the repository and commit are b
 commits the workspace on the job's own base, so an agent can neither build another repository nor
 claim a verdict for files it did not write. The client shows only the unbound inputs.
 
+A tool that does not work on the job's files is registered with no binding. Its contract may not use
+the names that a binding fills in, and its `pass` is no proof about the files.
+
 Where the broker sees more than the agent, as in the platform's own container, it never reads the
 workspace in place. The agent could put a link where a directory was, and get the broker's files
 built and shown. The broker takes a copy that follows no link, and commits the copy.
@@ -152,8 +155,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), and the call record (4, without the scorecard). It has
-one kind of binding, `workspace-commit`. The eval runner shares the socket, the commit and the check
+before the start (2, without the connectors), and the call record (4, without the scorecard). A
+registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
 Its agent gets the recipe's instructions and tools. The recipe's hooks, model and allowed tools are

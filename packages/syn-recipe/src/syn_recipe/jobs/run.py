@@ -107,6 +107,7 @@ def builders_for(
         for grant in grants.values():
             grant.check()
 
+    # Only what builds the workspace. Any other tool is simply called.
     return {
         ref: Builder(
             tool=grant.tool,
@@ -121,6 +122,7 @@ def builders_for(
             says_why=True,
         )
         for ref, grant in grants.items()
+        if grant.builds
     }
 
 
@@ -138,7 +140,7 @@ def run(order: Order) -> JsonObject:
             job,
             grants,
             builders,
-            Submission(workspace, base, (), "", ()),
+            Submission(workspace, base, (), (), ()),
             order.out / "calls.jsonl",
         )
         desk.record.touch()

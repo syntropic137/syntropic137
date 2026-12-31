@@ -129,7 +129,7 @@ def _opened(live: Live, above: int) -> Iterator[Open]:
     with checked_out(live.clone, live.out) as checkout:
         start = start_from(checkout, base)
         submission = Submission(
-            *(checkout, base, (), "", ()), is_over=is_over, copied=partial(copied, start)
+            *(checkout, base, (), (), ()), is_over=is_over, copied=partial(copied, start)
         )
         desk = _desk(live, grants, checkout, submission)
         job = Open(live.client / "tool")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import signal
@@ -16,6 +17,7 @@ from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_obje
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
     from typing import IO
 
@@ -94,7 +96,9 @@ def call(
     inputs: Mapping[str, str],
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    starting: AbstractContextManager[object] | None = None,
 ) -> ToolResult:
+    """``starting`` is held while the process starts, and raises if it may not."""
     argv = build_argv(tool, operation, inputs)
     contract = tool.manifest.contract
     assert contract is not None  # build_argv refused otherwise
@@ -111,17 +115,18 @@ def call(
 
     # A file, not a pipe: see run_tool in hook_dispatch.
     with tempfile.TemporaryFile() as stdout:
-        try:
-            process = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                cwd=cwd,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as err:
-            return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
+        with starting or contextlib.nullcontext():
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                    cwd=cwd,
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError as err:
+                return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
         try:
             process.wait(timeout=contract.timeout_s)
         except subprocess.TimeoutExpired:

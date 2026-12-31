@@ -2,31 +2,44 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import tracemalloc
 from dataclasses import replace
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
+from syn_recipe.evals.broker import Door, RequestRefusedError, Submission, clean, without
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
-from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
+from syn_recipe.jobs.broker import Ask, Desk, _Cleaning
+from syn_recipe.jobs.registry import Grant, NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe
+from syn_recipe.tools import call
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from syn_recipe.evals.broker import Builder
+    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.tools import ToolResult
 
 pytestmark = pytest.mark.unit
 
@@ -327,6 +340,398 @@ def test_a_job_that_does_not_fit_the_registry_never_starts(
     with pytest.raises(NotSettledError, match=says):
         run(setup.order("true"))
     assert not (setup.root / "out").exists()
+
+
+def _takes(argv: list[str], *names: str) -> dict[str, object]:
+    word = {"type": "string", "pattern": "[A-Za-z0-9/=-]+"}
+    inputs = INPUT | {"required": [*names], "properties": dict.fromkeys(names, word)}
+    return CONTRACT["operations"][0] | {"argv": argv, "input": inputs}  # type: ignore[index]
+
+
+def _install(setup: Setup, operation: dict[str, object], binds: str, script: str = "") -> None:
+    """Both the recipe and the operator have a tool with this operation."""
+    (setup.installed / "tool.yaml").write_text(tool_yaml("./build.py", operations=[operation]))
+    setup.ask(operations=[operation])
+    if script:
+        (setup.installed / "build.py").write_text(f"#!{sys.executable}\n{script}")
+    setup.register(binds=binds)
+
+
+# A tool that has nothing to do with the workspace. It says what it was given and where it ran.
+LOOKUP = """
+import json, os, sys
+print(json.dumps({
+    "asked": sys.argv[1:], "files": os.listdir(), "env": sorted(os.environ),
+    "commit": "c" * 40, "job_id": "job-7", "build_secs": 9,
+    "found": [{"link": "https://me:hunter2@example.org/x", "n": 3, "ok": None}],
+}))
+"""
+
+
+def test_a_tool_without_a_binding_answers_and_proves_nothing(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desks, real = [], Desk._write
+
+    def write(desk: Desk, asked: JsonObject, result: ToolResult, seconds: float) -> None:
+        desks.append(desk)
+        real(desk, asked, result, seconds)
+
+    monkeypatch.setattr(Desk, "_write", write)
+    operation = _takes(["find", "{query}", "{limit}"], "query", "limit")
+    _install(setup, operation, "none", LOOKUP)
+    done = run(setup.order(f"tool builder test query=a/b limit=5 > {setup.root}/said"))
+    said = setup.said()
+    data = said["data"]
+    assert isinstance(data, dict)
+    assert (said["outcome"], data["asked"]) == ("pass", ["find", "a/b", "5"])
+    # It runs in a place of its own, which does not stay.
+    assert data["files"] == []
+    assert not [path.name for path in (setup.root / "out").iterdir() if "call-" in path.name]
+    assert "PRIVATE_THING" not in data["env"]
+    # The whole answer is shown, but for what looks like a secret.
+    assert data["found"] == [{"link": "https://[removed]@example.org/x", "n": 3, "ok": None}]
+    # Its pass is about no files, whatever commit it names.
+    assert (done["exit_code"], done["passed"], desks[0].passed) == (0, [], {})
+    (record,) = setup.calls()
+    assert (record["outcome"], record["inputs"]) == ("pass", {"query": "a/b", "limit": "5"})
+    assert (record["commit"], record["build_job"], record["build_secs"]) == (None, None, None)
+
+
+def test_a_tool_without_a_binding_that_changes_ends_the_job(setup: Setup) -> None:
+    ran = setup.root / "control/ran"
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
+    script = f"echo x > {setup.installed}/more; tool builder test query=a > {setup.root}/said"
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(script))
+    assert setup.said()["detail"] == "the broker failed"
+    assert not ran.exists()
+
+
+def test_after_a_tool_changed_while_it_ran_nothing_runs_any_more(setup: Setup) -> None:
+    ran, more = setup.root / "control/ran", setup.installed / "more"
+    tool = f"open({str(ran)!r}, 'a').write('x')\nopen({str(more)!r}, 'w')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
+    # The change is undone before the second call, so only the first one can tell.
+    ask = f"tool builder test query=a > {setup.root}"
+    with pytest.raises(NotSettledError, match="is not what was registered"):
+        run(setup.order(f"{ask}/first; rm {more}; {ask}/second"))
+    for name in ("first", "second"):
+        assert (setup.said(name)["outcome"], setup.said(name)["data"]) == ("unknown", {})
+    assert ran.read_text() == "x"
+
+
+def test_what_is_cleaned_away_hides_nothing_else(setup: Setup) -> None:
+    exits = [{"code": 0, "class": "pass", "retry": "never", "meaning": "see https://me:pw1@x.org"}]
+    operation = _takes(["{query}"], "query")
+    (setup.installed / "tool.yaml").write_text(
+        tool_yaml("./build.py", operations=[operation], exit_codes=exits)
+    )
+    setup.ask(operations=[operation], exit_codes=exits)
+    script = """
+import json, sys
+twice = {"x?token=a": "failed", "x?token=b": "ok"}
+print(json.dumps(twice if sys.argv[1] == "twice" else {}))
+"""
+    (setup.installed / "build.py").write_text(f"#!{sys.executable}\n{script}")
+    setup.register(binds="none")
+    ask = "tool builder test query="
+    run(setup.order(f"{ask}twice > {setup.root}/first; {ask}none > {setup.root}/second"))
+    first, second = setup.said("first"), setup.said("second")
+    assert first["data"] == {"x?[removed]": "failed", "x?[removed] (2)": "ok"}
+    assert first["detail"] == second["detail"] == "see https://[removed]@x.org"
+    assert second["data"] == {}
+
+
+def test_a_call_that_was_let_in_does_not_run_once_another_one_failed(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = setup.root / "control/ran"
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes(["{query}"], "query"), "none", tool)
+    order = setup.order("tool builder test query=a & tool builder test query=b & wait")
+    turns, is_broken, real = itertools.count(), threading.Event(), Desk._failed
+
+    def check(_: Grant) -> None:
+        if threading.current_thread() is threading.main_thread():
+            return
+        if next(turns) == 0:
+            # Its files were fine, and before it can start the other call finds a change.
+            assert is_broken.wait(30)
+        else:
+            raise NotSettledError("changed")
+
+    def failed(desk: Desk, ask: Ask) -> ToolResult:
+        is_broken.set()
+        return real(desk, ask)
+
+    monkeypatch.setattr(Grant, "check", check)
+    monkeypatch.setattr(Desk, "_failed", failed)
+    with pytest.raises(NotSettledError, match="changed"):
+        run(order)
+    assert not ran.exists()
+    assert [call["outcome"] for call in setup.calls()] == ["unknown", "unknown"]
+
+
+def test_a_door_that_closes_waits_for_who_is_in_it_and_lets_nobody_else_in(setup: Setup) -> None:
+    """The process starts inside. So it runs before the end, which waits for it, or never."""
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
+    order, door = [], Door()
+
+    def close() -> None:
+        door.close(RequestRefusedError("too late"))
+        order.append("closed")
+
+    closing = threading.Thread(target=close)
+    with door.held():
+        closing.start()
+        deadline = time.monotonic() + 30
+        while door._why is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        closing.join(0.2)
+        assert closing.is_alive(), "it does not wait"
+        order.append("started")
+    closing.join()
+    assert order == ["started", "closed"]
+    with pytest.raises(RequestRefusedError, match="too late"), door.held():
+        pass
+    inputs = {"repo": "octo/repo", "sha": "a" * 40, "package": "core"}
+    with pytest.raises(RequestRefusedError, match="too late"):
+        call(grants["builder"].tool, "test", inputs, setup.clone, starting=door.held())
+    assert not (setup.root / "control/turn").exists()
+
+
+def test_who_waits_at_the_door_does_not_start_once_it_closes() -> None:
+    door, came = Door(), []
+
+    def start() -> None:
+        with contextlib.suppress(RequestRefusedError), door.held():
+            came.append("started")
+
+    with door.held():
+        # Both now wait for the lock, and either of them can get it first.
+        threads = [
+            threading.Thread(target=start),
+            threading.Thread(target=door.close, args=(RequestRefusedError("too late"),)),
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 30
+        while door._why is None:
+            assert time.monotonic() < deadline, "it says so only once it has the lock"
+            time.sleep(0.01)
+    for thread in threads:
+        thread.join()
+    assert came == []
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [("abcd" * 20_000, "[removed]"), ("0000x" * 16_000, "[removed]x" * 16_000)],
+    ids=["several that overlap", "one again and again"],
+)
+def test_many_places_need_little_memory(
+    monkeypatch: pytest.MonkeyPatch, said: str, shown: str
+) -> None:
+    for number, value in enumerate(("abcd", "bcda", "cdab", "dabc", "0000")):
+        monkeypatch.setenv(f"SOME_TOKEN_{number}", value)
+    tracemalloc.start()
+    try:
+        assert clean(said, ()) == shown
+        assert tracemalloc.get_traced_memory()[1] < 2_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_short_secret_in_a_long_run_is_one_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOME_TOKEN", "0000")
+    text = "a" + "0" * 200_000 + "b0000c000d00000"
+    tracemalloc.start()
+    try:
+        assert clean(text, ()) == "a[removed]b[removed]c000d[removed]"
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_failed_check_counts_before_its_call_has_cleaned_up(tmp_path: Path) -> None:
+    desk = Desk("job", {}, {}, Submission(tmp_path, "base", (), (), ()), tmp_path / "calls.jsonl")
+
+    def changed() -> None:
+        raise NotSettledError("changed")
+
+    with pytest.raises(NotSettledError, match="changed"):
+        desk._still_good(changed)
+    # Nobody has called ``_failed`` yet.
+    with pytest.raises(NotSettledError, match="changed"):
+        desk._still_good(lambda: None)
+
+
+@pytest.mark.parametrize("binds", ["none", "workspace-commit"])
+def test_nothing_starts_if_the_job_ends_during_the_check(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, binds: str
+) -> None:
+    ran = setup.root / "control/ran"
+    names = ("repo", "sha", "query") if binds == "workspace-commit" else ("query",)
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds, tool)
+    order, real = setup.order(f"tool builder test query=a > {setup.root}/said"), Desk._carry_out
+
+    def carry_out(desk: Desk, ask: Ask) -> ToolResult:
+        monkeypatch.setattr(Grant, "check", lambda _: desk.submission.end())
+        return real(desk, ask)
+
+    monkeypatch.setattr(Desk, "_carry_out", carry_out)
+    run(order)
+    assert not ran.exists()
+    assert (setup.said()["outcome"], "is over" in str(setup.said()["detail"])) == ("refused", True)
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        ("https://h/p?private-id?token=abc", "https://h/p?[removed]"),
+        ("https://h/p?a=1&my?key=abc&b=2", "https://h/p?a=1&[removed]&b=2"),
+        ("https://me:pw@h/p?token=abc", "https://[removed]@h/p?[removed]"),
+        ("p?a=1&b=2 token=c", "p?a=1&b=2 token=c"),
+        ("password: password: pw1 rest", "[removed] rest"),
+        ("Authorization: x  Authorization:Token pw1 rest", "[removed] rest"),
+        ("Authorization: x\tAuthorization:Negotiate\tpw1 rest", "[removed] rest"),
+        ("password:  password =pw1 rest", "[removed] rest"),
+        ("password =\tpassword :pw1 rest", "[removed] rest"),
+        ("-key:  -token:pw1 -token: rest", "[removed] [removed]"),
+        ("password: ", "password: "),
+        ("Authorization: Bearer  pw1 rest", "[removed] rest"),
+        ("Authorization:\t  Basic \t pw1 rest", "[removed] rest"),
+        ("bearer \t pw1 rest", "bearer \t [removed] rest"),
+        ("password  :  pw1 rest", "[removed] rest"),
+        ("x-api-key:   pw1 rest", "x-api[removed] rest"),
+        ("Authorization: x Authorization: Bearer pw1 rest", "[removed] rest"),
+        (
+            '["https://a/p?token=first","https://b/p?signature=second"]',
+            '["https://a/p?[removed]","https://b/p?[removed]"]',
+        ),
+        ("'?key=a','?my?key=b'&sig=c", "'?[removed]','?[removed]'&[removed]"),
+        # What one rule removes still tells another one where a secret starts.
+        ("?token=abasic pw rest", "?[removed] [removed] rest"),
+    ],
+)
+def test_a_secret_in_a_query_is_removed_with_its_name(said: str, shown: str) -> None:
+    assert clean(said, ()) == shown
+
+
+def test_a_build_does_not_start_once_another_call_failed(tmp_path: Path) -> None:
+    builder = cast("Builder", SimpleNamespace(unchanged=lambda: None))
+    submission = Submission(tmp_path, "base", (), (), ())
+    desk = Desk("job", {}, {"builder": builder}, submission, tmp_path / "calls.jsonl")
+    builder.unchanged()
+    desk.broken = NotSettledError("changed")
+    with pytest.raises(NotSettledError, match="changed"):
+        builder.unchanged()
+
+
+def test_an_odd_or_huge_answer_is_cut_and_still_json(setup: Setup) -> None:
+    script = """
+import sys
+odd = '{"big": 1e400, "many": ["last one"' + ', ""' * 900000 + ', "too late"]}'
+print(odd if sys.argv[1] == "wide" else '{"a": "' + "?" * 3000000 + '"}')
+"""
+    _install(setup, _takes(["{query}"], "query"), "none", script)
+    ask = "tool builder test query="
+    started = time.monotonic()
+    run(setup.order(f"{ask}wide > {setup.root}/wide; {ask}long > {setup.root}/long"))
+    assert time.monotonic() - started < 60
+
+    def no_such_number(name: str) -> None:
+        raise AssertionError(name)
+
+    text = (setup.root / "wide").read_text()
+    data = json.loads(text, parse_constant=no_such_number)["data"]
+    assert (data["big"], data["many"][0]) == ("inf", "last one")
+    assert (data["many"][-1], len(data["many"]) < 51_000) == ("[cut: too many values]", True)
+    long = setup.said("long")["data"]
+    assert long == {"a": "?" * 3000000}
+
+
+@pytest.mark.parametrize("secret", [False, True, None, 827391, 0.25])
+def test_a_secret_that_is_no_text_in_json_is_removed_too(secret: JsonValue) -> None:
+    cleaning = _Cleaning(partial(without, {json.dumps(secret)}))
+    assert cleaning.of([secret, json.dumps(secret), 5]) == ["[removed]", "[removed]", 5]
+
+
+def test_what_is_no_secret_stays_what_it_is() -> None:
+    answer: JsonObject = {"a": [5, 0.5, True, False, None, "x"]}
+    shown = _Cleaning(partial(without, {"827391"})).of(answer)
+    assert json.dumps(shown) == json.dumps(answer)
+
+
+def test_the_mark_of_a_cut_replaces_nothing() -> None:
+    mark = "[cut: too many values]"
+    cleaning = _Cleaning(partial(without, set()), left=2)
+    assert cleaning.of({mark: "theirs", "b": 1}) == {mark: "theirs", f"{mark} (2)": None}
+
+
+def test_what_passed_is_named_without_doubt() -> None:
+    one = Ask("t", "test", (("a", "x b=y"), ("b", "z")))
+    other = Ask("t", "test", (("a", "x"), ("b", "y b=z")))
+    assert one.in_words() == "t test 'a=x b=y' b=z"
+    assert other.in_words() == "t test a=x 'b=y b=z'"
+
+
+def test_an_answer_that_is_nested_too_deep_is_cut(setup: Setup) -> None:
+    script = "print('{\"a\": ' + '[' * 200 + '\"bottom\"' + ']' * 200 + '}')"
+    _install(setup, _takes(["{query}"], "query"), "none", script)
+    run(setup.order(f"tool builder test query=a > {setup.root}/said"))
+    said = json.dumps(setup.said())
+    assert "nested too deep" in said
+    assert "bottom" not in said
+
+
+def test_a_build_takes_the_inputs_of_its_contract(setup: Setup) -> None:
+    names = ("repo", "sha", "package", "filter")
+    operation = _takes(["test", "{repo}@{sha}", "{package}", "{filter}"], *names)
+    script = BUILDER.format(python=sys.executable).partition("\n")[2]
+    script = script.replace("target, package = ", "target, package, _ = ")
+    _install(setup, operation, "workspace-commit", script)
+    listed = f"tool > {setup.root}/menu; tool builder test package=core; "
+    build = f"echo good > value.txt; tool builder test package=core filter=a > {setup.root}/said"
+    done = run(setup.order(listed + build))
+    assert '"takes": ["filter", "package"]' in json.dumps(setup.said("menu"))
+    assert setup.calls()[0]["outcome"] == "refused"
+    # A build of only some tests proves less, so the list says what was asked for.
+    assert done["passed"] == ["builder test filter=a package=core"]
+
+
+def test_a_build_without_a_package_still_has_to_name_its_commit(setup: Setup) -> None:
+    operation = _takes(["test", "{repo}@{sha}", "{suite}"], "repo", "sha", "suite")
+    _install(setup, operation, "workspace-commit")
+    build = f"echo good > value.txt; tool builder test suite=all > {setup.root}/said; true"
+    assert run(setup.order(build))["passed"] == ["builder test suite=all"]
+    shutil.rmtree(setup.root / "out")
+    script = (setup.installed / "build.py").read_text().replace('"commit": sha', '"commit": "x"')
+    (setup.installed / "build.py").write_text(script)
+    setup.register()
+    assert run(setup.order(build))["passed"] == []
+    assert "does not name the commit" in str(setup.said()["detail"])
+
+
+@pytest.mark.parametrize(
+    ("binds", "names", "says"),
+    [
+        ("workspace-commit", ("package",), "has to take repo and sha"),
+        ("workspace-commit", ("sha", "package"), "has to take repo and sha"),
+        ("none", ("repo", "query"), "takes repo, which only the broker may fill in"),
+        ("none", ("sha",), "takes sha, which only the broker may fill in"),
+    ],
+)
+def test_a_binding_that_does_not_fit_the_inputs_is_refused(
+    setup: Setup, binds: str, names: tuple[str, ...], says: str
+) -> None:
+    _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds)
+    with pytest.raises(NotSettledError, match=says):
+        run(setup.order("true"))
 
 
 def test_the_program_behind_a_contract_may_be_a_newer_one(setup: Setup) -> None:
@@ -685,6 +1090,9 @@ def test_register_prints_a_registry_that_works(setup: Setup) -> None:
     setup.registry.write_text(ran.stdout)
     grants = settle(load_recipe(setup.recipe), "main", setup.registry)
     assert [*grants] == ["builder"]
+    assert grants["builder"].builds
+    ran = subprocess.run([*command, "--binds", "none"], capture_output=True, text=True, check=True)
+    assert '"binds": "none"' in ran.stdout
 
 
 def test_the_platform_names_no_tool() -> None:

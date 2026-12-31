@@ -7,7 +7,7 @@ on the real base in the runner's own checkout, and calls the build tool there.
 from __future__ import annotations
 
 import contextlib
-import itertools
+import heapq
 import json
 import os
 import re
@@ -31,10 +31,34 @@ if TYPE_CHECKING:
     from syn_recipe.loader import Tool
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
+# Names and values that go into a call, without what the broker fills in itself.
+type Inputs = tuple[tuple[str, str], ...]
 
 _GIT_ESCAPES = {
     ord(char): f"\\{name}" for char, name in zip('\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True)
 }
+
+
+class Door:
+    """Calls start through it until it is closed. Once ``close`` has returned, none starts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._why: Exception | None = None
+
+    def close(self, why: Exception) -> None:
+        # Before the lock: who already waits for it does not start either.
+        self._why = self._why or why
+        with self._lock:
+            # Whoever was starting has started.
+            pass
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            if self._why:
+                raise self._why
+            yield
 
 
 @dataclass
@@ -70,21 +94,29 @@ class Builder:
     def build(
         self,
         operation: str,
-        package: str,
+        inputs: Inputs,
         commit: str,
         keep: Callable[[ToolResult], None] | None = None,
+        door: Door | None = None,
     ) -> ToolResult:
         """``keep`` stores a verdict before its job counts as used, so none can get lost."""
         with self.turn:
             started = time.monotonic()
             check_out(commit, self.checkout)
-            inputs = {"repo": self.repo, "sha": commit, "package": package}
+            asked = dict(inputs) | {"repo": self.repo, "sha": commit}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
-            result = call(self.tool, operation, inputs, cwd=self.checkout, env=self.env)
+            result = call(
+                self.tool,
+                operation,
+                asked,
+                cwd=self.checkout,
+                env=self.env,
+                starting=door.held() if door else None,
+            )
             self.times.append((started, time.monotonic()))
             self.unchanged()
-            checked = self._checked(result, commit, package, keep)
+            checked = self._checked(result, commit, inputs, keep)
             # The runner chose every input, whichever side refuses them.
             is_refused = checked.outcome is ExitClass.REFUSED
             self.refused += is_refused
@@ -113,7 +145,7 @@ class Builder:
         self,
         result: ToolResult,
         commit: str,
-        package: str,
+        inputs: Inputs,
         keep: Callable[[ToolResult], None] | None,
     ) -> ToolResult:
         """A verdict counts only if it is about this commit and comes from a job of its own."""
@@ -122,7 +154,7 @@ class Builder:
         if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
             # It proves nothing, not even which commit its details are about.
             checked = replace(result, data=self._kept(result, commit, "outcome", "reason", *_SPENT))
-        elif problem := self._problem(result, commit, package, job if is_plain else ""):
+        elif problem := self._problem(result, commit, inputs, job if is_plain else ""):
             checked = replace(
                 result,
                 outcome=ExitClass.NO_VERDICT,
@@ -153,10 +185,11 @@ class Builder:
         sent: JsonObject = {"commit": commit}
         return sent | {key: result.data[key] for key in keys if key in result.data}
 
-    def _problem(self, result: ToolResult, commit: str, package: str, job: str) -> str:
+    def _problem(self, result: ToolResult, commit: str, inputs: Inputs, job: str) -> str:
         data = result.data
-        subject = (data.get("repo"), data.get("commit"), data.get("packages"))
-        if subject != (self.repo, commit, [package]):
+        packages = [value for name, value in inputs if name == "package"]
+        is_other = bool(packages) and data.get("packages") != packages
+        if is_other or (data.get("repo"), data.get("commit")) != (self.repo, commit):
             return "the report does not name the commit it was asked for"
         # Both spellings are in use, and a tool may pass on what its service says.
         if any(data.get(key, result.operation) != result.operation for key in ("operation", "op")):
@@ -179,11 +212,16 @@ class Submission:
     workspace: Path
     base: str
     leave_out: tuple[str, ...]
-    package: str
+    inputs: Inputs
     operations: tuple[str, ...]
     is_over: threading.Event = field(default_factory=threading.Event)
+    door: Door = field(default_factory=Door)
     # Where to read exactly the files to commit, if not in the workspace itself.
     copied: Callable[[], AbstractContextManager[Exact]] | None = None
+
+    def end(self) -> None:
+        self.door.close(RequestRefusedError("the job is over"))
+        self.is_over.set()
 
     def files(self) -> AbstractContextManager[Path | Exact]:
         return self.copied() if self.copied else contextlib.nullcontext(self.workspace)
@@ -198,13 +236,30 @@ _REPORTED = {
 }
 _COUNTS = ("passed", "failed", "ignored", "skipped", "total")
 _SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH", re.IGNORECASE)
-_SECRET_TEXT = re.compile(
-    r"""(?ix) (?<=://) [^/\s@]+ (?=@)
-    | (?<=bearer\ ) \S+ | (?<=basic\ ) \S+
-    | authorization:\ ? \S+ (?:\ \S+)? | \b password \ ?[:=]\ ? \S+
-    | -(?:key|token):\ ? \S+
-    | \b [a-z0-9_]* (?:_token|_secret|_password|_key) =\S+
-    | (?<=[?&]) [^=&\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
+# What a secret looks like. A rule with groups finds what is after the first and up to the last.
+_SECRET_TEXT = tuple(
+    re.compile(rule, re.IGNORECASE)
+    for rule in (
+        r"(?<=://)[^/\s@]+(?=@)",
+        # The value is only looked at: it can be the name in front of the next one.
+        r"((?:bearer|basic)[ \t]+)(?=(\S+))",
+        r"\b[a-z0-9_]*(?:_token|_secret|_password|_key)=\S+",
+        # In the query of a URL: from the start of the name on, which is after "&" or the first "?".
+        # Looked for once in each word, or a long run of "?" would be read again for each of them.
+        # The value is only looked at: another URL can begin in it, right after a quote.
+        r"((?<=&)|(?<![^=&\s])[^=&?\s]*\?)"
+        r"[^=&\s]*(?:token|key|secret|sig|signature|password|credential)=(?=([^&\s\"']+))",
+    )
+)
+
+# A name with a secret after it. What follows can be such a name again, so each is found by itself.
+_SECRET_AFTER = tuple(
+    (re.compile(name, re.IGNORECASE), re.compile(value))
+    for name, value in (
+        (r"authorization:[ \t]*", r"(\S+)(?:[ \t]+\S+)?"),
+        (r"\bpassword[ \t]*[:=][ \t]*", r"(\S+)"),
+        (r"-(?:key|token):[ \t]*", r"(\S+)"),
+    )
 )
 
 
@@ -326,25 +381,67 @@ def _spellings(value: str) -> set[str]:
 
 def clean(text: str, secret_names: tuple[str, ...]) -> str:
     """Without the runner's own secrets and what looks like one. A second line of defence."""
-    text = printable(text)
-    values = {
+    return without(own_secrets(secret_names), text)
+
+
+def own_secrets(secret_names: tuple[str, ...]) -> set[str]:
+    return {
         spelled
         for name, value in os.environ.items()
         if len(value) >= 4 and (name in secret_names or _SECRET_NAME.search(name))
         for spelled in _spellings(value)
     }
-    # All are looked for in the original: removing one must not hide a part of another.
-    hit = [False] * len(text)
-    for value in values:
-        start = text.find(value)
-        while start >= 0:
-            hit[start : start + len(value)] = [True] * len(value)
-            start = text.find(value, start + 1)
-    pieces = [
-        "[removed]" if is_secret else "".join(char for _, char in run)
-        for is_secret, run in itertools.groupby(zip(hit, text, strict=True), key=lambda p: p[0])
-    ]
-    return _SECRET_TEXT.sub("[removed]", "".join(pieces))
+
+
+def without(values: set[str], text: str) -> str:
+    """``clean`` for many texts: the runner's secrets are looked up only once."""
+    text = printable(text)
+    text = _cut(text, [_places(text, value) for value in values])
+    # Each rule by itself: what one removes can be how another one finds a secret.
+    found = [_matches(text, rule) for rule in _SECRET_TEXT]
+    return _cut(text, found + [_named(text, *rule) for rule in _SECRET_AFTER])
+
+
+def _matches(text: str, rule: re.Pattern[str]) -> Iterator[tuple[int, int]]:
+    for match in rule.finditer(text):
+        yield match.end(1) if rule.groups else match.start(), match.end(rule.groups)
+
+
+def _named(text: str, name: re.Pattern[str], value: re.Pattern[str]) -> Iterator[tuple[int, int]]:
+    word = stop = 0
+    for match in name.finditer(text):
+        # Names in one word have the same end. It is looked for once, as there can be a million.
+        if match.end() >= word:
+            follows = value.match(text, match.end())
+            if follows is None:
+                continue
+            word, stop = follows.end(1), follows.end()
+        yield match.start(), stop
+
+
+def _places(text: str, value: str) -> Iterator[tuple[int, int]]:
+    """Where it is, with one span for all that overlap: it can begin again at every character."""
+    start = text.find(value)
+    while start >= 0:
+        stop = start + len(value)
+        last = start
+        while (last := text.find(value, last + 1, stop + len(value) - 1)) >= 0:
+            stop = last + len(value)
+        yield start, stop
+        start = text.find(value, stop)
+
+
+def _cut(text: str, found: list[Iterator[tuple[int, int]]]) -> str:
+    """All places are of the original: removing one must not hide a part of another.
+
+    Each iterator is in order and they are read together, since there can be a million places.
+    """
+    pieces, end = [], 0
+    for start, stop in heapq.merge(*found):
+        if start > end or not pieces:
+            pieces += [text[end:start], "[removed]"]
+        end = max(end, stop)
+    return "".join((*pieces, text[end:]))
 
 
 def for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
@@ -381,7 +478,7 @@ def serve(
             try:
                 yield client_dir / "build"
             finally:
-                submission.is_over.set()
+                submission.end()
 
 
 class RequestRefusedError(ValueError):
@@ -400,9 +497,10 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
             )
         with builder.turn:
             if submission.is_over.is_set():
+                # Without the door too, this saves a checkout.
                 msg = "the trial is over"
                 raise RequestRefusedError(msg)
-            return builder.build(operation, submission.package, commit)
+            return builder.build(operation, submission.inputs, commit, door=submission.door)
     except BadFilesError as err:
         raise RequestRefusedError(builder.clean(str(err))) from err
     except InvalidCallError as err:
