@@ -134,11 +134,11 @@ def call(
     with tempfile.TemporaryFile() as stdout:
         with starting or contextlib.nullcontext():
             try:
-                program = start(argv, stdout, cwd, env, outbox)
+                program = start(argv, stdout, cwd, env, outbox, contract.timeout_s)
             except OSError as err:
                 return result(ExitClass.REFUSED, Retry.AFTER_FIX_OF_REQUEST, f"cannot start: {err}")
         try:
-            code = program.wait(contract.timeout_s)
+            code = program.wait()
         except StoppedError as err:
             # The remote side may still be working, so "try again" would be bad advice. What the
             # tool did say is no verdict, but it can name the job to inspect.
