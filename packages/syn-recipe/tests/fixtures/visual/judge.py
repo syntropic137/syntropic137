@@ -29,6 +29,15 @@ def digits(path: str) -> str:
     return "".join(known["".join(line[at : at + 3] for line in lines)] for at in starts)
 
 
+def listed(what: str) -> list[dict[str, str]]:
+    block = request["material"].partition(f"BEGIN {what} ")[2].partition(f"END {what} ")[0]
+    return [json.loads(line) for line in block.splitlines()[1:]]
+
+
+def first_of(surface: str) -> str:
+    return next(picture["name"] for picture in on_list if picture["surface"] == surface)
+
+
 control = Path(sys.argv[0]).parent
 request = json.loads(sys.stdin.read())
 turn = len(list(control.glob("asked-*"))) + 1
@@ -36,8 +45,7 @@ turn = len(list(control.glob("asked-*"))) + 1
 shown = {picture["name"]: picture["path"] for picture in request["pictures"]}
 number = digits(shown.pop("NUMBER"))
 broken = [name for name, path in shown.items() if any((255, 0, 255) in r for r in points(path))]
-listed = request["material"].partition("BEGIN criteria")[2].partition("END criteria")[0]
-names = [line.partition(":")[0] for line in listed.splitlines()[1:]]
+criteria, on_list = listed("criteria"), listed("pictures")
 answer: object = {
     "number": number,
     "pictures": [
@@ -49,8 +57,13 @@ answer: object = {
         for name in shown
     ],
     "criteria": [
-        {"criterion": name, "met": "yes", "pictures": [*shown][:1], "reason": "it is there"}
-        for name in names
+        {
+            "criterion": criterion["name"],
+            "met": "yes",
+            "pictures": [first_of(criterion["surface"])],
+            "reason": "it is there",
+        }
+        for criterion in criteria
     ],
 }
 act = control / "judge"

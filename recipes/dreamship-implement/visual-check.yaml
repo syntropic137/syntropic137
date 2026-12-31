@@ -23,3 +23,28 @@ visible:
   - "**/*.woff2"
   - "**/*.wgsl"
   - "**/*.glsl"
+# Only what surely cannot be seen. A file on no list is UNMEASURED too: nobody knows whether it can be
+# seen, so add a surface that shows it, or declare it here. A file that is also in a list above counts
+# as visible. Code of the engine is left out on purpose, because it can change every picture.
+not_visible:
+  # Documentation.
+  - "docs/**"
+  - "*.md"
+  - "**/README.md"
+  - "**/CHANGELOG.md"
+  - "**/AGENTS.md"
+  - "**/CLAUDE.md"
+  # CI and settings of the repository.
+  - ".github/**"
+  - "**/.gitignore"
+  - ".gitattributes"
+  - ".editorconfig"
+  # Tests.
+  - "tests/**"
+  - "**/tests/**"
+  # Lock files.
+  - "**/Cargo.lock"
+  - "**/package-lock.json"
+  - "**/pnpm-lock.yaml"
+  - "**/yarn.lock"
+  - "**/uv.lock"

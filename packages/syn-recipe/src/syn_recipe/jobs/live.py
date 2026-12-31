@@ -11,7 +11,7 @@ import contextlib
 import json
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,7 +31,7 @@ from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
 from syn_recipe.jobs.snapshot import Start, start_from
-from syn_recipe.jobs.visual import Brief, Ending, look, shows_only
+from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
@@ -107,6 +107,7 @@ def opened(live: Live) -> Iterator[Open]:
 def _opened(live: Live, above: int) -> Iterator[Open]:
     check_python(live.client_python)
     grants = settle(live.recipe, live.agent, live.registry)
+    live = replace(live, brief=ready(live.brief, live.recipe, live.agent))
     check_clone(live.clone)
     base = git("rev-parse", "--verify", f"{live.base}^{{commit}}", cwd=live.clone)
     live.out.mkdir(mode=0o700, parents=True)
@@ -181,7 +182,6 @@ def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
         # The first of them, and how many there are.
         "left_out": [],
         "left_out_in_all": 0,
-        "visual": None,
         "detail": "",
     }
     try:
@@ -196,7 +196,8 @@ def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
     else:
         passed = [] if desk.broken else desk.passed.get(commit, [])
         done |= {"commit": commit, "tree": tree, "passed": [*passed]}
-    end = Ending(desk, live.clone, start.commit, as_text(done["commit"]) or None)
-    done["visual"] = look(live.recipe.visual, live.brief, end)
+    if check := live.recipe.visual:
+        end = Ending(desk, live.clone, start.commit, as_text(done["commit"]) or None)
+        done["visual"] = look(check, live.brief, end)
     write_whole(live.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done

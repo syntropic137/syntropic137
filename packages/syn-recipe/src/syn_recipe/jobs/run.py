@@ -31,7 +31,7 @@ from syn_recipe.evals.trees import (
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
-from syn_recipe.jobs.visual import Brief, Ending, look, shows_only
+from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 from syn_recipe.loader import RecipeError
 from syn_recipe.runtime.hook_dispatch import as_text
 
@@ -133,6 +133,7 @@ def builders_for(
 def run(order: Order) -> JsonObject:
     """What the command left, as a commit on ``base``, and what passed for exactly that commit."""
     grants = settle(order.recipe, order.agent, order.registry)
+    brief = ready(order.brief, order.recipe, order.agent)
     check_clone(order.clone)
     base = git("rev-parse", "--verify", f"{order.base}^{{commit}}", cwd=order.clone)
     order.out.mkdir(mode=0o700, parents=True)
@@ -165,7 +166,6 @@ def run(order: Order) -> JsonObject:
         "commit": None,
         "passed": [],
         "left_out": [],
-        "visual": None,
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
     try:
@@ -184,7 +184,8 @@ def run(order: Order) -> JsonObject:
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
         done["left_out"] = left_out
-    end = Ending(desk, order.clone, base, as_text(done["commit"]) or None)
-    done["visual"] = look(order.recipe.visual, order.brief, end)
+    if check := order.recipe.visual:
+        end = Ending(desk, order.clone, base, as_text(done["commit"]) or None)
+        done["visual"] = look(check, brief, end)
     write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done

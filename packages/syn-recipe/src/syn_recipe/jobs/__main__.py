@@ -53,9 +53,12 @@ def _parser() -> argparse.ArgumentParser:
         "--client-python", default=python(), help="Python 3.11 or newer, where the command sees it"
     )
     start.add_argument(
-        "--visual-criteria", type=Path, help="what the task wants to be seen, one in each line"
+        "--visual-criteria",
+        type=Path,
+        help="what the task wants to be seen, one in each line, for one surface: [NAME] WHAT",
     )
     start.add_argument("--judge", type=Path, help="program that shows pictures to a model")
+    start.add_argument("--judge-maker", help="who made that model, for example openai")
     start.add_argument("command", nargs="+", help="after --")
     return parser
 
@@ -98,14 +101,14 @@ def _run(args: argparse.Namespace) -> int:
         client_python=args.client_python,
         brief=Brief(
             criteria=read_criteria(args.visual_criteria) if args.visual_criteria else (),
-            judge=Judge.at(args.judge) if args.judge else None,
+            judge=Judge.at(args.judge, args.judge_maker) if args.judge else None,
         ),
     )
     done = run(order)
     print(json.dumps(done, indent=2))
     if done["exit_code"] != 0 or not done["commit"]:
         return 1
-    return 0 if done["passed"] and not is_in_the_way(done["visual"]) else EXIT_UNPROVEN
+    return 0 if done["passed"] and not is_in_the_way(done.get("visual")) else EXIT_UNPROVEN
 
 
 def main() -> None:

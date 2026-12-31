@@ -19,6 +19,7 @@ from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.broker import is_named_like_a_secret
 from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
 from syn_recipe.manifest import Strict
+from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -132,6 +133,19 @@ def agent_for(recipe: RecipeExtensions, harness: str) -> str:
         )
         raise NotSettledError(msg)
     return fitting[0]
+
+
+class _AgentModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    model: object = None
+
+
+def maker_of(recipe: RecipeExtensions, agent: str) -> str | None:
+    """Who made the agent's model, as its file names it: ``MAKER/MODEL``. None if it does not."""
+    model = read_yaml(recipe.root / "agents" / f"{agent}.yaml", _AgentModel).model
+    parts = as_text(model.get("name")).lower().split("/") if isinstance(model, dict) else []
+    # With more parts the first one is a shop that sells the models of others.
+    return parts[0] if len(parts) == 2 and all(parts) else None
 
 
 def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:

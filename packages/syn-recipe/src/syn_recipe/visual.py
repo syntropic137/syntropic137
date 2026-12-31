@@ -5,6 +5,7 @@ A recipe declares it and code reads it. The agent has no say in whether it appli
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
@@ -58,6 +59,15 @@ class Surface(Strict):
         return any(path_matches(pattern, path) for pattern in self.paths)
 
 
+@dataclass(frozen=True)
+class Changed:
+    """The changed files that matter to the check. The others are declared as not visible."""
+
+    visible: list[str]
+    # On no list. Nobody has said whether they can be seen, and that is never a no.
+    unclassified: list[str]
+
+
 class VisualCheck(Strict):
     schema_: Literal["syn137.visual-check/v1"] = Field(alias="schema")
     capture: Capture
@@ -65,6 +75,8 @@ class VisualCheck(Strict):
     # Kinds of files that can be seen wherever they are. If no surface has such a file, then nobody
     # knows how to look at it, and that is no reason to say that all is well.
     visible: tuple[Glob, ...] = ()
+    # What surely cannot be seen. A file that is also in one of the lists above can be seen.
+    not_visible: tuple[Glob, ...] = ()
 
     @model_validator(mode="after")
     def _names_are_unique(self) -> Self:
@@ -74,13 +86,14 @@ class VisualCheck(Strict):
             raise ValueError(msg)
         return self
 
-    def seen_in(self, paths: Iterable[str]) -> list[str]:
-        """Those of the changed ``paths`` that can be seen."""
-        return [
-            path
-            for path in paths
-            if self.has_surface(path) or any(path_matches(p, path) for p in self.visible)
-        ]
+    def sort_out(self, paths: Iterable[str]) -> Changed:
+        changed = Changed([], [])
+        for path in paths:
+            if self.has_surface(path) or any(path_matches(p, path) for p in self.visible):
+                changed.visible.append(path)
+            elif not any(path_matches(p, path) for p in self.not_visible):
+                changed.unclassified.append(path)
+        return changed
 
     def has_surface(self, path: str) -> bool:
         return any(surface.is_made_of(path) for surface in self.surfaces)

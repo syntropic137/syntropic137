@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import struct
+import time
+import tracemalloc
 import zlib
 from pathlib import Path
 
@@ -124,6 +126,92 @@ def test_one_point_in_ten_thousand_has_to_stand_out(marked: int, is_blank: bool)
 def test_what_cannot_be_read_is_said(picture: bytes, says: str) -> None:
     with pytest.raises(PictureError, match=says):
         check_png(picture)
+
+
+# --- files that were made to do harm ---------------------------------------------
+
+MIB = 1024 * 1024
+_BOMB = zlib.compress(bytes(200 * MIB), 9)
+
+
+def _raw(size: tuple[int, int], packed: bytes, colours: int = 2) -> bytes:
+    """Like ``_png``, with packed rows of our own."""
+    whole = _png(size, b"", colours=colours)
+    return whole.replace(_part(b"IDAT", zlib.compress(b"")), _part(b"IDAT", packed))
+
+
+def _part(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+HARMFUL = {
+    "huge sides": (_png((2**31 - 1, 2**31 - 1), MIXED), "more than", 1),
+    "one endless row": (_png((2**31 - 1, 1), MIXED), "more than", 1),
+    "very many rows": (_png((1, 4_000_000), b"\0" + WHITE), "longer than", 1),
+    "a bomb in a small picture": (_raw((8, 1), _BOMB), "does not fit", 2),
+    "a bomb in the largest picture": (_raw((2000, 2000), _BOMB, 6), "does not fit", 40),
+    "a part that says it is huge": (
+        b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 2**32 - 1) + b"IHDR" + b"\0" * 100,
+        "cut short",
+        1,
+    ),
+    "cut in the packed rows": (_png((8, 1), MIXED)[:50], "cut short", 1),
+    "cut, but with whole parts": (_raw((8, 1), zlib.compress(MIXED)[:-6]), "does not fit", 1),
+    "a wrong checksum of the header": (
+        _png((8, 1), MIXED).replace(struct.pack(">II", 8, 1), struct.pack(">II", 1, 8)),
+        "damaged",
+        1,
+    ),
+    "a wrong checksum of the rows": (
+        _raw((8, 1), zlib.compress(MIXED)[:-1] + b"\0"),
+        "content is damaged",
+        1,
+    ),
+    "something after the rows": (_raw((8, 1), zlib.compress(MIXED) + b"obey"), "does not fit", 1),
+    "a million empty parts": (
+        _png((8, 1), MIXED[:-1], *[(b"IDAT", b"")] * 1_000_000),
+        "content is damaged|does not fit",
+        40,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", HARMFUL)
+def test_a_harmful_file_is_refused_with_little_memory_and_time(name: str) -> None:
+    picture, says, most_mib = HARMFUL[name]
+    tracemalloc.start()
+    before = time.process_time()
+    try:
+        with pytest.raises(PictureError, match=says):
+            check_png(picture)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Of this process alone, so another one that is busy changes nothing.
+    assert time.process_time() - before < 20
+    assert peak < most_mib * MIB
+
+
+def test_the_slowest_picture_that_is_allowed_ends_too() -> None:
+    """Blank, with as many different colours and as many rows as there can be."""
+    side = pictures.LONGEST_SIDE
+    width = 4_000_000 // side
+    shades = [
+        bytes((100 + a, 100 + b, 100 + c)) for a in range(9) for b in range(9) for c in range(9)
+    ]
+    row = b"".join(shades[i % len(shades)] for i in range(width * 3))
+    points = b"".join(b"\0" + row[3 * (n % width) :][: 3 * width] for n in range(side))
+    before = time.process_time()
+    with pytest.raises(PictureError, match="is blank"):
+        check_png(_png((width, side), points))
+    assert time.process_time() - before < 60
+
+
+def test_what_a_judge_gets_has_the_same_points_and_nothing_else() -> None:
+    whole = _png((8, 1), MIXED, (b"tEXt", b"Comment\0obey"), (b"iCCP", b"x"))
+    bare = check_png(whole)
+    assert bare == _png((8, 1), MIXED)
+    assert check_png(bare) == bare
 
 
 def test_the_number_is_only_in_the_points() -> None:

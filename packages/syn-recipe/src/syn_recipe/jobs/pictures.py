@@ -18,6 +18,8 @@ _SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _CHANNELS = {2: 3, 6: 4}
 # More than a screen of 2560 by 1440. Every point is read in Python, so this is a limit of time.
 _MOST_POINTS = 4_000_000
+# Each row costs some time of its own. No browser shows a page that is longer in one picture.
+LONGEST_SIDE = 16_384
 _NEEDED = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
 # Then a viewer can show something else than what is checked here.
 _CHANGES_THE_PICTURE = (b"acTL", b"fcTL", b"fdAT", b"tRNS")
@@ -25,7 +27,6 @@ _CHANGES_THE_PICTURE = (b"acTL", b"fcTL", b"fdAT", b"tRNS")
 _SAME = 8
 # One point in so many has to stand out. About a letter or two on a page of 1280 by 720.
 _ONE_IN = 10_000
-_ROWS_BETWEEN_LOOKS = 16
 
 type Colour = tuple[int, ...]
 
@@ -34,12 +35,24 @@ class PictureError(ValueError):
     """Nobody can judge this picture. The message says why."""
 
 
-def check_png(data: bytes) -> None:
-    """Raises ``PictureError`` if it cannot be read, or if it is blank."""
+def check_png(data: bytes) -> bytes:
+    """A file with the same points and nothing else, for whoever looks at it: no text and no colour
+    profile, which nobody here has read. Raises ``PictureError`` if the picture cannot be read, or
+    if it is blank."""
     width, height, channels, packed = _parts(data)
     points = _unpacked(packed, height * (1 + width * channels))
     if not _shows_something(points, width, height, channels):
         raise PictureError("is blank")
+    return _file(width, height, channels, packed)
+
+
+def _file(width: int, height: int, channels: int, packed: bytes) -> bytes:
+    colours = next(kind for kind, many in _CHANNELS.items() if many == channels)
+    header = struct.pack(">IIBBBBB", width, height, 8, colours, 0, 0, 0)
+    return _SIGNATURE + b"".join(
+        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        for kind, body in ((b"IHDR", header), (b"IDAT", packed), (b"IEND", b""))
+    )
 
 
 def _broken(what: str) -> PictureError:
@@ -70,6 +83,8 @@ def _size(header: bytes) -> tuple[int, int, int]:
         raise _broken("only 8 bits, RGB or RGBA, not interlaced can be checked")
     if not 0 < width * height <= _MOST_POINTS:
         raise _broken(f"it has no points, or more than {_MOST_POINTS}")
+    if max(width, height) > LONGEST_SIDE:
+        raise _broken(f"it is longer than {LONGEST_SIDE} points")
     return width, height, _CHANNELS[colours]
 
 
@@ -97,7 +112,7 @@ def _unpacked(packed: bytes, size: int) -> bytes:
         rows += unpacking.decompress(unpacking.unconsumed_tail, 1)
     except zlib.error as err:
         raise _broken("its content is damaged") from err
-    if len(rows) != size or not unpacking.eof:
+    if len(rows) != size or not unpacking.eof or unpacking.unused_data:
         raise _broken("its content does not fit its size")
     return rows
 
@@ -158,8 +173,9 @@ def _shows_something(points: bytes, width: int, height: int, channels: int) -> b
         colours = zip(*(row[channel::channels] for channel in range(channels)), strict=True)
         for colour, times in Counter(colours).items():
             counts[_on_white(colour)] += times
-        # Most pictures are done after a few rows. Only a blank one is read to its end.
-        is_time = number % _ROWS_BETWEEN_LOOKS == 0 or number == height
+        # Most pictures are done after a few rows. Only a blank one is read to its end. After 1, 2,
+        # 4, 8 rows and so on, because each look takes longer the more colours there are.
+        is_time = number & (number - 1) == 0 or number == height
         if is_time and _stand_out(counts) >= needed:
             return True
     return False
@@ -195,9 +211,4 @@ def number_png(number: str) -> bytes:
         (b"\0" + b"".join(ink if point == "#" else paper for point in line)) * _SCALE
         for line in (blank, *lines, blank)
     )
-    size = struct.pack(">IIBBBBB", _SCALE * len(blank), _SCALE * 7, 8, 2, 0, 0, 0)
-    parts = ((b"IHDR", size), (b"IDAT", zlib.compress(rows)), (b"IEND", b""))
-    return _SIGNATURE + b"".join(
-        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-        for kind, body in parts
-    )
+    return _file(_SCALE * len(blank), _SCALE * 7, 3, zlib.compress(rows))
