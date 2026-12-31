@@ -246,7 +246,7 @@ class Runner:
             raise ExperimentChangedError(msg)
         self._refuse_links()
         # The tool runs inside the agent's files. An interpreter could load its module from there.
-        if not self.recipe.tool(self.pack.build_tool).manifest.command.startswith("./"):
+        if not self.recipe.tool(self.pack.build_tool).has_its_own_program:
             msg = (
                 f"the command of {self.pack.build_tool} must be a file in the recipe, as in ./build"
             )

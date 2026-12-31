@@ -95,6 +95,10 @@ curl --noproxy '' --proxy http://envoy-proxy:8081 http://build-service.tool.syn/
 - Disallowed path → `404 Not Found` (local Envoy response; `token-injector` is not called).
 - Unregistered host → `403 Forbidden` (local Envoy response; `token-injector` is not called).
 
+### A Tool for the Broker Only
+
+With `"access": "broker"` a tool is not on port 8081 at all. It is on a second listener, on the Unix socket `/run/syn-tool-broker/broker.sock`, in the volume `tool_broker_socket` that only `envoy-proxy` and `api` mount (ADR-080 D9). Do not mount this volume anywhere else. The default is `"access": "workspace"`.
+
 Updating `tools.json` or rotating a tool secret requires restarting both `envoy-proxy` and `token-injector` in Phase 1 (staggered restarts fail closed via `x-syn-tools-generation`).
 
 ## Static Allowed Hosts
@@ -104,7 +108,7 @@ Updating `tools.json` or rotating a tool secret requires restarting both `envoy-
 | `api.anthropic.com`, `envoy-proxy:8081` | Injects `x-api-key` or `Authorization: Bearer` via `token-injector` (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) |
 | `envoy-proxy:8081/syn-platform/*` | Workspace platform API route gated by `SYN_PLATFORM_ACCESS_ENABLED` (ADR-072; `ext_authz` disabled) |
 | `api.github.com`, `github.com`, `raw.githubusercontent.com` | Passthrough (agents use setup-phase repo-scoped installation tokens; ADR-024 / #725) |
-| `<name>.tool.syn` | External Tool Connectors declared in `/etc/syn-tools/tools.json` (ADR-080) |
+| `<name>.tool.syn` | External Tool Connectors declared in `/etc/syn-tools/tools.json` (ADR-080), without those that have `"access": "broker"` |
 | `*` | `403 Forbidden` |
 
 ## Readiness & Admin

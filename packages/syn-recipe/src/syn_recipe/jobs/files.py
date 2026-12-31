@@ -2,7 +2,7 @@
 
 What they show comes from code that an agent wrote, and we see more than the agent does. So nothing
 here writes into a workspace, follows a link or decodes a file. Every file is copied first, and
-only the copy is checked, named and sent (ADR-082, D7).
+only the copy is checked, named and sent (ADR-082, D9).
 """
 
 from __future__ import annotations

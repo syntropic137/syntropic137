@@ -450,6 +450,7 @@ services:
       SYN_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
     volumes:
     - session_inventory_data:/app/data/session-inventory
+    - tool_broker_socket:/run/syn-tool-broker:ro
     - ./selfhost-entrypoint.sh:/selfhost-entrypoint.sh:ro
     - api_logs:/app/logs
     - ./workspaces:/workspaces
@@ -932,6 +933,7 @@ services:
       read_only: true
       bind:
         create_host_path: false
+    - tool_broker_socket:/run/syn-tool-broker
     networks:
     - syn-internal
     - agent-net
@@ -1002,6 +1004,7 @@ secrets:
     file: ./secrets/github-app-private-key.pem
 volumes:
   session_inventory_data: null
+  tool_broker_socket: null
   db_data:
     name: syn137_db_data
   api_logs:

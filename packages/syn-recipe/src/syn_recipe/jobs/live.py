@@ -28,6 +28,7 @@ from syn_recipe.evals.trees import (
     write_whole,
 )
 from syn_recipe.jobs.broker import Desk
+from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
 from syn_recipe.jobs.snapshot import Start, start_from
@@ -60,6 +61,7 @@ class Live:
     client_python: str
     # Must not exist yet. It holds the record.
     out: Path
+    connectors: Path = CONNECTORS
 
 
 @dataclass
@@ -155,7 +157,8 @@ def _stored(clone: Path) -> int:
 
 def _desk(live: Live, grants: dict[str, Grant], checkout: Path, submission: Submission) -> Desk:
     builders = builders_for(grants, repo=live.repo, checkout=checkout, out=live.out, job=live.job)
-    desk = Desk(live.job, grants, builders, submission, live.out / "calls.jsonl")
+    record = live.out / "calls.jsonl"
+    desk = Desk(live.job, grants, builders, submission, record, connectors=live.connectors)
     desk.record.touch()
     return desk
 

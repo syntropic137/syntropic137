@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from syn_recipe.loader import RecipeError
-from syn_recipe.manifest import ExitClass, ExitCode, Retry
+from syn_recipe.manifest import ExitClass, ExitCode, Retry, ToolContract, ToolManifest
 from syn_recipe.runtime.hook_dispatch import HookFailure, JsonObject, parse_object
 from syn_recipe.tool_files import StoppedError, start
 
@@ -41,9 +41,11 @@ class ToolResult:
     exit_code: int | None
     detail: str
     data: JsonObject
+    # Of an answer over HTTP. A program has none, and then nothing is said about it.
+    status: int | None = None
 
     def as_json(self) -> JsonObject:
-        return {
+        said: JsonObject = {
             "schema": "apss.tool-result/v1",
             "contract": self.contract,
             "operation": self.operation,
@@ -53,10 +55,15 @@ class ToolResult:
             "detail": self.detail,
             "data": self.data,
         }
+        return said if self.status is None else said | {"status": self.status}
 
 
 def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[str, ...]:
-    contract = tool.manifest.contract
+    manifest = tool.manifest
+    if not isinstance(manifest, ToolManifest):
+        msg = f"tool {tool.ref} is no program: only the broker of a job can send its requests"
+        raise RecipeError(msg)
+    contract = manifest.contract
     if contract is None:
         msg = f"tool {tool.ref} has no contract"
         raise RecipeError(msg)
@@ -72,12 +79,12 @@ def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[s
         if not op.input.properties[name].accepts(value):
             msg = f"{operation}: {name} does not accept {value!r}"
             raise InvalidCallError(msg)
-    command = tool.manifest.command
+    command = manifest.command
     if command.startswith("."):
         command = str((tool.directory / command).resolve())
     # One pass over the template, so a value that contains "{sha}" stays a value.
     filled = (re.sub(r"\{([a-z][a-z0-9_]*)\}", lambda m: inputs[m[1]], part) for part in op.argv)
-    return (command, *tool.manifest.args, *filled)
+    return (command, *manifest.args, *filled)
 
 
 def refuse_files(tool: Tool, operation: str) -> None:
@@ -118,7 +125,7 @@ def call(
     if outbox is None:
         refuse_files(tool, operation)
     contract = tool.manifest.contract
-    assert contract is not None  # build_argv refused otherwise
+    assert isinstance(contract, ToolContract)  # build_argv refused otherwise
 
     def result(
         outcome: ExitClass,

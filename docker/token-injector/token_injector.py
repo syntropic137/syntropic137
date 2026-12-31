@@ -52,9 +52,12 @@ for _candidate in (_HERE, _HERE.parent):
 
 from syn_tools_schema import (  # noqa: E402
     ABSENT_GENERATION,
+    BROKER_LISTENER,
     DEFAULT_SECRETS_DIR,
     DEFAULT_TOOLS_JSON_PATH,
+    DELIVERY_HEADER,
     GENERATION_HEADER,
+    LISTENER_HEADER,
     TOOL_HOST_SUFFIX,
     SecretLoadError,
     ToolConfig,
@@ -581,6 +584,19 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
             return self._handle_check
         raise AttributeError(name)
 
+    def _is_no_request_of_a_broker(self, tool: ToolConfig) -> str:
+        """Why a broker's tool may not be used like this, or nothing (ADR-080 D9)."""
+        if tool.access != "broker":
+            return ""
+        # Envoy has no route for it on the other listener. This holds also if that is ever wrong.
+        if self.headers.get_all(LISTENER_HEADER) != [BROKER_LISTENER]:
+            return "it is for the broker only"
+        # A broker says whether its contract expects a credential to be added.
+        added = "none" if tool.auth.auth_type == "none" else "proxy-injected"
+        if self.headers.get_all(DELIVERY_HEADER) != [added]:
+            return "the contract says something else about the credential"
+        return ""
+
     def _handle_external_tool(self, host: str, state: InjectorState) -> None:
         tool_entry = state.tools_by_host.get(host)
         if tool_entry is None:
@@ -600,6 +616,11 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
                 tool_entry.config.name,
             )
             self._deny("External tool generation mismatch")
+            return
+
+        if why := self._is_no_request_of_a_broker(tool_entry.config):
+            logger.warning("External tool denied: tool=%s: %s", tool_entry.config.name, why)
+            self._deny("External tool not allowed")
             return
 
         if self.command not in tool_entry.config.allowed_methods:

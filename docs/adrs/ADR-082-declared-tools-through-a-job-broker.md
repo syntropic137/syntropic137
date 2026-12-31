@@ -70,8 +70,9 @@ A registration can bind inputs. For a build tool the repository and commit are b
 commits the workspace on the job's own base, so an agent can neither build another repository nor
 claim a verdict for files it did not write. The client shows only the unbound inputs.
 
-A tool that does not work on the job's files is registered with no binding. Its contract may not use
-the names that a binding fills in, and its `pass` is no proof about the files.
+A tool that does not work on the job's files is registered with no binding. Its `pass` is no proof
+about the files. If it is a program, its contract may not use the names that a binding fills in. For a
+request over HTTP they are ordinary names (D7).
 
 Where the broker sees more than the agent, as in the platform's own container, it never reads the
 workspace in place. The agent could put a link where a directory was, and get the broker's files
@@ -102,7 +103,93 @@ the dashboard and an eval scorecard read that record. Neither parses the agent's
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
 
-### D7. A tool can return pictures and video, and the client fetches them
+### D7. A REST API is a tool without a program
+
+Added on 2026-12-31. A contract with `protocol: http` says which request each operation is. The
+broker sends it itself, so there is no wrapper program to write, install or trust:
+
+```yaml
+name: issues
+protocol: http
+contract:
+  id: example.issues
+  version: 1.0.0
+  implementation: { version: 2.3.0 }
+  credential: { ref: issues, delivery: proxy-injected }
+  timeout_s: 30
+  operations:
+    - name: comment
+      effects: mutating
+      http:
+        method: POST
+        path: /v1/issues/{id}/comments
+        json: { body: "{text}" }
+      input:
+        type: object
+        additionalProperties: false
+        required: [id, text]
+        properties:
+          id: { type: string, pattern: "[0-9]{1,9}" }
+          text: { type: string, max_length: 2000 }
+  statuses:
+    - { status: 201, class: pass, retry: never, meaning: Commented }
+    - { status: 404, class: fail, retry: after-change, meaning: No such issue }
+```
+
+`http` takes the place of `argv`, and `statuses` that of `exit_codes`. `query` is the third place
+for an input, next to `path` and `json`.
+
+- **The contract names no host.** `credential.ref` is the name of the connector in `tools.json`.
+  The operator decides there which service it is, and that it has `"access": "broker"` (ADR-080
+  D9). A contract cannot set a header either. A connector has a host and a port and no path of its
+  own, so a contract writes the whole path.
+- **An input fills one whole value**: a segment of the path, a value of the query or a value in
+  the JSON. It is always encoded, so it adds no parameter, no key and no second segment. In a path,
+  `.`, `..`, `/`, `\` and `%` are refused.
+- **An input has a type.** `string` with one of `pattern`, `enum` and `max_length`, `integer` with
+  `minimum` and `maximum`, or `boolean`. The broker converts nothing: the text `5` is no
+  integer, so an agent writes `page:=5` for a number and `page=5` for text. In the JSON an integer
+  and a boolean are what they are, not strings. `max_length` is for free text: it may have line feeds
+  and tabs, and goes only into the JSON. A leading `-` is allowed, since there is no command line.
+  An operation may also take nothing.
+- **What the contract does not list is no verdict.** Another status, or an answer that is not one
+  JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
+  A timeout or a broken connection is `unknown` too, once the broker began to send: the service may
+  have acted, and the advice is to look first.
+- **An answer has to be whole.** It has a length that is reached, or chunks up to the empty line
+  after the last one. The broker checks that itself, because Python's client does not. Without
+  either nobody can know, so it is `unknown`. Envoy adds chunks to a body without a length. Two
+  limits: an old service that ends its answer by closing the connection looks whole to Envoy even
+  if it was cut off. And bytes after a 204 are seen only if they reach the broker within 0.2
+  seconds, but Envoy reads no body after a 204 and is not expected to pass them on.
+- **The answer is under `data.body`**, whatever JSON value it is. After a 204, `data` is empty.
+- **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
+  proxy variable is read. A compressed answer and one over 4 MiB are not accepted.
+- **One deadline for the whole call.** It begins when the broker takes the call, and waiting for
+  other calls to start counts. If it is over before the broker begins to send, the call is `refused`
+  with `retry: after-change`: nothing happened, the request is not wrong, and it can be asked again.
+  The call ends when the whole answer has arrived. A whole answer that arrived in time keeps its
+  class, even if the broker's own work on it afterwards is slow. Calling a change `unknown` that is
+  known to be done would lose the truth. An answer whose last byte comes too late is `unknown`.
+- **The contract says if a credential is added**, and the connector refuses if that is not so
+  (ADR-080 D9). Recipe and registry have to agree on the JSON too: `false` is not `0`, and `1` is
+  not `1.0`.
+- **`repo` and `sha` are names like any other here.** Only a program gets them from the broker.
+- **Reading is the default.** An operation with other effects than `read-only` needs a yes in the
+  registration: `allows: [read-only, mutating]`. Without it the operation is not offered, and is
+  refused if it is asked for. If nothing is left, the job is refused before it starts. `PUT`,
+  `PATCH` and `DELETE` cannot be declared `read-only`. The effects of a `POST` are what the contract
+  says, and the operator reads that before registering it.
+- **One file is one request.** Such a `tool.yaml` is read by YAML 1.2, as in the standard, so `on`
+  and `1:30` are text. A number that two readers of 1.2 may read differently is refused, such as
+  `012` or `0b11`, and so is a tag: write it in quotes, or as a plain number. The file of a program is read as before.
+- **It proves nothing about the files.** Only `binds: none` is allowed.
+- The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`. It has the
+  inputs from the moment the broker begins to send, also if that fails: something may have left, and
+  whoever looks what became of it needs them. Before that it has only the tool and the operation, and
+  an operation that the contract does not have is left out, because it is only the agent's text.
+
+### D9. A program can return pictures and video, and the client fetches them
 
 An agent that builds something visual has to see it. The danger is the way into the workspace: the
 broker runs beside the platform's secrets, and an agent can put a link where the broker would write.
@@ -138,6 +225,10 @@ returned. They prove nothing about the commit of the agent, and neither do any o
 always has it, in the answer and in the call record, also if the call was refused before the tool ran.
 An unknown tool or operation has none. What the client could not fetch is no part of the outcome: it
 lists such files without a `path`, and says why in `files_error`.
+
+**Only a program returns files.** The answer of a tool with `protocol: http` (D7) is one JSON value.
+For such a tool `returns_files: true` is an error in the contract, as in the standard, and
+`may_return_files: true` is one in the registration.
 
 **Only a job takes files.** `syn-recipe call` and the eval runner have no place for them. They refuse
 such an operation, and do not run it and lose the files. The eval runner does so before any session.
@@ -248,8 +339,10 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 - `evals/broker.py` splits in two: a general broker, and the build-specific part that makes a commit
   and checks a build report.
 - Command-line tools need a registration of their own, next to `tools.json`.
-- ADR-080 lets any workspace in a deployment use any connector. It needs a second kind that only the
-  broker can reach, for example on a listener that is not on the workspace network.
+- ADR-080 let any workspace in a deployment use any connector. It has a second kind now that only the
+  broker can reach (ADR-080 D9).
+- An API that answers in another format than JSON, or needs two requests for one operation, still
+  needs a program.
 - Adding a tool needs an operator, not only a recipe. That is the price of running it outside the
   sandbox.
 - A Unix socket cannot be bind-mounted into a container from macOS through Docker Desktop. Linux
@@ -258,8 +351,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), the call record (4, without the scorecard), and files
-from a tool (D7). The eval runner refuses an operation that returns files. A
+before the start (2, with connectors for tools that speak HTTP, D7), the call record (4, without the
+scorecard), and files from a tool (D9). The eval runner refuses an operation that returns files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
@@ -275,9 +368,15 @@ not applied there yet: those stay what the phase says.
 
 ## Open
 
+- Whether an operator should have to allow effects other than `read-only` (D7) is a provisional yes.
+  A tool that is a program has no such rule yet.
+- A service that repeats its own credential in an answer would show it to the agent and put it in
+  the job's files. The broker does not know the credential, so `clean` finds it only by its form.
+- A connector of the class `tailscale_http` sends plain HTTP inside the private network. The standard
+  asks for https on every hop but the one to the proxy.
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.
-- D7 is built, and a security review of it is still to come. It has to settle three things: whether a
+- D9 is built, and a security review of it is still to come. It has to settle three things: whether a
   client that fetches is acceptable as the only way in, whether the types and limits are right, and
   whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
   today, if the operator says so.

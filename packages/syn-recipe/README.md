@@ -93,6 +93,8 @@ uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yam
 ```bash
 tool                                    # what this job may use
 tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3 no verdict
+tool issues comment id=7 text@note.md   # a value from a file, exactly as it is; @- is the input
+tool issues list page:=2 closed:=true   # := for a number, true or false; = is always text
 ```
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
@@ -113,8 +115,15 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   cannot read as one JSON object, for example with some thousand levels, is shown as empty and is
   neither a pass nor a fail, as for every tool. Its `pass` means that the call worked, so it never appears under `passed`. Its contract
   may not have an input named `repo` or `sha`: that would let an agent name a commit of others.
-- **A tool can return pictures and video**, if its operation says `returns_files: true` and you
-  register it with `--may-return-files`. With that flag you state that nothing it shows can be a
+- **A REST API needs no program.** Its `tool.yaml` has `protocol: http` and says which request each
+  operation is, see [ADR-082 D7](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md). The
+  broker sends it through the connector that `credential.ref` names, which has `"access": "broker"`
+  in `tools.json`. `register DIRECTORY` alone allows operations that are `read-only`. Add
+  `--allow read-only --allow mutating` for one that changes something. `run` finds the connectors at
+  `/run/syn-tool-broker/broker.sock`, or where `--connectors` says. The answer of the API is
+  under `data.body`.
+- **A program can return pictures and video** (ADR-082 D9), if its operation says
+  `returns_files: true` and you register it with `--may-return-files`. With that flag you state that nothing it shows can be a
   secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
   files there, at most 20 of 16 MiB each and 64 MiB together, with names such as `home-1.png` and no
   subdirectories. At 128 MiB or 1000 entries it is stopped while it runs. It has to finish writing
@@ -129,8 +138,9 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   never in the project. `NEW_DIRECTORY/files` keeps the bytes under their SHA-256, at most 256 MiB
   for a job.
 - **`calls.jsonl`** has one line for each request to run something, also one that was refused or
-  could not be read, with what the build cost. **`job.json`** has the
-  final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
+  could not be read, with what the build cost, and for `protocol: http` with the `status`, and with
+  the inputs from the moment the broker begins to send.
+  **`job.json`** has the final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.
 - **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing

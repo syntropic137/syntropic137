@@ -258,7 +258,7 @@ class Operation(Strict):
     argv: Annotated[tuple[str, ...], Field(min_length=1)]
     input: OperationInput
     effects: Effects
-    # It may leave pictures and videos in the directory that APSS_TOOL_FILES names (ADR-082, D7).
+    # It may leave pictures and videos in the directory that APSS_TOOL_FILES names (ADR-082, D9).
     returns_files: StrictBool = False
 
     @model_validator(mode="after")
