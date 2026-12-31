@@ -144,10 +144,8 @@ def _opened(live: Live, above: int, ours: Closing) -> Iterator[Open]:
         ours.hold(err)
     # The one way to the record, however the caller ended. First, so that no request runs any more.
     ours.close()
-    try:
-        job.done = _finished(live, start, desk, ours.problems)
-    except BaseException as err:
-        ours.hold(err)
+    # An error in here does not hide the caller's own either: ``ours`` holds both.
+    job.done = _finished(live, start, desk, ours.problems)
     if desk.broken:
         ours.hold(desk.broken)
 
