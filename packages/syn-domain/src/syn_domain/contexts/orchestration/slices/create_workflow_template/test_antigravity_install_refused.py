@@ -49,18 +49,20 @@ async def _install(phase: PhaseDefinition) -> InMemoryWorkflowRepository:
 
 
 @pytest.mark.parametrize(
-    ("declared", "error"),
+    ("phase", "error"),
     [
-        ({"allowed_tools": ["Read"]}, UnsupportedOnAntigravityError),
-        ({"allow_delegation": True}, DelegationNotSupportedError),
-        ({"fallback_agent": FallbackAgent(provider="codex")}, UnsupportedOnAntigravityError),
+        (_PHASE.model_copy(update={"allowed_tools": ["Read"]}), UnsupportedOnAntigravityError),
+        (_PHASE.model_copy(update={"allow_delegation": True}), DelegationNotSupportedError),
+        (
+            _PHASE.model_copy(update={"fallback_agent": FallbackAgent(provider="codex")}),
+            UnsupportedOnAntigravityError,
+        ),
     ],
+    ids=["tool-list", "delegation", "codex-fallback"],
 )
-async def test_it_is_refused_before_saving(
-    declared: dict[str, object], error: type[Exception]
-) -> None:
+async def test_it_is_refused_before_saving(phase: PhaseDefinition, error: type[Exception]) -> None:
     with pytest.raises(error):
-        await _install(_PHASE.model_copy(update=declared))
+        await _install(phase)
 
 
 async def test_one_that_declares_none_of_it_is_installed() -> None:
