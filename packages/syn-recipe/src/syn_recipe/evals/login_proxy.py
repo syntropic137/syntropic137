@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 from syn_recipe.evals.gate import Call, Gate, Limits
 from syn_recipe.evals.model_calls import RefusedError, Spending, read_body
 from syn_recipe.evals.request_head import checked_head, digest
-from syn_recipe.evals.sockets import listen
+from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trial_certificates import TrialCertificates
 
 if TYPE_CHECKING:
@@ -336,7 +336,8 @@ def serve(
         access = Access(provider, models, known, connect or _to_provider(provider.host))
         path = shown / "model.sock"
         handler = _outside(gate, access, certificates.context)
-        server = listen(path, handler, mode=0o666, most=MAX_CONNECTIONS)
+        with holding(shown) as here:
+            server = listen(here, path.name, handler, mode=0o666, most=MAX_CONNECTIONS)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield shown

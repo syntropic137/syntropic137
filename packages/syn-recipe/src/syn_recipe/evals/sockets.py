@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
+import os
 import socket
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler
@@ -25,6 +28,8 @@ if TYPE_CHECKING:
 # A request names an operation and a few short inputs.
 _LONGEST_REQUEST = 64 * 1024
 _SILENCE_S = 30
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class Server(ThreadingUnixStreamServer):
@@ -77,28 +82,53 @@ class Server(ThreadingUnixStreamServer):
             self._free.release()
 
 
+@contextlib.contextmanager
+def holding(directory: Path, above: int | None = None) -> Iterator[int]:
+    """The directory itself, also if somebody moves it or puts a link in its place.
+
+    The functions below take one, because an agent may be able to write where its client is."""
+    here = os.open(directory, _DIRECTORY, dir_fd=above)
+    try:
+        yield here
+    finally:
+        os.close(here)
+
+
+def _path_of(here: int) -> str:
+    if sys.platform == "darwin":
+        return fcntl.fcntl(here, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()
+    return f"/proc/{os.getpid()}/fd/{here}"
+
+
 def listen(
-    path: Path, handler: type[BaseHTTPRequestHandler], *, mode: int, most: int = 32
+    here: int, name: str, handler: type[BaseHTTPRequestHandler], *, mode: int, most: int = 32
 ) -> Server:
     # The path of a socket has room for about 100 bytes, so it is bound through a short link.
     # Not in TMPDIR, which can be long as well.
     with tempfile.TemporaryDirectory(dir="/tmp") as short:
         link = Path(short) / "d"
-        link.symlink_to(path.parent.resolve(), target_is_directory=True)
-        server = Server(str(link / path.name), handler, most)
-    path.chmod(mode)
+        link.symlink_to(_path_of(here), target_is_directory=True)
+        server = Server(str(link / name), handler, most)
+    try:
+        os.chmod(name, mode, dir_fd=here, follow_symlinks=False)
+    except (OSError, ValueError) as err:
+        # Linux cannot do this to a link, and Python then calls it a ValueError.
+        server.server_close()
+        msg = f"{name} was replaced while it was made"
+        raise OSError(msg) from err
     return server
 
 
-def install_client(directory: Path, name: str, python: str) -> Path:
+def install_client(here: int, name: str, python: str) -> None:
     """The program an agent runs to reach the socket beside it. A file of its own, so it needs
     nothing of this package in the sandbox."""
-    directory.mkdir(parents=True, exist_ok=True)
     source = resources.files("syn_recipe.runtime").joinpath(f"{name}_client.py").read_text()
-    client = directory / name
-    client.write_text(f"#!{python}\n{source}")
-    client.chmod(0o755)
-    return client
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=here)
+    client = os.open(name, _NEW_FILE, 0o755, dir_fd=here)
+    with open(client, "w") as file:  # noqa: PTH123
+        file.write(f"#!{python}\n{source}")
+        os.fchmod(client, 0o755)
 
 
 def _length_of(headers: Message) -> int:
@@ -176,7 +206,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]) -> Iterator[None]:
+def answering(
+    here: int, name: str, answer: Callable[[JsonObject], tuple[int, JsonObject]]
+) -> Iterator[None]:
     """Answer JSON with JSON until the block ends, and then wait for what is still running.
 
     ``answer`` sees every request. One that cannot be read has only the key ``unreadable``.
@@ -184,7 +216,7 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
 
     # A client that connects and says nothing must not hold up the end of the job.
     ours = {"answer": staticmethod(answer), "timeout": _SILENCE_S}
-    server = listen(path, type("Handler", (_Handler,), ours), mode=0o600)
+    server = listen(here, name, type("Handler", (_Handler,), ours), mode=0o600)
     server.turned_away = lambda: answer({"unreadable": "there was no room or time for it"})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -195,6 +227,5 @@ def answering(path: Path, answer: Callable[[JsonObject], tuple[int, JsonObject]]
         # A process that outlived the job could go on sending forever.
         server.hang_up()
         server.server_close()
-        # Whoever could write there may have put something else in its place. It is in nobody's way.
         with contextlib.suppress(OSError):
-            path.unlink()
+            os.unlink(name, dir_fd=here)

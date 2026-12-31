@@ -6991,6 +6991,8 @@ export interface components {
              * @default false
              */
             requires_verdict: boolean;
+            /** Recipe */
+            recipe?: string | null;
             /**
              * Kind
              * @default agent

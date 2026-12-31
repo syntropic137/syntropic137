@@ -18676,6 +18676,17 @@
             "title": "Requires Verdict",
             "default": false
           },
+          "recipe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recipe"
+          },
           "kind": {
             "type": "string",
             "enum": [

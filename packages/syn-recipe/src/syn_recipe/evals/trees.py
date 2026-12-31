@@ -15,7 +15,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class GitError(RuntimeError):
@@ -59,8 +66,20 @@ _OUR_SETTINGS = (
 
 # For all files of a project. Minutes on a large one, on a busy machine.
 _ADD_LIMIT_S = 900
+# What is read of an answer at once, and more than the name of any encoding has.
+_AT_ONCE = 64 * 1024
+_LONGEST_ENCODING = 64
 # Inside the project. Linux allows 4096 for all of it.
 _LONGEST_PATH = 2000
+# In these, plain letters are as in ASCII, some with empty bytes between them, and no character
+# takes more than four bytes. So jobs/snapshot.py can say how long a checkout may get. Named one by
+# one, because the number next to one of these can be an EBCDIC.
+_KNOWN_ENCODINGS = re.compile(
+    r"UTF-?8|UTF-?(16|32)([BL]E)?(-BOM)?|(US-)?ASCII|ISO-?8859-\d{1,2}|LATIN-?1"
+    r"|(WINDOWS-|CP)125\d|CP(932|936|949|950)|SHIFT[_-]JIS|SJIS|EUC-(JP|KR|CN|TW)"
+    r"|GBK|GB2312|GB18030|BIG5(-HKSCS)?|KOI8-[RU]",
+    re.IGNORECASE | re.ASCII,
+)
 # What a plain `git clone` sets, and settings about talking to a server. Any other could run a
 # program or change what a submission holds.
 _HARMLESS = (
@@ -97,21 +116,41 @@ def check_path() -> None:
         raise GitError(msg)
 
 
+def _environment(env: dict[str, str] | None) -> dict[str, str]:
+    check_path()
+    # Without the caller's GIT_*: one can name another repository, index or template.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**inherited, **_ENV, **(env or {})}
+
+
 def git(
-    *args: str, cwd: Path, env: dict[str, str] | None = None, limit_s: float | None = None
+    *args: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    limit_s: float | None = None,
+    told: str = "",
+    fine: tuple[int, ...] = (0,),
 ) -> str:
-    return _git(*args, cwd=cwd, env=env, limit_s=limit_s)[0]
+    return _git(*args, cwd=cwd, env=env, limit_s=limit_s, told=told, fine=fine)[0]
 
 
 def _git(
-    *args: str, cwd: Path, env: dict[str, str] | None, limit_s: float | None
+    *args: str,
+    cwd: Path,
+    env: dict[str, str] | None,
+    limit_s: float | None,
+    told: str = "",
+    fine: tuple[int, ...] = (0,),
 ) -> tuple[str, str]:
-    """What git said, and what it complained about although it succeeded."""
-    check_path()
+    """What git said, and what it complained about although it succeeded.
+
+    ``told`` is its input, and ``fine`` are the exit codes that are no failure.
+    """
     done = subprocess.run(
         ["git", *_OUR_SETTINGS, *args],
         cwd=cwd,
         env=_environment(env),
+        input=told.encode("utf-8", "surrogateescape"),
         capture_output=True,
         check=False,
         timeout=limit_s,
@@ -119,23 +158,16 @@ def _git(
     # The name of a file need not be UTF-8, and can hold any line break. So no text mode, which
     # would change one, and no strip().
     said, problem = (text.decode("utf-8", "surrogateescape") for text in (done.stdout, done.stderr))
-    if done.returncode != 0:
+    if done.returncode not in fine:
         msg = printable(f"git {' '.join(args)}: {problem.strip()}")
         raise GitError(msg)
     return said.removesuffix("\n"), problem
-
-
-def _environment(more: dict[str, str] | None) -> dict[str, str]:
-    # Without the caller's GIT_*: one can name another repository, index or template.
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return {**inherited, **_ENV, **(more or {})}
 
 
 def git_at_most(
     limit: int, *args: str, cwd: Path, env: dict[str, str] | None = None
 ) -> bytes | None:
     """What git said, or None if that is more than ``limit`` bytes. The rest is never read."""
-    check_path()
     command = ["git", *_OUR_SETTINGS, *args]
     with (
         tempfile.TemporaryFile() as problem,
@@ -355,12 +387,11 @@ def _take(path: str, take_from: str, clone: Path, base: str, env: dict[str, str]
     git("update-index", *how, cwd=clone, env=env)
 
 
-def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
-    """Git, on files that an agent made and may still be changing."""
+@contextlib.contextmanager
+def _agents_files(source: Path) -> Iterator[None]:
+    """Git works on files that an agent made and may still be changing."""
     try:
-        # In English, because the next lines look for some words of it.
-        plain = env | {"LC_ALL": "C"}
-        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S)
+        yield
     except subprocess.TimeoutExpired as err:
         # Git waits forever for a pipe that has the name of one of its own files.
         msg = f"git could not read these files within {_ADD_LIMIT_S} s"
@@ -371,6 +402,13 @@ def _read_files(*args: str, source: Path, env: dict[str, str]) -> str:
             raise
         msg = "the directory of these files is gone or closed"
         raise BadFilesError(msg) from err
+
+
+def _read_files(*args: str, source: Path, env: dict[str, str], told: str = "") -> str:
+    # In English, because the next lines look for some words of it.
+    plain = env | {"LC_ALL": "C"}
+    with _agents_files(source):
+        said, problem = _git(*args, cwd=source, env=plain, limit_s=_ADD_LIMIT_S, told=told)
     if "could not open directory" in problem:
         # To git that is only a warning, and it goes on without the files in there.
         msg = "git cannot look into every directory of these files"
@@ -390,10 +428,124 @@ def ignored_files(clone: Path, commit: str, source: Path) -> list[str]:
     return [name for name in found.split("\0") if name]
 
 
+@dataclass(frozen=True)
+class Exact:
+    """What differs from the base, already decided. Git is not asked what to commit.
+
+    It still reads the ``.gitattributes`` in ``tree``, whether or not they are committed.
+    """
+
+    tree: Path
+    changed: tuple[str, ...]
+    gone: tuple[str, ...]
+
+
+def _add(source: Path | Exact, env: dict[str, str]) -> None:
+    if not isinstance(source, Exact):
+        _read_files("add", "-A", ".", source=source, env=env)
+        return
+    # First what is gone: a directory may be where a file was.
+    _update(source.tree, env, source.gone, "--force-remove")
+    _refuse_encodings(source.tree, env, source.changed)
+    _update(source.tree, env, source.changed, "--add", "--replace")
+
+
+def _update(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
+    if paths:
+        how = ("update-index", *how, "-z", "--stdin")
+        _read_files(*how, source=tree, env=env, told="\0".join(paths))
+
+
+def _refuse_encodings(tree: Path, env: dict[str, str], paths: tuple[str, ...], *how: str) -> None:
+    """Of an encoding that we do not know, nobody could say how long a checkout gets."""
+    how = ("check-attr", *how, "-z", "--stdin", "working-tree-encoding")
+    open_paths = sum(map(bool, paths))
+    with _agents_files(tree), _answer(*how, cwd=tree, env=env, told=paths) as said:
+        for value in _values(said):
+            if value not in (b"unspecified", b"") and not _is_known(value):
+                msg = "a .gitattributes names a working-tree-encoding that cannot be submitted"
+                raise BadFilesError(msg)
+            open_paths -= 1
+    if open_paths:
+        msg = f"git {' '.join(how)}: it did not answer for {open_paths} files"
+        raise GitError(msg)
+
+
+def _is_known(encoding: bytes) -> bool:
+    return bool(_KNOWN_ENCODINGS.fullmatch(encoding.decode("ascii", "replace")))
+
+
+@contextlib.contextmanager
+def _answer(
+    *args: str, cwd: Path, env: dict[str, str], told: tuple[str, ...]
+) -> Iterator[IO[bytes]]:
+    """What git says while it says it. It is stopped as soon as nobody wants to know more."""
+    with tempfile.TemporaryFile() as asked:
+        # From a file, so git never waits for us to write while we wait for it.
+        asked.writelines(path.encode("utf-8", "surrogateescape") + b"\0" for path in told if path)
+        asked.seek(0)
+        command = ["git", *_OUR_SETTINGS, *args]
+        with subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=_environment(env),
+            stdin=asked,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as running:
+            end = time.monotonic() + _ADD_LIMIT_S
+            timer = threading.Timer(_ADD_LIMIT_S, running.kill)
+            timer.start()
+            try:
+                assert running.stdout is not None
+                yield running.stdout
+            finally:
+                timer.cancel()
+                running.kill()
+            if time.monotonic() >= end:
+                raise subprocess.TimeoutExpired(command, _ADD_LIMIT_S)
+
+
+def _values(said: IO[bytes]) -> Iterator[bytes]:
+    """The third of every path, attribute and value.
+
+    An agent can write a value of any length, and git repeats it for every file. So only the start
+    of one that is too long for an encoding is ever kept, and it is the last.
+    """
+    rest, place = b"", 0
+    while some := said.read(_AT_ONCE):
+        *whole, rest = (rest + some).split(b"\0")
+        yield from whole[(2 - place) % 3 :: 3]
+        place = (place + len(whole)) % 3
+        if place == 2 and len(rest) > _LONGEST_ENCODING:
+            yield rest
+            return
+
+
+def _refuse_encodings_in_a_checkout(source: Path | Exact | None, env: dict[str, str]) -> None:
+    """That goes by the rules in the commit, and not all of the agent's are in there."""
+    if isinstance(source, Exact):
+        paths = tuple(git("ls-files", "-z", cwd=source.tree, env=env).split("\0"))
+        _refuse_encodings(source.tree, env, paths, "--cached")
+
+
+def check_out(commit: str, checkout: Path) -> None:
+    """Every file as a new checkout of ``commit`` has it. Git leaves one alone that has the same
+    content in both commits, also if a .gitattributes now asks for another form of it."""
+    before = git("rev-parse", "HEAD", cwd=checkout)
+    how = ("checkout", "-q", "--force", "--detach", commit)
+    git(*how, cwd=checkout)
+    changed = git("diff-tree", "-r", "-z", "--name-only", before, commit, cwd=checkout)
+    if any(Path(name).name == ".gitattributes" for name in changed.split("\0")):
+        # Not every time: a new file would tell the build that it has to start over.
+        git("read-tree", "--empty", cwd=checkout)
+        git(*how, cwd=checkout)
+
+
 def commit_tree(
     clone: Path,
     base: str,
-    source: Path | None = None,
+    source: Path | Exact | None = None,
     *,
     leave_out: tuple[str, ...] = (),
     take_from: str | None = None,
@@ -409,18 +561,19 @@ def commit_tree(
         env = {"GIT_DIR": git_dir, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git("read-tree", base, cwd=clone, env=env)
         if source is not None:
-            env["GIT_WORK_TREE"] = str(source)
-            _read_files("add", "-A", ".", source=source, env=env)
+            env["GIT_WORK_TREE"] = str(source.tree if isinstance(source, Exact) else source)
+            _add(source, env)
         for path in leave_out:
             git("rm", "-qrf", "--cached", "--ignore-unmatch", "--", path, cwd=clone, env=env)
         if source is not None:
-            _refuse_repositories(source, clone, env)
+            _refuse_repositories(Path(env["GIT_WORK_TREE"]), clone, env)
         _refuse_new_links(clone, base, env)
         _refuse_long_paths(clone, base, env)
         for path in take if take_from else ():
             _take(path, str(take_from), clone, base, env)
-        tree = git("write-tree", cwd=clone, env=env)
-    return git("commit-tree", tree, "-p", base, "-m", "eval submission", cwd=clone)
+        _refuse_encodings_in_a_checkout(source, env)
+        written = git("write-tree", cwd=clone, env=env)
+    return git("commit-tree", written, "-p", base, "-m", "eval submission", cwd=clone)
 
 
 def commit_patch(clone: Path, base: str, patch: str) -> str:

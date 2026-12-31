@@ -258,6 +258,7 @@ def _map_phase(p: PhaseDefinitionDetail) -> PhaseDefinitionResponse:
         delivers_repo_changes=p.delivers_repo_changes,
         platform_access=p.platform_access,
         requires_verdict=p.requires_verdict,
+        recipe=p.recipe,
         kind=p.kind.value,
         commands=[
             CommandStepResponse(
@@ -668,7 +669,7 @@ def _yaml_declaration_lines(phase: PhaseDefinitionResponse) -> list[str]:
     """The phase's declarations, each emitted only when it differs from its default.
 
     Defaults: `clone_repos`, `delivers_repo_changes` True; `requires_verdict`
-    (PC-116) False; `platform_access` (#1744) `read`.
+    (PC-116) False; `platform_access` (#1744) `read`; `recipe` (ADR-082) none.
     """
     lines: list[str] = []
     if not phase.clone_repos:
@@ -680,6 +681,9 @@ def _yaml_declaration_lines(phase: PhaseDefinitionResponse) -> list[str]:
         lines.append(f"    platform_access: {phase.platform_access.value}")
     if phase.requires_verdict:
         lines.append("    requires_verdict: true")
+    if phase.recipe is not None:
+        # Quoted: a recipe may be named "no" or "123".
+        lines.append(f'    recipe: "{phase.recipe}"')
     # okrs-51p.30: dropped, a reinstalled build phase would run in the default
     # workspace and be OOM-killed, or hit EAGAIN at the default pids limit.
     requested = [

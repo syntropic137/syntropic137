@@ -38,6 +38,7 @@ from syn_api.routes.executions.repo_access import (
     _parse_repo_from_url,
     _validate_all_repos_access,
 )
+from syn_api.services.recipe_tools import require_servable_recipes
 from syn_api.services.skill_preflight import (
     SkillPreflightUnavailableError,
     UnresolvableSkillRefError,
@@ -62,6 +63,7 @@ from syn_domain.contexts.orchestration import (
     RepositoryOutsideBaselineError,
     RequestExecutionCommand,
     TagSet,
+    UnservableRecipeError,
     UnsupportedExecutionTypeError,
     UnsupportedToolPolicyForProviderError,
     WorkspaceMemoryOverCapError,
@@ -69,6 +71,7 @@ from syn_domain.contexts.orchestration import (
     launch_eval_for,
     validate_phase_declarations,
 )
+from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeUnavailableError
 from syn_shared.agents import (
     AgentProvider,
     UnrunnablePhaseSandboxError,
@@ -576,6 +579,7 @@ def _check_phase_declarations(workflow: WorkflowTemplateAggregate) -> None:
     except (
         UnsupportedExecutionTypeError,
         InconsistentPhaseKindError,  # #963: an agent phase stored with no prompt
+        UnservableRecipeError,
         UnsupportedToolNameError,
         UnsupportedToolPolicyForProviderError,
         UnrunnablePhaseSandboxError,
@@ -608,6 +612,21 @@ async def _reject_unresolvable_skill_refs(workflow: WorkflowTemplateAggregate) -
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SkillPreflightUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+async def _reject_unservable_recipes(
+    workflow: WorkflowTemplateAggregate,
+    typed_repos: list[RepositoryRef],
+    effective_inputs: dict[str, str],
+    task: str | None,
+) -> None:
+    """A recipe that a phase could not have in this run is a 422, before any phase costs (ADR-082)."""
+    has_repos = bool(typed_repos) or workflow.requires_repos
+    repos = _get_preflight_repos(typed_repos, effective_inputs, workflow, task) if has_repos else []
+    try:
+        await require_servable_recipes(workflow, len(repos))
+    except RecipeUnavailableError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 async def _launch_eval(
@@ -708,6 +727,7 @@ async def _validate_execution_request(
         )
     else:
         await _validate_all_repos_access([r.https_url for r in typed_repos])
+    await _reject_unservable_recipes(workflow, typed_repos, effective_inputs, request.task)
 
     return workflow, effective_inputs, typed_repos
 

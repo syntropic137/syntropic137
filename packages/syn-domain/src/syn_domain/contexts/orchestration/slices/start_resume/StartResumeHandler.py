@@ -18,6 +18,7 @@ from event_sourcing import StreamAlreadyExistsError
 
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
+from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.resume_withdrawal import ResumeWithdrawnError
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     require_phases_within_cap,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration.domain.aggregate_execution.commands import (
         StartResumeCommand,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.ports.RemoteBranchPort import RemoteBranchPort
     from syn_domain.contexts.orchestration.ports.WorkflowExecutionRepositoryPort import (
         WorkflowExecutionRepositoryPort,
@@ -66,6 +68,7 @@ class StartResumeHandler:
         maintenance: MaintenancePort | None = None,
         remote_branches: RemoteBranchPort | None = None,
         launches: TemplateLaunches | None = None,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         self._processor = processor
         self._executions = execution_repository
@@ -79,6 +82,8 @@ class StartResumeHandler:
         # #1588: a resumed child is a launch of its template like any other,
         # so archive must see it before the child's stream exists.
         self._launches = launches
+        # ADR-082. None refuses a resume that would run a phase with a recipe, and no other.
+        self._recipe_tools = recipe_tools
 
     async def handle(
         self,
@@ -108,6 +113,8 @@ class StartResumeHandler:
                 "Resume %s of %s already started", command.aggregate_id, parent_execution_id
             )
             return None
+        # Again, because a recipe can have gone while this start waited for its slot.
+        await self._require_recipes(command)
 
         # The repositories the PARENT ran against, as it recorded them - not
         # the template's list, which may have changed. Which commit each is
@@ -165,6 +172,9 @@ class StartResumeHandler:
         # for. Raises WorkspaceMemoryOverCapError or WorkspacePidsOverCapError,
         # both ValueErrors.
         require_phases_within_cap(phases_the_resume_runs(command))
+        # ADR-082: likewise. The parent's phases name recipes, and which of them this deployment
+        # has can differ from when the parent started.
+        await self._require_recipes(command)
         # The inheritance is resolved HERE, synchronously, for the reason in the
         # docstring above. `inherited_outputs` also runs inside the background
         # start, before the child's stream opens, and a raise there now reaches
@@ -174,6 +184,10 @@ class StartResumeHandler:
         # refused before anything is dispatched.
         await self._processor.resolve_inheritance(command.resumed_from)
         return ResumeChild(execution_id=command.aggregate_id, workflow_id=command.workflow_id)
+
+    async def _require_recipes(self, command: StartResumeCommand) -> None:
+        phases = phases_the_resume_runs(command)
+        await require_recipes(self._recipe_tools, phases, len(command.source_commits))
 
     async def _read_remote_branches(self, command: StartResumeCommand) -> list[RemoteBranchReading]:
         """What the forge says about each branch the child could continue."""

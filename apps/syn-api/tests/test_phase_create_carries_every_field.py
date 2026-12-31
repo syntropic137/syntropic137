@@ -119,7 +119,9 @@ def test_the_fixture_covers_every_field_on_the_model() -> None:
     level up.
     """
     assert not set(_EVERY_FIELD) & set(_NOT_CALLER_SETTABLE)
-    assert set(_EVERY_FIELD) | set(_NOT_CALLER_SETTABLE) | {"kind", "commands"} == set(
+    # `recipe` cannot go with `clone_repos: false` or a fallback, so it has its own test below.
+    alone = {"kind", "commands", "recipe"}
+    assert set(_EVERY_FIELD) | set(_NOT_CALLER_SETTABLE) | alone == set(
         PhaseDefinition.model_fields
     )
 
@@ -192,6 +194,16 @@ def test_every_field_a_caller_sends_survives_into_the_domain() -> None:
     assert phase.skills[0].skill_name == "some-skill"
     assert phase.skills[0].source_url.endswith("owner/repo")
     assert phase.execution_type == PhaseExecutionType.PARALLEL
+
+
+def test_a_recipe_survives_and_is_held_to_the_rule_of_the_yaml() -> None:
+    """ADR-082: dropped, the agent runs without its tools. Stored beside these, it never starts."""
+    alone = {**_EVERY_FIELD, "recipe": "build-it", "clone_repos": True, "fallback_agent": None}
+    (phase,) = _build_phase_defs([alone])
+    assert phase.recipe == "build-it"
+    for name, value in (("clone_repos", False), ("fallback_agent", _EVERY_FIELD["fallback_agent"])):
+        with pytest.raises(ValueError, match=name):
+            _build_phase_defs([{**alone, name: value}])
 
 
 class TestTheFieldsThatWereActuallyDropped:
