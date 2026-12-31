@@ -36,48 +36,41 @@ _PRINTED = frozenset(
     {"thread.started", "turn.started", "turn.completed", "turn.failed", "error"}
     | {"item.started", "item.updated", "item.completed"}
 )
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
 # What it can keep, by the names in `_kind_of`: ``rollout/src/policy.rs`` says what that is. These
 # hold no text that a model wrote as an answer.
-_QUIET = frozenset(
-    {"session_meta", "dynamic_tools_updated", "turn_context", "token_usage_record", "world_state"}
-    | {"security_risk_score", "inter_agent_communication_metadata"}
-    | {
-        f"response_item/{name}"
-        for name in (
-            *("message/user", "message/developer", "message/system", "additional_tools"),
-            *("function_call_output", "custom_tool_call_output", "tool_search_output"),
-            "configuration_update",
-        )
-    }
-    | {
-        f"event_msg/{name}"
-        for name in (
-            *("task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted"),
-            *("token_count", "raw_response_completed", "user_message", "thread_goal_updated"),
-            *("thread_rolled_back", "thread_settings_applied", "context_compacted"),
-            *("entered_review_mode", "patch_apply_end", "mcp_tool_call_end", "web_search_end"),
-            "sub_agent_activity",
-        )
-    }
+_QUIET = _words(
+    """
+    session_meta dynamic_tools_updated turn_context token_usage_record world_state
+    security_risk_score inter_agent_communication_metadata
+    response_item/message/user response_item/message/developer response_item/message/system
+    response_item/additional_tools response_item/configuration_update
+    response_item/function_call_output response_item/custom_tool_call_output
+    response_item/tool_search_output
+    event_msg/task_started event_msg/turn_started event_msg/task_complete event_msg/turn_complete
+    event_msg/turn_aborted event_msg/token_count event_msg/raw_response_completed
+    event_msg/user_message event_msg/thread_goal_updated event_msg/thread_rolled_back
+    event_msg/thread_settings_applied event_msg/context_compacted event_msg/entered_review_mode
+    event_msg/patch_apply_end event_msg/mcp_tool_call_end event_msg/web_search_end
+    event_msg/sub_agent_activity
+    """
 )
 # And these do, or only a model makes them. The session has to say which one, and its tokens.
-_ANSWERS = frozenset(
-    {"compacted", "inter_agent_communication", "retained_context", "realtime_item"}
-    | {
-        f"response_item/{name}"
-        for name in (
-            *("message/assistant", "agent_message", "reasoning", "local_shell_call"),
-            *("function_call", "custom_tool_call", "tool_search_call", "web_search_call"),
-            *("image_generation_call", "compaction", "context_compaction"),
-        )
-    }
-    | {
-        f"event_msg/{name}"
-        for name in (
-            *("agent_message", "agent_reasoning", "agent_reasoning_raw_content"),
-            *("exited_review_mode", "item_completed", "image_generation_end"),
-        )
-    }
+_ANSWERS = _words(
+    """
+    compacted inter_agent_communication retained_context realtime_item
+    response_item/message/assistant response_item/agent_message response_item/reasoning
+    response_item/local_shell_call response_item/function_call response_item/custom_tool_call
+    response_item/tool_search_call response_item/web_search_call
+    response_item/image_generation_call response_item/compaction response_item/context_compaction
+    event_msg/agent_message event_msg/agent_reasoning event_msg/agent_reasoning_raw_content
+    event_msg/exited_review_mode event_msg/item_completed event_msg/image_generation_end
+    """
 )
 # What a session holds that only says something. Every other kind of item is something it did.
 _TALK = ("agent_message", "reasoning", "error")
