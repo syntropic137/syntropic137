@@ -52,9 +52,11 @@ class RecipeHooksDir:
         The provider makes up that name with the container, for which this has to exist already.
         """
         name = Path(workspace_dir).name
-        if not name:
+        if not _is_plain(name):
             return self
         try:
+            # Beside it, not in it: the agent sees nothing of this, and the bundle stays as it is.
+            _record_of(self.here).write_text(name)
             (self.here.parent / name).symlink_to(self.here.name)
         except OSError:
             logger.warning("If the API is killed, nobody will remove %s", self.here)
@@ -68,13 +70,64 @@ class RecipeHooksDir:
 def remove_recipe_hooks(base: str, name: str) -> None:
     """For a workspace whose container is gone, by the name of its directory or by its id.
 
-    Nothing in there is anybody's work.
+    Nothing in there is anybody's work. But it deletes one directory directly below ours or none,
+    and through a link only the one whose record names this workspace. Else a person has to look.
     """
-    entry = Path(base) / RECIPE_HOOKS_DIRNAME / name
-    here = entry.with_name(entry.readlink().name) if entry.is_symlink() else entry
+    root = Path(base) / RECIPE_HOOKS_DIRNAME
+    if not _is_plain(name) or root.is_symlink():
+        logger.warning("No hooks are removed for the workspace name %r in %s", name, root)
+        return
+    entry = root / name
+    if entry.is_symlink():
+        _remove_through(entry)
+    elif entry.is_dir():
+        _remove(entry)
+
+
+def _remove_through(entry: Path) -> None:
+    target = str(entry.readlink())
+    here = entry.parent / target
+    if _is_plain(target) and not here.is_symlink() and not here.exists():
+        logger.warning("The link %s led to no hooks and is removed", entry)
+        _unlink(entry)
+    elif (
+        _is_plain(target) and not here.is_symlink() and here.is_dir() and _owner(here) == entry.name
+    ):
+        _remove(here)
+    else:
+        logger.warning("The link %s does not lead to hooks of its workspace; it is left", entry)
+
+
+def _is_plain(name: str) -> bool:
+    """One component of a path, which leads neither up nor nowhere."""
+    return name not in ("", ".", "..") and "/" not in name
+
+
+def _record_of(here: Path) -> Path:
+    return here.with_name(f"{here.name}.owner")
+
+
+def _owner(here: Path) -> str | None:
+    """The name of the workspace's directory, as `linked_from` wrote it down."""
+    try:
+        return _record_of(here).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _remove(here: Path) -> None:
+    owner = _owner(here)
     shutil.rmtree(here, ignore_errors=True)
     if here.exists():
         logger.warning("The hooks of a recipe are left in %s, which can be deleted", here)
-    elif entry != here:
-        with contextlib.suppress(OSError):
-            entry.unlink()
+        return
+    _unlink(_record_of(here))
+    if owner is not None and _is_plain(owner):
+        link = here.with_name(owner)
+        if link.is_symlink() and str(link.readlink()) == here.name:
+            _unlink(link)
+
+
+def _unlink(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()

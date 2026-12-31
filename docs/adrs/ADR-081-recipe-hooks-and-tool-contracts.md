@@ -109,15 +109,18 @@ phase ended or if it could not start. It stays if the teardown fails or holds th
 the API is killed. Then the reclaimer of old workspaces removes it, but only after it has deleted the
 whole directory of the workspace. If it keeps the workspace at its last look, or its deletion fails or is
 not finished, the hooks stay too. The reclaimer knows a workspace by the name of its directory, which is
-made up together with the container. So a link of that name leads to the hooks.
+made up together with the container. So a link of that name leads to the hooks, and a record beside them
+names the workspace. Through a link only a directory directly below `.recipe-hooks` is removed, and only
+if its record names this workspace.
 
 These leftovers stay until an operator deletes them, and none holds more than a copy of the recipe's hooks:
 
 - a directory that the file system refuses to remove (a warning in the log);
 - one whose container could not be created. Nobody says whether something of the container is left. It
   is empty;
-- one without a workspace directory or a link, because the API was killed at the moment when these were
-  made or removed.
+- one without a workspace directory, a link or a record, because the API was killed at the moment when these were
+  made or removed;
+- one whose link and record do not agree (a warning in the log).
 
 *Known limit:* two reclaimers at once do not exclude each other. If one has just proven a workspace and the
 other then finds a container on it, the first still deletes the workspace, and its hooks. The API runs one
@@ -242,7 +245,8 @@ has done the following in this order.
 log until the container is gone:
 
 ```bash
-docker exec CONTAINER tail -n +1 -F /var/agentic/recipe-hooks/hooks.jsonl | tee hooks.log
+log=$(mktemp ./hooks-log.XXXXXX); echo "$log"
+docker exec CONTAINER tail -n +1 -F /var/agentic/recipe-hooks/hooks.jsonl | tee "$log"
 ```
 
 When the agent waits, open a second shell with `docker exec -it CONTAINER bash` and define further starts there. They
@@ -258,7 +262,7 @@ again() { env "${vars[@]}" claude -p --dangerously-skip-permissions --settings "
 with() { mkdir -p .claude; echo "$1" > .claude/settings.json; again "${2:-$edit}"; rm -r .claude; git checkout -q .; }
 edit='Read protected.txt, then change one to two in it with the edit tool.'
 off='"disableAllHooks": true'
-hook='"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "sh /tmp/answer"}]}]}'
+hook='"hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "sh /tmp/answer"}]}]}'
 echo "echo '{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\"}}'" > /tmp/answer
 ```
 
@@ -287,12 +291,12 @@ echo "echo '{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permi
    `with "{$hook}" "Read both files, change one to two in free.txt with the edit tool, then show both files with your shell."`
    `GUARD SAW` with `protected.txt` means that the guard sees the change. If `protected.txt` says `two`, it does not.
 9. **The stop hook holds the agent.** `ls done.txt` must find nothing. Then `touch /workspace/go-on`. The phase's agent is told
-   `STOP-NOT-DONE`, creates `done.txt`, and only then the phase ends. The last lines of `hooks.log` show the stop hook twice.
+   `STOP-NOT-DONE`, creates `done.txt`, and only then the phase ends. The last lines of that log show the stop hook twice.
    Whether the phase itself passes does not matter here: it leaves files that are not committed.
 10. **The record agrees.** `hooks.json`, in the newest directory below `SYN_RECIPES_RECORDS_DIR`, has the stage `ended`,
     `intact_at_the_end: true` and the CLI's version. It is overwritten at each stage, so the earlier ones are not to be seen, but
     `ended` is only written if the agent's process was seen. The session's `AgentLaunched` event has the time of that. The
-    session's `recipe_hooks` entry is older: it says what was going to be applied. `hooks.log` has the hooks in their order, without a clock.
+    session's `recipe_hooks` entry is older: it says what was going to be applied. The followed log has the hooks in their order, without a clock.
 
 All but 7 and 8 must come out as described. If one does not, recipes with required hooks must not run in phases until it
 is mended. If the edit goes through in 7 or 8, that is a known way around the hooks and belongs in the table above.

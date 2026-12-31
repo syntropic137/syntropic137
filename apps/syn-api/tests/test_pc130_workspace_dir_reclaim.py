@@ -175,7 +175,7 @@ async def test_the_hooks_of_its_recipe_go_with_a_dir_and_no_others(
     assert (hooks / "id-1/bundle").is_dir()
     result = await _reclaimer(base).run_once()
     assert result.reclaimed == ("ws-hooks",)
-    assert sorted(path.name for path in hooks.iterdir()) == ["id-2", "ws-other"]
+    assert sorted(path.name for path in hooks.iterdir()) == ["id-2", "id-2.owner", "ws-other"]
 
 
 def _marked_with_hooks(base: Path, tmp_path: Path) -> tuple[Path, Path]:
