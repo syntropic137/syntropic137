@@ -24,6 +24,8 @@ from syn_recipe.evals.broker import (
     without,
 )
 from syn_recipe.evals.sockets import answering, install_client
+from syn_recipe.http_manifest import HttpContract
+from syn_recipe.jobs.http_call import CONNECTORS, call_http
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -156,6 +158,8 @@ class Desk:
     passed: dict[str, list[str]] = field(default_factory=dict)
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
+    # The socket on which the connectors listen that only a broker reaches.
+    connectors: Path = CONNECTORS
     _writing: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -206,7 +210,7 @@ class Desk:
         menu: JsonObject = {}
         for ref, grant in self.grants.items():
             operations: JsonObject = {}
-            for op in grant.contract.operations:
+            for op in grant.operations:
                 takes: list[JsonValue] = [*sorted({*op.input.properties} - BOUND)]
                 operations[op.name] = {"takes": takes, "about": op.description}
             menu[ref] = operations
@@ -219,7 +223,11 @@ class Desk:
             return f"this job has these tools: {', '.join(sorted(self.grants))}"
         operation = next((o for o in grant.contract.operations if o.name == ask.operation), None)
         if operation is None:
-            return f"{ask.ref} can: {', '.join(op.name for op in grant.contract.operations)}"
+            return f"{ask.ref} can: {', '.join(op.name for op in grant.operations)}"
+        if grant.withholds(operation):
+            return (
+                f"{operation.name} is {operation.effects.value}, which the operator does not allow"
+            )
         free = {name: i for name, i in operation.input.properties.items() if name not in BOUND}
         if {name for name, _ in ask.inputs} != set(free):
             return f"{operation.name} takes exactly: {', '.join(sorted(free))}"
@@ -251,6 +259,8 @@ class Desk:
     def _call(self, ask: Ask) -> ToolResult:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
         grant = self.grants[ask.ref]
+        if isinstance(grant.contract, HttpContract):
+            return self._request(grant, grant.contract, ask)
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
             self._still_good(grant.check)
             result = call(
@@ -262,6 +272,14 @@ class Desk:
                 starting=self.submission.door.held(),
             )
             self._still_good(grant.check)
+        return result
+
+    def _request(self, grant: Grant, contract: HttpContract, ask: Ask) -> ToolResult:
+        """Send what the operator's description says. No program runs, so it needs no directory."""
+        self._still_good(grant.check)
+        door = self.submission.door.held()
+        result = call_http(contract, ask.operation, dict(ask.inputs), self.connectors, door)
+        self._still_good(grant.check)
         return result
 
     def _failed(self, ask: Ask) -> ToolResult:
@@ -294,6 +312,9 @@ class Desk:
             "build_job": said.get("job_id"),
         }
         line |= asked | {key: said.get(key) for key in _COST}
+        grant = self.grants.get(as_text(asked.get("tool")))
+        if grant and isinstance(grant.contract, HttpContract):
+            line["status"] = result.status
         with self._writing, self.record.open("a") as record:
             record.write(json.dumps(line) + "\n")
 

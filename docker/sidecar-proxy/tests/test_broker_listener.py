@@ -189,7 +189,6 @@ def test_only_envoy_and_the_api_have_the_socket(file: str) -> None:
 
 def test_broker_and_connector_agree_on_the_place() -> None:
     source = _REPO_ROOT / "packages/syn-recipe/src/syn_recipe/jobs/http_call.py"
-    if source.exists():
-        assert f'CONNECTORS = Path("{render_envoy.BROKER_SOCKET_PATH}")' in source.read_text()
+    assert f'CONNECTORS = Path("{render_envoy.BROKER_SOCKET_PATH}")' in source.read_text()
     entrypoint = (_SIDECAR_DIR / "entrypoint.sh").read_text(encoding="utf-8")
     assert f"mkdir -p {Path(render_envoy.BROKER_SOCKET_PATH).parent}\n" in entrypoint

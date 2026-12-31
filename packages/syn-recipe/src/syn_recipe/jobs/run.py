@@ -30,6 +30,7 @@ from syn_recipe.evals.trees import (
     write_whole,
 )
 from syn_recipe.jobs.broker import Desk
+from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import settle
 from syn_recipe.loader import RecipeError
 
@@ -61,6 +62,7 @@ class Order:
     wall_limit_s: float
     # What starts the client where ``command`` runs it. Its first line has room for a plain path.
     client_python: str = field(default_factory=python)
+    connectors: Path = CONNECTORS
 
     def __post_init__(self) -> None:
         check_python(self.client_python)
@@ -142,6 +144,7 @@ def run(order: Order) -> JsonObject:
             builders,
             Submission(workspace, base, (), (), ()),
             order.out / "calls.jsonl",
+            connectors=order.connectors,
         )
         desk.record.touch()
         client = order.out / "bin/tool"

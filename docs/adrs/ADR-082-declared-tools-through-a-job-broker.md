@@ -102,6 +102,62 @@ the dashboard and an eval scorecard read that record. Neither parses the agent's
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
 
+### D7. A REST API is a tool without a program
+
+Added on 2026-12-31. A contract with `protocol: http` says which request each operation is. The
+broker sends it itself, so there is no wrapper program to write, install or trust:
+
+```yaml
+name: issues
+protocol: http
+contract:
+  id: example.issues
+  version: 1.0.0
+  implementation: { version: 2.3.0 }
+  credential: { ref: issues, delivery: proxy-injected }
+  timeout_s: 30
+  operations:
+    - name: comment
+      effects: mutating
+      http:
+        method: POST
+        path: /v1/issues/{id}/comments
+        json: { body: "{text}" }
+      input:
+        type: object
+        additionalProperties: false
+        required: [id, text]
+        properties:
+          id: { type: string, pattern: "[0-9]{1,9}" }
+          text: { type: string, pattern: ".{1,2000}" }
+  statuses:
+    - { status: 201, class: pass, retry: never, meaning: Commented }
+    - { status: 404, class: fail, retry: after-change, meaning: No such issue }
+```
+
+`http` takes the place of `argv`, and `statuses` that of `exit_codes`. `query` is the third place
+for an input, next to `path` and `json`.
+
+- **The contract names no host.** `credential.ref` is the name of the connector in `tools.json`.
+  The operator decides there which service it is, and that it has `"access": "broker"` (ADR-080
+  D9). A contract cannot set a header either.
+- **An input fills one whole value**: a segment of the path, a value of the query or a string in
+  the JSON. It is always encoded, so it adds no parameter, no key and no second segment. In a path,
+  `.`, `..`, `/`, `\` and `%` are refused. A value is one line, as for every tool.
+- **What the contract does not list is no verdict.** Another status, or an answer that is not one
+  JSON object, is `unknown`, never `pass`. So is a timeout or a broken connection once the
+  connector was reached: the service may have acted, and the advice is to look first.
+- **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
+  proxy variable is read. There is one deadline for the whole call. A compressed answer and one over
+  4 MiB are refused.
+- **Reading is the default.** An operation with other effects than `read-only` needs a yes in the
+  registration: `allows: [read-only, mutating]`. Without it the operation is not offered, and is
+  refused if it is asked for. If nothing is left, the job is refused before it starts. `PUT`,
+  `PATCH` and `DELETE` cannot be declared `read-only`. The effects of a `POST` are what the contract
+  says, and the operator reads that before registering it.
+- **It proves nothing about the files.** Only `binds: none` is allowed.
+- The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`.
+
 ## The first tool: a build service and its cache
 
 | Operation | Runs | The agent supplies | Bound by the broker |
@@ -145,8 +201,10 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 - `evals/broker.py` splits in two: a general broker, and the build-specific part that makes a commit
   and checks a build report.
 - Command-line tools need a registration of their own, next to `tools.json`.
-- ADR-080 lets any workspace in a deployment use any connector. It needs a second kind that only the
-  broker can reach, for example on a listener that is not on the workspace network.
+- ADR-080 let any workspace in a deployment use any connector. It has a second kind now that only the
+  broker can reach (ADR-080 D9).
+- An API that answers in another format than JSON, or needs two requests for one operation, still
+  needs a program.
 - Adding a tool needs an operator, not only a recipe. That is the price of running it outside the
   sandbox.
 - A Unix socket cannot be bind-mounted into a container from macOS through Docker Desktop. Linux
@@ -155,8 +213,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), and the call record (4, without the scorecard). A
-registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
+before the start (2, with connectors for tools that speak HTTP, D7), and the call record (4, without
+the scorecard). A registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
 Its agent gets the recipe's instructions and tools. The recipe's hooks, model and allowed tools are
@@ -171,5 +229,7 @@ not applied there yet: those stay what the phase says.
 
 ## Open
 
+- Whether an operator should have to allow effects other than `read-only` (D7) is a provisional yes.
+  A tool that is a program has no such rule yet.
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.

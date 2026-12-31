@@ -42,9 +42,11 @@ class ToolResult:
     exit_code: int | None
     detail: str
     data: JsonObject
+    # Of an answer over HTTP. A program has none, and then nothing is said about it.
+    status: int | None = None
 
     def as_json(self) -> JsonObject:
-        return {
+        said: JsonObject = {
             "schema": "apss.tool-result/v1",
             "contract": self.contract,
             "operation": self.operation,
@@ -54,6 +56,7 @@ class ToolResult:
             "detail": self.detail,
             "data": self.data,
         }
+        return said if self.status is None else said | {"status": self.status}
 
 
 def build_argv(tool: Tool, operation: str, inputs: Mapping[str, str]) -> tuple[str, ...]:
