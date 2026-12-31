@@ -106,7 +106,8 @@ def _run(args: argparse.Namespace) -> int:
     )
     done = run(order)
     print(json.dumps(done, indent=2))
-    if done["exit_code"] != 0 or not done["commit"]:
+    # Also if only a step at its end failed: ``detail`` says which one.
+    if done["exit_code"] != 0 or not done["commit"] or done["detail"]:
         return 1
     return 0 if done["passed"] and not is_in_the_way(done.get("visual")) else EXIT_UNPROVEN
 

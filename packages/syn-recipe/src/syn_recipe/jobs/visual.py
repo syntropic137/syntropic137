@@ -355,10 +355,14 @@ def _to_look_at(check: VisualCheck, brief: Brief, visible: Sequence[str]) -> lis
     return [s for s in check.surfaces if s.name in named or any(map(s.is_made_of, visible))]
 
 
+def _call_for(check: VisualCheck, surface: Surface) -> Ask:
+    capture = check.capture
+    return Ask(capture.tool, capture.operation, ((capture.input, surface.name),))
+
+
 def _about(check: VisualCheck, end: Ending, surface: Surface) -> list[Showing]:
     """The calls that showed this surface of exactly the final files."""
-    capture = check.capture
-    wanted = Ask(capture.tool, capture.operation, ((capture.input, surface.name),))
+    wanted = _call_for(check, surface)
     return [s for s in end.desk.showings if (s.ask, s.commit) == (wanted, end.commit)]
 
 
@@ -367,7 +371,7 @@ def _broken(check: VisualCheck, end: Ending) -> list[str]:
     return [
         surface.name
         for surface in check.surfaces
-        if any(showing.outcome is ExitClass.FAIL for showing in _about(check, end, surface))
+        if (_call_for(check, surface), end.commit) in end.desk.failures
     ]
 
 

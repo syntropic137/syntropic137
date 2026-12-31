@@ -184,6 +184,10 @@ class Desk:
     # that they are good.
     only_shows: tuple[str, str] = ("", "")
     showings: list[Showing] = field(default_factory=list)
+    # What a tool that returns files has found broken, and in which commit. Kept as soon as it has
+    # said so: whatever goes wrong with its files or its record afterwards, this stays. It can only
+    # count against the job.
+    failures: list[tuple[Ask, str]] = field(default_factory=list)
     # Digests of the files that the agent has asked for.
     handed_over: set[str] = field(default_factory=set)
     # Why the job cannot be trusted any more, if something of the operator's changed.
@@ -242,9 +246,12 @@ class Desk:
         self._remember(ask, result, returned)
         return 200, self._shown(ask.ref, result) | _files_in(returned)
 
+    def _commit(self, ask: Ask, result: ToolResult) -> str:
+        return as_text(result.data.get("commit")) if ask.ref in self.builders else ""
+
     def _remember(self, ask: Ask, result: ToolResult, returned: Returned | None) -> None:
         """What counts at the end of the job, for the commit that it is about."""
-        commit = as_text(result.data.get("commit")) if ask.ref in self.builders else ""
+        commit = self._commit(ask, result)
         if returned:
             self.showings.append(Showing(ask, result.outcome, commit, returned))
         is_proof = ask.ref in self.builders and (ask.ref, ask.operation) != self.only_shows
@@ -306,6 +313,8 @@ class Desk:
         try:
             with self.files.receiving() as drop:
                 result = self._carry_out(ask, drop.outbox)
+                if result.outcome is ExitClass.FAIL:
+                    self.failures.append((ask, self._commit(ask, result)))
                 return result, _NOT_COLLECTED if self.broken else drop.taken()
         except Exception as err:
             self._stop(err)

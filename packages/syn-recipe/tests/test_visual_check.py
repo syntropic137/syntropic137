@@ -547,16 +547,6 @@ def _judge_does_not_start(site: Site, _: pytest.MonkeyPatch) -> None:
     site.judge.write_bytes(b"\0\0\0\0")
 
 
-def _broker_fails(_: Site, patch: pytest.MonkeyPatch) -> None:
-    real = visual.look
-
-    def look(check: VisualCheck, brief: Brief, end: Ending) -> JsonObject:
-        end.desk.broken = RuntimeError("a tool changed")
-        return real(check, brief, end)
-
-    patch.setattr("syn_recipe.jobs.run.look", look)
-
-
 @pytest.mark.parametrize("code", [0, 1])
 @pytest.mark.parametrize(
     ("goes_wrong", "says"),
@@ -565,7 +555,6 @@ def _broker_fails(_: Site, patch: pytest.MonkeyPatch) -> None:
         (_no_directory, "No space left"),
         (_no_picture_can_be_kept, "No space left"),
         (_judge_does_not_start, "the judge could not be asked"),
-        (_broker_fails, "the broker failed"),
     ],
 )
 def test_no_error_loses_what_the_tool_found_broken(
@@ -582,6 +571,21 @@ def test_no_error_loses_what_the_tool_found_broken(
     assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
     assert says in "; ".join(seen["problems"])
     assert is_in_the_way(seen)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_broken_broker_loses_nothing_of_what_the_tool_found_broken(site: Site, code: int) -> None:
+    # Its record cannot be written, so the call itself has no verdict for the agent.
+    calls = site.root / "out/calls.jsonl"
+    site.act(f"import os; os.remove({str(calls)!r}); os.mkdir({str(calls)!r}); code = {code}")
+    with pytest.raises(IsADirectoryError):
+        site.done(_page("good", f"{CAPTURE} || true"))
+    done = json.loads((site.root / "out/job.json").read_text())
+    seen = _visual(done)
+    outcome = "FAIL" if code else "UNMEASURED"
+    assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
+    assert "the broker failed" in seen["problems"]
+    assert (done["passed"], done["detail"]) == ([], "the broker failed")
 
 
 def test_a_picture_that_cannot_be_kept_does_not_hide_a_defect_on_another(

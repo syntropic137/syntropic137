@@ -123,8 +123,14 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.
+  If a step at the end of the job fails, the others still run: `detail` names it, `passed` is empty, and
+  the commit stays on record if there is one. Without its ref git can delete it, so then it is not
+  delivered. A checkout that cannot be removed stays, and `detail` has its path. If `job.json` itself
+  cannot be written, the job ends with that error, and the error has the text of the record.
 - **Exit code:** 0 if the command succeeded, something passed for the final files, and the visual
-  check below is not in the way. 3 if one of the last two is not so, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+  check below is not in the way. 3 if one of the last two is not so, 1 if the command
+  failed or a step at the end did, 2 if the job was refused, or if something of the
+  operator's changed during it. In that last case there is a `job.json` all the same.
 
 ### Have a change looked at
 

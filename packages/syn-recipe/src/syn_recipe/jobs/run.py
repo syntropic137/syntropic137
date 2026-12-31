@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
 import signal
@@ -27,20 +26,19 @@ from syn_recipe.evals.trees import (
     ignored_files,
     printable,
     restore_git,
-    write_whole,
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
+from syn_recipe.jobs.steps import Step, conclude, noting
 from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 from syn_recipe.loader import RecipeError
-from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 
 # A whole build directory is one entry.
@@ -84,7 +82,12 @@ def checked_out(clone: Path, out: Path) -> Iterator[Path]:
     try:
         yield checkout
     finally:
-        git("worktree", "remove", "--force", str(checkout), cwd=clone)
+        try:
+            git("worktree", "remove", "--force", str(checkout), cwd=clone)
+        except (GitError, OSError) as err:
+            # It stays. Whoever cleans up needs to know where.
+            msg = f"{checkout} could not be removed: {err}"
+            raise GitError(msg) from err
 
 
 def _run(order: Order, workspace: Path, client: Path) -> int | None:
@@ -139,7 +142,9 @@ def run(order: Order) -> JsonObject:
     order.out.mkdir(mode=0o700, parents=True)
     job, workspace = uuid.uuid4().hex, order.out / "workspace"
     export_base(order.clone, base, workspace)
-    with checked_out(order.clone, order.out) as checkout:
+    problems = list[str]()
+    with contextlib.ExitStack() as serving:
+        checkout = serving.enter_context(checked_out(order.clone, order.out))
         builders = builders_for(grants, repo=order.repo, checkout=checkout, out=order.out, job=job)
         desk = Desk(
             job,
@@ -152,10 +157,22 @@ def run(order: Order) -> JsonObject:
         desk.record.touch()
         client = order.out / "bin/tool"
         client.parent.mkdir()
-        with holding(client.parent) as place, desk.open(place, order.client_python):
-            code = _run(order, workspace, client)
+        place = serving.enter_context(holding(client.parent))
+        serving.enter_context(desk.open(place, order.client_python))
+        code = _run(order, workspace, client)
+        with noting(problems, Step.CLOSE):
+            serving.close()
+    done = _finished(order, brief, desk, code, problems)
     if desk.broken:
         raise desk.broken
+    return done
+
+
+def _finished(
+    order: Order, brief: Brief, desk: Desk, code: int | None, problems: list[str]
+) -> JsonObject:
+    job, base, workspace = desk.job, desk.submission.base, order.out / "workspace"
+    commit: str | None = None
     done: JsonObject = {
         "schema": "syn137.job/v1",
         "job": job,
@@ -168,24 +185,22 @@ def run(order: Order) -> JsonObject:
         "left_out": [],
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
-    try:
+    if desk.broken:
+        problems.append("the broker failed")
+    # An agent can also have removed the whole directory.
+    with noting(problems, Step.COMMIT):
         # The agent could have named programs in its own repository's settings.
         restore_git(order.clone, base, workspace)
         commit = commit_tree(order.clone, base, workspace)
-        # Named, or git would clean it up one day.
-        git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
-        ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
-        left_out: list[JsonValue] = [printable(name) for name in ignored]
-    except (GitError, OSError) as err:
-        # The command ran, so this is how the job ended, and no refusal of it. An agent can also
-        # have removed the whole directory.
-        done["detail"] = clean(f"its files cannot be committed: {err}", ())
-    else:
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
-        done["left_out"] = left_out
+    if commit:
+        with noting(problems, Step.REF):
+            # Or git would clean it up one day.
+            git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
+        with noting(problems, Step.LEFT_OUT):
+            ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
+            done["left_out"] = [printable(name) for name in ignored]
     if check := order.recipe.visual:
-        end = Ending(desk, order.clone, base, as_text(done["commit"]) or None)
-        done["visual"] = look(check, brief, end)
-    write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
-    return done
+        done["visual"] = look(check, brief, Ending(desk, order.clone, base, commit))
+    return conclude(order.out, done, problems)
