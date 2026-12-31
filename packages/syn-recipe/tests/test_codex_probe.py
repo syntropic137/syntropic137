@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from agentic_isolation import SecurityConfig
+from agentic_isolation import SecurityConfig, WorkspaceRuntime
 from codex_probe import CASES, WORKFLOW, Kind, Report, judge, prepare
 
 from syn_recipe.adapters import ADAPTERS
@@ -43,8 +43,7 @@ def _docker(*args: str, seconds: int) -> str:
 
 def _hardened() -> list[str]:
     """How a workspace is started, but on the container runtime every host has."""
-    args = SecurityConfig.production().to_docker_run_args()
-    return [arg for arg in args if not arg.startswith("--runtime")]
+    return replace(SecurityConfig.production(), runtime=WorkspaceRuntime.RUNC).to_docker_run_args()
 
 
 @pytest.mark.integration
