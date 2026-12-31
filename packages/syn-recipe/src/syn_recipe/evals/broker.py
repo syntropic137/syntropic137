@@ -7,7 +7,6 @@ on the real base in the runner's own checkout, and calls the build tool there.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import os
 import re
@@ -75,14 +74,19 @@ class Builder:
         inputs: Inputs,
         commit: str,
         keep: Callable[[ToolResult], None] | None = None,
+        may_start: Callable[[], None] = lambda: None,
     ) -> ToolResult:
-        """``keep`` stores a verdict before its job counts as used, so none can get lost."""
+        """``keep`` stores a verdict before its job counts as used, so none can get lost.
+
+        ``may_start`` raises if it is too late. It is asked last, when all else is ready.
+        """
         with self.turn:
             started = time.monotonic()
             check_out(commit, self.checkout)
             asked = dict(inputs) | {"repo": self.repo, "sha": commit}
             # Right before it runs, and again before its verdict counts.
             self.unchanged()
+            may_start()
             result = call(self.tool, operation, asked, cwd=self.checkout, env=self.env)
             self.times.append((started, time.monotonic()))
             self.unchanged()
@@ -201,13 +205,22 @@ _REPORTED = {
 }
 _COUNTS = ("passed", "failed", "ignored", "skipped", "total")
 _SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH", re.IGNORECASE)
-_SECRET_TEXT = re.compile(
-    r"""(?ix) (?<=://) [^/\s@]+ (?=@)
-    | (?<=bearer\ ) \S+ | (?<=basic\ ) \S+
-    | authorization:\ ? \S+ (?:\ \S+)? | \b password \ ?[:=]\ ? \S+
-    | -(?:key|token):\ ? \S+
-    | \b [a-z0-9_]* (?:_token|_secret|_password|_key) =\S+
-    | (?<=[?&]) [^=&?\s]* (?:token|key|secret|sig|signature|password|credential) =[^&\s"']+"""
+# What a secret looks like. If a rule has a group, only what follows the group is one.
+_SECRET_TEXT = tuple(
+    re.compile(rule, re.IGNORECASE)
+    for rule in (
+        r"(?<=://)[^/\s@]+(?=@)",
+        r"(?<=bearer )\S+",
+        r"(?<=basic )\S+",
+        r"authorization: ?\S+(?: \S+)?",
+        r"\bpassword ?[:=] ?\S+",
+        r"-(?:key|token): ?\S+",
+        r"\b[a-z0-9_]*(?:_token|_secret|_password|_key)=\S+",
+        # In the query of a URL: from the start of the name on, which is after "&" or the first "?".
+        # Looked for once in each word, or a long run of "?" would be read again for each of them.
+        r"((?<=&)|(?<![^=&\s])[^=&?\s]*\?)"
+        r"[^=&\s]*(?:token|key|secret|sig|signature|password|credential)=[^&\s\"']+",
+    )
 )
 
 
@@ -344,18 +357,28 @@ def own_secrets(secret_names: tuple[str, ...]) -> set[str]:
 def without(values: set[str], text: str) -> str:
     """``clean`` for many texts: the runner's secrets are looked up only once."""
     text = printable(text)
-    # All are looked for in the original: removing one must not hide a part of another.
-    hit = [False] * len(text)
+    spans: list[tuple[int, int]] = []
     for value in values:
         start = text.find(value)
         while start >= 0:
-            hit[start : start + len(value)] = [True] * len(value)
+            spans.append((start, start + len(value)))
             start = text.find(value, start + 1)
-    pieces = [
-        "[removed]" if is_secret else "".join(char for _, char in run)
-        for is_secret, run in itertools.groupby(zip(hit, text, strict=True), key=lambda p: p[0])
-    ]
-    return _SECRET_TEXT.sub("[removed]", "".join(pieces))
+    text = _cut(text, spans)
+    # Each rule by itself: what one removes can be how another one finds a secret.
+    found = (match for rule in _SECRET_TEXT for match in rule.finditer(text))
+    return _cut(
+        text, [(match.end(1) if match.re.groups else match.start(), match.end()) for match in found]
+    )
+
+
+def _cut(text: str, spans: list[tuple[int, int]]) -> str:
+    """All spans are of the original: removing one must not hide a part of another."""
+    pieces, end = [], 0
+    for start, stop in sorted(spans):
+        if start > end or not pieces:
+            pieces += [text[end:start], "[removed]"]
+        end = max(end, stop)
+    return "".join((*pieces, text[end:]))
 
 
 def for_the_agent(data: JsonObject, clean: Callable[[str], str]) -> JsonObject:
@@ -401,6 +424,12 @@ class RequestRefusedError(ValueError):
 
 def build_workspace(builder: Builder, submission: Submission, operation: str) -> ToolResult:
     """Commit the agent's files as they are now, and build that commit."""
+
+    def may_start() -> None:
+        if submission.is_over.is_set():
+            msg = "the trial is over"
+            raise RequestRefusedError(msg)
+
     try:
         with submission.files() as source:
             commit = commit_tree(
@@ -410,10 +439,9 @@ def build_workspace(builder: Builder, submission: Submission, operation: str) ->
                 leave_out=submission.leave_out,
             )
         with builder.turn:
-            if submission.is_over.is_set():
-                msg = "the trial is over"
-                raise RequestRefusedError(msg)
-            return builder.build(operation, submission.inputs, commit)
+            # Also before the checkout, which can take a while.
+            may_start()
+            return builder.build(operation, submission.inputs, commit, may_start=may_start)
     except BadFilesError as err:
         raise RequestRefusedError(builder.clean(str(err))) from err
     except InvalidCallError as err:

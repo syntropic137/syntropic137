@@ -22,7 +22,7 @@ import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
-from syn_recipe.evals.broker import Submission
+from syn_recipe.evals.broker import Submission, clean
 from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
 from syn_recipe.jobs.broker import Ask, Desk
@@ -458,6 +458,54 @@ def test_a_call_that_was_let_in_does_not_run_once_another_one_failed(
         run(order)
     assert not ran.exists()
     assert [call["outcome"] for call in setup.calls()] == ["unknown", "unknown"]
+
+
+def test_a_failed_check_counts_before_its_call_has_cleaned_up(tmp_path: Path) -> None:
+    desk = Desk("job", {}, {}, Submission(tmp_path, "base", (), (), ()), tmp_path / "calls.jsonl")
+
+    def changed() -> None:
+        raise NotSettledError("changed")
+
+    with pytest.raises(NotSettledError, match="changed"):
+        desk._still_good(changed)
+    # Nobody has called ``_failed`` yet.
+    with pytest.raises(NotSettledError, match="changed"):
+        desk._still_good(lambda: None)
+
+
+@pytest.mark.parametrize("binds", ["none", "workspace-commit"])
+def test_nothing_starts_if_the_job_ends_during_the_check(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, binds: str
+) -> None:
+    ran = setup.root / "control/ran"
+    names = ("repo", "sha", "query") if binds == "workspace-commit" else ("query",)
+    tool = f"open({str(ran)!r}, 'a').write('x')\n{LOOKUP}"
+    _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds, tool)
+    order, real = setup.order(f"tool builder test query=a > {setup.root}/said"), Desk._carry_out
+
+    def carry_out(desk: Desk, ask: Ask) -> ToolResult:
+        monkeypatch.setattr(Grant, "check", lambda _: desk.submission.is_over.set())
+        return real(desk, ask)
+
+    monkeypatch.setattr(Desk, "_carry_out", carry_out)
+    run(order)
+    assert not ran.exists()
+    assert (setup.said()["outcome"], "is over" in str(setup.said()["detail"])) == ("refused", True)
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        ("https://h/p?private-id?token=abc", "https://h/p?[removed]"),
+        ("https://h/p?a=1&my?key=abc&b=2", "https://h/p?a=1&[removed]&b=2"),
+        ("https://me:pw@h/p?token=abc", "https://[removed]@h/p?[removed]"),
+        ("p?a=1&b=2 token=c", "p?a=1&b=2 token=c"),
+        # What one rule removes still tells another one where a secret starts.
+        ("?token=abasic pw rest", "?[removed] [removed] rest"),
+    ],
+)
+def test_a_secret_in_a_query_is_removed_with_its_name(said: str, shown: str) -> None:
+    assert clean(said, ()) == shown
 
 
 def test_a_build_does_not_start_once_another_call_failed(tmp_path: Path) -> None:

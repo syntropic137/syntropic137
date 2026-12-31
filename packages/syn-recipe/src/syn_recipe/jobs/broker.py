@@ -156,7 +156,12 @@ class Desk:
 
     def _still_good(self, check: Callable[[], None]) -> None:
         """The last thing before a tool runs, and again before its answer counts."""
-        check()
+        try:
+            check()
+        except Exception as err:
+            # At once, and not when this call has cleaned up: others wait to start.
+            self.broken = self.broken or err
+            raise
         # Another call may have found something during this check.
         if self.broken:
             raise self.broken
