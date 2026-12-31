@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import json
 import shutil
 import subprocess
 import sys
@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from syn_recipe.evals.sandbox import Bubblewrap, Host
+from syn_recipe.evals.trees import git
 from syn_recipe.loader import RecipeError, Tool, load_recipe
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.tools import InvalidCallError, build_argv, call
@@ -25,7 +27,13 @@ GOOD = {"repo": "octo/repo", "sha": SHA, "package": "core"}
 FAKE_BS = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
-_, remote, operation, _, store, target, package = sys.argv
+if sys.argv[1:] == ["remote", "--help"]:
+    print("usage: bs remote test|build [--store <dir>] " + os.environ["FAKE_PLACES"], file=sys.stderr)
+    print("  --place: which workers may run it, as in --place far", file=sys.stderr)
+    sys.exit(2)
+with open(os.environ["FAKE_ASKED"], "a") as asked:
+    print(*sys.argv[1:], file=asked)
+_, remote, operation, _, place, _, store, target, package = sys.argv
 print("test two ... FAILED")
 code = int(os.environ["FAKE_EXIT"])
 repo, _, commit = target.rpartition("@")
@@ -64,7 +72,14 @@ def build_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tool:
     fake.parent.mkdir()
     fake.write_text(FAKE_BS)
     fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    # Nothing else of this machine: if the fake cannot be started, a real client must not be found.
+    (tmp_path / "python").mkdir()
+    (tmp_path / "python/python3").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{tmp_path / 'python'}:/usr/bin:/bin")
+    assert shutil.which("bs", path="/usr/bin:/bin") is None
+    monkeypatch.setenv("FAKE_PLACES", "[--place any|near|not-near] [--base <sha>]")
+    monkeypatch.setenv("FAKE_ASKED", str(tmp_path / "asked"))
+    monkeypatch.setenv("BS_PLACE", "not-near")
     return load_recipe(EXAMPLE).tool("build-service")
 
 
@@ -90,6 +105,198 @@ def test_the_exit_code_says_what_happened(
     result = call(build_service, "test", GOOD)
     assert (result.outcome, result.retry, result.exit_code) == (outcome, retry, exit_code)
     assert result.contract == "example.build-service@1.0.0"
+
+
+@pytest.mark.parametrize("operation", ["test", "test-report", "build", "check", "clippy", "doc"])
+def test_every_build_asks_for_the_place_of_the_operator(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    result = call(build_service, operation, GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "not-near")
+    (asked,) = (tmp_path / "asked").read_text().splitlines()
+    assert asked.split()[2:4] == ["--place", "not-near"]
+
+
+@pytest.mark.parametrize(
+    ("place", "places", "todo"),
+    [
+        (None, "[--place any|near]", ("--env BS_PLACE", "set BS_PLACE", "bs remote --help")),
+        ("", "[--place any|near]", ("--env BS_PLACE", "set BS_PLACE", "bs remote --help")),
+        ("far", "[--place any|near]", ("no place", "set BS_PLACE", "bs remote --help")),
+        ("any|near", "[--place any|near]", ("no place", "set BS_PLACE")),
+        ("--follow", "[--place any|near]", ("no place", "set BS_PLACE")),
+        # Only the beginning of a name, or its end.
+        ("near", "[--place any|near_pool]", ("no place", "set BS_PLACE")),
+        ("near", "[--place any|near-pool]", ("no place", "set BS_PLACE")),
+        ("near", "[--place any|not-near]", ("no place", "set BS_PLACE")),
+        # An older client.
+        ("any", "[--base <sha>]", ("no --place", "update bs", "register the tool again")),
+        # Lists that are not understood to their end, so none of their names counts.
+        ("any", "[--place any|near.pool]", ("no --place", "update bs")),
+        ("any", "[--place any|near,far]", ("no --place", "update bs")),
+        ("any", "[--place any|near|...]", ("no --place", "update bs")),
+        ("any", "[--place any|<host>]", ("no --place", "update bs")),
+        ("any", "[--place any|]", ("no --place", "update bs")),
+        ("any", "[--place any|Near]", ("no --place", "update bs")),
+        ("any", "[--place any|near] [--place any|far]", ("no --place", "update bs")),
+        ("any", "[--placement any|near]", ("no --place", "update bs")),
+        ("any", "[--cache--place any|near]", ("no --place", "update bs")),
+        ("any", "[--no-place any|near] [--x_--place any|near]", ("no --place", "update bs")),
+    ],
+)
+def test_without_a_place_that_bs_knows_nothing_is_built(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    place: str | None,
+    places: str,
+    todo: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", places)
+    if place is None:
+        monkeypatch.delenv("BS_PLACE")
+    else:
+        monkeypatch.setenv("BS_PLACE", place)
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.exit_code) == (ExitClass.REFUSED, 2)
+    assert [part for part in todo if part not in str(result.data["reason"])] == []
+    # The operator sees the possible places. They can name machines, so the agent does not.
+    assert "refused: " in capfd.readouterr().err
+    assert "near" not in str(result.data)
+    assert not (tmp_path / "asked").exists()
+
+
+@pytest.mark.parametrize(
+    ("bs", "todo"),
+    [
+        ("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n", "did not end in 1 s"),
+        ("#!/bin/sh\necho '[--place any|not-near]'\nexit 1\n", "failed with exit code 1"),
+        ("#!/no/such/interpreter\n", ""),
+        ("", "cannot be started"),
+    ],
+    ids=["slow", "fails", "no interpreter", "not a program"],
+)
+def test_a_help_that_cannot_be_read_is_a_refusal(
+    build_service: Tool, tmp_path: Path, bs: str, todo: str
+) -> None:
+    folder = tmp_path / "patient/tools"
+    shutil.copytree(EXAMPLE / "tools/build-service", folder / "build-service")
+    script = folder / "build-service/build_service.py"
+    limit = "HELP_LIMIT_S = 60\n"
+    assert limit in script.read_text()
+    script.write_text(script.read_text().replace(limit, "HELP_LIMIT_S = 1\n"))
+    (tmp_path / "patient/recipe.yaml").write_text("name: patient\n")
+    (tmp_path / "bin/bs").write_text(bs)
+    result = call(load_recipe(tmp_path / "patient").tool("build-service"), "test", GOOD)
+    assert (result.outcome, result.exit_code) == (ExitClass.REFUSED, 2)
+    reason = str(result.data["reason"])
+    assert todo in reason
+    assert "install or repair bs" in reason
+    assert "near" not in reason
+
+
+def test_an_eval_builds_only_if_its_operator_names_the_place(
+    build_service: Tool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    names = ("FAKE_PLACES", "FAKE_ASKED", "FAKE_EXIT")
+    # Set for the runner, and not named for its builds.
+    without = Host(Bubblewrap(), build_env=names).tool_env()
+    assert call(build_service, "test", GOOD, env=without).outcome is ExitClass.REFUSED
+    assert not (tmp_path / "asked").exists()
+    named = Host(Bubblewrap(), build_env=(*names, "BS_PLACE")).tool_env()
+    result = call(build_service, "test", GOOD, env=named)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "not-near")
+
+
+@pytest.mark.parametrize(
+    ("place", "code", "outcome"),
+    [("not-near", 0, "pass"), ("any", 1, "fail"), ("any", 3, "no-verdict"), (None, 0, "refused")],
+)
+def test_a_registered_tool_builds_and_records_where_its_operator_says(
+    build_service: Tool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str | None,
+    code: int,
+    outcome: str,
+) -> None:
+    """From the operator's registration to the arguments of `bs`, and back into the record."""
+    # The job's commit is only here, so `bs` answers with its tree.
+    tree = "__import__('subprocess').check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True)"
+    source = '"source": {"commit": commit}'
+    assert source in FAKE_BS
+    fake = FAKE_BS.replace(source, f'"source": {{"commit": commit, "tree": {tree}.strip()}}')
+    (tmp_path / "bin/bs").write_text(fake)
+    monkeypatch.setenv("FAKE_EXIT", str(code))
+    monkeypatch.delenv("BS_PLACE")
+    if place:
+        monkeypatch.setenv("BS_PLACE", place)
+    installed, recipe = tmp_path / "operator/build-service", tmp_path / "recipe"
+    shutil.copytree(build_service.directory, installed)
+    shutil.copytree(EXAMPLE, recipe)
+    (recipe / "agents/main.yaml").write_text("name: main\ntools: [build-service]\n")
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    git("init", "-q", cwd=clone)
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=clone)
+
+    def jobs(*args: str | Path) -> str:
+        command = [sys.executable, "-m", "syn_recipe.jobs", *args]
+        return subprocess.run(command, capture_output=True, text=True, check=False).stdout
+
+    names = ("BS_PLACE", "FAKE_PLACES", "FAKE_ASKED", "FAKE_EXIT")
+    env = [part for name in names for part in ("--env", name)]
+    registry = tmp_path / "registry.yaml"
+    registry.write_text(jobs("register", installed, "--program", "bs", *env))
+    # The agent's own variable is not the operator's.
+    agent = f"BS_PLACE=near tool build-service test package=core > {tmp_path}/said"
+    order = ("--registry", registry, "--repo", "octo/repo", "--clone", clone, "--base", "HEAD")
+    jobs("run", recipe, *order, "--out", tmp_path / "out", "--", "/bin/sh", "-c", agent)
+
+    (line,) = (tmp_path / "out/calls.jsonl").read_text().splitlines()
+    record, said = json.loads(line), json.loads((tmp_path / "said").read_text())
+    assert (record["outcome"], record["place"]) == (outcome, place)
+    assert "place" not in said["data"]
+    if place is None:
+        assert "register this tool with --env BS_PLACE" in said["data"]["reason"]
+        assert not (tmp_path / "asked").exists()
+        return
+    (asked,) = (tmp_path / "asked").read_text().splitlines()
+    words = asked.split()
+    assert (words.count("--place"), words[words.index("--place") + 1]) == (1, place)
+    assert "near" not in words
+
+
+@pytest.mark.parametrize("end", ["] [--base <sha>]", " [--base <sha>]", "\n  --base <sha>", ""])
+def test_the_list_of_places_is_read_to_its_end(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", f"--place any|near_pool{end}")
+    monkeypatch.setenv("BS_PLACE", "near_pool")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "near_pool")
+
+
+@pytest.mark.parametrize(
+    "places",
+    [
+        "[--place any|near|far] [--place far|near|any]",
+        "[--cache--place any|cold] [--place any|near]",
+    ],
+)
+def test_the_list_of_places_is_found_among_others(
+    build_service: Tool, monkeypatch: pytest.MonkeyPatch, places: str
+) -> None:
+    monkeypatch.setenv("FAKE_EXIT", "0")
+    monkeypatch.setenv("FAKE_PLACES", places)
+    monkeypatch.setenv("BS_PLACE", "near")
+    result = call(build_service, "test", GOOD)
+    assert (result.outcome, result.data["place"]) == (ExitClass.PASS, "near")
 
 
 def test_a_failure_carries_what_the_agent_needs_to_fix_it(
@@ -510,8 +717,9 @@ def test_a_missing_client_is_not_a_failed_test(
     (tmp_path / "only-python/python3").symlink_to(sys.executable)
     monkeypatch.setenv("PATH", str(tmp_path / "only-python"))
     result = call(build_service, "test", GOOD)
-    assert result.outcome is ExitClass.NO_VERDICT
-    assert "FileNotFoundError" in str(result.data["reason"])
+    # Nothing was sent, so it may be asked again once that is repaired.
+    assert result.outcome is ExitClass.REFUSED
+    assert "no bs on PATH can be started: install or repair bs" in str(result.data["reason"])
 
 
 @pytest.mark.parametrize(
@@ -522,15 +730,31 @@ def test_a_missing_client_is_not_a_failed_test(
         GOOD | {"repo": "--config=evil/x"},
         GOOD | {"package": "core; rm -rf ."},
         GOOD | {"extra": "x"},
+        # What `bs` could take for an option, or for more than one argument.
+        GOOD | {"repo": "-x/repo"},
+        GOOD | {"repo": "octo/--place=near"},
+        GOOD | {"repo": "octo/re po"},
+        GOOD | {"repo": "octo/re=po"},
+        GOOD | {"sha": "-" + SHA[1:]},
+        GOOD | {"sha": "--place=near"},
+        GOOD | {"sha": SHA[:20] + " " + SHA[21:]},
+        GOOD | {"sha": SHA[:20] + "=" + SHA[21:]},
+        GOOD | {"package": "-p"},
+        GOOD | {"package": "--place"},
+        GOOD | {"package": "--place=near"},
+        GOOD | {"package": "core --place near"},
+        GOOD | {"package": "core=near"},
         {"repo": "octo/repo", "sha": SHA},
     ],
 )
 def test_a_call_outside_the_contract_runs_nothing(
-    build_service: Tool, inputs: dict[str, str]
+    build_service: Tool, tmp_path: Path, inputs: dict[str, str]
 ) -> None:
     # FAKE_EXIT is unset, so running the fake would give an unknown result, not this error.
-    with pytest.raises(InvalidCallError):
-        call(build_service, "test", inputs)
+    for operation in ("test", "test-report", "build", "check", "clippy", "doc"):
+        with pytest.raises(InvalidCallError):
+            call(build_service, operation, inputs)
+    assert not (tmp_path / "asked").exists()
 
 
 def test_an_unknown_operation_names_the_known_ones(build_service: Tool) -> None:
@@ -633,7 +857,7 @@ def test_a_loose_contract_is_refused(tmp_path: Path, old: str, new: str, why: st
 
 
 def test_the_command_line(build_service: Tool, monkeypatch: pytest.MonkeyPatch) -> None:
-    program = shutil.which("syn-recipe")
+    program = shutil.which("syn-recipe", path=str(Path(sys.executable).parent))
     if program is None:
         pytest.skip("the workspace is not installed")
     monkeypatch.setenv("FAKE_EXIT", "1")
