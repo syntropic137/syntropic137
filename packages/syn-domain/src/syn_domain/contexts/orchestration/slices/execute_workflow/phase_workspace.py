@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration.domain.aggregate_execution.WorkflowExecutionAggregate import (
         WorkflowExecutionAggregate,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.slices.execute_workflow.errors import QuarantinedWork
     from syn_domain.contexts.orchestration.slices.execute_workflow.EventStreamProcessor import (
         ObservabilityRecorder,
@@ -136,6 +137,7 @@ class PhaseWorkspace:
         journal: ExecutionJournal,
         inputs: dict[str, Any],
         evidence_heads: EvidenceHeadObserver | None = None,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         self._session_repo = session_repository
         self._workspace_service = workspace_service
@@ -147,6 +149,7 @@ class PhaseWorkspace:
         self._command_builder = command_builder
         self._claude_plugin_materializer = claude_plugin_materializer
         self._skill_materializer = skill_materializer
+        self._recipe_tools = recipe_tools
         self._runtime = runtime
         self._journal = journal
         #: The run's own inputs, read by `provision` for the prompt. Handed in
@@ -257,6 +260,7 @@ class PhaseWorkspace:
             command_builder=self._command_builder,
             claude_plugin_materializer=self._claude_plugin_materializer,
             skill_materializer=self._skill_materializer,
+            recipe_tools=self._recipe_tools,
         )
         checkout = aggregate.start_pins.checkout_for(phase.phase_id)
         return await provision_handler.handle(

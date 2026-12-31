@@ -293,6 +293,7 @@ function phaseCapabilityNotes(phase: {
   clone_repos?: boolean;
   delivers_repo_changes?: boolean;
   platform_access?: string;
+  recipe?: string | null;
   sandbox?: string;
 }): string[] {
   const notes: string[] = [];
@@ -300,6 +301,8 @@ function phaseCapabilityNotes(phase: {
   if (phase.delivers_repo_changes === false) notes.push(style("no repo deliverable", DIM));
   // Can start executions (ADR-072, #1744), so never buried with the defaults.
   if (phase.platform_access === "eval") notes.push(style("platform access: eval", YELLOW));
+  // Gives the agent tools that run outside its workspace (ADR-082).
+  if (phase.recipe) notes.push(style(`recipe: ${phase.recipe}`, YELLOW));
   if (phase.sandbox && phase.sandbox !== "full-access") {
     notes.push(style(`sandbox: ${phase.sandbox}`, YELLOW));
   }

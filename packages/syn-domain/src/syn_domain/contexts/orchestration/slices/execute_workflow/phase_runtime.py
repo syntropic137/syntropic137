@@ -64,6 +64,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.unpushed_work_gua
     rehearse_quarantine_credential,
     save_unpushed_work,
 )
+from syn_shared.through_cancellation import see_through
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -281,7 +282,7 @@ class PhaseRuntime:
 
         self._workspaces: dict[str, ManagedWorkspace] = {}
         self._starting_points = starting_points or PhaseStartingPoints()
-        self._workspace_cms: dict[str, AbstractAsyncContextManager[ManagedWorkspace]] = {}
+        self._workspace_cms: dict[str, AbstractAsyncContextManager[object]] = {}
         self._envs: dict[str, dict[str, str]] = {}
         self._cmds: dict[str, list[str]] = {}
         self._fallbacks: dict[str, FallbackLaunch | None] = {}
@@ -379,7 +380,7 @@ class PhaseRuntime:
         phase_id: str,
         *,
         workspace: ManagedWorkspace,
-        workspace_cm: AbstractAsyncContextManager[ManagedWorkspace],
+        workspace_cm: AbstractAsyncContextManager[object],
         agent_env: dict[str, str],
         claude_cmd: list[str],
         delivers_repo_changes: bool,
@@ -623,20 +624,22 @@ class PhaseRuntime:
 
         # BEFORE teardown: once the container is gone so is the spool, and a
         # later probe cannot tell "stored" from "lost forever".
-        await capture_and_import_phase(
-            self._capture_port,
-            workspace,
-            session_store=self._session_store,
-            transcript_reader=self._transcript_reader,
-            writer=self._writer,
-            leader_native_ids=self._leader_native_ids,
-            session_id=session_id,
-            phase_id=phase_id,
-            ledger=self._ledger,
-        )
-
-        if workspace_cm is not None:
-            await workspace_cm.__aexit__(None, None, None)
+        try:
+            await capture_and_import_phase(
+                self._capture_port,
+                workspace,
+                session_store=self._session_store,
+                transcript_reader=self._transcript_reader,
+                writer=self._writer,
+                leader_native_ids=self._leader_native_ids,
+                session_id=session_id,
+                phase_id=phase_id,
+                ledger=self._ledger,
+            )
+        finally:
+            # Also if this is interrupted: nobody else knows of the workspace any more.
+            if workspace_cm is not None:
+                await see_through(workspace_cm.__aexit__(None, None, None))
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )
@@ -659,20 +662,22 @@ class PhaseRuntime:
         self._started_at.pop(phase_id, None)
         workspace_cm = self._workspace_cms.pop(phase_id, None)
 
-        await capture_and_import_phase(
-            self._capture_port,
-            workspace,
-            session_store=self._session_store,
-            transcript_reader=self._transcript_reader,
-            writer=self._writer,
-            leader_native_ids=self._leader_native_ids,
-            session_id=session_id,
-            phase_id=phase_id,
-            ledger=self._ledger,
-        )
-        self._leader_native_ids.pop((execution_id, phase_id), None)
-        if workspace_cm is not None:
-            await workspace_cm.__aexit__(None, None, None)
+        try:
+            await capture_and_import_phase(
+                self._capture_port,
+                workspace,
+                session_store=self._session_store,
+                transcript_reader=self._transcript_reader,
+                writer=self._writer,
+                leader_native_ids=self._leader_native_ids,
+                session_id=session_id,
+                phase_id=phase_id,
+                ledger=self._ledger,
+            )
+        finally:
+            self._leader_native_ids.pop((execution_id, phase_id), None)
+            if workspace_cm is not None:
+                await see_through(workspace_cm.__aexit__(None, None, None))
         await record_workspace_usage(
             self._writer, workspace, session_id=session_id, phase_id=phase_id
         )

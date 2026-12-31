@@ -19,7 +19,7 @@ import yaml
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals import trees
-from syn_recipe.evals.sockets import listen
+from syn_recipe.evals.sockets import holding, listen
 from syn_recipe.evals.trees import GitError, git, restore_git
 from syn_recipe.jobs.registry import NotSettledError, file_digest, settle
 from syn_recipe.jobs.run import Order, run
@@ -492,7 +492,8 @@ def test_requests_that_still_wait_at_the_end_are_recorded(
 
     # The full path would be too long for a socket.
     monkeypatch.chdir(tmp_path)
-    server = listen(tmp_path / "s", BaseHTTPRequestHandler, mode=0o600)
+    with holding(tmp_path) as here:
+        server = listen(here, "s", BaseHTTPRequestHandler, mode=0o600)
     with server, socket.socket(socket.AF_UNIX) as client:
         server.turned_away = lambda: answer({"unreadable": "late"})
         client.connect("s")

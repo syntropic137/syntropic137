@@ -18,6 +18,7 @@ from event_sourcing import StreamAlreadyExistsError
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
 from syn_domain.contexts.orchestration._shared.eval_choice import EvalSelection, LaunchEval
+from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     WorkspaceResourceRequest,
     deployment_memory_ceiling_mb,
@@ -33,6 +34,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
     PhaseExecutionType,
     PhaseKind,
     require_consistent_phase_kind,
+    require_servable_recipe,
     require_supported_execution_type,
 )
 from syn_domain.contexts.orchestration.domain.events.WorkflowExecutionStartedEvent import (
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
     from syn_domain.contexts.orchestration.domain.commands.ExecuteWorkflowCommand import (
         ExecuteWorkflowCommand,
     )
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeToolsPort
     from syn_domain.contexts.orchestration.ports.SourceCommitResolverPort import (
         SourceCommitResolverPort,
     )
@@ -208,6 +211,7 @@ def _require_consistent_kind(phase: object) -> None:
     stand-ins that predate kinds, and every one of them is an agent phase."""
     if isinstance(phase, PhaseDefinition):
         require_consistent_phase_kind(phase)
+        require_servable_recipe(phase)
 
 
 def _command_phase(phase: PhaseDefinition) -> ExecutablePhase:
@@ -471,6 +475,7 @@ class ExecuteWorkflowHandler:
         maintenance: MaintenancePort | None = None,
         commit_resolver: SourceCommitResolverPort | None = None,
         launches: TemplateLaunches | None = None,
+        recipe_tools: RecipeToolsPort | None = None,
     ) -> None:
         self._processor = processor
         self._workflow_repo = workflow_repository
@@ -497,6 +502,8 @@ class ExecuteWorkflowHandler:
         # handler directly launch against no archive. Production passes it,
         # and test_execute_handler_records_launches checks the wiring.
         self._launches = launches
+        # ADR-082. None refuses a workflow that names a recipe, and no other.
+        self._recipe_tools = recipe_tools
 
     async def handle(
         self,
@@ -545,6 +552,9 @@ class ExecuteWorkflowHandler:
         phases = await self._get_executable_phases(workflow)
         merged_inputs = self._merge_inputs(command, workflow)
         repos = self._resolve_repos(command, merged_inputs, workflow)
+        # ADR-082: of exactly the phases that start now. The callers asked sooner, and the workflow
+        # can have changed while its start waited.
+        await require_recipes(self._recipe_tools, phases, len(repos))
 
         # #967: the launch snapshot, read from the template NOW, so a later tag
         # edit changes future runs only. Raises (ValueError) over the tag limit.
@@ -785,6 +795,7 @@ class ExecuteWorkflowHandler:
                     delivers_repo_changes=phase.delivers_repo_changes,
                     platform_access=phase.platform_access,
                     requires_verdict=phase.requires_verdict,
+                    recipe=getattr(phase, "recipe", None),
                     # Dropped, a build phase that declared 12 GB would run in
                     # the default and be OOM-killed mid-build (okrs-51p.30).
                     resources=_phase_resources(phase),

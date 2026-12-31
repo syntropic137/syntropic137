@@ -54,6 +54,10 @@ from syn_domain.contexts.orchestration._shared.file_transfer import (
     FilesRefusedError,
 )
 from syn_domain.contexts.orchestration._shared.repository_baseline import BaselineRequest
+from syn_domain.contexts.orchestration._shared.required_recipes import (
+    require_recipe,
+    require_recipes,
+)
 from syn_domain.contexts.orchestration._shared.resolved_claude_plugin import (
     ResolvedClaudePlugin,
 )
@@ -92,6 +96,7 @@ from syn_domain.contexts.orchestration._shared.workflow_definition import (
 from syn_domain.contexts.orchestration._shared.WorkflowValueObjects import (
     PhaseDefinition,
     PhaseExecutionType,
+    UnservableRecipeError,
     UnsupportedExecutionTypeError,
     WorkflowClassification,
     WorkflowType,
@@ -190,6 +195,7 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.requir
 from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_objects import (
     InputDeclaration,
     require_consistent_phase_kind,
+    require_servable_recipe,
 )
 from syn_domain.contexts.orchestration.domain.aggregate_workspace.value_objects import (
     ExecutionResult,
@@ -639,6 +645,7 @@ __all__ = [
     "TrialExclusion",
     "TrialOutcome",
     "TriggerDispatchStreakCheck",
+    "UnservableRecipeError",
     "UnsupportedExecutionTypeError",
     "UnsupportedToolPolicyForProviderError",
     "UpdateEvalHandler",
@@ -703,6 +710,9 @@ __all__ = [
     "require_memory_within_cap",
     "require_phases_within_cap",
     "require_pids_within_cap",
+    "require_recipe",
+    "require_recipes",
+    "require_servable_recipe",
     "require_supported_execution_type",
     "roster_of",
     "salvage_stranded_phase",

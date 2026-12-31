@@ -109,6 +109,20 @@ def _refuse_over_todays_ceiling(command: StartResumeCommand) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+async def _refuse_without_recipes(command: StartResumeCommand) -> None:
+    """422 when a phase the resume runs names a recipe this deployment cannot serve (ADR-082).
+
+    For the reason above: which recipes there are can have changed since the parent started.
+    """
+    from syn_api.services.recipe_tools import require_recipes_of_resume
+    from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeUnavailableError
+
+    try:
+        await require_recipes_of_resume(command)
+    except RecipeUnavailableError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def resume(execution_id: str, request: ResumeRequest) -> ResumeResponse:
     """Admit a resume of ``execution_id``, or raise why not.
 
@@ -177,6 +191,7 @@ async def resume(execution_id: str, request: ResumeRequest) -> ResumeResponse:
     if start_refusal is not None:
         raise HTTPException(status_code=409, detail=start_refusal)
     _refuse_over_todays_ceiling(command)
+    await _refuse_without_recipes(command)
     try:
         await inherited_outputs(await get_artifact_query(), command.resumed_from)
     except InheritanceUnavailableError as exc:

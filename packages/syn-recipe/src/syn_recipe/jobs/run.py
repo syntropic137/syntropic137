@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from syn_recipe.evals.broker import Builder, Submission, clean
 from syn_recipe.evals.sandbox import python
+from syn_recipe.evals.sockets import holding
 from syn_recipe.evals.trees import (
     GitError,
     check_clone,
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
 
 
 # A whole build directory is one entry.
-_MOST_NAMED = 50
+MOST_NAMED = 50
 
 
 @dataclass(frozen=True)
@@ -62,13 +63,17 @@ class Order:
     client_python: str = field(default_factory=python)
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"/[^\s\0]+", self.client_python):
-            msg = f"{self.client_python!r} is no absolute path without spaces"
-            raise RecipeError(msg)
+        check_python(self.client_python)
+
+
+def check_python(path: str) -> None:
+    if not re.fullmatch(r"/[^\s\0]+", path):
+        msg = f"{path!r} is no absolute path without spaces"
+        raise RecipeError(msg)
 
 
 @contextlib.contextmanager
-def _checkout(clone: Path, out: Path) -> Iterator[Path]:
+def checked_out(clone: Path, out: Path) -> Iterator[Path]:
     """Where the build tool looks at a commit. Only the broker uses it."""
     checkout = Path(tempfile.mkdtemp(prefix="checkout-", dir=out))
     git("worktree", "add", "-q", "--detach", str(checkout), "HEAD", cwd=clone)
@@ -93,8 +98,8 @@ def _run(order: Order, workspace: Path, client: Path) -> int | None:
         process.wait()
 
 
-def _builders(
-    order: Order, grants: Mapping[str, Grant], checkout: Path, job: str
+def builders_for(
+    grants: Mapping[str, Grant], *, repo: str, checkout: Path, out: Path, job: str
 ) -> dict[str, Builder]:
     turn = threading.RLock()
 
@@ -105,10 +110,10 @@ def _builders(
     return {
         ref: Builder(
             tool=grant.tool,
-            repo=order.repo,
+            repo=repo,
             checkout=checkout,
             owner=job,
-            used_jobs=order.out / "used-jobs",
+            used_jobs=out / "used-jobs",
             unchanged=unchanged,
             clean=lambda text: clean(text, ()),
             env=grant.env(),
@@ -127,8 +132,8 @@ def run(order: Order) -> JsonObject:
     order.out.mkdir(mode=0o700, parents=True)
     job, workspace = uuid.uuid4().hex, order.out / "workspace"
     export_base(order.clone, base, workspace)
-    with _checkout(order.clone, order.out) as checkout:
-        builders = _builders(order, grants, checkout, job)
+    with checked_out(order.clone, order.out) as checkout:
+        builders = builders_for(grants, repo=order.repo, checkout=checkout, out=order.out, job=job)
         desk = Desk(
             job,
             grants,
@@ -137,7 +142,9 @@ def run(order: Order) -> JsonObject:
             order.out / "calls.jsonl",
         )
         desk.record.touch()
-        with desk.open(order.out / "bin", order.client_python) as client:
+        client = order.out / "bin/tool"
+        client.parent.mkdir()
+        with holding(client.parent) as place, desk.open(place, order.client_python):
             code = _run(order, workspace, client)
     if desk.broken:
         raise desk.broken
@@ -159,7 +166,7 @@ def run(order: Order) -> JsonObject:
         commit = commit_tree(order.clone, base, workspace)
         # Named, or git would clean it up one day.
         git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
-        ignored = ignored_files(order.clone, commit, workspace)[:_MOST_NAMED]
+        ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
         left_out: list[JsonValue] = [printable(name) for name in ignored]
     except (GitError, OSError) as err:
         # The command ran, so this is how the job ended, and no refusal of it. An agent can also
