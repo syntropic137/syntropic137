@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from syn_recipe.evals.broker import Builder
+    from syn_recipe.jobs.http_call import Attempt
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tools import ToolResult
 
@@ -598,9 +599,9 @@ def test_nothing_starts_if_the_job_ends_during_the_check(
     _install(setup, _takes([f"{{{name}}}" for name in names], *names), binds, tool)
     order, real = setup.order(f"tool builder test query=a > {setup.root}/said"), Desk._carry_out
 
-    def carry_out(desk: Desk, ask: Ask) -> ToolResult:
+    def carry_out(desk: Desk, ask: Ask, attempt: Attempt) -> ToolResult:
         monkeypatch.setattr(Grant, "check", lambda _: desk.submission.end())
-        return real(desk, ask)
+        return real(desk, ask, attempt)
 
     monkeypatch.setattr(Desk, "_carry_out", carry_out)
     run(order)

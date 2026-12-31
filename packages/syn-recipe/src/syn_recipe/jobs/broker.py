@@ -26,7 +26,7 @@ from syn_recipe.evals.broker import (
 from syn_recipe.evals.sockets import LONGEST_REQUEST, answering, install_client
 from syn_recipe.http_inputs import HttpBoolean, HttpInteger
 from syn_recipe.http_manifest import HttpContract, HttpOperation
-from syn_recipe.jobs.http_call import CONNECTORS, call_http
+from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -217,21 +217,16 @@ class Desk:
             raise self.broken
 
     def answer(self, request: JsonObject) -> tuple[int, JsonObject]:
+        # Before anything else: all that follows counts.
+        attempt = Attempt(time.monotonic())
         if not request:
             return 200, {"tools": self._menu()}
         ask = Ask.read(request)
-        started = time.monotonic()
-        if problem := self._problem(ask):
-            result = self._refused(ask, problem)
-            # Such a request may hold anything the agent likes, so it is only counted.
-            asked: JsonObject = {}
-        else:
-            result = self._carry_out(ask)
-            is_http = isinstance(self.grants[ask.ref].contract, HttpContract)
-            inputs: JsonObject = ask.values if is_http else {**dict(ask.inputs)}
-            asked = {"tool": ask.ref, "operation": ask.operation, "inputs": inputs}
+        problem = self._problem(ask)
+        result = self._refused(ask, problem) if problem else self._carry_out(ask, attempt)
+        asked = self._kept(ask, is_accepted=not problem, is_sent=attempt.is_sent)
         try:
-            self._write(asked, result, time.monotonic() - started)
+            self._write(asked, result, time.monotonic() - attempt.started)
         except OSError as err:
             # A verdict that is not on record does not count.
             self._stop(err)
@@ -240,6 +235,23 @@ class Desk:
             about = ask.in_words()
             self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
         return 200, self._shown(ask.ref, result)
+
+    def _kept(self, ask: Ask, *, is_accepted: bool, is_sent: bool) -> JsonObject:
+        """What goes on record of a request, whatever became of it. Nothing else decides that."""
+        grant = self.grants.get(ask.ref)
+        if grant and isinstance(grant.contract, HttpContract):
+            # A name that the contract does not have is only the agent's text.
+            is_known = any(o.name == ask.operation for o in grant.contract.operations)
+            kept: JsonObject = {"tool": ask.ref}
+            if is_known:
+                kept["operation"] = ask.operation
+            if is_sent:
+                kept["inputs"] = ask.values
+            return kept
+        if not is_accepted:
+            # Such a request may hold anything the agent likes, so it is only counted.
+            return {}
+        return {"tool": ask.ref, "operation": ask.operation, "inputs": {**dict(ask.inputs)}}
 
     def _menu(self) -> JsonObject:
         menu: JsonObject = {}
@@ -273,18 +285,27 @@ class Desk:
         if {*ask.values} != set(free):
             takes = [_how_to_say(n, free[n]) for n in sorted(free)]
             return f"{name} takes exactly: {', '.join(takes) or 'nothing'}"
+        return self._bad_value(operation, ask) or self._bad_request(operation, ask)
+
+    def _bad_value(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        """An input that is not what the contract says about it."""
+        free = _free(operation)
         bad = [n for n, v in ask.values.items() if not _accepts(free[n], v)]
         if bad:
             how = _how_to_say(bad[0], free[bad[0]])
             hint = "" if how == bad[0] else f": write {how}"
-            return f"{name} does not accept that {bad[0]}{hint}"
+            return f"{operation.name} does not accept that {bad[0]}{hint}"
+        return ""
+
+    def _bad_request(self, operation: Operation | HttpOperation, ask: Ask) -> str:
+        """Inputs that are fine by themselves, and cannot be used like this."""
         if isinstance(operation, HttpOperation):
             part = operation.misfit_in_path(ask.values)
             why = "is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
             return f"{part} {why}" if part else ""
         # The socket may take more than this for the sake of another tool.
         is_long = len(json.dumps(dict(ask.inputs))) > LONGEST_REQUEST
-        return f"{name} does not accept that much" if is_long else ""
+        return f"{operation.name} does not accept that much" if is_long else ""
 
     def _longest_request(self) -> int:
         """Room for the free text that an operation of this job takes, however it is escaped."""
@@ -302,13 +323,13 @@ class Desk:
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _carry_out(self, ask: Ask) -> ToolResult:
+    def _carry_out(self, ask: Ask, attempt: Attempt) -> ToolResult:
         if self.broken:
             # What the operator installed cannot be trusted any more, and that is not only one tool.
             return self._failed(ask)
         try:
             if ask.ref not in self.builders:
-                return self._call(ask)
+                return self._call(ask, attempt)
             submission = replace(self.submission, inputs=ask.inputs)
             return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
@@ -317,11 +338,11 @@ class Desk:
             self._stop(err)
             return self._failed(ask)
 
-    def _call(self, ask: Ask) -> ToolResult:
+    def _call(self, ask: Ask, attempt: Attempt) -> ToolResult:
         """Run a tool that has nothing to do with the workspace, in an empty directory."""
         grant = self.grants[ask.ref]
         if isinstance(grant.contract, HttpContract):
-            return self._request(grant, grant.contract, ask)
+            return self._request(grant, grant.contract, ask, attempt)
         with tempfile.TemporaryDirectory(prefix="call-", dir=self.record.parent) as empty:
             self._still_good(grant.check)
             result = call(
@@ -335,13 +356,13 @@ class Desk:
             self._still_good(grant.check)
         return result
 
-    def _request(self, grant: Grant, contract: HttpContract, ask: Ask) -> ToolResult:
+    def _request(
+        self, grant: Grant, contract: HttpContract, ask: Ask, attempt: Attempt
+    ) -> ToolResult:
         """Send what the operator's description says. No program runs, so it needs no directory."""
-        # From here on, so that waiting for others counts too.
-        until = time.monotonic() + contract.timeout_s
         self._still_good(grant.check)
-        door = self.submission.door.held(until)
-        result = call_http(contract, ask.operation, ask.values, self.connectors, door, until)
+        door = self.submission.door.held
+        result = call_http(contract, ask.operation, ask.values, self.connectors, door, attempt)
         self._still_good(grant.check)
         return result
 

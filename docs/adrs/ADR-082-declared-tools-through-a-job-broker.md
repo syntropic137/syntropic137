@@ -70,8 +70,9 @@ A registration can bind inputs. For a build tool the repository and commit are b
 commits the workspace on the job's own base, so an agent can neither build another repository nor
 claim a verdict for files it did not write. The client shows only the unbound inputs.
 
-A tool that does not work on the job's files is registered with no binding. Its contract may not use
-the names that a binding fills in, and its `pass` is no proof about the files.
+A tool that does not work on the job's files is registered with no binding. Its `pass` is no proof
+about the files. If it is a program, its contract may not use the names that a binding fills in. For a
+request over HTTP they are ordinary names (D7).
 
 Where the broker sees more than the agent, as in the platform's own container, it never reads the
 workspace in place. The agent could put a link where a directory was, and get the broker's files
@@ -155,7 +156,8 @@ for an input, next to `path` and `json`.
   JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
   A timeout or a broken connection is `unknown` too, once a byte was sent: the service may
   have acted, and the advice is to look first.
-- **An answer has to be whole.** It has a length that is reached, or chunks with an end. Without
+- **An answer has to be whole.** It has a length that is reached, or chunks up to the empty line
+  after the last one. The broker checks that itself, because Python's client does not. Without
   either nobody can know, so it is `unknown`. Envoy adds chunks to a body without a length. Two
   limits: an old service that ends its answer by closing the connection looks whole to Envoy even
   if it was cut off. And bytes after a 204 are seen only if they reach the broker within 0.2
@@ -179,7 +181,9 @@ for an input, next to `path` and `json`.
   and `1:30` are text. A number that two readers of 1.2 may read differently is refused, such as
   `012` or `0b11`, and so is a tag: write it in quotes, or as a plain number. The file of a program is read as before.
 - **It proves nothing about the files.** Only `binds: none` is allowed.
-- The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`.
+- The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`. It has the
+  inputs only if something was sent. Else it has the tool and the operation, and an operation that the
+  contract does not have is left out, because it is only the agent's text.
 
 ## The first tool: a build service and its cache
 

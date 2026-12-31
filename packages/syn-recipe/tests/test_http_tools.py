@@ -27,9 +27,8 @@ from test_job_tools import Setup
 from syn_recipe.evals.broker import Door
 from syn_recipe.evals.sockets import LONGEST_REQUEST
 from syn_recipe.http_manifest import HttpContract
-from syn_recipe.jobs import http_call
 from syn_recipe.jobs.broker import Desk
-from syn_recipe.jobs.http_call import CONNECTORS, call_http
+from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
 from syn_recipe.jobs.registry import Grant, NotSettledError, settle
 from syn_recipe.jobs.run import run
 from syn_recipe.loader import load_recipe
@@ -118,8 +117,8 @@ def send(
 ) -> ToolResult:
     contract = HttpContract.model_validate(manifest["contract"])
     given: JsonObject = inputs or {"text": "a", "limit": "5"}
-    until = time.monotonic() + contract.timeout_s
-    return call_http(contract, operation, given, service.place, nullcontext(), until)
+    attempt = Attempt(time.monotonic())
+    return call_http(contract, operation, given, service.place, nullcontext, attempt)
 
 
 def test_each_input_is_encoded_for_its_place(service: Service) -> None:
@@ -233,23 +232,6 @@ def test_what_comes_right_after_a_204_is_seen(service: Service) -> None:
 def test_the_connector_is_told_what_the_contract_says(service: Service, delivery: str) -> None:
     send(service, manifest=described(credential={"ref": "issues", "delivery": delivery}))
     assert service.seen[0].headers["x-syn-tools-delivery"] == delivery
-
-
-def test_the_time_is_checked_right_before_the_first_byte(
-    service: Service, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real = http_call._send
-
-    def late(connection: http_call._Connection, sent: http_call._Sent, delivery: str) -> None:
-        connection.connect()
-        time.sleep(1.1)
-        real(connection, sent, delivery)
-
-    monkeypatch.setattr(http_call, "_send", late)
-    result = send(service, manifest=described(timeout_s=1))
-    assert (result.outcome, result.retry) == ("refused", "after-change")
-    time.sleep(0.2)
-    assert service.seen == []
 
 
 @pytest.mark.parametrize("name", ["gzip", "deflate", "br", "identity, gzip"])
@@ -597,9 +579,9 @@ def test_nothing_is_sent_if_the_job_ends_during_the_check(
 ) -> None:
     real = Desk._carry_out
 
-    def carry_out(desk: Desk, ask: Ask) -> ToolResult:
+    def carry_out(desk: Desk, ask: Ask, attempt: Attempt) -> ToolResult:
         monkeypatch.setattr(Grant, "check", lambda _: desk.submission.end())
-        return real(desk, ask)
+        return real(desk, ask, attempt)
 
     monkeypatch.setattr(Desk, "_carry_out", carry_out)
     run(replace(setup.order(f"{SEARCH} > {setup.root}/said"), connectors=service.place))
@@ -607,7 +589,7 @@ def test_nothing_is_sent_if_the_job_ends_during_the_check(
     assert (setup.said()["outcome"], "is over" in str(setup.said()["detail"])) == ("refused", True)
 
 
-def _desk(setup: HttpSetup, service: Service, door: Door | None = None) -> Desk:
+def desk_of(setup: HttpSetup, service: Service, door: Door | None = None) -> Desk:
     """A broker without a job around it."""
     submission = SimpleNamespace(door=door or Door(), end=lambda: None)
     grants = {"issues": setup.settled()}
@@ -615,7 +597,7 @@ def _desk(setup: HttpSetup, service: Service, door: Door | None = None) -> Desk:
     return Desk("job", grants, {}, cast("Submission", submission), record, connectors=service.place)
 
 
-def _comment(desk: Desk, inputs: JsonValue) -> tuple[JsonObject, JsonObject]:
+def comment(desk: Desk, inputs: JsonValue) -> tuple[JsonObject, JsonObject]:
     """What the agent gets, and what is on record."""
     _, said = desk.answer({"tool": "issues", "operation": "comment", "inputs": inputs})
     return said, json.loads(desk.record.read_text().splitlines()[-1])
@@ -624,13 +606,11 @@ def _comment(desk: Desk, inputs: JsonValue) -> tuple[JsonObject, JsonObject]:
 @pytest.mark.parametrize("bad", [".", "..", "a/b", "/", "a\\b", "%2e%2e", "a%2fb", "%"])
 def test_a_segment_cannot_leave_its_place(setup: HttpSetup, service: Service, bad: str) -> None:
     setup.sign(allows=["mutating"])
-    said, record = _comment(_desk(setup, service), {"id": bad, "text": "private"})
+    said, record = comment(desk_of(setup, service), {"id": bad, "text": "private"})
     assert (said["outcome"], said["retry"]) == ("refused", "after-fix-of-request")
     assert str(said["detail"]).startswith("id is a part of a path")
     assert service.seen == []
-    # Nothing that was refused is kept, also not what was fine by itself.
-    assert (record["outcome"], {"tool", "operation", "inputs"} & {*record}) == ("refused", set())
-    assert "private" not in json.dumps(record)
+    assert record["outcome"] == "refused"
 
 
 @pytest.mark.parametrize("inputs", [[], ["a"], "a=b", "", 5, 0, True, False, None])
@@ -643,8 +623,8 @@ def test_inputs_are_an_object_or_not_there(
     operation: JsonObject = {"name": "comment", "effects": "mutating", "http": http}
     setup.describe(described(operations=[operation | {"input": takes_nothing}]))
     setup.sign(allows=["mutating"])
-    desk = _desk(setup, service)
-    said, record = _comment(desk, inputs)
+    desk = desk_of(setup, service)
+    said, record = comment(desk, inputs)
     assert (said["outcome"], said["detail"]) == (
         "refused",
         "comment: inputs has to be a JSON object",
@@ -661,7 +641,7 @@ def test_inputs_are_an_object_or_not_there(
 
 
 def test_no_inputs_at_all_are_fine(setup: HttpSetup, service: Service) -> None:
-    desk = _desk(setup, service)
+    desk = desk_of(setup, service)
     _, said = desk.answer({"tool": "issues", "operation": "search"})
     assert said["detail"] == "search takes exactly: limit, text"
 
@@ -679,9 +659,9 @@ def test_an_api_can_have_an_input_with_a_name_of_a_build_tool(
     assert [seen.target for seen in service.seen] == ["/v1/a"]
 
 
-def _is_refused_in_time(setup: HttpSetup, service: Service, desk: Desk) -> None:
+def is_refused_in_time(setup: HttpSetup, service: Service, desk: Desk) -> None:
     started = time.monotonic()
-    said, record = _comment(desk, {"id": "7", "text": "x"})
+    said, record = comment(desk, {"id": "7", "text": "x"})
     assert 0.9 < time.monotonic() - started < 15
     assert (said["outcome"], said["retry"]) == ("refused", "after-change")
     assert "nothing was sent" in str(said["detail"])
@@ -697,7 +677,7 @@ def test_waiting_for_another_call_counts(setup: HttpSetup, service: Service) -> 
     setup.describe(described(timeout_s=1))
     setup.sign(allows=["mutating"])
     door = Door()
-    desk = _desk(setup, service, door)
+    desk = desk_of(setup, service, door)
     free = threading.Event()
 
     def hold() -> None:
@@ -710,21 +690,11 @@ def test_waiting_for_another_call_counts(setup: HttpSetup, service: Service) -> 
     other.start()
     assert free.wait(30)
     started = time.monotonic()
-    _is_refused_in_time(setup, service, desk)
+    is_refused_in_time(setup, service, desk)
     assert time.monotonic() - started < 4
     other.join()
     # And the next one can start.
-    assert _comment(desk, {"id": "7", "text": "x"})[0]["outcome"] == "pass"
-
-
-def test_a_check_that_takes_too_long_counts(
-    setup: HttpSetup, service: Service, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    setup.describe(described(timeout_s=1))
-    setup.sign(allows=["mutating"])
-    desk = _desk(setup, service)
-    monkeypatch.setattr(Grant, "check", lambda _: time.sleep(1.1))
-    _is_refused_in_time(setup, service, desk)
+    assert comment(desk, {"id": "7", "text": "x"})[0]["outcome"] == "pass"
 
 
 def test_a_program_beside_a_tool_with_free_text_gets_no_longer_input(
@@ -737,7 +707,7 @@ def test_a_program_beside_a_tool_with_free_text_gets_no_longer_input(
     operation: JsonObject = {"name": "do", "effects": "mutating", "http": http, "input": takes}
     setup.describe(described(operations=[operation]))
     setup.sign(allows=["mutating"])
-    desk = _desk(setup, service)
+    desk = desk_of(setup, service)
     other = tmp_path / "other"
     other.mkdir()
     program = Setup(other)

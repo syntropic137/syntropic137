@@ -19,12 +19,13 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
 
 from syn_recipe.http_manifest import PLAIN_IN_PATH, input_in
+from syn_recipe.jobs.http_body import NotWholeError, read_whole
 from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_json
 from syn_recipe.tools import MAX_OUTPUT_BYTES, ToolResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from contextlib import AbstractContextManager
     from http.client import HTTPResponse
 
@@ -49,6 +50,16 @@ _LATE = "its time was over before it was its turn, so nothing was sent; it can b
 _UNREACHED = "the connector cannot be reached, so nothing was sent"
 
 
+@dataclass
+class Attempt:
+    """One call of an agent. Whoever takes it makes this first, and nobody makes another."""
+
+    # By the monotonic clock. The time that the contract gives begins here.
+    started: float
+    # Set right before the first byte. Until then nobody can have seen the request.
+    is_sent: bool = False
+
+
 @dataclass(frozen=True)
 class _Sent:
     method: str
@@ -66,11 +77,9 @@ class _Outcome:
 class _Socket(socket.socket):
     """One deadline for all that is done with it. A timeout alone starts again at every byte."""
 
-    def __init__(self, until: float) -> None:
+    def __init__(self, attempt: Attempt, until: float) -> None:
         super().__init__(socket.AF_UNIX)
-        self._end = until
-        # Before this, nobody can have seen the request.
-        self.is_used = False
+        self._attempt, self._end = attempt, until
         # What came first, up to a little more than an answer without a body can have.
         self.start = b""
 
@@ -85,7 +94,7 @@ class _Socket(socket.socket):
 
     def sendall(self, data: ReadableBuffer, flags: int = 0, /) -> None:
         self.tick()
-        self.is_used = True
+        self._attempt.is_sent = True
         super().sendall(data, flags)
 
     def recv_into(self, buffer: WriteableBuffer, nbytes: int = 0, flags: int = 0) -> int:
@@ -99,10 +108,10 @@ class _Socket(socket.socket):
 class _Connection(HTTPConnection):
     """To the synthetic host of a connector, whatever the name would resolve to."""
 
-    def __init__(self, connector: str, place: Path, until: float) -> None:
+    def __init__(self, connector: str, place: Path, attempt: Attempt, until: float) -> None:
         super().__init__(f"{connector}.tool.syn")
         self._place = place
-        self.wire = _Socket(until)
+        self.wire = _Socket(attempt, until)
 
     def connect(self) -> None:
         self.sock = self.wire
@@ -174,13 +183,13 @@ def call_http(
     operation: str,
     inputs: Mapping[str, JsonValue],
     connectors: Path,
-    starting: AbstractContextManager[object],
-    until: float,
+    starting: Callable[[float], AbstractContextManager[object]],
+    attempt: Attempt,
 ) -> ToolResult:
     """The caller has checked ``inputs`` against the contract.
 
-    ``starting`` is held until the request is sent, and raises if it may not be. ``until`` is the
-    end of all of it, by the monotonic clock.
+    ``starting`` is held until the request is sent, and raises if it may not be. It gets the end of
+    the whole call, by the monotonic clock, and raises TimeoutError if it has to wait longer.
     """
 
     def result(
@@ -192,10 +201,11 @@ def call_http(
 
     asked = next(o for o in contract.operations if o.name == operation)
     sent = _build(asked, inputs)
-    connection = _Connection(contract.credential.ref, connectors, until)
+    until = attempt.started + contract.timeout_s
+    connection = _Connection(contract.credential.ref, connectors, attempt, until)
     with contextlib.closing(connection):
         try:
-            with starting:
+            with starting(until):
                 _send(connection, sent, contract.credential.delivery)
             return result(*_answer(connection, contract))
         except TimeoutError:
@@ -204,7 +214,7 @@ def call_http(
         except (OSError, HTTPException):
             detail = "the connection ended without a whole answer"
             unsent = _Outcome(ExitClass.NO_VERDICT, Retry.INSPECT_FIRST, _UNREACHED)
-        return result(_unknown(detail) if connection.wire.is_used else unsent)
+        return result(_unknown(detail) if attempt.is_sent else unsent)
 
 
 def _send(connection: _Connection, sent: _Sent, delivery: str) -> None:
@@ -219,32 +229,40 @@ def _send(connection: _Connection, sent: _Sent, delivery: str) -> None:
 def _answer(
     connection: _Connection, contract: HttpContract
 ) -> tuple[_Outcome, int, JsonObject | None]:
-    response = connection.getresponse()
+    with contextlib.closing(connection.getresponse()) as response:
+        return _read(connection, response, contract)
+
+
+def _read(
+    connection: _Connection, response: HTTPResponse, contract: HttpContract
+) -> tuple[_Outcome, int, JsonObject | None]:
     status = response.status
     if response.getheader(_CONNECTOR_REFUSED) is not None:
         # Its 404 is about its own list of paths, and no word of the service.
         detail = "the connector did not let this request through; its operator has to look"
         return _Outcome(ExitClass.NO_VERDICT, Retry.INSPECT_FIRST, detail), status, None
-    if response.getheader("Content-Encoding", "identity").strip().lower() != "identity":
-        return _unknown("the answer is compressed, which was not asked for"), status, None
-    # Before it is read, because that closes it.
-    is_only_a_head = status == HTTPStatus.NO_CONTENT and connection.has_only_a_head(response)
-    raw = response.read(MAX_OUTPUT_BYTES + 1)
-    if len(raw) > MAX_OUTPUT_BYTES:
-        return _unknown(f"the answer is longer than {MAX_OUTPUT_BYTES} bytes"), status, None
     meaning = _meaning(contract, status)
     if status == HTTPStatus.NO_CONTENT:
-        if response.getheader("Content-Length", "0").strip() != "0" or not is_only_a_head:
+        has_length = response.getheader("Content-Length", "0").strip() != "0"
+        if has_length or not connection.has_only_a_head(response):
             return _unknown("a 204 has to end after its head, and this one does not"), status, None
         return meaning, status, None
-    # Python raises for chunks that end too early, and not for a length that is not reached. With
-    # neither of them nobody can know if this is all. Envoy adds chunks if there is no length.
-    if not response.chunked and response.length != 0:
-        return _unknown("the answer was cut off, or does not say how long it is"), status, None
+    what, data = _with_body(response, meaning)
+    return what, status, data
+
+
+def _with_body(response: HTTPResponse, meaning: _Outcome) -> tuple[_Outcome, JsonObject | None]:
+    """The meaning of the status counts only with a body that is one whole JSON value."""
+    if response.getheader("Content-Encoding", "identity").strip().lower() != "identity":
+        return _unknown("the answer is compressed, which was not asked for"), None
+    try:
+        raw = read_whole(response, MAX_OUTPUT_BYTES)
+    except NotWholeError as err:
+        return _unknown(str(err)), None
     try:
         # Any value can be the answer, and a result needs an object: so always under one name.
-        return meaning, status, {"body": parse_json(raw, "the answer")}
+        return meaning, {"body": parse_json(raw, "the answer")}
     except HookFailure:
         # Also for a status that is listed: a proxy on the way says 429 or 503 as well.
         detail = f"{meaning.detail}; the answer was not one valid JSON value"
-        return _unknown(detail.removeprefix("; ")), status, None
+        return _unknown(detail.removeprefix("; ")), None
