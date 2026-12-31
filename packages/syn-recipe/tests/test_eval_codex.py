@@ -349,8 +349,10 @@ def test_a_program_that_failed_is_invalid_whatever_it_printed(trial: Trial) -> N
 )
 def test_a_session_file_that_cannot_be_read_makes_a_run_invalid(trial: Trial, agent: str) -> None:
     row = trial.run(f"{SOLVE}\n{agent}")
-    assert row.outcome is Outcome.INVALID
-    assert row.detail == UNREADABLE
+    for closed in trial.runner.out.glob("trials/*/home/.codex/sessions/2027"):
+        # Or nobody can remove the directory of this test.
+        closed.chmod(0o700)
+    assert (row.outcome, row.detail) == (Outcome.INVALID, UNREADABLE)
 
 
 @pytest.mark.parametrize(
