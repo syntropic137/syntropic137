@@ -18,6 +18,9 @@ from event_sourcing import StreamAlreadyExistsError
 
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
+from syn_domain.contexts.orchestration._shared.offered_providers import (
+    require_offered_providers,
+)
 from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.resume_withdrawal import ResumeWithdrawnError
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
@@ -114,7 +117,7 @@ class StartResumeHandler:
             )
             return None
         # Again, because a recipe can have gone while this start waited for its slot.
-        await self._require_recipes(command)
+        await self._require_startable(command)
 
         # The repositories the PARENT ran against, as it recorded them - not
         # the template's list, which may have changed. Which commit each is
@@ -173,8 +176,8 @@ class StartResumeHandler:
         # both ValueErrors.
         require_phases_within_cap(phases_the_resume_runs(command))
         # ADR-082: likewise. The parent's phases name recipes, and which of them this deployment
-        # has can differ from when the parent started.
-        await self._require_recipes(command)
+        # has can differ from when the parent started. So can the providers it offers.
+        await self._require_startable(command)
         # The inheritance is resolved HERE, synchronously, for the reason in the
         # docstring above. `inherited_outputs` also runs inside the background
         # start, before the child's stream opens, and a raise there now reaches
@@ -185,8 +188,9 @@ class StartResumeHandler:
         await self._processor.resolve_inheritance(command.resumed_from)
         return ResumeChild(execution_id=command.aggregate_id, workflow_id=command.workflow_id)
 
-    async def _require_recipes(self, command: StartResumeCommand) -> None:
+    async def _require_startable(self, command: StartResumeCommand) -> None:
         phases = phases_the_resume_runs(command)
+        require_offered_providers(phases)
         await require_recipes(self._recipe_tools, phases, len(command.source_commits))
 
     async def _read_remote_branches(self, command: StartResumeCommand) -> list[RemoteBranchReading]:

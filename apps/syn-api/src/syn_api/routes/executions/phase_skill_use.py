@@ -9,7 +9,8 @@ harness can be observed or which rows are a skill call.
 The asymmetry is the harness's, not ours. Claude invokes a skill through its
 `Skill` tool, so the call is on the timeline like any other. Codex has no such
 tool: its skills arrive as context and their use leaves no signal, so a codex
-phase is reported ``not_observable`` - never as zero invocations, which would
+phase is reported ``not_observable``, and so is an antigravity phase, where it
+was not measured - never as zero invocations, which would
 read as a measurement that the skills were ignored.
 """
 

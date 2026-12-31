@@ -46,10 +46,8 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.codex_sa
     require_codex_sandbox,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.instruction_imports import (
-    CODEX_INSTRUCTIONS_STAGED,
-    CODEX_POINTER,
-    inline_instruction_files,
     install_codex_instructions,
+    instruction_files,
     repo_instruction_imports,
 )
 from syn_domain.contexts.orchestration.slices.execute_workflow.handlers.repo_identity import (
@@ -68,6 +66,7 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.recipe_launch imp
     serve_recipe,
 )
 from syn_shared.agents import AgentProvider, require_executable_provider
+from syn_shared.delegation import DELEGATION_TARGET_BY_PRIMARY
 from syn_shared.env_constants import (
     ENV_SYN_PHASE_DEADLINE,
 )
@@ -129,6 +128,8 @@ logger = logging.getLogger(__name__)
 # The skills CLI (pinned 1.5.14 in the workspace images) owns the per-harness
 # install location; we only translate our identifier vocabulary to theirs.
 # Verify against `skills add --help` inside the image whenever the pin bumps.
+# No key for antigravity: not verified there, so a phase of it that declares
+# skills is refused (`_materialize_and_install_skills`), not run without them.
 _SKILLS_CLI_AGENT_KEYS: dict[str, str] = {
     "claude": "claude-code",
     "codex": "codex",
@@ -145,7 +146,7 @@ _DELEGATION_TARGET_SKILL: dict[str, str] = {
 }
 
 # Delegation is between these two CLIs only, whatever other providers exist.
-_DELEGATION_PAIR = frozenset({AgentProvider.CLAUDE, AgentProvider.CODEX})
+_DELEGATION_PAIR = frozenset(DELEGATION_TARGET_BY_PRIMARY)
 
 
 # Callable types for dependency injection
@@ -161,8 +162,8 @@ def _auth_staging_for(provider: str, allow_delegation: bool) -> tuple[bool, bool
 
     Delegation opt-in stages BOTH auths so the primary agent can shell out to
     the other CLI; otherwise auth is scoped to the phase's single provider (the
-    codex ``~/.codex/auth.json`` file for codex phases, the claude env
-    otherwise).
+    codex ``~/.codex/auth.json`` file for codex phases, the claude env for
+    claude phases, neither for any other).
 
     Each credential names the one provider it belongs to. ``!= CODEX`` would
     hand the claude credential to every provider added later. An unrunnable
@@ -188,16 +189,16 @@ def _codex_auth_staged_for(phase: ExecutablePhase) -> bool:
     return any(_auth_staging_for(a.provider, a.allow_delegation)[0] for a in agents)
 
 
-def _agent_staging(phase: ExecutablePhase) -> tuple[bool, bool]:
-    """Whether to stage codex auth, and whether to inline instruction imports.
+def _agent_staging(phase: ExecutablePhase) -> tuple[bool, frozenset[AgentProvider]]:
+    """Whether to stage codex auth, and which agents need instruction imports inlined.
 
-    Both False for a command phase: it runs no agent, so nothing agent-shaped
+    Neither for a command phase: it runs no agent, so nothing agent-shaped
     is staged, no model credential above all (ADR-078 D3, D7).
     """
     if phase.kind is PhaseKind.COMMAND:
-        return False, False
-    inline = not all(agent.expands_at_imports for agent in _agents_that_may_run(phase))
-    return _codex_auth_staged_for(phase), inline
+        return False, frozenset()
+    inline_for = frozenset(a for a in _agents_that_may_run(phase) if not a.expands_at_imports)
+    return _codex_auth_staged_for(phase), inline_for
 
 
 def _agents_that_may_run(phase: ExecutablePhase) -> frozenset[AgentProvider]:
@@ -424,7 +425,7 @@ class WorkspaceProvisionHandler:
         resources = AsyncExitStack()
         resources.push_async_exit(workspace_cm)
         try:
-            include_codex_auth, inline_instructions = _agent_staging(phase)
+            include_codex_auth, inline_for = _agent_staging(phase)
             await self._hydrate_workspace(
                 workspace,
                 effective_repos,
@@ -434,7 +435,7 @@ class WorkspaceProvisionHandler:
                 continued_branches=continued_branches,
                 include_codex_auth=include_codex_auth,
                 credential_policy=policy,
-                inline_instructions=inline_instructions,
+                inline_instructions_for=inline_for,
             )
             # Read back BEFORE anything else is staged and long before the agent
             # is launched: a workspace not at its pins is refused here (#967).
@@ -489,13 +490,13 @@ class WorkspaceProvisionHandler:
         continued_branches: Mapping[str, str] | None = None,
         include_codex_auth: bool,
         credential_policy: WorkspaceCredentialPolicy,
-        inline_instructions: bool,
+        inline_instructions_for: frozenset[AgentProvider],
     ) -> None:
         """Run the secret-injection setup and inject synthetic context files (ADR-058).
 
-        ``inline_instructions`` installs the repo instruction files' content as
-        codex's global instructions, for an agent that does not expand
-        @-imports (#1835). CLAUDE.md keeps the imports either way.
+        ``inline_instructions_for`` are the agents that may run here and do not
+        expand @-imports: they get the repo instruction files' content itself
+        (``instruction_files``, #1835). CLAUDE.md keeps the imports either way.
 
         ``phase_name`` is here for the failure message alone. The ADR-024 setup
         step runs INSIDE every phase, so "setup failed" on its own points an
@@ -576,18 +577,16 @@ class WorkspaceProvisionHandler:
                 path for name in names for path in await repo_instruction_imports(workspace, name)
             ]
             context = self._generate_workspace_context(imports)
-            files = [("AGENTS.md", context.encode()), ("CLAUDE.md", context.encode())]
-            if inline_instructions:
-                inlined = await inline_instruction_files(
-                    workspace, imports, notice=_DEADLINE_NOTICE
+            await workspace.inject_files(
+                await instruction_files(
+                    workspace,
+                    imports,
+                    context,
+                    inline_for=inline_instructions_for,
+                    notice=_DEADLINE_NOTICE,
                 )
-                files = [
-                    ("AGENTS.md", CODEX_POINTER.encode()),
-                    ("CLAUDE.md", context.encode()),
-                    (CODEX_INSTRUCTIONS_STAGED, inlined.encode()),
-                ]
-            await workspace.inject_files(files)
-            if inline_instructions:
+            )
+            if AgentProvider.CODEX in inline_instructions_for:
                 await install_codex_instructions(workspace, names)
             logger.info(
                 "Injected /workspace/AGENTS.md + CLAUDE.md (%d repo(s), %d import(s))",
@@ -653,8 +652,8 @@ class WorkspaceProvisionHandler:
                 "is wired; refusing to run the agent without them (issue #772)"
             )
             raise RuntimeError(msg)
-        # Resolve the skills-CLI agent key from the phase's provider
-        # (claude / codex) - the harness that will actually run.
+        # Resolve the skills-CLI agent key from the phase's provider - the
+        # harness that will actually run.
         agent_selector = phase.agent_config.provider
         agent_key = _SKILLS_CLI_AGENT_KEYS.get(agent_selector)
         if agent_key is None:

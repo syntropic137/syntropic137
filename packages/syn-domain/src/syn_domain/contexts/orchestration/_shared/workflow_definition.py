@@ -61,11 +61,14 @@ from syn_domain.contexts.orchestration.domain.aggregate_workflow_template.value_
 )
 from syn_shared.agents import (
     DEFAULT_PHASE_SANDBOX,
+    PROVIDERS_WITHOUT_TOOL_LIST,
     REMOVED_INTERACTIVE_PROVIDER,
     AgentProvider,
     require_enforceable_cost_limit,
+    require_phase_model,
     require_runnable_sandbox,
 )
+from syn_shared.delegation import require_delegation_support
 from syn_shared.platform_access import PlatformScope
 from syn_shared.tools import require_supported_tools
 
@@ -262,14 +265,15 @@ class AgentYamlDefinition(BaseModel):
     Selects which headless agent provider drives the phase (``claude`` for
     the default ``claude -p`` docker-exec path, ``codex`` for the
     programmatic ``codex exec`` harness on the same path) and optionally
-    the model.
+    the model. ``antigravity`` can be stored, but not started yet.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    provider: Literal["claude", "codex"] | None = None
+    provider: Literal["claude", "codex", "antigravity"] | None = None
     """One of: ``claude`` (default; ``claude -p`` path), ``codex``
-    (programmatic ``codex exec`` harness on the same docker path).
+    (programmatic ``codex exec`` harness on the same docker path),
+    ``antigravity`` (``agy``; needs a ``model``, and cannot be started yet).
 
     A ``Literal`` so the exported JSON schema keeps the enum. The REMOVED
     ``claude-interactive`` value is intercepted BEFORE this type check by
@@ -350,7 +354,7 @@ class FallbackAgentYamlDefinition(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    provider: Literal["claude", "codex"]
+    provider: Literal["claude", "codex", "antigravity"]
     """Required: a fallback that names no provider has nothing to fall back to."""
 
     model: str | None = None
@@ -660,6 +664,32 @@ class PhaseYamlDefinition(BaseModel):
             require_enforceable_cost_limit(provider, self.max_cost_usd, phase_id=self.id)
         return self
 
+    @model_validator(mode="after")
+    def validate_delegation_is_supported_by_provider(self) -> PhaseYamlDefinition:
+        """Refuse delegation where the provider has nobody to delegate to.
+
+        Asked of the fallback too: it runs with the phase's own delegation.
+        """
+        if self.agent is not None and self.agent.allow_delegation:
+            for provider in self._declared_providers():
+                require_delegation_support(provider, phase_id=self.id)
+        return self
+
+    @model_validator(mode="after")
+    def validate_model_is_named_where_there_is_no_default(self) -> PhaseYamlDefinition:
+        """Refuse a phase that would have no model to run with.
+
+        An unresolved ``prompt_file`` can still bring the model in its frontmatter.
+        """
+        resolved = self.prompt_file is None or self.prompt_template is not None
+        if self.agent is not None and resolved:
+            model = self.model or self.agent.model
+            require_phase_model(self.agent.provider, model, phase_id=self.id)
+        if self.fallback_agent is not None:
+            fallback = self.fallback_agent
+            require_phase_model(fallback.provider, fallback.model, phase_id=self.id)
+        return self
+
     def _declared_providers(self) -> tuple[str | None, ...]:
         """Every provider this phase may run on: its own, and its fallback's (PC-83).
 
@@ -673,7 +703,7 @@ class PhaseYamlDefinition(BaseModel):
 
     @model_validator(mode="after")
     def validate_tool_policy_is_supported_by_provider(self) -> PhaseYamlDefinition:
-        """Codex has no tool vocabulary, so refuse the combination here (#1009).
+        """Refuse a tool list on a provider that cannot apply one (#1009).
 
         `UnsupportedToolPolicyError` already existed and was already correct,
         but it was raised from the command builder behind
@@ -689,13 +719,14 @@ class PhaseYamlDefinition(BaseModel):
         """
         if not self.allowed_tools:
             return self
-        if AgentProvider.CODEX not in self._declared_providers():
+        unable = [p for p in self._declared_providers() if p in PROVIDERS_WITHOUT_TOOL_LIST]
+        if not unable:
             return self
         declared = ", ".join(str(t) for t in self.allowed_tools)
         msg = (
-            f"Phase '{self.id}': provider 'codex' cannot honour allowed_tools "
-            f"({declared}). Codex enforces a filesystem sandbox, not a tool "
-            "vocabulary, so a tool list would be accepted and never applied. "
+            f"Phase '{self.id}': provider '{unable[0]}' cannot honour allowed_tools "
+            f"({declared}). Its CLI takes no tool list, so one would be accepted "
+            "and never applied. "
             "Remove allowed_tools, or run this phase and any fallback_agent on 'claude'."
         )
         raise ValueError(msg)

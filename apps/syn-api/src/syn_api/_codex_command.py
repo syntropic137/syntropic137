@@ -57,9 +57,8 @@ class UnsupportedToolPolicyError(ValueError):
     def __init__(self, provider: str, phase_id: str, declared: list[str]) -> None:
         super().__init__(
             f"phase {phase_id!r} declares allowed_tools {declared!r}, but provider "
-            f"{provider!r} cannot restrict tools: codex expresses policy as a sandbox "
-            f"mode, not a tool list. Remove allowed_tools from this phase, or run it "
-            f"on the claude provider."
+            f"{provider!r} cannot restrict tools: its CLI takes no tool list. Remove "
+            f"allowed_tools from this phase, or run it on the claude provider."
         )
         self.provider = provider
         self.phase_id = phase_id

@@ -463,14 +463,20 @@ def format_model_definition(model: str | None) -> str | None:
 #: Shown in place of a stored model that is unset.
 DEFAULT_MODEL_LABEL = "default"
 
+#: Shown for a phase whose provider has no default model and that names none.
+NO_MODEL_LABEL = "no model"
+
 
 def format_phase_model_definition(resolution: PhaseModelResolution) -> str:
     """Render a phase definition's model as the chain execution follows.
 
     ``opus`` -> ``opus \u2192 claude-opus-5-5``; a stale ``opus`` on a codex
     phase -> ``opus \u2192 gpt-sol \u2192 gpt-6.1-sol``; unset on codex ->
-    ``default \u2192 gpt-sol \u2192 gpt-6.1-sol``; a concrete id -> itself.
+    ``default \u2192 gpt-sol \u2192 gpt-6.1-sol``; a concrete id -> itself;
+    no usable model and no default to give it -> ``no model``.
     """
+    if resolution.effective is None:
+        return NO_MODEL_LABEL
     parts: list[str] = []
     if resolution.substituted:
         stored = (resolution.stored or "").strip()

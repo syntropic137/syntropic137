@@ -1,7 +1,7 @@
 """Building the ``agy`` argv and stdin for a phase (Antigravity CLI).
 
-Not called by ``_build_agent_command`` yet: ``AgentProvider`` has no antigravity
-member until the workspace image carries ``agy`` and its login.
+Called by ``_build_agent_command``. No execution gets that far yet: see
+``NOT_OFFERED_YET`` in the orchestration context.
 
 The prompt travels on stdin like every other harness's (#2355), but ``agy``
 reads a JSON message there, not plain text, so the prompt is encoded first.

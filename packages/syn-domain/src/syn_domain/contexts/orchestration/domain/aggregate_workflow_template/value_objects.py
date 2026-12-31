@@ -150,7 +150,7 @@ class FallbackAgent(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     provider: str
-    """'claude' or 'codex', from the workflow YAML ``fallback_agent.provider``."""
+    """'claude', 'codex' or 'antigravity', from the workflow YAML ``fallback_agent.provider``."""
 
     model: str | None = None
     """Model for the fallback run; None resolves to the provider's default."""
@@ -286,7 +286,7 @@ class PhaseDefinition(BaseModel):
     it - so the False default cannot mislabel a real default."""
 
     provider: str | None = None
-    """Per-phase agent provider override ('claude' or 'codex').
+    """Per-phase agent provider override ('claude', 'codex' or 'antigravity').
 
     None means the execution default ('claude', the ``claude -p`` docker
     path). 'codex' routes the phase through the programmatic ``codex exec``

@@ -60,6 +60,7 @@ from syn_domain.contexts.orchestration import (
     EvalUnavailableError,
     InconsistentPhaseKindError,
     LaunchEval,
+    ProviderNotOfferedError,
     RepositoryOutsideBaselineError,
     RequestExecutionCommand,
     TagSet,
@@ -69,15 +70,18 @@ from syn_domain.contexts.orchestration import (
     WorkspaceMemoryOverCapError,
     WorkspacePidsOverCapError,
     launch_eval_for,
+    require_offered_providers,
     validate_phase_declarations,
 )
 from syn_domain.contexts.orchestration.ports.RecipeToolsPort import RecipeUnavailableError
 from syn_shared.agents import (
     AgentProvider,
+    PhaseModelRequiredError,
     UnrunnablePhaseSandboxError,
     UnsupportedAgentProviderError,
     require_executable_provider,
 )
+from syn_shared.delegation import DelegationNotSupportedError
 from syn_shared.tools import UnsupportedToolNameError
 
 if TYPE_CHECKING:
@@ -559,6 +563,10 @@ def _check_phase_providers(workflow: WorkflowTemplateAggregate) -> None:
             )
         except UnsupportedAgentProviderError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        require_offered_providers(workflow.phases)
+    except ProviderNotOfferedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _check_phase_declarations(workflow: WorkflowTemplateAggregate) -> None:
@@ -582,6 +590,8 @@ def _check_phase_declarations(workflow: WorkflowTemplateAggregate) -> None:
         UnservableRecipeError,
         UnsupportedToolNameError,
         UnsupportedToolPolicyForProviderError,
+        DelegationNotSupportedError,
+        PhaseModelRequiredError,
         UnrunnablePhaseSandboxError,
         # okrs-51p.30: a phase asking for more workspace memory or pids than this
         # deployment allows is refused before the run exists.

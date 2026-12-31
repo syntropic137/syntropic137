@@ -238,7 +238,7 @@ async def test_secret_injection_killed_by_a_signal_says_so() -> None:
             clone_repos=True,
             include_codex_auth=False,
             credential_policy=HOST_CREDENTIALS,
-            inline_instructions=False,
+            inline_instructions_for=frozenset(),
         )
 
     message = str(raised.value)
@@ -293,7 +293,7 @@ async def test_secret_injection_names_the_status_even_with_no_diagnostic() -> No
             clone_repos=True,
             include_codex_auth=False,
             credential_policy=HOST_CREDENTIALS,
-            inline_instructions=False,
+            inline_instructions_for=frozenset(),
         )
 
     message = str(raised.value)

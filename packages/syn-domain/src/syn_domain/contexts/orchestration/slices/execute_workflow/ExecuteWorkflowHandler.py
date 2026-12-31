@@ -18,6 +18,9 @@ from event_sourcing import StreamAlreadyExistsError
 from syn_domain.contexts._shared.maintenance import refuse_if_paused
 from syn_domain.contexts._shared.repository_ref import RepositoryRef
 from syn_domain.contexts.orchestration._shared.eval_choice import EvalSelection, LaunchEval
+from syn_domain.contexts.orchestration._shared.offered_providers import (
+    require_offered_providers,
+)
 from syn_domain.contexts.orchestration._shared.required_recipes import require_recipes
 from syn_domain.contexts.orchestration._shared.workspace_resources import (
     WorkspaceResourceRequest,
@@ -49,11 +52,14 @@ from syn_domain.contexts.orchestration.slices.execute_workflow.source_commits im
     source_commits_for,
 )
 from syn_shared.agents import (
+    PROVIDERS_WITHOUT_TOOL_LIST,
     AgentProvider,
     require_enforceable_cost_limit,
     require_executable_provider,
+    require_phase_model,
     require_runnable_sandbox,
 )
+from syn_shared.delegation import require_delegation_support
 from syn_shared.tools import ToolName, require_supported_tools
 
 if TYPE_CHECKING:
@@ -288,11 +294,49 @@ def validate_phase_declarations(
             tuple(getattr(phase, "allowed_tools", ()) or ()),
             phase_id=phase_id,
         )
-        provider = getattr(phase, "provider", None) or AgentProvider.CLAUDE
-        if tools and provider == AgentProvider.CODEX:
-            raise UnsupportedToolPolicyForProviderError(
-                provider=str(provider), phase_id=phase_id, declared=list(tools)
-            )
+        delegates = _delegates(phase)
+        for agent in (phase, getattr(phase, "fallback_agent", None)):
+            if agent is not None:
+                _require_provider_honours(
+                    getattr(agent, "provider", None) or AgentProvider.CLAUDE,
+                    getattr(agent, "model", None),
+                    tools=tools,
+                    delegates=delegates,
+                    phase_id=phase_id,
+                )
+
+
+def _delegates(phase: object) -> bool:
+    """Whether the phase may delegate. A requirement implies the permission: a
+    stored template never saw the YAML validator that insists on both, and a
+    required delegate whose auth was not staged could only ever fail.
+    """
+    return bool(
+        getattr(phase, "require_delegation", False) or getattr(phase, "allow_delegation", False)
+    )
+
+
+def _require_provider_honours(
+    provider: str,
+    model: str | None,
+    *,
+    tools: tuple[str, ...],
+    delegates: bool,
+    phase_id: str | None,
+) -> None:
+    """Raise if ``provider`` cannot do what the phase that it would run declares.
+
+    The YAML validator refuses the same at authoring time, but a stored template
+    bypasses that, and the only other guard is in the command builder - which
+    runs AFTER the workspace is provisioned and paid for.
+    """
+    if tools and provider in PROVIDERS_WITHOUT_TOOL_LIST:
+        raise UnsupportedToolPolicyForProviderError(
+            provider=str(provider), phase_id=phase_id, declared=list(tools)
+        )
+    if delegates:
+        require_delegation_support(provider, phase_id=phase_id)
+    require_phase_model(provider, model, phase_id=phase_id)
 
 
 def _phase_declares_anything(
@@ -364,10 +408,13 @@ def _fallback_agent_config(phase: object, primary: AgentConfiguration) -> AgentC
         return None
     phase_id: str | None = getattr(phase, "phase_id", None)
     provider = require_executable_provider(declared.provider, phase_id=phase_id)
-    if provider is AgentProvider.CODEX and primary.allowed_tools:
-        raise UnsupportedToolPolicyForProviderError(
-            provider=str(provider), phase_id=phase_id, declared=list(primary.allowed_tools)
-        )
+    _require_provider_honours(
+        provider,
+        declared.model,
+        tools=primary.allowed_tools,
+        delegates=primary.allow_delegation,
+        phase_id=phase_id,
+    )
     # The phase's cost limit binds whichever agent runs it, and codex cannot
     # stop at one (#1376). Refused here, before any workspace is paid for,
     # rather than discovered when the primary fails over.
@@ -397,10 +444,7 @@ def _build_agent_config_from_phase(phase: object) -> AgentConfiguration:
     phase_model: str | None = getattr(phase, "model", None)
     phase_provider: str | None = getattr(phase, "provider", None)
     require_delegation: bool = bool(getattr(phase, "require_delegation", False))
-    # A requirement implies the permission: a stored template never saw the
-    # YAML validator that insists on both, and a required delegate whose auth
-    # was not staged could only ever fail.
-    allow_delegation: bool = require_delegation or bool(getattr(phase, "allow_delegation", False))
+    allow_delegation = _delegates(phase)
     sandbox: str | None = getattr(phase, "sandbox", None)
     phase_id: str | None = getattr(phase, "phase_id", None)
     # Canonicalise here, not just in the YAML validator: a stored template
@@ -413,15 +457,9 @@ def _build_agent_config_from_phase(phase: object) -> AgentConfiguration:
     defaults = AgentConfiguration()
     resolved_provider = phase_provider or defaults.provider
     provider = require_executable_provider(resolved_provider, phase_id=phase_id)
-    # Codex has no tool vocabulary (ADR-069 section 3), so this combination can
-    # never be honoured. The YAML validator refuses it at authoring time, but a
-    # stored template bypasses that, and the only other guard is in the command
-    # builder - which runs AFTER the workspace is provisioned and paid for.
-    # Two installed workflows carry exactly this shape today.
-    if provider is AgentProvider.CODEX and allowed_tools:
-        raise UnsupportedToolPolicyForProviderError(
-            provider=str(provider), phase_id=phase_id, declared=list(allowed_tools)
-        )
+    _require_provider_honours(
+        provider, phase_model, tools=allowed_tools, delegates=allow_delegation, phase_id=phase_id
+    )
     # `allowed_tools` MUST be part of this condition, not only of the
     # constructor below (#1039). A phase that scopes its tools and accepts the
     # default model and provider is the commonest tool-scoping shape there is,
@@ -723,6 +761,9 @@ class ExecuteWorkflowHandler:
         workflow_skill_refs = workflow.skills
         memory_ceiling = deployment_memory_ceiling_mb()
         pids_ceiling = deployment_pids_ceiling()
+        # Asked before a run was accepted too, but a direct handler caller, or a
+        # start that waited in a queue, reaches only this one.
+        require_offered_providers(workflow.phases)
         executable_phases: list[ExecutablePhase] = []
         for phase in workflow.phases:
             # EXECUTION-BOUNDARY re-check, not a duplicate of the YAML rule.

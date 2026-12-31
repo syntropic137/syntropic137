@@ -69,10 +69,39 @@ DELEGATION_TARGET_BY_PRIMARY: dict[AgentProvider, DelegationTarget] = {
 }
 """Which CLI each primary provider delegates TO.
 
+Delegation is between these two only. A provider that is not here cannot
+delegate: ``require_delegation_support`` refuses the phase.
+
 Mirrors ``_DELEGATION_TARGET_SKILL`` in ``WorkspaceProvisionHandler``: the
 skill we install teaches the primary agent to call exactly this CLI, so the
 skill we install and the invocation we then count stay in step.
 """
+
+
+class DelegationNotSupportedError(ValueError):
+    """A phase may or must delegate on a provider that has nobody to delegate to."""
+
+    def __init__(self, provider: str, *, phase_id: str | None = None) -> None:
+        self.provider = provider
+        self.phase_id = phase_id
+        where = f"Phase {phase_id!r}" if phase_id else "This phase"
+        between = " and ".join(f"'{p}'" for p in DELEGATION_TARGET_BY_PRIMARY)
+        super().__init__(
+            f"{where} sets allow_delegation or require_delegation, but may run on provider "
+            f"'{provider}'. Delegation works between {between} only. Remove it, or run the "
+            "phase, and any fallback_agent, on one of those."
+        )
+
+
+def require_delegation_support(provider: str | None, *, phase_id: str | None = None) -> None:
+    """Raise if ``provider`` has nobody to delegate to.
+
+    None is the claude default path. An unknown or removed provider is left to
+    ``require_executable_provider``, whose message says what is wrong with it.
+    """
+    if provider in frozenset(AgentProvider) - DELEGATION_TARGET_BY_PRIMARY.keys():
+        raise DelegationNotSupportedError(str(provider), phase_id=phase_id)
+
 
 # A command boundary: start of string, whitespace, or a shell operator/quote.
 # Delegated commands routinely arrive wrapped, e.g. ``bash -lc 'codex exec ...'``.

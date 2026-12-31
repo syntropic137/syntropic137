@@ -19,6 +19,9 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.WorkflowExecut
 from syn_domain.contexts.orchestration.slices.execute_workflow.agent_launch_observation import (
     AgentLaunchEvidence,
 )
+from syn_domain.contexts.orchestration.slices.execute_workflow.AntigravityStreamProcessor import (
+    AntigravityStreamProcessor,
+)
 from syn_domain.contexts.orchestration.slices.execute_workflow.CodexStreamProcessor import (
     MISSING_TERMINAL_TURN_REASON,
     CodexStreamProcessor,
@@ -61,6 +64,8 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+type _StreamProcessor = EventStreamProcessor | CodexStreamProcessor | AntigravityStreamProcessor
 
 
 def _credential_lapse_reporter(
@@ -177,7 +182,7 @@ async def _produced_deliverable(workspace: ManagedWorkspace, phase_id: str) -> b
     )
 
 
-async def _exit_code_after_codex_verdict(
+async def _exit_code_after_stream_verdict(
     *,
     runner: AgentRunner,
     stream_result: StreamResult,
@@ -185,14 +190,18 @@ async def _exit_code_after_codex_verdict(
     workspace: ManagedWorkspace,
     phase_id: str,
 ) -> int | None:
-    """``exit_code``, overridden to 1 when codex could not trust its own stream.
+    """``exit_code``, overridden to 1 when the stream itself says the run failed.
+
+    For codex and antigravity. The antigravity parser gives an ``error_reason``
+    for any ``result`` that is not a success, and for a stream without one;
+    what ``agy`` exits with then is not measured, so it is not relied on.
 
     The codex parser reserves ``error_reason`` for a BROKEN stream (malformed
     JSON, no terminal ``turn.completed``), and that verdict has to outrank a
     process that exited 0: exiting cleanly says nothing about whether the
     stream the process wrote was complete.
 
-    ONE exception (issue #1111): a stream that simply stopped before
+    ONE exception (issue #1111), codex only: a stream that simply stopped before
     ``turn.completed``, having produced the phase's deliverable, is a telemetry
     gap and not a failed phase. Failing it discards finished work and skips
     every downstream phase - three complete codex reviews were lost this way in
@@ -205,7 +214,7 @@ async def _exit_code_after_codex_verdict(
     turning it into a number here would be the same invention that issue is
     about, just one function further down.
     """
-    if runner != AgentRunner.CODEX or stream_result.error_reason is None or exit_code != 0:
+    if runner == AgentRunner.CLAUDE or stream_result.error_reason is None or exit_code != 0:
         return exit_code
     if stream_result.error_reason == MISSING_TERMINAL_TURN_REASON and (
         await _produced_deliverable(workspace, phase_id)
@@ -338,7 +347,7 @@ class AgentExecutionResult:
 
 
 async def _stream_observing_launch(
-    processor: EventStreamProcessor | CodexStreamProcessor,
+    processor: _StreamProcessor,
     workspace: ManagedWorkspace,
     launch: AgentLaunchEvidence,
     *,
@@ -396,8 +405,8 @@ async def _record_session_summary(
 ) -> None:
     """Emit the phase's Lane 2 session_summary with its end-of-run totals (ISS-217).
 
-    The codex path already emits its summary inside CodexStreamProcessor
-    (single-layer), so this skips it for runner == "codex".
+    Only for claude: the codex and antigravity processors already emit theirs
+    (single-layer).
 
     `total_cost_usd` stays whatever the harness said, including None: a
     NULL cost is priced downstream from these tokens and this model,
@@ -405,7 +414,7 @@ async def _record_session_summary(
     before it could report one. Passing 0.0 instead would be taken as
     authoritative and priced verbatim.
     """
-    if collector is None or runner == AgentRunner.CODEX:
+    if collector is None or runner != AgentRunner.CLAUDE:
         return
     await collector.record_session_summary(
         total_cost_usd=stream_result.total_cost_usd,
@@ -506,7 +515,7 @@ class AgentExecutionHandler:
     ) -> AgentExecutionResult:
         """Run agent in workspace and stream output.
 
-        Streams `claude_cmd` (claude -p or codex exec) through the
+        Streams `claude_cmd` (claude -p, codex exec or agy) through the
         workspace and parses stream-json into Lane-2 events.
 
         ``on_launch`` is notified once the agent process is known to exist -
@@ -556,8 +565,8 @@ class AgentExecutionHandler:
         collector: ObservabilityCollector | None,
         cost_limit: PhaseCostLimit | None = None,
         on_push: PushObserver | None = None,
-    ) -> EventStreamProcessor | CodexStreamProcessor:
-        """Pick the codex or claude stream processor for a headless phase."""
+    ) -> _StreamProcessor:
+        """Pick the stream processor for a headless phase."""
         assert todo.phase_id is not None
         if runner == AgentRunner.CODEX:
             assert collector is not None
@@ -576,6 +585,17 @@ class AgentExecutionHandler:
                 # read inside the container's lifetime - by collection time the
                 # workspace is torn down and the only copy is gone.
                 rollout=workspace,
+                cost_limit=cost_limit,
+            )
+        if runner == AgentRunner.ANTIGRAVITY:
+            assert collector is not None
+            return AntigravityStreamProcessor(
+                tokens=tokens,
+                collector=collector,
+                controller=self._controller,
+                execution_id=todo.execution_id,
+                phase_id=todo.phase_id,
+                agent_model=agent_model,
                 cost_limit=cost_limit,
             )
         if runner != AgentRunner.CLAUDE:
@@ -614,7 +634,7 @@ class AgentExecutionHandler:
         on_push: PushObserver | None = None,
         on_leader: Callable[[str], None] | None = None,
     ) -> AgentExecutionResult:
-        """Stream a headless (claude -p / codex exec) phase and build its result."""
+        """Stream a headless (claude -p / codex exec / agy) phase and build its result."""
         assert todo.phase_id is not None
         processor = self._select_stream_processor(
             runner=runner,
@@ -653,7 +673,7 @@ class AgentExecutionHandler:
                 on_leader(processor.leader_native_session_id)
 
         exit_code = _detect_exit_code(stream_result, workspace, todo.phase_id, tokens)
-        exit_code = await _exit_code_after_codex_verdict(
+        exit_code = await _exit_code_after_stream_verdict(
             runner=runner,
             stream_result=stream_result,
             exit_code=exit_code,

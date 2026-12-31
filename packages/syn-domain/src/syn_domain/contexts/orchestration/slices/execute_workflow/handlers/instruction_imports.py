@@ -18,6 +18,8 @@ import shlex
 from enum import Enum
 from typing import TYPE_CHECKING, Final
 
+from syn_shared.agents import AgentProvider
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -188,6 +190,33 @@ CODEX_POINTER = (
     "codex's global instructions file (~/.codex/AGENTS.md), which codex loads "
     "in every directory.\n"
 )
+
+
+async def instruction_files(
+    workspace: ManagedWorkspace,
+    imports: Sequence[str],
+    context: str,
+    *,
+    inline_for: frozenset[AgentProvider],
+    notice: str,
+) -> list[tuple[str, bytes]]:
+    """The files that give every agent that may run here the repos' instructions.
+
+    ``context`` is the @-import form, right for an agent that expands it. Codex
+    gets the content in its global file (``install_codex_instructions``). Any
+    other agent in ``inline_for`` has no such place that we know of, so it gets
+    the content in /workspace/AGENTS.md itself; a codex beside it then reads it
+    twice, which is better than one of them not at all. That ``agy`` reads
+    AGENTS.md is NOT MEASURED.
+    """
+    agents_md = context
+    files = [("CLAUDE.md", context)]
+    if inline_for:
+        inlined = await inline_instruction_files(workspace, imports, notice=notice)
+        agents_md = CODEX_POINTER if inline_for == {AgentProvider.CODEX} else inlined
+        if AgentProvider.CODEX in inline_for:
+            files.append((CODEX_INSTRUCTIONS_STAGED, inlined))
+    return [(name, text.encode()) for name, text in (("AGENTS.md", agents_md), *files)]
 
 
 async def install_codex_instructions(workspace: ManagedWorkspace, names: Sequence[str]) -> None:

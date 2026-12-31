@@ -16,6 +16,7 @@ from syn_shared.agents import (
     require_enforceable_cost_limit,
     require_runnable_sandbox,
 )
+from syn_shared.delegation import require_delegation_support
 from syn_shared.platform_access import PlatformScope
 
 if TYPE_CHECKING:
@@ -282,11 +283,11 @@ def _build_phase_defs(phases: list[dict[str, Any]] | None) -> list[PhaseDefiniti
         for d in defs:
             require_consistent_phase_kind(d)
             require_servable_recipe(d)
-            require_enforceable_cost_limit(d.provider, d.max_cost_usd, phase_id=d.phase_id)
-            if d.fallback_agent is not None:
-                require_enforceable_cost_limit(
-                    d.fallback_agent.provider, d.max_cost_usd, phase_id=d.phase_id
-                )
+            fallback = (d.fallback_agent.provider,) if d.fallback_agent is not None else ()
+            for provider in (d.provider, *fallback):
+                require_enforceable_cost_limit(provider, d.max_cost_usd, phase_id=d.phase_id)
+                if d.allow_delegation or d.require_delegation:
+                    require_delegation_support(provider, phase_id=d.phase_id)
         return defs
     return [
         PhaseDefinition(

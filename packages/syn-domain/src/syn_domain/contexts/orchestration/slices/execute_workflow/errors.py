@@ -361,8 +361,8 @@ class UnsupportedToolPolicyForProviderError(ValueError):
         where = f"Phase '{phase_id}': " if phase_id else ""
         super().__init__(
             f"{where}provider '{provider}' cannot honour allowed_tools "
-            f"({', '.join(declared)}). It enforces a filesystem sandbox, not a "
-            "tool vocabulary, so the list would be accepted and never applied. "
+            f"({', '.join(declared)}). Its CLI takes no tool list, so the "
+            "list would be accepted and never applied. "
             "Remove allowed_tools, or run this phase on 'claude'."
         )
 

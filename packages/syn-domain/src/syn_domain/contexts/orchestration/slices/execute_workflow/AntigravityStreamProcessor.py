@@ -3,8 +3,8 @@
 Parses ``agy --output-format stream-json`` into the same Lane-2 collector calls
 and the same ``StreamResult`` as the claude and codex processors. A sibling of
 those two rather than a shared base, for the reason ``CodexStreamProcessor``
-gives. NOT ROUTED YET: ``AgentProvider`` has no antigravity member, so no phase
-can select it until the workspace image carries ``agy`` and its login.
+gives. ``AgentExecutionHandler`` selects it for ``AgentRunner.ANTIGRAVITY``; no
+execution starts on that provider yet (``NOT_OFFERED_YET``).
 
 What the real recordings under ``tests/fixtures/antigravity`` establish:
 

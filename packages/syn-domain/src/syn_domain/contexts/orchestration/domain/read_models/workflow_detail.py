@@ -162,7 +162,7 @@ class PhaseDefinitionDetail:
     """Per-phase model override (e.g., 'sonnet', 'opus')."""
 
     provider: str | None = None
-    """Per-phase agent provider ('claude' or 'codex')."""
+    """Per-phase agent provider ('claude', 'codex' or 'antigravity')."""
 
     allow_delegation: bool = False
     """Whether the phase may delegate one-shot to the other CLI (#1013).

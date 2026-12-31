@@ -259,11 +259,11 @@ class TestModelFamilies:
         assert sorted(m for family in families for m in family) == sorted(ModelId)
 
     @pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-neon-high"])
-    def test_no_current_provider_runs_gemini(self, model: str) -> None:
+    def test_neither_claude_nor_codex_runs_gemini(self, model: str) -> None:
         """Otherwise a claude phase would launch ``claude --model gemini-...``."""
         from syn_shared.agents import AgentProvider, model_is_for_provider
 
-        for provider in (*AgentProvider, None):
+        for provider in (AgentProvider.CLAUDE, AgentProvider.CODEX, None):
             assert model_is_for_provider(model, provider) is False
         priced = price_tokens(model, 1_000_000, 1_000_000, 0, 1_000_000)
         assert (priced.model, priced.cost) == (ModelId.GEMINI_4_NEON, Decimal("18.15"))

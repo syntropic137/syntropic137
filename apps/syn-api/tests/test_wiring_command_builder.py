@@ -15,6 +15,7 @@ still reported ``completed`` (#1167). See test_codex_sandbox_least_privilege.py.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -23,6 +24,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from syn_api._antigravity_command import build_antigravity_command
+from syn_api._codex_command import UnsupportedToolPolicyError
 from syn_api._wiring_agent_command import (
     PROMPT_ENV,
     _build_agent_command,
@@ -33,7 +36,12 @@ from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects 
     AgentConfiguration,
     ExecutablePhase,
 )
-from syn_shared.agents import CODEX_SANDBOX_FLAGS, PhaseSandbox
+from syn_shared.agents import (
+    ANTIGRAVITY_MODEL_SLUGS,
+    CODEX_SANDBOX_FLAGS,
+    PhaseModelRequiredError,
+    PhaseSandbox,
+)
 
 # Without this the whole module collects ZERO under CI's `pytest -m unit`, and
 # the gate goes green having run none of it - including the argv pin that
@@ -145,6 +153,25 @@ def test_agent_command_dispatches_on_provider_string() -> None:
     # declaration is now refused rather than dropped (#964).
     assert _harness(_build_agent_command(_phase("codex", tools=()), "x"))[0] == "codex"
     assert _harness(_build_agent_command(_phase("claude"), "x"))[0] == "claude"
+
+
+_AGY_SLUG = next(iter(ANTIGRAVITY_MODEL_SLUGS))
+
+
+def test_antigravity_gets_its_own_argv_and_a_json_prompt() -> None:
+    launch = _build_agent_command(_phase("antigravity", model=_AGY_SLUG, tools=()), 'say "hi"')
+
+    assert _harness(launch) == build_antigravity_command(_AGY_SLUG)
+    message = json.loads(launch.environment[PROMPT_ENV])
+    assert message["event"] == "user"
+    assert 'say "hi"' in message["message"]["content"]
+
+
+def test_antigravity_refuses_a_tool_list_and_a_missing_model() -> None:
+    with pytest.raises(UnsupportedToolPolicyError, match="antigravity"):
+        _build_agent_command(_phase("antigravity", model=_AGY_SLUG), "x")
+    with pytest.raises(PhaseModelRequiredError, match="phase-1"):
+        _build_agent_command(_phase("antigravity", model="", tools=()), "x")
 
 
 def test_claude_command_argv_is_pinned() -> None:

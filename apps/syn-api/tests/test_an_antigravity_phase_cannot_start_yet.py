@@ -1,0 +1,191 @@
+"""No run of a phase on `antigravity` begins: not by a start, a trigger or a resume.
+
+The workflow itself may be stored and read. One gate refuses for all three
+(``NOT_OFFERED_YET``), so tests here also open it and see that refusal go.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
+
+import pytest
+import test_1003_a_trigger_with_an_unresolvable_skill_fails as triggers  # pyright: ignore[reportMissingImports]
+from fastapi import HTTPException
+from test_resume_endpoint import (  # pyright: ignore[reportMissingImports]
+    PARENT,
+    _Executions,
+    _point_wiring_at,
+)
+from test_resume_refuses_a_request_above_todays_ceiling import (  # pyright: ignore[reportMissingImports]
+    _parent,
+)
+
+from syn_api.routes.executions import commands
+from syn_api.routes.executions.resume import ResumeRequest, resume
+from syn_api.routes.workflows.commands import _build_phase_defs
+from syn_domain.contexts.orchestration import ProviderNotOfferedError
+from syn_domain.contexts.orchestration._shared.offered_providers import NOT_OFFERED_YET
+from syn_domain.contexts.orchestration.domain.aggregate_execution.value_objects import (
+    AgentConfiguration,
+)
+from syn_domain.contexts.orchestration.slices.execute_workflow.test_removed_provider_execution import (
+    WORKFLOW_ID,
+    _rehydrate,
+    _WorkflowRepositoryStub,
+)
+from syn_domain.contexts.orchestration.slices.start_resume.StartResumeHandler import (
+    StartResumeHandler,
+)
+from syn_shared.agents import ANTIGRAVITY_MODEL_SLUGS, AgentProvider
+from syn_shared.delegation import DelegationNotSupportedError
+
+if TYPE_CHECKING:
+    from syn_domain.contexts.orchestration.domain.aggregate_execution.WorkflowExecutionAggregate import (
+        WorkflowExecutionAggregate,
+    )
+
+pytestmark = pytest.mark.unit
+
+_AGY = AgentProvider.ANTIGRAVITY
+_SLUG = next(iter(ANTIGRAVITY_MODEL_SLUGS))
+_WHY = NOT_OFFERED_YET[_AGY]
+
+
+@pytest.fixture
+def gate_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(NOT_OFFERED_YET, _AGY)
+
+
+# -- start --------------------------------------------------------------------
+
+
+async def _start(monkeypatch: pytest.MonkeyPatch) -> HTTPException:
+    async def _connected() -> None:
+        return None
+
+    monkeypatch.setattr(commands, "ensure_connected", _connected)
+    monkeypatch.setattr(
+        commands, "get_workflow_repo", lambda: _WorkflowRepositoryStub(_rehydrate(_AGY))
+    )
+    with pytest.raises(HTTPException) as refused:
+        await commands._validate_execution_request(WORKFLOW_ID, commands.ExecuteWorkflowRequest())
+    return refused.value
+
+
+async def test_a_start_is_a_422_that_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
+    refused = await _start(monkeypatch)
+    assert refused.status_code == 422
+    assert _WHY in str(refused.detail)
+
+
+@pytest.mark.usefixtures("gate_open")
+async def test_past_the_gate_a_start_still_needs_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stored template names none, and there is no default to give it."""
+    refused = await _start(monkeypatch)
+    assert refused.status_code == 422
+    assert "has no default model" in str(refused.detail)
+
+
+# -- trigger ------------------------------------------------------------------
+
+
+@pytest.fixture
+def on_antigravity(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Phase(triggers._Phase):
+        def __init__(self, phase_id: str, skill_name: str, recipe: str | None) -> None:
+            super().__init__(phase_id, skill_name, recipe)
+            self.provider = _AGY
+
+    monkeypatch.setattr(triggers, "_Phase", _Phase)
+
+
+@pytest.mark.usefixtures("on_antigravity")
+async def test_a_trigger_records_why_and_starts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    handler, dispatcher, store, processed = await triggers._a_trigger_fires(
+        monkeypatch, "registered"
+    )
+    try:
+        status, reason = await triggers._status(store)
+        assert status == "failed"
+        assert _WHY in reason
+        assert (handler.handled, processed) == (0, 0)
+    finally:
+        await dispatcher.shutdown()
+
+
+@pytest.mark.usefixtures("on_antigravity", "gate_open")
+async def test_past_the_gate_a_trigger_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    handler, dispatcher, _, processed = await triggers._a_trigger_fires(monkeypatch, "registered")
+    try:
+        assert (handler.handled, processed) == (1, 1)
+    finally:
+        await dispatcher.shutdown()
+
+
+# -- resume -------------------------------------------------------------------
+
+
+def _parent_with(phase_id: str) -> WorkflowExecutionAggregate:
+    """Failed before `plan`, with one phase pinned on antigravity."""
+    return _parent({}, agents={phase_id: AgentConfiguration(provider=_AGY, model=_SLUG)})
+
+
+async def test_a_resume_is_a_422_and_the_parent_keeps_its_one_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executions = _Executions(_parent_with("implement"))
+    _point_wiring_at(executions, monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        await resume(PARENT, ResumeRequest())
+
+    assert refused.value.status_code == 422
+    assert _WHY in str(refused.value.detail)
+    assert executions.saved == []
+
+
+async def test_a_phase_the_resume_does_not_run_does_not_block_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executions = _Executions(_parent_with("research"))
+    _point_wiring_at(executions, monkeypatch)
+
+    assert (await resume(PARENT, ResumeRequest())).resume_phase_id == "plan"
+
+
+async def test_a_resume_admitted_earlier_is_refused_when_it_would_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executions = _Executions(_parent_with("implement"))
+    _point_wiring_at(executions, monkeypatch)
+    with monkeypatch.context() as opened:
+        opened.delitem(NOT_OFFERED_YET, _AGY)
+        await resume(PARENT, ResumeRequest())
+    assert executions.saved == [PARENT]
+
+    processor = MagicMock()
+    handler = StartResumeHandler(processor, executions)  # type: ignore[arg-type]
+    for start in (handler.validate, handler.handle):
+        with pytest.raises(ProviderNotOfferedError):
+            await start(PARENT)
+    assert processor.mock_calls == []
+
+
+# -- the API's create path ----------------------------------------------------
+
+
+def test_the_api_stores_such_a_phase_but_not_with_delegation() -> None:
+    phase = {
+        "phase_id": "review",
+        "name": "Review",
+        "order": 1,
+        "prompt_template": "x",
+        "provider": "antigravity",
+        "model": _SLUG,
+    }
+    (built,) = _build_phase_defs([phase])
+    assert (built.provider, built.model) == (_AGY, _SLUG)
+    for permission in ("allow_delegation", "require_delegation"):
+        with pytest.raises(DelegationNotSupportedError, match="review"):
+            _build_phase_defs([{**phase, "allow_delegation": True, permission: True}])

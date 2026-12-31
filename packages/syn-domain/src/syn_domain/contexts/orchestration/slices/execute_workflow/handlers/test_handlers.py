@@ -2337,10 +2337,14 @@ class TestInstructionsReachEveryAgent:
 
 @pytest.mark.unit
 def test_every_provider_declares_whether_it_expands_at_imports() -> None:
-    """Measured on the pinned CLIs: claude expands @path, codex 0.160.1 does not (#1835)."""
+    """Measured on the pinned CLIs: claude expands @path, codex 0.160.1 does not (#1835).
+
+    Not measured for antigravity: False is the choice that is right either way.
+    """
     assert {p: p.expands_at_imports for p in AgentProvider} == {
         AgentProvider.CLAUDE: True,
         AgentProvider.CODEX: False,
+        AgentProvider.ANTIGRAVITY: False,
     }
 
 
