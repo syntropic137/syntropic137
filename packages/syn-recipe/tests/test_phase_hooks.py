@@ -111,7 +111,7 @@ def test_a_hook_uses_nothing_the_agent_can_replace(
     look = (
         'print(json.dumps({"schema": "apss.hook-verdict/v1", "decision": "deny",'
         ' "reason": os.environ["PATH"] + " " + os.environ["HOME"]'
-        ' + " " + str("SECRET" in os.environ)}))'
+        ' + " " + str("TMPDIR" in os.environ)}))'
     )
     phase.compile(write_recipe(phase.root / "recipe", [GUARD], look))
     planted = phase.root / "planted"
@@ -119,7 +119,8 @@ def test_a_hook_uses_nothing_the_agent_can_replace(
     (planted / "python3").write_text("#!/bin/sh\necho planted\n")
     (planted / "python3").chmod(0o755)
     monkeypatch.setenv("PATH", f"{planted}:/usr/bin:/bin")
-    monkeypatch.setenv("SECRET", "x")
+    # In a workspace it is below /workspace.
+    monkeypatch.setenv("TMPDIR", str(planted))
     call: dict[str, object] = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/"}
     said = denial(Harness.CLAUDE, phase.ask("PreToolUse", call))
     assert said == f"guard: {phase.programs}:/usr/bin:/bin /nonexistent False"

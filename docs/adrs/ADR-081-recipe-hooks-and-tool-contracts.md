@@ -123,8 +123,8 @@ the hooks off with a file of its own. The tests here check what is passed. That 
 hooks up this way in the workspace image needs a run with a login.
 
 **What a hook runs with.** A clean environment: a `PATH` with only directories that the agent cannot
-write to, and a `HOME` that does not exist. The agent could otherwise put its own `git` or a
-Python start-up file in the way of a check. The directory of the recipe's client is last on the
+write to, a `HOME` that does not exist, and no `TMPDIR`, which is in the workspace. The agent could
+otherwise put its own `git` or a Python start-up file in the way of a check. The directory of the recipe's client is last on the
 agent's `PATH`, so nothing in it can stand in for `claude` or `sleep`.
 
 **Where a stop hook starts counting.** From the commit that was checked out when the phase began. The
