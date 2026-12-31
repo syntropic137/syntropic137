@@ -18,9 +18,9 @@ from test_job_tools import Setup
 from test_tool_files import PNG, Studio, _look, _refused, _returned
 
 from syn_recipe import tool_files
-from syn_recipe.jobs.registry import NotSettledError
+from syn_recipe.jobs.registry import NotSettledError, settle
 from syn_recipe.jobs.run import run
-from syn_recipe.loader import RecipeError
+from syn_recipe.loader import RecipeError, load_recipe
 
 if TYPE_CHECKING:
     from test_http_tools import Service
@@ -102,6 +102,15 @@ def test_a_request_for_a_file_is_never_a_call(http: HttpSetup, service: Service)
     assert service.seen == []
     record = json.loads(desk.record.read_text())
     assert (record["outcome"], "inputs" in record) == ("refused", False)
+
+
+def test_no_files_without_the_word_of_the_operator(both: Studio) -> None:
+    """A job with such a registration never starts. This is the second line behind that."""
+    setup = both.setup
+    grant = settle(load_recipe(setup.recipe), "main", setup.registry)["builder"]
+    assert grant.returns_files("look")
+    silent = grant.registration.model_copy(update={"may_return_files": False})
+    assert not replace(grant, registration=silent).returns_files("look")
 
 
 # --- a tool with protocol: http returns no files --------------------------------
