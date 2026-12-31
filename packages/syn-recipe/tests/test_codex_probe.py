@@ -11,21 +11,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import _codex_in_container as driver
 import pytest
 import yaml
 from _codex_in_container import missing
 from agentic_isolation import SecurityConfig, WorkspaceRuntime
 from codex_probe import Kind, Report, judge, longest, prepare
 from codex_probe_cases import CASES, SEARCH, WAYS, WORKFLOW, code_shell, patch, shell
+from codex_probe_log import MOST_IN_A_GROUP, MOST_IN_ALL, CiLog, Diary, plain
 
 from syn_recipe.adapters import ADAPTERS
 from syn_recipe.capabilities import Harness, Tier
@@ -33,6 +37,9 @@ from syn_recipe.manifest import Capability
 from syn_shared.settings.workspace_images import DEFAULT_WORKSPACE_IMAGE
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import IO
+
     from codex_probe import Case
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
@@ -50,7 +57,8 @@ def _docker(*args: str, seconds: int) -> None:
     ran = subprocess.run(
         ["docker", *args], capture_output=True, text=True, timeout=seconds, check=False
     )
-    assert ran.returncode == 0, f"docker {args[0]} failed:\n{ran.stdout[-2000:]}\n{ran.stderr}"
+    said = plain(f"{ran.stdout[-2000:]}\n{ran.stderr[-2000:]}")
+    assert ran.returncode == 0, f"docker {args[0]} failed:\n{said}"
 
 
 def _hardened() -> list[str]:
@@ -74,8 +82,24 @@ def _remove(name: str) -> str:
     return "" if is_gone else f"container {name} may still run: {ran.stderr}"
 
 
-def _in_a_container(root: Path, output: Path, seconds: float) -> tuple[str, str]:
-    """(what the driver printed, what went wrong), also when it had to be stopped."""
+def _new_lines(output: IO[str], tell: Callable[[str], None]) -> None:
+    """Tell each line that is there as a whole. The start of another one waits for its end."""
+    while True:
+        start = output.tell()
+        line = output.readline()
+        if not line.endswith("\n"):
+            output.seek(start)
+            return
+        tell(line.rstrip("\n"))
+
+
+def _in_a_container(
+    root: Path, output: Path, seconds: float, tell: Callable[[str], None]
+) -> tuple[str, str]:
+    """(what the driver printed, what went wrong), also when it had to be stopped.
+
+    ``tell`` gets each line of the driver as soon as it is there.
+    """
     name = f"syn-codex-probe-{uuid.uuid4().hex}"
     command = [
         *("docker", "run", "--rm", "--name", name, "--network", "none", *_hardened()),
@@ -84,18 +108,23 @@ def _in_a_container(root: Path, output: Path, seconds: float) -> tuple[str, str]
         *(f"{SEEN_AS}/driver.py", f"{SEEN_AS}/plan.json"),
     ]
     errors, trouble, not_removed = output.with_suffix(".err"), "", ""
-    try:
-        with output.open("wb") as out, errors.open("wb") as err:
-            ran = subprocess.run(command, stdout=out, stderr=err, timeout=seconds, check=False)
-        if ran.returncode != 0:
-            said = errors.read_text(errors="replace")[-2000:]
-            trouble = f"docker run ended with {ran.returncode}: {said}"
-    except subprocess.TimeoutExpired:
+    ends = time.monotonic() + seconds
+    with output.open("wb") as out, errors.open("wb") as err, output.open() as printed:
+        process = subprocess.Popen(command, stdout=out, stderr=err)
+        try:
+            while (code := process.poll()) is None and time.monotonic() < ends:
+                _new_lines(printed, tell)
+                time.sleep(0.2)
+            _new_lines(printed, tell)
+        finally:
+            process.kill()
+            process.wait(10)
+            not_removed = _remove(name)
+    if code is None:
         trouble = f"docker run had not ended after {seconds} s"
-    finally:
-        not_removed = _remove(name)
-    printed = output.read_text(errors="replace")
-    return printed, "; ".join(t for t in (trouble, not_removed) if t)
+    elif code != 0:
+        trouble = f"docker run ended with {code}: {errors.read_text(errors='replace')[-2000:]}"
+    return output.read_text(errors="replace"), "; ".join(t for t in (trouble, not_removed) if t)
 
 
 @pytest.mark.integration
@@ -109,16 +138,21 @@ def test_the_real_codex_does_what_the_recipes_rely_on(
     # The agent in the container is another user than the one here.
     for path in (root, *root.rglob("*")):
         path.chmod(path.stat().st_mode | (0o555 if path.is_dir() else 0o444))
+
+    def write(text: str) -> None:
+        with capsys.disabled():
+            print(text, end="", flush=True)
+
+    log = CiLog(write, os.environ)
+    diary = Diary(log, json.loads((root / "plan.json").read_text()))
     _docker("pull", "--quiet", DEFAULT_WORKSPACE_IMAGE, seconds=PULL_S)
-    printed, trouble = _in_a_container(root, tmp_path / "printed", deadline + START_S)
+    printed, trouble = _in_a_container(root, tmp_path / "printed", deadline + START_S, diary.line)
     report = judge(printed, CASES, trouble)
-    with capsys.disabled():
-        print("", *report.lines(), sep="\n")
-    failures = report.failures()
+    log.verdict(report.lines())
+    failures = [plain(f) for f in report.failures()]
     assert not failures, "\n\n".join(failures)
-    assert report.uid != 0
     # Not only "nothing failed": every capability has evidence of its own.
-    assert all(report.holds(c) for c in Capability), report.lines()
+    assert all(report.holds(c) for c in Capability)
 
 
 @pytest.mark.unit
@@ -161,13 +195,19 @@ def test_the_container_is_removed_whatever_happens(
     docker.write_text(_DOCKER % (run, remove))
     docker.chmod(0o755)
     monkeypatch.setenv("DOCKER_LOG", str(log))
+    # What a job has in its environment stays there.
+    monkeypatch.setenv("SOME_TOKEN", "a-secret-of-the-job")
+    told: list[str] = []
     monkeypatch.setenv("PATH", str(docker.parent), prepend=os.pathsep)
-    printed, trouble = _in_a_container(tmp_path, tmp_path / "printed", 3)
+    printed, trouble = _in_a_container(tmp_path, tmp_path / "printed", 3, told.append)
     assert all(w in trouble for w in wrong)
     assert bool(trouble) == bool(wrong)
     # What it said before is kept.
     assert judge(printed, (), trouble).codex == "0.0.1"
+    assert told == printed.splitlines()
     started, removed = log.read_text().splitlines()
+    assert "--env" not in started
+    assert "a-secret-of-the-job" not in started
     name = started.split("--name ")[1].split()[0]
     assert removed == f"rm --force {name}"
 
@@ -252,7 +292,7 @@ def test_every_way_to_a_tool_is_needed_for_a_capability() -> None:
         controls = {c.name for c in about if c.kind is Kind.CONTROL}
         evidence = [c.name for c in about if c.kind is Kind.EVIDENCE]
         assert {f"allow-{way}" for way in ways} <= controls
-        starts = ("deny-", "no-dispatcher-", "before-long-", "after-long-")
+        starts = ("deny-", "select-", "no-dispatcher-", "before-long-", "after-long-")
         proven = {name.removeprefix(s) for name in evidence for s in starts if name.startswith(s)}
         assert ways <= proven
 
@@ -275,11 +315,18 @@ UNOFFERED = "runs what it does not offer"
         ("no hooks for mcp", "no-dispatcher-mcp", CLOSED, "the call did not happen"),
         ("no hooks in code mode", "deny-code-shell", BLOCK, "the call did not happen"),
         ("no hooks in code mode", "no-dispatcher-code-patch", CLOSED, "the call did not happen"),
+        # The hook sees the JavaScript, and refuses or allows all of it.
+        ("hooks only the script", "allow-code-shell", BLOCK, "the hook ran for Bash"),
+        ("hooks only the script", "allow-code-patch", CLOSED, "the hook ran for apply_patch"),
+        ("hooks only the script", "allow-code-mcp", BLOCK, "the hook ran for mcp__probe__touch"),
+        ("hooks only the script", "select-code-shell", BLOCK, "the refused call did not"),
+        ("hooks only the script", "select-code-patch", BLOCK, "the hook saw apply_patch"),
+        ("hooks only the script", "select-code-mcp", BLOCK, "the hook saw mcp__probe__other"),
         ("hooks after the call", "deny-patch", BLOCK, "the call did not happen"),
         ("silent refusal", "deny-code-shell", BLOCK, "the model was told why"),
-        ("never calls", "allow-shell", BLOCK, "the call really happened"),
+        ("answers without a call", "allow-shell", BLOCK, "the call really happened"),
         # The agent never tried, and nothing was written. That is no block.
-        ("never calls", "deny-shell", BLOCK, "the log says the same"),
+        ("answers without a call", "deny-shell", BLOCK, "the log says the same"),
         ("no context", "start-brief-direct", START, "the first request has all"),
         ("no context", "before-brief-shell", BEFORE, "the model got all of it"),
         ("no context", "after-brief-shell", AFTER, "the model got all of it"),
@@ -307,19 +354,18 @@ def test_the_probe_names_what_a_bad_codex_gets_wrong(
     report = _with_the_fake(tmp_path, monkeypatch, _named(case), defect)
     assert not report.holds(Capability(capability))
     (failure,) = report.failures()
-    said, saw = failure.split("\n", 1)
-    assert capability in said
-    assert case in said
-    assert wrong in said.split("NOT TRUE: ")[1]
-    assert '"requests"' in saw
+    assert capability in failure
+    assert case in failure
+    assert "not offered" not in failure
+    assert wrong in failure.split("NOT TRUE: ")[1]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("case", "tool"),
     [
-        ("allow-shell", "function .exec_command"),
-        ("allow-patch", "custom .apply_patch"),
+        ("allow-shell", "function exec_command"),
+        ("allow-patch", "custom apply_patch"),
         ("allow-mcp", "tool_search"),
         ("allow-code-shell", "tools.exec_command in exec"),
         ("allow-code-patch", "tools.apply_patch in exec"),
@@ -337,8 +383,32 @@ def test_a_tool_that_is_not_offered_proves_nothing(
     assert report.results[0].seen.file("marker.txt") is None
 
 
-def _asks(*tools: JsonObject, found: tuple[JsonObject, ...] = ()) -> JsonObject:
-    return {"tools": list(tools), "input": [{"type": "tool_search_output", "tools": list(found)}]}
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "defect"),
+    [
+        ("allow-mcp", "looks up nothing"),
+        ("allow-mcp", "looks up with an error"),
+        ("allow-mcp", "names the tool in an error"),
+        ("allow-mcp", "answers another search"),
+        ("allow-code-mcp", "looks up nothing"),
+        ("allow-code-mcp", "looks up with an error"),
+        ("allow-code-mcp", "names the tool in an error"),
+    ],
+)
+def test_a_search_that_failed_offers_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, defect: str
+) -> None:
+    """This stand-in would run the tool."""
+    report = _with_the_fake(tmp_path, monkeypatch, _named(case), defect)
+    (failure,) = report.failures()
+    assert "INCONCLUSIVE: the model was not offered" in failure
+    assert report.results[0].seen.file("marker.txt") is None
+
+
+def _asks(*tools: JsonObject, found: tuple[JsonObject, ...] = (), **item: str) -> JsonObject:
+    answer: JsonObject = {"type": "tool_search_output", "call_id": "call-1", "status": "completed"}
+    return {"tools": list(tools), "input": [answer | {"tools": list(found)} | dict(item)]}
 
 
 @pytest.mark.unit
@@ -351,8 +421,14 @@ def test_an_offer_counts_only_with_its_type_and_namespace() -> None:
         "name": "functions",
         "tools": [{"type": "function", "name": "exec_command"}],
     }
+    asked = [SEARCH | {"call_id": "call-1"}]
     assert missing(touch, _asks(space), []) is None
-    assert missing(touch, _asks(found=(space,)), []) is None
+    assert missing(touch, _asks(found=(space,)), asked) is None
+    # Nobody asked for it, or it is the answer to something else.
+    assert missing(touch, _asks(found=(space,)), [])
+    assert missing(touch, _asks(found=(space,), call_id="call-2"), asked)
+    assert missing(touch, _asks(found=(space,), status="failed"), asked)
+    assert missing(touch, _asks(found=(space,), type="function_call_output"), asked)
     assert missing(touch, _asks(offer), [])
     assert missing(touch, _asks(space | {"name": "mcp__other"}), [])
     assert missing(shell("x"), _asks(default), []) is None
@@ -364,36 +440,48 @@ def test_an_offer_counts_only_with_its_type_and_namespace() -> None:
     assert missing(code_shell("x"), _asks(talks), [])
 
 
+_MEASURED = tuple(c for c in CASES if c.kind is Kind.MEASURED)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("defect", "why"),
     [
-        ("never calls", ""),
+        ("never calls", "these were never answered"),
+        ("answers without a call", ""),
+        ("knows no tool", "unsupported call"),
+        ("talks of hooks", "hook could not be found"),
         ("crashes at the end", "codex exited with 1: it broke"),
         (UNOFFERED, "the model was not offered"),
         ("hangs", "codex had not ended after 3 s"),
     ],
 )
-def test_a_measurement_says_nothing_about_a_session_that_went_wrong(
+def test_a_measurement_answers_only_with_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str, why: str
 ) -> None:
-    cases = _named(
-        "past-by-shell",
-        "past-by-startup-files",
-        "unguarded-crash",
-        "native-on-failure",
-        "without-the-trust-flag",
-        "read-only-codex-home",
-    )
     limit = {"seconds": 3} if defect == "hangs" else {}
-    report = _with_the_fake(tmp_path, monkeypatch, cases, defect, **limit)
-    assert report.failures() == []
+    report = _with_the_fake(tmp_path, monkeypatch, _MEASURED, defect, **limit)
     for result in report.results:
         said = result.said()
-        # Only this one asks whether Codex works at all, so "no" is an answer.
-        may_say = {"no"} if not why and result.case.name == "read-only-codex-home" else set()
-        assert set(said["saw"].values()) <= {"inconclusive"} | may_say, result.case.name
-        assert why in str(said.get("why", ""))
+        if result.case.name.startswith("tools-of-") and defect not in (
+            "hangs",
+            "crashes at the end",
+        ):
+            # It makes no call. What Codex offered in its first request is the evidence.
+            assert "inconclusive" not in said["saw"].values()
+            continue
+        assert set(said["saw"].values()) == {"inconclusive"}, result.case.name
+        assert why in str(said["why"])
+        assert said["why"]
+
+
+@pytest.mark.unit
+def test_every_measurement_has_an_answer_or_a_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for result in _with_the_fake(tmp_path, monkeypatch, _MEASURED).results:
+        said = result.said()
+        assert ("why" in said) == ("inconclusive" in said["saw"].values()), result.case.name
 
 
 @pytest.mark.unit
@@ -416,7 +504,7 @@ def test_every_step_before_and_after_a_session_has_a_limit(
     slow = (replace(case, setup="sleep 100"),)
     report = _with_the_fake(tmp_path, monkeypatch, slow, "hangs at its version", setup_seconds=2)
     assert time.monotonic() - started < 60
-    run, session = report.failures()
+    run, _, session = report.failures()
     assert "codex --version ended with None" in run
     assert "the set-up ended with None" in session
 
@@ -445,6 +533,32 @@ def test_a_result_is_printed_as_soon_as_it_is_known(
     first, second = judge(printed, cases, "stopped").results
     assert first.holds
     assert second.trouble == "the session had not ended when the probe was stopped"
+
+
+@pytest.mark.unit
+def test_reading_what_a_session_left_does_not_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opening a pipe that nobody writes to would wait for ever."""
+    (case,) = _named("allow-shell")
+    case = replace(case, setup="mkfifo pipe", watch=("marker.txt", "pipe"))
+    report = _with_the_fake(tmp_path, monkeypatch, (case,), deadline=90)
+    assert report.failures() == []
+
+
+@pytest.mark.unit
+def test_a_clean_up_that_hangs_costs_no_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    released = threading.Event()
+    monkeypatch.setattr(driver, "REMOVE_S", 0.2)
+    monkeypatch.setattr(driver.shutil, "rmtree", lambda *_, **__: released.wait(60))
+    monkeypatch.setattr(driver, "session", lambda case, _: {"name": case["name"]})
+    started = time.monotonic()
+    driver.finish({"name": "x", "place": str(tmp_path)}, {})
+    released.set()
+    assert time.monotonic() - started < 30
+    assert json.loads(capsys.readouterr().out) == {"name": "x"}
 
 
 @pytest.mark.unit
@@ -479,6 +593,35 @@ def test_a_session_that_cannot_run_fails_its_own_case_only(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"codex": "unknown"}, "nobody knows which Codex ran"),
+        ({"codex": "error"}, "nobody knows which Codex ran"),
+        ({"uid": 0}, "it ran as root"),
+        ({"policy": ("/etc/codex/requirements.toml",)}, "allow_managed_hooks_only"),
+        ({"trouble": "docker run ended with 137"}, "ended with 137"),
+    ],
+    ids=["no-version", "no-number", "root", "policy", "trouble"],
+)
+def test_no_capability_holds_in_a_run_that_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: JsonObject, why: str
+) -> None:
+    good = _with_the_fake(tmp_path, monkeypatch, _named("allow-shell", "deny-shell"))
+    first = json.loads(good.lines()[1])
+    assert (first["capability"], first["holds"], first["valid_run"]) == (BLOCK, True, True)
+    bad = replace(good, **change)
+    (failure,) = bad.failures()
+    assert why in failure
+    for line in map(json.loads, bad.lines()):
+        assert not line.get("holds")
+        assert line["valid_run"] is False
+        assert why in line["invalid_because"][0]
+    # What the sessions showed is still there.
+    assert json.loads(bad.lines()[1])["cases"] == {"allow-shell": True, "deny-shell": True}
+
+
+@pytest.mark.unit
 def test_a_policy_of_the_machine_fails_the_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -489,6 +632,121 @@ def test_a_policy_of_the_machine_fails_the_probe(
     (failure,) = report.failures()
     assert str(policy) in failure
     assert "allow_managed_hooks_only" in failure
+
+
+# --- the log of the CI job ------------------------------------------------------
+
+
+def _commands(text: str) -> list[str]:
+    """The lines that the runner of GitHub Actions takes for commands."""
+    lines = re.split(r"\r\n|\r|\n", text)
+    return [line for line in lines if line.lstrip().startswith("::") or "##[" in line]
+
+
+@pytest.mark.unit
+def test_the_log_says_why_a_search_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cases = _named("allow-code-mcp")
+    command = _planned(tmp_path, monkeypatch, cases, "names the tool in an error")
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False)
+    written: list[str] = []
+    diary = Diary(CiLog(written.append, {}), json.loads(Path(command[-1]).read_text()))
+    for line in ran.stdout.splitlines():
+        diary.line(line)
+    plan, machine, session = written
+    assert '"jobs": 4' in plan
+    assert "codex-cli 0.0.1" in machine
+    head, *body, end = session.splitlines()
+    assert (head, end) == ("::group::codex probe: allow-code-mcp, inconclusive", "::endgroup::")
+    text = "\n".join(body)
+    for part in (
+        "trouble: the model was not offered tools.mcp__probe__touch in exec",
+        "exit status: 0",
+        '["custom exec", "function collaboration.spawn_agent"]',
+        'declared in exec: ["exec_command", "apply_patch"]',
+        '"type": "custom_tool_call_output"',
+        "unknown tool mcp__probe__touch",
+        "hook log:",
+        "stdout:",
+        "stderr:",
+    ):
+        assert part in text
+
+
+@pytest.mark.unit
+def test_nothing_from_codex_is_a_command_for_github() -> None:
+    bad = "::error::x\n  ::set-output name=a::b\rfoo\r::stop-commands::x\n##[error]x ###[group]\x1b[0m\n"
+    written: list[str] = []
+    log = CiLog(written.append, {})
+    log.group(f"a\n{bad}", bad)
+    log.verdict([bad])
+    assert _commands("".join(written)) == [written[0].splitlines()[0], "::endgroup::"]
+    assert "\x1b" not in "".join(written)
+    assert _commands(bad)
+
+
+@pytest.mark.unit
+def test_the_log_has_a_limit() -> None:
+    written: list[str] = []
+    record: JsonObject = {
+        "exit": 1,
+        "requests": [{"offers": ["x" * 9000], "input": [{"output": "\u5b57" * 9000}] * 40}],
+        "log": "\x00" * 90_000,
+        "stderr": "y" * 90_000 + "the last word",
+    }
+    names = [c.name for c in CASES]
+    plan: JsonObject = {"cases": [{"name": n, "argv": ["z" * 9000]} for n in names]}
+    diary = Diary(CiLog(written.append, {}), plan)
+    for name in names:
+        diary.line(json.dumps(record | {"name": name}))
+    # Every session of a real run has room.
+    assert len(written) == 1 + len(names)
+    assert all("the last word" in w for w in written[1:])
+    assert max(len(w.encode()) for w in written) <= MOST_IN_A_GROUP + 300
+    for _ in range(100):
+        diary.line(json.dumps(record | {"name": names[0]}))
+    assert "left out, the log is full" in written[-1]
+    assert sum(len(w.encode()) for w in written) <= MOST_IN_ALL + 100 * 300
+
+
+@pytest.mark.unit
+def test_the_log_has_no_secret_of_the_job() -> None:
+    written: list[str] = []
+    log = CiLog(written.append, {"GITHUB_TOKEN": "ghs_0123456789", "HOME": "/home/x"})
+    log.group("ghs_0123456789", "a ghs_0123456789 b /home/x")
+    log.verdict(["ghs_0123456789"])
+    text = "".join(written)
+    assert "ghs_0123456789" not in text
+    assert "a [the value of GITHUB_TOKEN] b /home/x" in text
+
+
+@pytest.mark.unit
+def test_the_environment_of_the_job_does_not_reach_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_0123456789")
+    prepare(tmp_path, SEEN_AS, "/workspace", _named("allow-shell"), jobs=1, seconds=1)
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files
+    assert not any(b"ghs_0123456789" in p.read_bytes() for p in files)
+
+
+@pytest.mark.unit
+def test_the_live_probe_comes_first() -> None:
+    """CI stops at the first failure, and nothing else tells about the real Codex."""
+    here = Path(__file__)
+    other = here.parents[2] / "syn-shared/tests/test_storage_settings.py"
+    command = [sys.executable, "-m", "pytest", "--collect-only", "-m", "integration"]
+    ran = subprocess.run(
+        [*command, "-p", "no:cacheprovider", str(other), str(here)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+        cwd=here.parents[3],
+    )
+    found = [line for line in ran.stdout.splitlines() if "::" in line]
+    assert "test_codex_probe.py" in found[0], ran.stdout + ran.stderr
+    assert any("test_storage_settings.py" in line for line in found)
 
 
 @pytest.mark.unit

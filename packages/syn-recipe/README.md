@@ -209,14 +209,24 @@ Codex. It prints one line of JSON per capability, and one per measurement. `VERS
 Codex in the image says of itself:
 
 ```json
-{"capability": "pre_tool_block", "codex": "VERSION", "holds": true, "cases": {"deny-shell": true}}
-{"measured": "past-by-shell", "codex": "VERSION", "saw": {"walked past the pre-tool guard": "yes"}}
+{"capability": "pre_tool_block", "codex": "VERSION", "valid_run": true, "holds": true, "cases": {"deny-shell": true}}
+{"measured": "past-by-shell", "codex": "VERSION", "valid_run": true, "saw": {"walked past the pre-tool guard": "yes"}}
 ```
 
 A capability holds only if it holds on every way to a tool that a recipe can guard: the shell,
-`apply_patch` and MCP, each called directly and from code mode. A measurement says `yes`, `no`, or
-`inconclusive` with a `why`. The scripted model calls only tools that Codex offers it. So when Codex
+`apply_patch` and MCP, each called directly and from code mode, and if the hook is told which tool it
+is. None holds in a run that does not count: the version is not known, it ran as root, or the machine
+has a policy of its own. Then `valid_run` is false and `invalid_because` says why. A measurement says
+`yes`, `no`, or `inconclusive` with a `why`. The scripted model calls only tools that Codex offers it. So when Codex
 renames or drops a tool, its cases are inconclusive, and a capability that needs them does not hold.
+
+Above those lines the log has a group for each session, written when that session ends: the tools
+Codex offered, each request, the hook log, the exit status, and the ends of stdout and stderr. A
+group has at most 40 kB, and all of them 4 MB. The probe runs before the other integration tests,
+because CI stops at the first failure.
+
+The probe expects no version. What a newer Codex can do shows in what it prints: `native-on-failure`
+says `yes` where Codex knows `onFailure: block`.
 
 To turn a green run into tiers, change these together:
 

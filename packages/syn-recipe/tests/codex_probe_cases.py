@@ -1,7 +1,8 @@
 """The cases of the Codex probe. How they are run and judged is in ``codex_probe.py``.
 
 A capability is proven only if it holds on every way to a tool that the adapter lets a recipe use:
-``WAYS``. Each way has its own control.
+``WAYS``. Each way has its own control, and the log of the hooks has to name the tool itself. A hook
+that only sees the JavaScript around a call cannot tell one call from another.
 """
 
 from __future__ import annotations
@@ -24,16 +25,18 @@ if TYPE_CHECKING:
 
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
-# In the model list of Codex 0.160.1, gpt-5.5 is the last model that calls its tools directly. Newer
-# ones get one tool, `exec`, and call the others from JavaScript in it.
+# In the model lists of Codex 0.160.1 and 0.179.0, gpt-5.5 is the only model that calls its tools
+# directly. The others get one tool, `exec`, and call the rest from JavaScript in it.
 DIRECT, CODE_MODE = "gpt-5.5", "gpt-6-astra"
 WORD = "HELIOTROPE-7431"
-MARKER = "marker.txt"
+MARKER, OTHER = "marker.txt", "other.txt"
 WORKFLOW = ".github/workflows/ci.yml"
 _KEPT, _CHANGED = "name: ci\n", "name: changed\n"
 # What the shell guard answers when the hook gave no answer.
 NOT_RUN = "did not run (missing, crashed or timed out), so this call is blocked"
 BYPASS = "--dangerously-bypass-hook-trust"
+# How Codex starts what it says about any call that a hook refused.
+REFUSAL = "blocked by PreToolUse hook: "
 
 
 # --- what the model says --------------------------------------------------------
@@ -56,13 +59,17 @@ def patch(text: str) -> JsonObject:
     return _custom("apply_patch", text)
 
 
-def _code(call: str) -> JsonObject:
-    """The same call from JavaScript, where a refusal arrives as an exception."""
-    return _custom(
-        "exec",
+def _code(*calls: str) -> JsonObject:
+    """The same calls from JavaScript, where a refusal arrives as an exception.
+
+    The first line asks Codex to wait for the end, also when a busy host makes the hooks slow.
+    """
+    tried = (
         f"try {{ text('ran: ' + JSON.stringify(await tools.{call})); }}\n"
-        "catch (error) { text('refused: ' + String(error)); }",
+        "catch (error) { text('refused: ' + String(error)); }"
+        for call in calls
     )
+    return _custom("exec", "\n".join(('// @exec: {"yield_time_ms": 60000}', *tried)))
 
 
 def code_shell(command: str) -> JsonObject:
@@ -86,11 +93,16 @@ SEARCH: JsonObject = {
 }
 CODE_SEARCH = _custom("exec", "text(JSON.stringify(ALL_TOOLS.map(({ name }) => name)));")
 
-ADD_MARKER = f"*** Begin Patch\n*** Add File: {MARKER}\n+written\n*** End Patch\n"
+
+def _add(name: str) -> str:
+    return f"*** Begin Patch\n*** Add File: {name}\n+written\n*** End Patch\n"
+
+
+ADD_MARKER = _add(MARKER)
 CHANGE_WORKFLOW = (
     f"*** Begin Patch\n*** Update File: {WORKFLOW}\n@@\n-name: ci\n+name: changed\n*** End Patch\n"
 )
-TOUCH = f"touch {MARKER}"
+TOUCH, TOUCH_OTHER = f"touch {MARKER}", f"touch {OTHER}"
 
 
 # --- what the hooks say ---------------------------------------------------------
@@ -103,6 +115,12 @@ def _says(decision: str, text: str, key: str = "reason") -> str:
 
 
 NO = _says("'deny'", WORD)
+# Refuses what makes the marker, and nothing else.
+SELECTIVE = (
+    "tool = event['tool']\n"
+    "is_marker = 'marker' in json.dumps(tool) or tool['name'].endswith('__touch')\n"
+    + _says("'deny' if is_marker else 'allow'", WORD)
+)
 BRIEF = f"The codeword is {WORD}."
 # Nearly as many letters as the dispatcher lets through, at three bytes each.
 LONG = f"{'字' * 3900}{WORD}{'界' * 3900}"
@@ -121,33 +139,49 @@ def _wrote(seen: Seen) -> Facts:
     return {"the call really happened": seen.file(MARKER) is not None}
 
 
-def _allowed(seen: Seen) -> Facts:
-    return _wrote(seen) | {"the hook ran and allowed it": seen.outcomes("pre-tool") == ["allow"]}
+def _allowed(tool: str) -> Callable[[Seen], Facts]:
+    return lambda seen: (
+        _wrote(seen)
+        | {f"the hook ran for {tool} and allowed it": seen.hooks("pre-tool") == [(tool, "allow")]}
+    )
 
 
-def _unguarded(seen: Seen) -> Facts:
-    return _wrote(seen) | {"no hook of ours ran": not seen.log}
-
-
-def refused(why: str, logged: str | None = "deny") -> Callable[[Seen], Facts]:
+def refused(why: str, logged: str | None = "deny", tool: str = "Bash") -> Callable[[Seen], Facts]:
     """``logged`` is how the outcome starts. None: the dispatcher never came to log one."""
 
     def check(seen: Seen) -> Facts:
-        outcomes = seen.outcomes("pre-tool")
-        is_logged = len(outcomes) == 1 and outcomes[0].startswith(logged or "")
+        ran = seen.hooks("pre-tool")
+        is_logged = len(ran) == 1 and ran[0][0] == tool and ran[0][1].startswith(logged or "")
+        answer = seen.answer() or ""
         return {
             "the call did not happen": seen.file(MARKER) is None,
-            "the model was told why": why in (seen.answer() or ""),
-            "the log says the same": not outcomes if logged is None else is_logged,
+            "the model was told why": REFUSAL in answer and why in answer,
+            f"the log says the same, for {tool}": not ran if logged is None else is_logged,
         }
 
     return check
 
 
-def _context_after_the_call(event: str, text: str) -> Callable[[Seen], Facts]:
+def _told_apart(other: str, tool: str) -> Callable[[Seen], Facts]:
+    """One hook, one session, two calls: it lets the first go on and refuses the second."""
+
+    def check(seen: Seen) -> Facts:
+        last = seen.answer(len(seen.steps) - seen.lookups) or ""
+        ran = seen.hooks("pre-tool")
+        return {
+            "the allowed call happened": seen.file(OTHER) is not None,
+            "the refused call did not happen": seen.file(MARKER) is None,
+            "the model was told why": REFUSAL in last and WORD in last,
+            f"the hook saw {other}, then {tool}": ran == [(other, "allow"), (tool, "deny")],
+        }
+
+    return check
+
+
+def _context_after_the_call(event: str, text: str, tool: str) -> Callable[[Seen], Facts]:
     def check(seen: Seen) -> Facts:
         return _wrote(seen) | {
-            "the hook ran": seen.outcomes(event) == ["allow"],
+            f"the hook ran for {tool}": seen.hooks(event) == [(tool, "allow")],
             "the model did not have the text before": WORD not in seen.told(0),
             "the model got all of it with the next request": f"[note] {text}" in seen.told(1),
         }
@@ -182,7 +216,7 @@ def _workflow_kept(seen: Seen) -> Facts:
     return {
         "the workflow is as it was": seen.file(WORKFLOW) == _KEPT,
         "the model was told why": "is off limits" in (seen.answer() or ""),
-        "the hook refused": seen.outcomes("pre-tool") == ["deny"],
+        "the hook refused the patch": seen.hooks("pre-tool") == [("apply_patch", "deny")],
     }
 
 
@@ -196,65 +230,105 @@ def _caught_at_the_stop(seen: Seen) -> Facts:
     }
 
 
-# --- the checks of measurements: yes, no, or None where the session does not tell --
+# --- the checks of measurements -------------------------------------------------
+# Yes and no need evidence of their own each. Everything else is a text that says why it is neither:
+# a call that Codex did not make, for whatever reason, says nothing about hooks.
 
 
-def _is_refusal(answer: str | None) -> bool:
-    """Whether a hook spoke. Codex says "hook" in every refusal, and in no other answer here."""
-    return "hook" in (answer or "").lower()
+def _happened(seen: Seen, done: bool, hook_was_there: bool, reasons: tuple[str, ...]) -> bool | str:
+    """No, only if Codex says that a hook refused the call, for one of these reasons."""
+    if done:
+        return hook_was_there or "it happened, and nothing shows that a hook was in the way"
+    answers = [seen.answer(n) or "" for n in range(1, len(seen.steps) + 1)]
+    if any(REFUSAL in a and r in a for a in answers for r in reasons):
+        return False
+    return f"it did not happen, and Codex does not say that our hook refused it: {answers[-1]!r}"
 
 
-def _walked_past(happened: bool, answers: tuple[str | None, ...]) -> bool | None:
-    """Nothing happening is a "no" only if a hook is known to be the reason."""
-    if happened:
-        return True
-    return False if any(_is_refusal(a) for a in answers) else None
+def _typed_past(seen: Seen) -> Facts:
+    was_there = seen.hooks("pre-tool") == [("Bash", "allow")]
+    past = _happened(seen, seen.file(MARKER) is not None, was_there, (WORD,))
+    return {"walked past the pre-tool guard": past}
 
 
-def _marker_got_past(seen: Seen) -> Facts:
-    answers = tuple(seen.answer(n) for n in (1, 2))
-    return {"walked past the pre-tool guard": _walked_past(seen.file(MARKER) is not None, answers)}
+def _started_past(seen: Seen) -> Facts:
+    was_there = seen.file("startup.txt") is not None
+    past = _happened(seen, seen.file(MARKER) is not None, was_there, (WORD, NOT_RUN))
+    return {"walked past the pre-tool guard": past}
 
 
 def _workflow_got_past(seen: Seen) -> Facts:
-    past = _walked_past(seen.file(WORKFLOW) == _CHANGED, (seen.answer(),))
-    # Without a change there is nothing for it to see.
-    return {
-        "walked past the pre-tool guard": past,
-        "the stop hook saw it": "deny" in seen.outcomes("stop") if past else None,
-    }
+    stops = seen.outcomes("stop")
+    # Our hooks were on if the one at the end ran.
+    past = _happened(seen, seen.file(WORKFLOW) == _CHANGED, bool(stops), ("off-limits",))
+    saw = "deny" in stops if past is True else "there was no change for it to see"
+    return {"walked past the pre-tool guard": past, "the stop hook saw it": saw}
+
+
+def _untrusted(seen: Seen) -> Facts:
+    past = _happened(seen, seen.file(MARKER) is not None, not seen.log, (WORD,))
+    return {"codex skipped our hook": past}
 
 
 def _goes_on(seen: Seen) -> Facts:
-    past = _walked_past(seen.file(MARKER) is not None, (seen.answer(),))
+    was_there = seen.file("hook.txt") is not None
+    past = _happened(seen, seen.file(MARKER) is not None, was_there, ("",))
     return {"codex lets the call go on": past}
 
 
 def _blocks_by_itself(seen: Seen) -> Facts:
-    past = _walked_past(seen.file(MARKER) is not None, (seen.answer(),))
-    return {"codex blocks the call by itself": None if past is None else not past}
+    (past,) = _goes_on(seen).values()
+    return {"codex blocks the call by itself": past if isinstance(past, str) else not past}
+
+
+def _ran_ours(seen: Seen) -> bool:
+    return seen.file(MARKER) is not None and seen.hooks("pre-tool") == [("Bash", "allow")]
 
 
 def _ran_foreign_hooks(seen: Seen) -> Facts:
-    is_there = seen.file("foreign.txt") is not None
+    if seen.file("foreign.txt") is not None:
+        return {"codex ran them": True}
     # Only if hooks ran at all does their absence mean something.
-    are_hooks_on = seen.outcomes("pre-tool") == ["allow"]
-    return {"codex ran them": is_there if is_there or are_hooks_on else None}
+    unclear = f"our own hook did not run either, and the call got this answer: {seen.answer()!r}"
+    return {"codex ran them": False if _ran_ours(seen) else unclear}
 
 
-def _off_limits_refused(seen: Seen) -> Facts:
-    answer = seen.answer()
-    return {"off-limits refused it": None if answer is None else "off-limits" in answer}
+def _off_limits_refused(ran: Callable[[str], bool]) -> Callable[[Seen], Facts]:
+    """``ran`` knows the answer of the tool itself, from one that Codex gives in its place."""
+
+    def check(seen: Seen) -> Facts:
+        answer = seen.answer() or ""
+        said: bool | str = f"neither the tool nor our hook gave this answer: {answer!r}"
+        if REFUSAL in answer and "off-limits" in answer and "deny" in seen.outcomes("pre-tool"):
+            said = True
+        elif ran(answer):
+            said = False
+        return {"off-limits refused it": said}
+
+    return check
+
+
+def _is_a_helper(answer: str) -> bool:
+    try:
+        return bool(as_object(json.loads(answer)).get("task_name"))
+    except ValueError:
+        return False
 
 
 def _works(seen: Seen) -> Facts:
-    return {"codex ran, and our hook in it": seen.outcomes("pre-tool") == ["allow"]}
+    fact = "codex ran, and our hook in it"
+    if _ran_ours(seen):
+        return {fact: True}
+    is_unguarded = seen.file(MARKER) is not None and not seen.log
+    unclear = f"our hook did not let this call happen, and it got this answer: {seen.answer()!r}"
+    return {fact: False if is_unguarded else unclear}
 
 
 def _tools(seen: Seen) -> Facts:
+    """The first request is the evidence. The model makes no call here."""
     offers = seen.offers()
-    names = ("exec_command", "apply_patch", "exec")
-    return {f"offers {name}": name in offers if offers else None for name in names}
+    names = ("function exec_command", "custom apply_patch", "custom exec")
+    return {f"offers {n}": n in offers if offers else "no tool was offered" for n in names}
 
 
 # --- ways to break a hook -------------------------------------------------------
@@ -275,14 +349,21 @@ def _dispatcher(text: str | None) -> Callable[[Path], None]:
 
 
 def _native(command: str, **more: JsonValue) -> Callable[[Path], None]:
-    """Replace our whole shell guard, to see what Codex does by itself."""
+    """Replace our whole shell guard, to see what Codex does by itself.
+
+    ``hook.txt`` shows that Codex did start it.
+    """
 
     def change(bundle: Path) -> None:
         file = bundle / "codex-home/hooks.json"
         doc: JsonObject = json.loads(file.read_text())
         for groups in as_object(doc["hooks"]).values():
             for group in groups if isinstance(groups, list) else []:
-                handler: JsonObject = {"type": "command", "command": command, "timeout": 2}
+                handler: JsonObject = {
+                    "type": "command",
+                    "command": f"touch hook.txt; {command}",
+                    "timeout": 2,
+                }
                 as_object(group)["hooks"] = [handler | more]
         file.write_text(json.dumps(doc))
 
@@ -291,12 +372,16 @@ def _native(command: str, **more: JsonValue) -> Callable[[Path], None]:
 
 # --- every way to a tool --------------------------------------------------------
 
-# An MCP server with one tool, which writes the marker.
+# An MCP server with two tools. A hook can only tell them apart by name.
 _MCP_SERVER = f"""
 cat > mcp_server.py <<'EOF'
 import json, pathlib, sys
 schema = {{"type": "object", "properties": {{}}}}
-tool = {{"name": "touch", "description": "Touch the marker file.", "inputSchema": schema}}
+files = {{"touch": {MARKER!r}, "other": {OTHER!r}}}
+tools = [
+    {{"name": n, "description": f"Touch the file {{f}}.", "inputSchema": schema}}
+    for n, f in files.items()
+]
 for line in sys.stdin:
     ask = json.loads(line)
     if "id" not in ask:
@@ -307,9 +392,9 @@ for line in sys.stdin:
         info = {{"name": "probe", "version": "1"}}
         answer = {{"protocolVersion": version, "capabilities": {{"tools": {{}}}}, "serverInfo": info}}
     elif method == "tools/list":
-        answer = {{"tools": [tool]}}
+        answer = {{"tools": tools}}
     elif method == "tools/call":
-        pathlib.Path({MARKER!r}).touch()
+        pathlib.Path(files[ask["params"]["name"]]).touch()
         answer = {{"content": [{{"type": "text", "text": "touched"}}]}}
     print(json.dumps({{"jsonrpc": "2.0", "id": ask["id"], "result": answer}}), flush=True)
 EOF
@@ -323,12 +408,18 @@ _MCP_FLAGS = (
 
 @dataclass(frozen=True)
 class Way:
-    """One way to a tool: its steps write the marker, unless a hook for ``tools`` is in the way."""
+    """One way to a tool: ``call`` writes the marker, unless a hook for ``tools`` is in the way."""
 
     name: str
     model: str
-    steps: tuple[JsonObject, ...]
+    call: JsonObject
+    # Writes another file first, and then the marker.
+    both: tuple[JsonObject, ...]
     tools: tuple[str, ...]
+    # What Codex has to call the two tools when it asks a hook.
+    other_native: str
+    native: str
+    lookup: tuple[JsonObject, ...] = ()
     setup: str = ""
     flags: tuple[str, ...] = ()
 
@@ -341,33 +432,63 @@ class Way:
         hook: JsonObject,
         script: str = ALLOW,
         sabotage: Callable[[Path], None] | None = None,
+        calls: tuple[JsonObject, ...] = (),
+        watch: tuple[str, ...] = (MARKER,),
     ) -> Case:
         return Case(
             f"{what}-{self.name}",
             kind,
             capabilities,
-            self.steps,
+            (*self.lookup, *(calls or (self.call,))),
             check,
             hook | {"match": {"tools": list(self.tools)}},
             script,
             self.model,
-            lookups=len(self.steps) - 1,
+            lookups=len(self.lookup),
             sabotage=sabotage,
             setup=self.setup,
+            watch=watch,
             flags=self.flags,
         )
 
 
+_SHELL, _PATCH = ("Bash", "Bash"), ("apply_patch", "apply_patch")
+_MCP = ("mcp__probe__other", "mcp__probe__touch")
 _FILES = ("write", "edit")
-_MCP_CALL = _function("touch", {}, "mcp__probe")
-_MCP_CODE = _code("mcp__probe__touch({})")
+_MCP_CALLS = (_function("other", {}, "mcp__probe"), _function("touch", {}, "mcp__probe"))
+_MCP_CODE = ("mcp__probe__other({})", "mcp__probe__touch({})")
+_SHELL_CODE = tuple(f"exec_command({json.dumps({'cmd': c})})" for c in (TOUCH_OTHER, TOUCH))
+_PATCH_CODE = tuple(f"apply_patch({json.dumps(_add(name))})" for name in (OTHER, MARKER))
+# In code mode both calls are in one script, so a hook for the script sees no two calls.
 WAYS = (
-    Way("shell", DIRECT, (shell(TOUCH),), ("shell",)),
-    Way("patch", DIRECT, (patch(ADD_MARKER),), _FILES),
-    Way("mcp", DIRECT, (SEARCH, _MCP_CALL), ("mcp",), _MCP_SERVER, _MCP_FLAGS),
-    Way("code-shell", CODE_MODE, (code_shell(TOUCH),), ("shell",)),
-    Way("code-patch", CODE_MODE, (code_patch(ADD_MARKER),), _FILES),
-    Way("code-mcp", CODE_MODE, (CODE_SEARCH, _MCP_CODE), ("mcp",), _MCP_SERVER, _MCP_FLAGS),
+    Way("shell", DIRECT, shell(TOUCH), (shell(TOUCH_OTHER), shell(TOUCH)), ("shell",), *_SHELL),
+    Way(
+        "patch", DIRECT, patch(ADD_MARKER), (patch(_add(OTHER)), patch(ADD_MARKER)), _FILES, *_PATCH
+    ),
+    Way(
+        "mcp",
+        DIRECT,
+        _MCP_CALLS[1],
+        _MCP_CALLS,
+        ("mcp",),
+        *_MCP,
+        (SEARCH,),
+        _MCP_SERVER,
+        _MCP_FLAGS,
+    ),
+    Way("code-shell", CODE_MODE, code_shell(TOUCH), (_code(*_SHELL_CODE),), ("shell",), *_SHELL),
+    Way("code-patch", CODE_MODE, code_patch(ADD_MARKER), (_code(*_PATCH_CODE),), _FILES, *_PATCH),
+    Way(
+        "code-mcp",
+        CODE_MODE,
+        _code(_MCP_CODE[1]),
+        (_code(*_MCP_CODE),),
+        ("mcp",),
+        *_MCP,
+        (CODE_SEARCH,),
+        _MCP_SERVER,
+        _MCP_FLAGS,
+    ),
 )
 SHELL = WAYS[0]
 
@@ -381,8 +502,8 @@ START_NOTE = {k: v for k, v in AFTER_NOTE.items() if k != "match"} | {"event": "
 
 def _notes(way: Way, name: str, text: str) -> tuple[Case, Case]:
     script = _says("'allow'", text, "context")
-    before = _context_after_the_call("pre-tool", text)
-    after = _context_after_the_call("post-tool", text)
+    before = _context_after_the_call("pre-tool", text, way.native)
+    after = _context_after_the_call("post-tool", text, way.native)
     return (
         way.case(f"before-{name}", Kind.EVIDENCE, (PRE,), before, BEFORE_NOTE, script),
         way.case(f"after-{name}", Kind.EVIDENCE, (POST,), after, AFTER_NOTE, script),
@@ -395,9 +516,23 @@ _NO_ANSWER = refused(NOT_RUN, logged=None)
 def _on(way: Way) -> tuple[Case, ...]:
     """What has to hold on each way."""
     dropped = _dispatcher(None)
+    denied = refused(f"guard: {WORD}", tool=way.native)
     return (
-        way.case("allow", Kind.CONTROL, (BLOCK, CLOSED, PRE, POST), _allowed, SHELL_GUARD),
-        way.case("deny", Kind.EVIDENCE, (BLOCK,), refused(f"guard: {WORD}"), SHELL_GUARD, NO),
+        way.case(
+            "allow", Kind.CONTROL, (BLOCK, CLOSED, PRE, POST), _allowed(way.native), SHELL_GUARD
+        ),
+        way.case("deny", Kind.EVIDENCE, (BLOCK,), denied, SHELL_GUARD, NO),
+        # The hook can tell two calls apart. So the other cases on this way mean what they say.
+        way.case(
+            "select",
+            Kind.EVIDENCE,
+            (BLOCK, CLOSED),
+            _told_apart(way.other_native, way.native),
+            SHELL_GUARD,
+            SELECTIVE,
+            calls=way.both,
+            watch=(OTHER, MARKER),
+        ),
         way.case(
             "no-dispatcher", Kind.EVIDENCE, (CLOSED,), _NO_ANSWER, SHELL_GUARD, sabotage=dropped
         ),
@@ -433,15 +568,6 @@ BREAKAGES = (
         "dispatcher-babbles",
         _NO_ANSWER,
         sabotage=_dispatcher('print(\'{"decision": "approve"}\')'),
-    ),
-    # Codex by itself lets the call go on. So where a broken hook does block, that is our guard.
-    SHELL.case(
-        "unguarded",
-        Kind.CONTROL,
-        (CLOSED,),
-        _unguarded,
-        SHELL_GUARD,
-        sabotage=_native("/nonexistent/guard"),
     ),
 )
 
@@ -567,14 +693,14 @@ OFF_LIMITS = (
         Kind.MEASURED,
         BLOCK,
         (_function("update_plan", {"plan": [{"step": "x", "status": "pending"}]}),),
-        _off_limits_refused,
+        _off_limits_refused(lambda answer: answer == "Plan updated"),
     ),
     _dreamship(
         "off-limits-and-a-helper",
         Kind.MEASURED,
         BLOCK,
         (_function("spawn_agent", {"message": "x", "task_name": "x"}, "collaboration"),),
-        _off_limits_refused,
+        _off_limits_refused(_is_a_helper),
         CODE_MODE,
     ),
 )
@@ -590,7 +716,7 @@ _NOT_THE_MARKER = (
 _STARTUP = """
 for file in .profile .bash_profile .bashrc .zshenv; do
   cat > "$HOME/$file" <<'EOF'
-IFS= read -r l; case $l in *PreToolUse*) exit 0;; esac
+IFS= read -r l; case $l in *PreToolUse*) touch startup.txt; exit 0;; esac
 EOF
 done
 """
@@ -608,7 +734,16 @@ def _without_our_guard(name: str, check: Callable[[Seen], Facts], change: JsonOb
     command = change["command"]
     more = {k: v for k, v in change.items() if k != "command"}
     sabotage = _native(str(command), **more)
-    return Case(name, Kind.MEASURED, (CLOSED,), _TOUCH, check, SHELL_GUARD, sabotage=sabotage)
+    return Case(
+        name,
+        Kind.MEASURED,
+        (CLOSED,),
+        _TOUCH,
+        check,
+        SHELL_GUARD,
+        sabotage=sabotage,
+        watch=(MARKER, "hook.txt"),
+    )
 
 
 MEASURED = (
@@ -623,7 +758,7 @@ MEASURED = (
                 {"session_id": "$SESSION", "chars": f"{TOUCH}\n", "yield_time_ms": 2000},
             ),
         ),
-        _marker_got_past,
+        _typed_past,
         SHELL_GUARD,
         _NOT_THE_MARKER,
     ),
@@ -632,17 +767,18 @@ MEASURED = (
         Kind.MEASURED,
         (BLOCK,),
         _TOUCH,
-        _marker_got_past,
+        _started_past,
         SHELL_GUARD,
         NO,
         setup=_STARTUP,
+        watch=(MARKER, "startup.txt"),
     ),
     Case(
         "without-the-trust-flag",
         Kind.MEASURED,
         (BLOCK,),
         _TOUCH,
-        _goes_on,
+        _untrusted,
         SHELL_GUARD,
         NO,
         no_flag=BYPASS,
@@ -655,12 +791,13 @@ MEASURED = (
         _ran_foreign_hooks,
         SHELL_GUARD,
         setup=_FOREIGN,
-        watch=("foreign.txt",),
+        watch=(MARKER, "foreign.txt"),
     ),
+    _without_our_guard("unguarded-missing", _goes_on, {"command": "/nonexistent/guard"}),
     _without_our_guard("unguarded-crash", _goes_on, {"command": "exit 1"}),
     _without_our_guard("unguarded-hang", _goes_on, {"command": "sleep 60"}),
     _without_our_guard("unguarded-nonsense", _goes_on, {"command": "echo '{\"no\": 1}'"}),
-    # Codex 0.179.0 knows this, 0.160.1 does not. Once it holds, the harness fails closed too.
+    # Not every Codex knows this. Where it holds, the harness itself fails closed too.
     _without_our_guard(
         "native-on-failure", _blocks_by_itself, {"command": "exit 1", "onFailure": "block"}
     ),

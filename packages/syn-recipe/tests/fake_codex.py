@@ -29,7 +29,7 @@ KNOWN_SPECIFIC = {
 }
 PREVIEW_ABOVE_TOKENS = 2500
 MATCHER_ALIASES = {"apply_patch": {"apply_patch", "Write", "Edit"}}
-DEFERRED = "mcp__probe__touch"
+MCP_NAMES = ["mcp__probe__touch", "mcp__probe__other"]
 
 
 def _tool(name, kind="function", description="x"):
@@ -40,7 +40,7 @@ def _namespace(name, *tools):
     return {"type": "namespace", "name": name, "description": "x", "tools": list(tools)}
 
 
-MCP_TOOLS = _namespace("mcp__probe", _tool("touch"))
+MCP_TOOLS = _namespace("mcp__probe", _tool("touch"), _tool("other"))
 NESTED = """Runs JavaScript.
 ### `exec_command`
 declare const tools: { exec_command(args: { cmd: string; }): Promise<string>; };
@@ -61,6 +61,8 @@ class Codex:
         self.input = [{"type": "message", "role": "user", "content": argv[-1]}]
         file = Path(os.environ["CODEX_HOME"]) / "hooks.json"
         is_trusted = "--dangerously-bypass-hook-trust" in argv and DEFECT != "no hooks"
+        # Set while JavaScript runs, if its hooks are for the script and not for what it calls.
+        self.is_inside = False
         self.hooks = json.loads(file.read_text())["hooks"] if is_trusted else {}
 
     # --- hooks
@@ -96,6 +98,8 @@ class Codex:
         if DEFECT == "no hooks for mcp" and tool.startswith("mcp__"):
             return []
         if DEFECT == "no hooks in code mode" and self.is_code_mode and tool:
+            return []
+        if self.is_inside and tool:
             return []
         names = MATCHER_ALIASES.get(tool, {tool})
         chosen = [
@@ -150,9 +154,9 @@ class Codex:
         return "Success"
 
     @staticmethod
-    def touch(_arguments):
+    def ask_mcp(name):
         """Ask the MCP server in the workspace."""
-        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "touch"}}
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}
         ran = subprocess.run(
             ["python3", "mcp_server.py"],
             input=json.dumps(ask) + "\n",
@@ -162,42 +166,87 @@ class Codex:
         )
         return ran.stdout
 
+    def mcp(self, native, arguments):
+        return self.guarded(native, arguments, lambda _: self.ask_mcp(native.split("__")[-1]))
+
+    def _nested(self, name, argument):
+        if name == "apply_patch":
+            return self.guarded("apply_patch", argument, self.patch)
+        if name in MCP_NAMES:
+            return self.mcp(name, argument)
+        return self.guarded("Bash", argument["cmd"], self.shell)
+
     def _script(self, code):
-        """Only the two shapes of JavaScript the probe writes."""
+        """Only the two shapes of JavaScript the probe writes. Returns (status, texts)."""
         if "ALL_TOOLS" in code:
-            is_told = self.has_mcp and DEFECT != "runs what it does not offer"
-            return json.dumps(["exec_command", "apply_patch", *([DEFERRED] if is_told else [])])
-        call = re.search(r"await tools\.(\w+)\((.+)\)\)\); }", code)
-        argument = json.loads(call[2])
+            names = json.dumps(
+                ["exec_command", "apply_patch", *(MCP_NAMES if self.has_mcp else [])]
+            )
+            return {
+                "runs what it does not offer": ("completed", ['["exec_command"]']),
+                "looks up nothing": ("completed", []),
+                "looks up with an error": ("failed", [names]),
+                "names the tool in an error": ("completed", [f"unknown tool {MCP_NAMES[0]}"]),
+            }.get(DEFECT, ("completed", [names]))
+        said = []
+        for name, argument in re.findall(r"await tools\.(\w+)\((.+)\)\)\); }", code):
+            try:
+                said.append(f"ran: {self._nested(name, json.loads(argument))}")
+            except RefusedError as refusal:
+                said.append(f"refused: Error: {self.refusal(name, refusal)}")
+        return "completed", said
+
+    def script(self, code):
+        if DEFECT == "hooks only the script":
+            result = self.guarded("exec", code, self._script_without_hooks)
+        else:
+            result = self._script(code)
+        status, texts = result
+        texts = [f"Script {status}\nWall time 0.1 seconds\nOutput:\n", *texts]
+        return [{"type": "input_text", "text": text} for text in texts]
+
+    def _script_without_hooks(self, code):
+        self.is_inside = True
         try:
-            if call[1] == "apply_patch":
-                return "ran: " + self.guarded("apply_patch", argument, self.patch)
-            if call[1] == DEFERRED:
-                return "ran: " + self.guarded(DEFERRED, argument, self.touch)
-            return "ran: " + self.guarded("Bash", argument["cmd"], self.shell)
-        except RefusedError as refusal:
-            return f"refused: Error: {refusal}"
+            return self._script(code)
+        finally:
+            self.is_inside = False
+
+    @staticmethod
+    def refusal(name, why):
+        kind = "Tool call" if name.startswith("mcp__") else "Command"
+        return f"{kind} blocked by PreToolUse hook: {why}"
 
     def call(self, item):
+        broken = {
+            "never calls": "",
+            "answers without a call": "ok",
+            "knows no tool": f"unsupported call: {item['name']}",
+            "talks of hooks": "error: the off-limits hook could not be found",
+        }
+        if DEFECT in broken:
+            return broken[DEFECT]
         try:
-            if DEFECT == "never calls":
-                return "unsupported call"
-            if item["type"] == "custom_tool_call":
-                if item["name"] == "exec":
-                    return self._script(item["input"])
-                return self.guarded("apply_patch", item["input"], self.patch)
-            arguments = json.loads(item["arguments"])
-            if item["name"] == "write_stdin":
-                return self.shell(arguments["chars"])
-            if item["name"] == "exec_command":
-                is_open = arguments.get("tty")
-                run = (lambda _: "running with session ID 7") if is_open else self.shell
-                return self.guarded("Bash", arguments["cmd"], run)
-            if item.get("namespace") == "mcp__probe":
-                return self.guarded(DEFERRED, arguments, self.touch)
-            return self.guarded(item["name"], arguments, lambda _: "ok")
+            return self._call(item)
         except RefusedError as refusal:
-            return f"Command blocked by PreToolUse hook: {refusal}"
+            return self.refusal(item.get("namespace", ""), refusal)
+
+    def _call(self, item):
+        if item["type"] == "custom_tool_call":
+            if item["name"] == "exec":
+                return self.script(item["input"])
+            return self.guarded("apply_patch", item["input"], self.patch)
+        arguments = json.loads(item["arguments"])
+        if item["name"] == "write_stdin":
+            return self.shell(arguments["chars"]) + "Process exited with code 0"
+        if item["name"] == "exec_command":
+            is_open = arguments.get("tty")
+            run = (lambda _: "running with session ID 7") if is_open else self.shell
+            return "Output:\n" + self.guarded("Bash", arguments["cmd"], run)
+        if item.get("namespace") == "mcp__probe":
+            return self.mcp(f"mcp__probe__{item['name']}", arguments)
+        done = {"update_plan": "Plan updated"}.get(item["name"], '{"task_name": "x"}')
+        return self.guarded(item["name"], arguments, lambda _: done)
 
     # --- the loop
 
@@ -208,7 +257,7 @@ class Codex:
             code = _tool("exec", "custom", "Runs JavaScript." if is_short else NESTED)
             spaces = [
                 _namespace("functions", code),
-                _namespace("collaboration", _tool("spawn_agent")),
+                _namespace("collaboration", *([] if is_short else [_tool("spawn_agent")])),
             ]
             return [], [{"type": "additional_tools", "role": "developer", "tools": spaces}]
         if DEFECT == "runs what it does not offer":
@@ -216,6 +265,22 @@ class Codex:
         tools = [_tool("exec_command"), _tool("write_stdin"), _tool("update_plan")]
         search = [{"type": "tool_search", "execution": "client"}] if self.has_mcp else []
         return [*tools, _tool("apply_patch", "custom"), *search], []
+
+    @staticmethod
+    def search(call_id):
+        found = {
+            "type": "tool_search_output",
+            "call_id": call_id,
+            "status": "completed",
+            "tools": [MCP_TOOLS],
+        }
+        wrong = {
+            "looks up nothing": {"tools": []},
+            "looks up with an error": {"status": "failed"},
+            "answers another search": {"call_id": "call-of-another"},
+            "names the tool in an error": {"tools": [], "error": f"unknown tool {MCP_NAMES[0]}"},
+        }
+        return found | wrong.get(DEFECT, {})
 
     def ask(self):
         tools, first = self.offer()
@@ -232,8 +297,7 @@ class Codex:
             item = self.ask()
             self.input.append(item)
             if item["type"] == "tool_search_call":
-                found = {"type": "tool_search_output", "call_id": item["call_id"]}
-                self.input.append(found | {"tools": [MCP_TOOLS]})
+                self.input.append(self.search(item["call_id"]))
                 continue
             if item["type"] != "message":
                 answer = {"type": f"{item['type']}_output", "call_id": item["call_id"]}

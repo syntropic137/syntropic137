@@ -78,7 +78,8 @@ older than the version here, a recipe that requires hooks is refused. The Codex 
 version it found in the image.
 
 For Codex a capability has to hold on every way to a tool that a recipe can guard: the shell,
-`apply_patch` and MCP, each called directly and from code mode. If one way does not hold, the adapter
+`apply_patch` and MCP, each called directly and from code mode. The hook has to be told the tool
+itself, so that it can let one call go on and refuse another. If one way does not hold, the adapter
 has to refuse a recipe that needs it.
 
 What the Codex probe is expected to find was read in the source of Codex 0.160.1 (tag

@@ -4,8 +4,10 @@
 
 Nothing here judges. It prints one line of JSON about the machine, and one about each session as
 soon as that session is over: what the model was sent, what the files look like after, and what the
-hooks logged. So a session that hangs costs nobody else's result. Every step has a deadline, and so
-has the whole run. Standard library only, because the workspace image has nothing else.
+hooks logged. So a session that hangs costs nobody else's result. Every process, the reading of what
+it left and the clean-up have a deadline each. What none of them covers, such as a disk that does not
+answer, the deadline of the whole run ends. Standard library only, because the workspace image has
+nothing else.
 
 The model speaks the part of the OpenAI Responses API that Codex reads: one POST per step, answered
 with server-sent events. What it answers is in the plan. Like a real model it can only call what it
@@ -19,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -31,6 +34,8 @@ MAX_TEXT = 4000
 MAX_FILE = 1_000_000
 # How long a killed process may take to be gone.
 KILLED_S = 5
+# How long it may take to read what a session left, and to remove it.
+READ_S = REMOVE_S = 5
 _CALLS = {"function_call": "function", "custom_tool_call": "custom"}
 
 
@@ -46,42 +51,75 @@ def _flat(tools, namespace=""):
             yield tool.get("type"), "" if namespace == "functions" else namespace, tool
 
 
-def _offered(body):
-    """Tools stand in the request, or in an item of its input, or in what a search found."""
-    items = [
-        i for i in body["input"] if i.get("type") in ("additional_tools", "tool_search_output")
-    ]
-    return [found for part in (body, *items) for found in _flat(part.get("tools"))]
+def _full_name(kind, space, name):
+    return f"{kind} {space}.{name}" if space else f"{kind} {name}"
 
 
-def _looked_up(body, steps):
-    """What JavaScript of ours found in ``ALL_TOOLS``, where Codex lists what else there is."""
-    asked = {s.get("call_id") for s in steps if "ALL_TOOLS" in s.get("input", "")}
-    told = [i.get("output") for i in body["input"] if i.get("call_id") in asked]
-    return set(re.findall(r"[\w$]+", json.dumps([t for t in told if t is not None])))
+def _found(body, asked):
+    """Tools from searches that the model made, that succeeded, and that Codex answered."""
+    ids = {step["call_id"] for step in asked if step["type"] == "tool_search_call"}
+    for item in body["input"]:
+        is_ours = item.get("type") == "tool_search_output" and item.get("call_id") in ids
+        if is_ours and item.get("status") == "completed":
+            yield from _flat(item.get("tools"))
 
 
-def missing(step, body, steps):
+def offered(body, asked):
+    """Tools stand in the request, or in an item of its input, or in what a search found.
+
+    ``asked`` are the calls the model has made before this request.
+    """
+    items = [i for i in body["input"] if i.get("type") == "additional_tools"]
+    listed = [tool for part in (body, *items) for tool in _flat(part.get("tools"))]
+    return [*listed, *_found(body, asked)]
+
+
+def declared(tool):
+    """The tools that JavaScript can call, from the description of the tool that runs it."""
+    return re.findall(r"declare const tools: \{ ([\w$]+)\(", tool.get("description") or "")
+
+
+def _looked_up(body, asked):
+    """The names that JavaScript of ours read from ``ALL_TOOLS`` and printed as a JSON list.
+
+    Codex answers with a list of texts: its own first, which says how the script ended, then ours.
+    """
+    ids = {s["call_id"] for s in asked if "ALL_TOOLS" in s.get("input", "")}
+    names = set()
+    for item in body["input"]:
+        if item.get("type") != "custom_tool_call_output" or item.get("call_id") not in ids:
+            continue
+        output = item.get("output")
+        parts = output if isinstance(output, list) else []
+        texts = [p.get("text") for p in parts if p.get("type") == "input_text"]
+        if len(texts) != 2 or not texts[0].startswith("Script completed\n"):
+            continue
+        with suppress(ValueError):
+            found = json.loads(texts[1])
+            if isinstance(found, list):
+                names.update(name for name in found if isinstance(name, str))
+    return names
+
+
+def missing(step, body, asked):
     """What this step calls that this request does not offer. None: it may be sent."""
     if step["type"] == "message":
         return None
-    offered = _offered(body)
-    names = sorted(f"{kind} {space}.{t.get('name', '')}" for kind, space, t in offered)
+    tools = offered(body, asked)
+    names = sorted(_full_name(kind, space, t.get("name", "")) for kind, space, t in tools)
     if step["type"] == "tool_search_call":
-        is_there = any(kind == "tool_search" for kind, _, _ in offered)
+        is_there = any(kind == "tool_search" for kind, _, _ in tools)
         return None if is_there else f"tool_search, of {names}"
     wanted = (_CALLS[step["type"]], step.get("namespace", ""), step["name"])
-    found = [t for kind, space, t in offered if (kind, space, t.get("name")) == wanted]
+    found = [t for kind, space, t in tools if (kind, space, t.get("name")) == wanted]
     if not found:
-        return "{} {}.{}, of {}".format(*wanted, names)
+        return f"{_full_name(*wanted)}, of {names}"
     if step["name"] != "exec":
         return None
-    # Tools inside JavaScript are declared in the description of the tool that runs it.
-    described = found[0].get("description", "")
+    nested = {*declared(found[0]), *_looked_up(body, asked)}
     for name in re.findall(r"await tools\.([\w$]+)\(", step["input"]):
-        is_declared = f"declare const tools: {{ {name}(" in described
-        if not is_declared and name not in _looked_up(body, steps):
-            return f"tools.{name} in exec, described as: {described[-MAX_TEXT:]}"
+        if name not in nested:
+            return f"tools.{name} in exec, of {sorted(nested)}"
     return None
 
 
@@ -100,10 +138,13 @@ class Model:
         with self.lock:
             number = len(self.requests)
             heard = [i for i in body["input"] if i.get("type") != "additional_tools"]
-            tools = [t.get("name") or kind for kind, _, t in _offered(body)]
-            self.requests.append({"input": heard, "tools": tools})
+            asked = self.steps[:number]
+            tools = offered(body, asked)
+            names = [_full_name(kind, space, t.get("name", "")) for kind, space, t in tools]
+            nested = [name for _, _, t in tools for name in declared(t)]
+            self.requests.append({"input": heard, "offers": names, "declares": nested})
             item = self.steps[number] if number < len(self.steps) else None
-            if item and not self.trouble and (what := missing(item, body, self.steps)):
+            if item and not self.trouble and (what := missing(item, body, asked)):
                 self.trouble = f"the model was not offered {what}"
             if self.trouble:
                 item = None
@@ -175,11 +216,24 @@ def _kill(process):
 
 
 def _read(path):
+    """The start of a file. Not of a pipe or a device, which may have no end, or never open."""
     try:
-        with path.open(errors="replace") as file:
-            return file.read(MAX_FILE)
+        file = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return None
+    with os.fdopen(file, errors="replace") as text:
+        return text.read(MAX_FILE) if stat.S_ISREG(os.fstat(file).st_mode) else None
+
+
+def within(seconds, what, do):
+    """``do()``, or an error after that time. A thread that hangs is left behind."""
+    done = []
+    thread = threading.Thread(target=lambda: done.append(do()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not done:
+        raise TimeoutError(f"{what} failed, or had not ended after {seconds} s")
+    return done[0]
 
 
 def run(argv, place, seconds, **more):
@@ -235,16 +289,25 @@ def session(case, plan):
         code, out, err = run(argv, place, plan["seconds"], cwd=workspace, env=env)
     if code is None:
         trouble = f"codex had not ended after {plan['seconds']} s"
-    return {
+    seen = {
         "name": case["name"],
         "trouble": model.trouble or trouble,
         "exit": code,
         "stdout": out[-MAX_TEXT:],
         "stderr": err[-MAX_TEXT:],
-        "files": {name: _read(workspace / name) for name in case["watch"]},
-        "log": _read(place / "state/hooks.jsonl") or "",
+        "files": {},
+        "log": "",
         "requests": model.requests,
     }
+
+    def left():
+        files = {name: _read(workspace / name) for name in case["watch"]}
+        return {"files": files, "log": _read(place / "state/hooks.jsonl") or ""}
+
+    try:
+        return seen | within(READ_S, "reading what the session left", left)
+    except TimeoutError as err:
+        return seen | {"trouble": seen["trouble"] or str(err)}
 
 
 def attempt(case, plan):
@@ -255,9 +318,14 @@ def attempt(case, plan):
         said = f"the probe itself failed: {type(err).__name__}: {err}"
         nothing = {"exit": None, "stdout": "", "stderr": "", "files": {}, "log": "", "requests": []}
         return {"name": case["name"], "trouble": said, **nothing}
-    finally:
-        # The workspace is in memory, and every session leaves a CODEX_HOME behind.
-        shutil.rmtree(case["place"], ignore_errors=True)
+
+
+def finish(case, plan):
+    """The result first: nothing that goes wrong in the clean-up may cost it."""
+    tell(attempt(case, plan))
+    # The workspace is in memory, and every session leaves a CODEX_HOME behind.
+    with suppress(TimeoutError):
+        within(REMOVE_S, "removing it", lambda: shutil.rmtree(case["place"], ignore_errors=True))
 
 
 # --- the whole run --------------------------------------------------------------
@@ -302,7 +370,7 @@ def main():
     tell(machine(plan))
     with ThreadPoolExecutor(plan["jobs"]) as pool:
         for case in plan["cases"]:
-            pool.submit(lambda c=case: tell(attempt(c, plan)))
+            pool.submit(finish, case, plan)
 
 
 if __name__ == "__main__":

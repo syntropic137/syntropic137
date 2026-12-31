@@ -14,14 +14,18 @@ Three kinds of case:
   printed as yes, no or inconclusive, and never fails.
 
 A session in which anything went wrong proves nothing: its evidence fails, its measurements are
-inconclusive, and what went wrong is printed.
+inconclusive, and what went wrong is printed. The same goes for a run: on a machine where the hooks
+of a recipe may not count, no capability holds.
+
+Nothing here asks for a version of Codex. What a version can do shows in what holds.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -45,8 +49,14 @@ if TYPE_CHECKING:
 DREAMSHIP = Path(__file__).parents[3] / "recipes/dreamship-implement"
 # For what a case does before Codex starts, and for `codex --version`.
 SETUP_S = 15
-# To end a session and read what it left.
-_TEARDOWN_S = 10
+# To end a session, read what it left and remove that: 5 s each in the driver, and some to spare.
+_TEARDOWN_S = 20
+# Which item answers which.
+_ANSWERS = {
+    "function_call": "function_call_output",
+    "custom_tool_call": "custom_tool_call_output",
+    "tool_search_call": "tool_search_output",
+}
 
 
 class Kind(StrEnum):
@@ -62,6 +72,8 @@ class Seen:
     name: str
     # Why the session proves nothing, if the driver could tell.
     trouble: str
+    # What the model was to say.
+    steps: tuple[JsonObject, ...] = ()
     lookups: int = 0
     exit: int | None = None
     stdout: str = ""
@@ -74,12 +86,15 @@ class Seen:
         return dict(self.files).get(name)
 
     def answer(self, call: int = 1) -> str | None:
-        """What Codex told the model about its call. None: it never answered."""
+        """What Codex told the model about its call. None: it never did, or it said nothing."""
+        number = call + self.lookups
+        if number > len(self.steps):
+            return None
+        wanted = _ANSWERS.get(as_text(self.steps[number - 1]["type"]))
         for request in self.requests:
             for item in self._items(request):
-                is_answer = as_text(item.get("type")).endswith("_output")
-                if is_answer and item.get("call_id") == f"call-{call + self.lookups}":
-                    return json.dumps(item.get("output", item.get("tools")), ensure_ascii=False)
+                if item.get("type") == wanted and item.get("call_id") == f"call-{number}":
+                    return _said_in(item) or None
         return None
 
     def told(self, request: int) -> str:
@@ -91,19 +106,26 @@ class Seen:
         return json.dumps(mine, ensure_ascii=False)
 
     def offers(self) -> tuple[str, ...]:
-        return as_texts(self.requests[0].get("tools")) if self.requests else ()
+        """Type, namespace and name of each tool in the first request."""
+        return as_texts(self.requests[0].get("offers")) if self.requests else ()
 
-    def outcomes(self, event: str) -> list[str]:
-        """What the hooks for this event logged. A line nobody can read is an outcome too."""
-        found: list[str] = []
+    def hooks(self, event: str) -> list[tuple[str, str]]:
+        """(tool, outcome) of each hook that ran for this event, as our dispatcher logged it.
+
+        The tool is what Codex called it. A line nobody can read is an outcome too.
+        """
+        found: list[tuple[str, str]] = []
         for line in self.log.splitlines():
             try:
                 record = as_object(json.loads(line))
             except ValueError:
                 record = {"event": event, "outcome": f"unreadable: {line}"}
             if record.get("event") == event:
-                found.append(as_text(record.get("outcome")))
+                found.append((as_text(record.get("tool")), as_text(record.get("outcome"))))
         return found
+
+    def outcomes(self, event: str) -> list[str]:
+        return [outcome for _, outcome in self.hooks(event)]
 
     @staticmethod
     def _items(request: JsonObject) -> list[JsonObject]:
@@ -111,8 +133,17 @@ class Seen:
         return [as_object(i) for i in items] if isinstance(items, list) else []
 
 
-# Statements about a session, and whether each is true. None: the session does not tell.
-type Facts = dict[str, bool | None]
+def _said_in(item: JsonObject) -> str:
+    """An answer is a text, a list of texts, or the tools a search found."""
+    output = item.get("output")
+    if isinstance(output, list):
+        parts = [as_object(p) for p in output]
+        return "\n".join(as_text(p.get("text")) for p in parts if p.get("type") == "input_text")
+    return as_text(output) or (json.dumps(item["tools"]) if item.get("tools") else "")
+
+
+# Statements about a session, and whether each is true. A text: why the session does not tell.
+type Facts = dict[str, bool | str]
 
 
 @dataclass(frozen=True)
@@ -254,26 +285,28 @@ class Result:
 
     @property
     def holds(self) -> bool:
-        return not self.trouble and all(self.facts.values())
+        return not self.trouble and all(is_true is True for is_true in self.facts.values())
 
     def said(self) -> JsonObject:
-        words = {True: "yes", False: "no", None: "inconclusive"}
-        saw: JsonObject = {f: words[None if self.trouble else t] for f, t in self.facts.items()}
-        return {"saw": saw} | ({"why": self.trouble} if self.trouble else {})
+        words = {True: "yes", False: "no"}
+        saw: JsonObject = {
+            fact: "inconclusive" if self.trouble or isinstance(is_true, str) else words[is_true]
+            for fact, is_true in self.facts.items()
+        }
+        unclear = [is_true for is_true in self.facts.values() if isinstance(is_true, str)]
+        why = self.trouble or "; ".join(dict.fromkeys(unclear))
+        return {"saw": saw} | ({"why": why[:_MOST_WHY]} if why else {})
 
     def explain(self) -> str:
-        wrong = "; ".join(fact for fact, is_true in self.facts.items() if not is_true)
+        """What is wrong. The evidence is in the group with this name in the log."""
+        wrong = "; ".join(fact for fact, is_true in self.facts.items() if is_true is not True)
         about = ", ".join(self.case.capabilities)
-        saw = asdict(self.seen) | {"requests": [r.get("input") for r in self.seen.requests][-1:]}
-        text = json.dumps(saw, ensure_ascii=False, indent=2)
-        trouble = f"INCONCLUSIVE: {self.trouble}. " if self.trouble else ""
-        head = f"{about}: {self.case.kind} {self.case.name} failed. {trouble}NOT TRUE: {wrong}"
-        # The start of a request is Codex's own long instructions. What matters is at the end.
-        return f"{head}\n{_ends(text)}"
+        trouble = f"INCONCLUSIVE: {self.trouble[:_MOST_WHY]}. " if self.trouble else ""
+        return f"{about}: {self.case.kind} {self.case.name} failed. {trouble}NOT TRUE: {wrong}"
 
 
-def _ends(text: str, most: int = 6000) -> str:
-    return text if len(text) <= most else f"{text[: most // 3]}\n[...]\n{text[-most * 2 // 3 :]}"
+# Of a reason, in letters. All of it is in the log.
+_MOST_WHY = 1000
 
 
 @dataclass(frozen=True)
@@ -292,24 +325,46 @@ class Report:
             r for r in self.results if capability in r.case.capabilities and r.case.kind in kinds
         ]
 
+    @property
+    def invalid(self) -> list[str]:
+        """Why this run says nothing about the hooks of a recipe, whatever its sessions showed."""
+        reasons = [self.trouble[:_MOST_WHY]] if self.trouble else []
+        if not re.fullmatch(r"\d+\.\d+\.\d+\S*", self.codex):
+            reasons.append("nobody knows which Codex ran")
+        if self.uid == 0:
+            reasons.append("it ran as root, or nobody knows as whom")
+        if self.policy:
+            reasons.append(
+                f"this machine has settings for every Codex session: {', '.join(self.policy)}. "
+                "With allow_managed_hooks_only in requirements.toml Codex drops the hooks of a "
+                "recipe, and then no recipe that requires hooks can run here. That is the owner's "
+                "decision: do not change it or go around it"
+            )
+        return reasons
+
     def holds(self, capability: Capability) -> bool:
+        if self.invalid:
+            return False
         evidence = self.about(capability, Kind.EVIDENCE)
         needed = self.about(capability, Kind.EVIDENCE, Kind.CONTROL)
         return bool(evidence) and all(r.holds for r in needed)
 
     def lines(self) -> list[str]:
         """One line of JSON per capability, then one per measurement."""
+        run: JsonObject = {"codex": self.codex, "valid_run": not self.invalid}
+        if self.invalid:
+            run["invalid_because"] = list(self.invalid)
         capabilities = [
             {
                 "capability": c.value,
-                "codex": self.codex,
+                **run,
                 "holds": self.holds(c),
                 "cases": {r.case.name: r.holds for r in self.about(c, Kind.EVIDENCE, Kind.CONTROL)},
             }
             for c in Capability
         ]
         measured = [
-            {"measured": r.case.name, "codex": self.codex, **r.said()}
+            {"measured": r.case.name, **run, **r.said()}
             for r in self.results
             if r.case.kind is Kind.MEASURED
         ]
@@ -317,17 +372,8 @@ class Report:
 
     def failures(self) -> list[str]:
         failed = [r for r in self.results if r.case.kind is not Kind.MEASURED and not r.holds]
-        run = [f"the run as a whole: {self.trouble}"] if self.trouble else []
-        return run + self._policy_failure() + [r.explain() for r in failed]
-
-    def _policy_failure(self) -> list[str]:
-        if not self.policy:
-            return []
-        return [
-            f"this machine has settings for every Codex session: {', '.join(self.policy)}. With "
-            "allow_managed_hooks_only in requirements.toml Codex drops the hooks of a recipe, and "
-            "then no recipe that requires hooks can run here. That is the owner's decision: do "
-            "not change it or go around it. Read it before you trust anything below."
+        return [f"the run as a whole: {why}" for why in self.invalid] + [
+            r.explain() for r in failed
         ]
 
 
@@ -337,6 +383,7 @@ def _seen(raw: JsonObject, case: Case) -> Seen:
     return Seen(
         name=case.name,
         trouble=as_text(raw["trouble"]),
+        steps=case.steps,
         lookups=case.lookups,
         exit=code if isinstance(code, int) else None,
         stdout=as_text(raw["stdout"]),
