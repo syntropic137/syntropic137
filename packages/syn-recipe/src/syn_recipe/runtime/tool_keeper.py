@@ -7,8 +7,9 @@ A process can leave its group and its session, but on Linux it cannot leave the 
 orphans. That is this program, and it has nothing else to do. So once it has no child any more, no
 process of the tool is left. No other system offers this, and there it says that it does not know.
 
-It writes one line for each step: ``started PID`` or ``failed WHY``, ``code N TIME``, and at the end
-``ended``, ``left`` (somebody is still there) or ``unknown``.
+**Its exit status is the proof** of how it went, because only the kernel tells it to whoever started
+us. The pipe is no proof: the tool is the same user, and could write to it. Its lines are ``tool PID``,
+sent before any code of the tool runs, then ``started`` or ``failed WHY``, and ``code N TIME``.
 """
 
 import contextlib
@@ -24,6 +25,15 @@ from types import FrameType
 
 PR_SET_CHILD_SUBREAPER = 36
 END_LIMIT_S = 10
+
+# Only with ALL_ENDED did we see the tool end without being interrupted, and nobody is left. Python
+# itself uses 1 and 2.
+ALL_ENDED, INTERRUPTED, SOMEBODY_LEFT, CANNOT_KNOW, NOT_STARTED = 0, 3, 4, 5, 6
+_STOP = {signal.SIGTERM}
+
+
+class InterruptedKeeperError(BaseException):
+    """We were told to stop."""
 
 
 def adopt_orphans() -> bool:
@@ -77,10 +87,12 @@ def wait_for(tool: int) -> int:
 
 
 def stop(_number: int, _frame: FrameType | None) -> None:
-    raise SystemExit
+    # Once is enough. What follows must not be interrupted.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise InterruptedKeeperError
 
 
-def main() -> None:
+def main() -> int:
     pipe = int(sys.argv[1])
 
     def say(line: str) -> None:
@@ -91,30 +103,46 @@ def main() -> None:
     asked = json.load(sys.stdin)
     is_adopting = adopt_orphans()
     signal.signal(signal.SIGTERM, stop)
+    # Until we know the tool, nothing may stop us, or nobody would end it.
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP)
+
+    def introduce() -> None:
+        """In the new process, before it becomes the tool."""
+        say(f"tool {os.getpid()}")
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
     try:
         tool = subprocess.Popen(
-            asked["argv"], env=asked["env"], stdin=subprocess.DEVNULL, start_new_session=True
+            asked["argv"],
+            env=asked["env"],
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            preexec_fn=introduce,
         )
     except OSError as err:
         say(f"failed {json.dumps(str(err))}")
-        return
+        return NOT_STARTED
+    say("started")
+    has_seen_it_end = False
     try:
-        say(f"started {tool.pid}")
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
         tool.returncode = wait_for(tool.pid)
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP)
+        has_seen_it_end = True
+    except InterruptedKeeperError:
+        pass
+    if has_seen_it_end:
         say(f"code {tool.returncode} {time.monotonic()!r}")
-    finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        # macOS says "not permitted" of a group that has only just ended.
-        with contextlib.suppress(OSError):
-            os.killpg(tool.pid, signal.SIGKILL)
-        if not is_adopting:
-            say("unknown")
-        elif end_all():
-            say("ended")
-        else:
-            say("left")
-            raise SystemExit(1)
+    # macOS says "not permitted" of a group that has only just ended.
+    with contextlib.suppress(OSError):
+        os.killpg(tool.pid, signal.SIGKILL)
+    is_empty = is_adopting and end_all()
+    if not has_seen_it_end:
+        return INTERRUPTED
+    if not is_adopting:
+        return CANNOT_KNOW
+    return ALL_ENDED if is_empty else SOMEBODY_LEFT
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

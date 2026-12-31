@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from test_job_tools import Setup
-from test_tool_files import IS_LINUX, NOBODY_KNOWS, PNG, Studio, _refused
+from test_tool_files import IS_LINUX, PNG, Studio, _refused
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -17,9 +17,11 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize("how", [0, 9, 15])
 def test_a_tool_cannot_speak_for_its_keeper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: int
 ) -> None:
+    """It writes what the keeper would, and leaves it alone, kills it or tells it to stop."""
     (tmp_path / "control").mkdir()
     monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
     studio = Studio(Setup(tmp_path))
@@ -27,9 +29,10 @@ def test_a_tool_cannot_speak_for_its_keeper(
         f"(place / 'a.png').write_bytes({PNG!r}); keeper = f'/proc/{{os.getppid()}}/fd'\n"
         "for fd in os.listdir(keeper):\n"
         "    if os.readlink(f'{keeper}/{fd}').startswith('pipe:'):\n"
-        "        open(f'{keeper}/{fd}', 'w').write('code 0 0\\nended\\n')\n"
-        "os.kill(os.getppid(), 9); time.sleep(5)"
+        "        open(f'{keeper}/{fd}', 'w').write(f'code 0 {time.monotonic()!r}\\n')\n"
+        f"os.kill(os.getppid(), {how}); time.sleep(3); (control / 'done').touch()"
     )
-    # The false code was believed, or this shows nothing.
-    assert "stdout was not one valid JSON object" in str(said["detail"])
-    assert _refused(said) == NOBODY_KNOWS
+    assert (said["outcome"], said["detail"]) == ("unknown", "nobody saw how it ended")
+    assert _refused(said) == "the tool was stopped before it had ended"
+    # Without a signal it could finish. Otherwise it was ended.
+    assert (tmp_path / "control/done").exists() == (how == 0)

@@ -146,8 +146,10 @@ such an operation, and do not run it and lose the files. The eval runner does so
 the delivery, and it can leave the group and the session of the tool. So a tool that may return files
 is started by a small program, the keeper (`runtime/tool_keeper.py`). On Linux the keeper adopts every
 orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills what is left until it
-has no child any more. Only if it says so, and has itself ended as it should, does the broker take
-files. **On any other system nobody can say this, so no files are returned there, and the outcome
+has no child any more. **Proof of this is only the keeper's own exit status, which the kernel gives the
+broker.** What comes through the pipe between them is no proof, because the tool could write there: it
+only tells the exit code and the time, and with anything unexpected in it there is no verdict. The
+broker waits until the keeper goes by itself. If it has to stop it, there are no files. **On any other system nobody can say this, so no files are returned there, and the outcome
 says why.** A tool that returns no files is started as before. The keeper also says when the tool ended.
 Only that counts for the timeout, and not when the broker came to look.
 
@@ -157,7 +159,8 @@ without a name, and compares the digest of that. If the kept file has changed, t
 
 **A disk that fills up before the check.** The broker looks at the directory twice a second while the
 tool runs. At 128 MiB or 1000 entries it stops the tool, and the outcome is `unknown`. This does not
-cover what a tool writes elsewhere, or a file that it deleted and still writes to.
+cover what a tool writes elsewhere, or a file that it deleted and still writes to. A directory of a
+call that cannot be deleted afterwards does not count for the limit of the job either.
 
 **Record.** The files stay in the job's directory as `files/<sha256>`. The result and the call record
 have the same outcome, with `name`, `type`, `size` and `sha256` of each file. So a reviewer sees what
