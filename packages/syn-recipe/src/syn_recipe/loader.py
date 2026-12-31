@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from syn_recipe import visual
 from syn_recipe.manifest import HookManifest, ToolManifest
+from syn_recipe.visual import VisualCheck
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +35,8 @@ class RecipeExtensions:
     root: Path
     hooks: HookManifest | None
     tools: tuple[Tool, ...]
+    # Which changes somebody has to look at. None if the recipe does not say.
+    visual: VisualCheck | None = None
 
     def tool(self, ref: str) -> Tool:
         for tool in self.tools:
@@ -136,6 +140,25 @@ def _is_hooks(part: str) -> bool:
     return part.isascii() and part.lower() == "hooks"
 
 
+def _read_visual(
+    root: Path, extra_paths: tuple[str, ...], tools: tuple[Tool, ...]
+) -> VisualCheck | None:
+    """A recipe that lost this file, or that forgot to declare it, may not run without the check."""
+    file = root / visual.FILE
+    is_there = file.exists() or file.is_symlink()
+    if is_there != (visual.FILE in extra_paths):
+        msg = f"{root}: {visual.FILE} has to be there and in extra_paths of recipe.yaml, or neither"
+        raise RecipeError(msg)
+    if not is_there:
+        return None
+    check = read_yaml(file, VisualCheck)
+    tool = next((tool for tool in tools if tool.ref == check.capture.tool), None)
+    if problem := check.misfit(tool.manifest.contract if tool else None):
+        msg = f"{file}: {problem}"
+        raise RecipeError(msg)
+    return check
+
+
 def load_recipe(root: Path) -> RecipeExtensions:
     # Absolute, because tools are later started from inside the agent's workspace.
     root = root.resolve()
@@ -151,7 +174,12 @@ def load_recipe(root: Path) -> RecipeExtensions:
         raise RecipeError(msg)
     tools = tuple(load_tool(d) for d in sorted(tools_dir.iterdir())) if tools_dir.is_dir() else ()
     hooks = _read_hooks(hooks_file.parent)
-    recipe_extensions = RecipeExtensions(root=root, hooks=hooks, tools=tools)
+    recipe_extensions = RecipeExtensions(
+        root=root,
+        hooks=hooks,
+        tools=tools,
+        visual=_read_visual(root, recipe.extra_paths, tools),
+    )
     for hook in hooks.hooks if hooks else ():
         if recipe_extensions.tool(hook.run.tool).manifest.protocol != "subprocess":
             msg = (

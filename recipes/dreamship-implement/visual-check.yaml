@@ -1,0 +1,25 @@
+# Which changes can be seen. Code compares this with the files that changed, and asks no agent
+# (ADR-082, D8). A change that can be seen counts as done only after a judge has looked at it.
+schema: syn137.visual-check/v1
+capture: { tool: visual-evidence, operation: capture, input: surface }
+surfaces:
+  - name: awehelm-site
+    paths: ["ws_apps/awehelm-site/**"]
+    criteria:
+      - Every text can be read, and none is cut off or covered.
+      - Every image and icon has loaded.
+# Wherever they are. If no surface shows such a file, the check says UNMEASURED: add a surface.
+visible:
+  - "**/*.css"
+  - "**/*.scss"
+  - "**/*.html"
+  - "**/*.jsx"
+  - "**/*.tsx"
+  - "**/*.svg"
+  - "**/*.png"
+  - "**/*.jpg"
+  - "**/*.jpeg"
+  - "**/*.webp"
+  - "**/*.woff2"
+  - "**/*.wgsl"
+  - "**/*.glsl"

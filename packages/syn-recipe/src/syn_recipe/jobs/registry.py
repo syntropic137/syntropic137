@@ -147,10 +147,19 @@ def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
     return tuple(own[ref] for ref in listed if ref in own and own[ref].manifest.contract)
 
 
+def _to_look_with(recipe: RecipeExtensions, known: Mapping[str, Registration]) -> tuple[Tool, ...]:
+    """The tool of the visual check, if the operator has it. If not, the job can still do all that
+    nobody has to see, and says of the rest that nobody has seen it."""
+    tool = recipe.tool(recipe.visual.capture.tool) if recipe.visual else None
+    contract = tool.manifest.contract if tool else None
+    return (tool,) if tool and contract and contract.id in known else ()
+
+
 def settle(recipe: RecipeExtensions, agent: str, registry: Path) -> dict[str, Grant]:
     """Every tool the agent asks for, as the operator registered it, or a refusal."""
     known = read_yaml(registry, Registry).tools
-    grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked_for(recipe, agent)}
+    asked = (*asked_for(recipe, agent), *_to_look_with(recipe, known))
+    grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked}
     if not grants:
         msg = f"the agent {agent} lists no tool with a contract, so there is nothing to broker"
         raise NotSettledError(msg)

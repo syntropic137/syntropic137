@@ -14,6 +14,8 @@ from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.trees import GitError
 from syn_recipe.jobs.registry import file_digest
 from syn_recipe.jobs.run import Order, run
+from syn_recipe.jobs.visual import Brief, is_in_the_way, read_criteria
+from syn_recipe.jobs.visual_judge import Judge
 from syn_recipe.loader import RecipeError, load_recipe, load_tool
 
 EXIT_REFUSED = 2
@@ -50,6 +52,10 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--client-python", default=python(), help="Python 3.11 or newer, where the command sees it"
     )
+    start.add_argument(
+        "--visual-criteria", type=Path, help="what the task wants to be seen, one in each line"
+    )
+    start.add_argument("--judge", type=Path, help="program that shows pictures to a model")
     start.add_argument("command", nargs="+", help="after --")
     return parser
 
@@ -90,12 +96,16 @@ def _run(args: argparse.Namespace) -> int:
         command=tuple(args.command),
         wall_limit_s=args.wall_limit_s,
         client_python=args.client_python,
+        brief=Brief(
+            criteria=read_criteria(args.visual_criteria) if args.visual_criteria else (),
+            judge=Judge.at(args.judge) if args.judge else None,
+        ),
     )
     done = run(order)
     print(json.dumps(done, indent=2))
     if done["exit_code"] != 0 or not done["commit"]:
         return 1
-    return 0 if done["passed"] else EXIT_UNPROVEN
+    return 0 if done["passed"] and not is_in_the_way(done["visual"]) else EXIT_UNPROVEN
 
 
 def main() -> None:

@@ -31,6 +31,8 @@ from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
 from syn_recipe.jobs.snapshot import Start, start_from
+from syn_recipe.jobs.visual import Brief, Ending, look, shows_only
+from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -60,6 +62,8 @@ class Live:
     client_python: str
     # Must not exist yet. It holds the record.
     out: Path
+    # For a recipe with a visual check.
+    brief: Brief = field(default_factory=Brief)
 
 
 @dataclass
@@ -155,7 +159,10 @@ def _stored(clone: Path) -> int:
 
 def _desk(live: Live, grants: dict[str, Grant], checkout: Path, submission: Submission) -> Desk:
     builders = builders_for(grants, repo=live.repo, checkout=checkout, out=live.out, job=live.job)
-    desk = Desk(live.job, grants, builders, submission, live.out / "calls.jsonl")
+    desk = Desk(
+        *(live.job, grants, builders, submission, live.out / "calls.jsonl"),
+        only_shows=shows_only(live.recipe.visual),
+    )
     desk.record.touch()
     return desk
 
@@ -174,6 +181,7 @@ def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
         # The first of them, and how many there are.
         "left_out": [],
         "left_out_in_all": 0,
+        "visual": None,
         "detail": "",
     }
     try:
@@ -188,5 +196,7 @@ def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
     else:
         passed = [] if desk.broken else desk.passed.get(commit, [])
         done |= {"commit": commit, "tree": tree, "passed": [*passed]}
+    end = Ending(desk, live.clone, start.commit, as_text(done["commit"]) or None)
+    done["visual"] = look(live.recipe.visual, live.brief, end)
     write_whole(live.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done

@@ -31,7 +31,9 @@ from syn_recipe.evals.trees import (
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import settle
+from syn_recipe.jobs.visual import Brief, Ending, look, shows_only
 from syn_recipe.loader import RecipeError
+from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -61,6 +63,8 @@ class Order:
     wall_limit_s: float
     # What starts the client where ``command`` runs it. Its first line has room for a plain path.
     client_python: str = field(default_factory=python)
+    # For a recipe with a visual check.
+    brief: Brief = field(default_factory=Brief)
 
     def __post_init__(self) -> None:
         check_python(self.client_python)
@@ -142,6 +146,7 @@ def run(order: Order) -> JsonObject:
             builders,
             Submission(workspace, base, (), (), ()),
             order.out / "calls.jsonl",
+            only_shows=shows_only(order.recipe.visual),
         )
         desk.record.touch()
         client = order.out / "bin/tool"
@@ -160,6 +165,7 @@ def run(order: Order) -> JsonObject:
         "commit": None,
         "passed": [],
         "left_out": [],
+        "visual": None,
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
     try:
@@ -178,5 +184,7 @@ def run(order: Order) -> JsonObject:
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
         done["left_out"] = left_out
+    end = Ending(desk, order.clone, base, as_text(done["commit"]) or None)
+    done["visual"] = look(order.recipe.visual, order.brief, end)
     write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
     return done
