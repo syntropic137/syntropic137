@@ -105,7 +105,8 @@ def check_gone(home: Path) -> None:
 
 
 def sweep(lock: Lock) -> None:
-    """Every home. None is in use, because nobody has one without the lock. Raises HomeLeftError."""
+    """Every home. Refused while one is in use. Raises HomeLeftError."""
+    lock.refuse_if_in_use()
     place, is_there = _place(lock)
     if not is_there:
         return
@@ -123,13 +124,14 @@ def sweep(lock: Lock) -> None:
 def made(lock: Lock) -> Iterator[Path]:
     """A new home, for one session. If it stays, that is said, and what went wrong before too."""
     home = _make(lock)
-    try:
-        yield home
-    except BaseException as err:
-        left = remove(home)
-        if not left or isinstance(err, HomeLeftError):
-            raise
-        # Cleaned by itself, because this message goes on as it is.
-        why = clean(str(err), ()) or type(err).__name__
-        raise HomeLeftError(f"{why}; {left}") from err
-    check_gone(home)
+    with lock.using(home):
+        try:
+            yield home
+        except BaseException as err:
+            left = remove(home)
+            if not left or isinstance(err, HomeLeftError):
+                raise
+            # Cleaned by itself, because this message goes on as it is.
+            why = clean(str(err), ()) or type(err).__name__
+            raise HomeLeftError(f"{why}; {left}") from err
+        check_gone(home)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
+import pickle
 import stat
 import subprocess
 import sys
@@ -620,6 +622,51 @@ def test_nothing_runs_on_a_lock_that_was_given_back(runner: Runner) -> None:
                 arms=[],
                 tasks=[task],
             )
+
+
+def test_the_own_lock_takes_no_home_in_use_either(tmp_path: Path) -> None:
+    in_use = "a session still uses .*/session-homes/"
+    with contextlib.closing(Lock(tmp_path)) as lock:
+        with homes.made(lock) as home:
+            with pytest.raises(ExperimentChangedError, match=in_use):
+                homes.sweep(lock)
+            with pytest.raises(ExperimentChangedError, match=in_use):
+                lock.close()
+            # It is still held, so nobody else can begin to remove homes.
+            another_command_is_refused(tmp_path)
+            assert home.is_dir()
+        homes.sweep(lock)
+    with exclusive(tmp_path):
+        assert homes_in(tmp_path) == []
+
+
+@pytest.mark.parametrize("error", [None, ValueError("x")], ids=["well", "badly"])
+def test_a_home_that_stays_does_not_keep_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception | None
+) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(homes, "try_to_remove", lambda _: None)
+        with (
+            pytest.raises(HomeLeftError, match="which can hold a login"),
+            exclusive(tmp_path) as lock,
+            homes.made(lock),
+        ):
+            if error:
+                raise error
+    assert homes_in(tmp_path)
+    with exclusive(tmp_path):
+        assert homes_in(tmp_path) == []
+
+
+@pytest.mark.parametrize("duplicate", [copy.copy, copy.deepcopy, pickle.dumps])
+def test_there_is_no_second_one_of_a_lock(
+    tmp_path: Path, duplicate: Callable[[Lock], object]
+) -> None:
+    with (
+        contextlib.closing(Lock(tmp_path)) as lock,
+        pytest.raises(TypeError, match="a lock cannot be copied"),
+    ):
+        duplicate(lock)
 
 
 def test_all_homes_are_removed_only_with_the_lock_in_hand(tmp_path: Path) -> None:

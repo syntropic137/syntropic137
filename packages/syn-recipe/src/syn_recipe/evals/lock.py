@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from syn_recipe.evals.kept import ExperimentChangedError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -17,11 +19,13 @@ class Lock:
     """Whoever has an open one holds the lock on a directory that nobody else can look into.
 
     Making it is the only way to get it, and everything that needs the lock takes the path from it.
+    It belongs to one thread.
     Somebody with the same user's rights could still exchange the directory itself.
     """
 
     def __init__(self, out: Path) -> None:
         self._is_held = False
+        self._in_use: set[Path] = set()
         out.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Once, so that nothing depends on where the process is later.
         self._out = out.resolve()
@@ -58,7 +62,28 @@ class Lock:
             raise ExperimentChangedError(msg)
         return self._out
 
+    @contextlib.contextmanager
+    def using(self, home: Path) -> Iterator[None]:
+        """Around the whole life of a home, its removal included, whether that works or not."""
+        self._in_use.add(home)
+        try:
+            yield
+        finally:
+            self._in_use.remove(home)
+
+    def refuse_if_in_use(self) -> None:
+        if self._in_use:
+            msg = f"a session still uses {', '.join(map(str, self._in_use))}"
+            raise ExperimentChangedError(msg)
+
+    def __reduce__(self) -> NoReturn:
+        """For copies too. Another one would not know when this one is closed."""
+        msg = "a lock cannot be copied"
+        raise TypeError(msg)
+
     def close(self) -> None:
+        """Refused as long as a home is in use. It stays held then."""
+        self.refuse_if_in_use()
         if self._is_held:
             self._is_held = False
             os.close(self._file)
