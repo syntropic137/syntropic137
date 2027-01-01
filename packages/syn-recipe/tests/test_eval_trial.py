@@ -417,7 +417,8 @@ def test_the_agent_does_not_get_the_runners_environment(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GH_TOKEN", "runner-secret")
-    home = "os.path.basename(os.environ['HOME']) == 'home' and not os.listdir(os.environ['HOME'])"
+    # Its name says nothing, not even which trial it is.
+    home = "not os.listdir(os.environ['HOME']) and os.environ['HOME'].split('/')[-1] not in os.getcwd()"
     monkeypatch.setenv("AGENT", f"assert 'GH_TOKEN' not in os.environ; assert {home}")
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.UNRESOLVED, row.detail
