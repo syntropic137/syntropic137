@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import stat
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -345,6 +346,7 @@ def test_a_judge_whose_home_stays_gives_no_judgement(
     world: World, monkeypatch: pytest.MonkeyPatch, brain: str
 ) -> None:
     world.submit(SOLVED)
+    monkeypatch.setattr(tempfile, "tempdir", str(world.root))
     monkeypatch.setattr(homes, "try_to_remove", lambda _: None)
     with pytest.raises(JudgeRefusedError, match="which can hold a login"):
         world.judge()

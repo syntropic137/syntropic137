@@ -133,8 +133,9 @@ def _ask(judge: Judge, request: _Request) -> str:
         except HookFailure as err:
             msg = f"{judge.harness} exited with {code} and no report"
             raise NoJudgementError(msg) from err
-    if code:
-        raise NoJudgementError(f"{judge.harness} exited with {code}")
+        # Before the home is removed: a failure there must not hide this one.
+        if code:
+            raise NoJudgementError(f"{judge.harness} exited with {code}")
     return answer
 
 
