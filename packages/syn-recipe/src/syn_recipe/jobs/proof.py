@@ -119,6 +119,21 @@ class _Inputs(Strict):
     package: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")]
 
 
+class _File(Strict):
+    name: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
+    type: Literal["image/png", "image/jpeg", "video/webm", "video/mp4"]
+    size: Annotated[int, Field(ge=0)]
+    sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+class _Files(Strict):
+    files: tuple[_File, ...]
+
+
+class _NoFiles(Strict):
+    refused: Annotated[str, StringConstraints(min_length=1)]
+
+
 class Claim(Loose):
     """What a line has to say before it can be compared with anything.
 
@@ -130,6 +145,9 @@ class Claim(Loose):
 
     # Words for people, which nobody confirms, so they are not repeated.
     detail: str = Field(exclude=True)
+    # Of an operation that returns files (ADR-082, D9). The service knows nothing of them, so they
+    # are not repeated either.
+    returned_files: _Files | _NoFiles | None = Field(default=None, exclude=True)
     tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     # Where the operator let it run, not where it ran. Records from before that have none.
     # Names are what the build tool accepts (`places_in`), which sets no limit on their length.

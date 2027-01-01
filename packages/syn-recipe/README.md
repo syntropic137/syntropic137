@@ -189,6 +189,7 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - What only the worker says: package, arguments, counts, costs and times. Tested code that can write
   the worker's result can make these fit. The service itself names no times today.
 - Builds that are not in the record, and lines that were removed from it.
+- Files that a build returned (`returned_files`). The service does not know of them.
 - That the list of a `test-report` had every test. The record does not say what was in it.
 - The name of the job, the version of the contract, the exact `at` and `seconds` (only that the
   tests ran between them, give or take 5 s), and lines without a verdict. The number of tests, the
