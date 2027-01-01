@@ -672,6 +672,18 @@ def test_no_home_is_made_in_a_place_of_somebody_else(
     assert all_of(tmp_path) == before
 
 
+def test_a_place_that_appears_meanwhile_is_not_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    place = tmp_path / "session-homes"
+    place.mkdir(mode=0o700)
+    # As it was a moment before.
+    monkeypatch.setattr(homes, "_place", lambda _: (place, False))
+    with pytest.raises(FileExistsError), homes.made(tmp_path):
+        raise AssertionError
+    assert not list(place.iterdir())
+
+
 def test_what_belongs_to_another_user_is_left_as_it_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

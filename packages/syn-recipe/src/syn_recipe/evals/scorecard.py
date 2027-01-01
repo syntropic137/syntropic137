@@ -327,6 +327,20 @@ def _paid(rows: Sequence[Row]) -> tuple[float, int]:
     return sum(c for c in costs if c is not None), costs.count(None)
 
 
+def _gaps(
+    ours: Sequence[Row], theirs: Sequence[Row], tasks: Sequence[str]
+) -> list[tuple[Fraction, ...]]:
+    """For each task, the plain way first.
+
+    All four ways, because the failures of one arm can be its own, and those of the other not.
+    """
+    return [
+        tuple(a - b for a, b in zip(mine, other, strict=True))
+        for mine in (rates(ours, tasks, strict=s) for s in (False, True))
+        for other in (rates(theirs, tasks, strict=s) for s in (False, True))
+    ]
+
+
 def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Difference | None:
     """Paired by task, so a hard task counts against both arms alike.
 
@@ -337,12 +351,7 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     if not tasks or {first, second} & kept_out(rows).keys():
         return None
     ours, theirs = ([r for r in rows if r.arm == arm] for arm in (first, second))
-    # All four ways, because the failures of one arm can be its own, and those of the other not.
-    ways = [
-        tuple(a - b for a, b in zip(mine, other, strict=True))
-        for mine in (rates(ours, tasks, strict=s) for s in (False, True))
-        for other in (rates(theirs, tasks, strict=s) for s in (False, True))
-    ]
+    ways = _gaps(ours, theirs, tasks)
     every = len(pack.tasks) * pack.protocol.trials_per_arm
     is_complete = all(len(_scored(of)) == every for of in (ours, theirs))
     # Before that, tasks differ in their number of runs, and the exact count explodes.
