@@ -127,7 +127,7 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
             raise BadRowsError(msg)
     _check_sources(rows)
     _check_trials(rows)
-    scored = [r for r in rows if r.outcome in SCORED]
+    scored = _scored(rows)
     _check_surroundings(scored)
     arms = {arm.id: arm for arm in pack.arms}
     for row in scored:
@@ -226,7 +226,8 @@ def kept_out(rows: Sequence[Row]) -> dict[str, str]:
     return {arm: f"incomplete: {', '.join(parts)}" for arm, parts in why.items()}
 
 
-def _further(scored: Sequence[Row]) -> Further | None:
+def _further(every: Sequence[Row], shared: Sequence[str]) -> Further | None:
+    scored = [r for r in every if r.task not in shared]
     if not scored:
         return None
     paid, unknown = _paid(scored)
@@ -267,10 +268,10 @@ def _money(pack: Pack, runs: Sequence[Row], *, strict: bool) -> _Both:
 def _score(
     pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...], kept_out: str
 ) -> ArmScore:
-    every = [r for r in mine if r.outcome in SCORED]
+    every = _scored(mine)
     inside = [] if kept_out else mine
     runs = [r for r in inside if r.task in shared]
-    scored = [r for r in runs if r.outcome in SCORED]
+    scored = _scored(runs)
     found, strictly = (rates(runs, shared if runs else (), strict=s) for s in (False, True))
     money, strict_money = (_money(pack, runs, strict=s) for s in (False, True))
     expected = len(pack.tasks) * pack.protocol.trials_per_arm
@@ -286,7 +287,7 @@ def _score(
         uneven=_uneven(scored),
         all_runs=len(every),
         expected_runs=expected,
-        further=_further([r for r in inside if r.outcome in SCORED and r.task not in shared]),
+        further=_further(_scored(inside), shared),
         interval=_rate_range(found, is_complete=len(every) == expected),
         cost_usd=None if unknown or not scored else paid,
         value_per_usd=(money[0], strict_money[0]),
@@ -300,6 +301,10 @@ def _score(
         waiting=len(_ended(mine, Outcome.INFRA)),
         to_look_at=_to_look_at(_ended(every, Outcome.RESOLVED)),
     )
+
+
+def _scored(rows: Sequence[Row]) -> list[Row]:
+    return [r for r in rows if r.outcome in SCORED]
 
 
 def _ended(rows: Sequence[Row], how: Outcome) -> list[Row]:
@@ -337,7 +342,7 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
         for other in (rates(theirs, tasks, strict=s) for s in (False, True))
     )
     every = len(pack.tasks) * pack.protocol.trials_per_arm
-    is_complete = all(sum(r.outcome in SCORED for r in of) == every for of in (ours, theirs))
+    is_complete = all(len(_scored(of)) == every for of in (ours, theirs))
     # Before that, tasks differ in their number of runs, and the exact count explodes.
     better = side(gaps) if is_complete else 0
     return Difference(
