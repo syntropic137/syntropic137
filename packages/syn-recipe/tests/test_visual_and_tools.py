@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from test_build_proof import Service as Builds
     from test_http_tools import Service as Api
 
+    from syn_recipe.jobs.broker import Desk
+    from syn_recipe.jobs.live import Live
+    from syn_recipe.jobs.snapshot import Start
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
 pytestmark = pytest.mark.unit
@@ -194,13 +197,13 @@ def test_an_interrupt_waits_for_a_request_that_was_sent_and_for_the_look(
         answer(to, 200, b"{}")
 
     api.say = say
-    real = live.conclude
+    real = live._finished
 
-    def conclude(out: Path, done: JsonObject, problems: list[str]) -> JsonObject:
-        before.append((out / "calls.jsonl").read_text())
-        return real(out, done, problems)
+    def finished(order: Live, start: Start, desk: Desk, problems: list[str]) -> JsonObject:
+        before.append(desk.record.read_text())
+        return real(order, start, desk, problems)
 
-    monkeypatch.setattr(live, "conclude", conclude)
+    monkeypatch.setattr(live, "_finished", finished)
     _edit(platform)
     order = replace(platform.live(), brief=site.brief(), connectors=api.place)
     agent: subprocess.Popen[bytes] | None = None
@@ -212,7 +215,7 @@ def test_an_interrupt_waits_for_a_request_that_was_sent_and_for_the_look(
         raise KeyboardInterrupt
     assert agent is not None
     assert agent.wait(30) == 0
-    # Its answer is known and on record before anybody says how the job ended.
+    # Its answer is known and on record before the end of the job is worked out.
     (text,) = before
     assert '"status": 200' in text
     done = json.loads((platform.ours / "job/job.json").read_text())
