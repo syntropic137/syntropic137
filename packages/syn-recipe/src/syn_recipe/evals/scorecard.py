@@ -341,6 +341,15 @@ def _gaps(
     ]
 
 
+def _winner(
+    ranges: dict[tuple[Fraction, ...], Interval | None], *, is_enough: bool
+) -> tuple[int, bool]:
+    """Who is better in every way of counting, and if there is one only in the plain way."""
+    sides = [side(gaps, found) for gaps, found in ranges.items()] or [0]
+    is_same = len(set(sides)) == 1
+    return sides[0] if is_enough and is_same else 0, bool(sides[0]) and not is_same
+
+
 def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Difference | None:
     """Paired by task, so a hard task counts against both arms alike.
 
@@ -353,11 +362,10 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     ours, theirs = ([r for r in rows if r.arm == arm] for arm in (first, second))
     ways = _gaps(ours, theirs, tasks)
     every = len(pack.tasks) * pack.protocol.trials_per_arm
-    is_complete = all(len(_scored(of)) == every for of in (ours, theirs))
+    is_complete = {len(_scored(ours)), len(_scored(theirs))} == {every}
     # Before that, tasks differ in their number of runs, and the exact count explodes.
     ranges = {gaps: exact_interval(gaps) for gaps in ways} if is_complete else {}
-    sides = [side(gaps, found) for gaps, found in ranges.items()] or [0]
-    is_enough, is_same = len(tasks) >= _ENOUGH_TASKS, len(set(sides)) == 1
+    better, is_doubtful = _winner(ranges, is_enough=len(tasks) >= _ENOUGH_TASKS)
     doubtful = sum(r.ended_without_valid_result for r in (*ours, *theirs))
     return Difference(
         first,
@@ -366,8 +374,8 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
         is_complete,
         float(mean(ways[0])),
         ranges.get(ways[0]),
-        better=sides[0] if is_enough and is_same else 0,
-        doubtful=doubtful if sides[0] and not is_same else 0,
+        better,
+        doubtful if is_doubtful else 0,
     )
 
 
