@@ -177,7 +177,7 @@ def read_record(raw: bytes, tool: str | None = None, not_builds: Collection[str]
     unreadable: list[CallProof] = []
     not_looked_at: list[NotLookedAt] = []
     others = 0
-    lines = [_parsed(text) for text in raw.removesuffix(b"\n").split(b"\n")] if raw else []
+    lines = _lines_in(raw)
     names = _names_of(tool, lines)
     for number, line in enumerate(lines, 1):
         if line and _is_no_build(line, names, not_builds):
@@ -196,6 +196,10 @@ def read_record(raw: bytes, tool: str | None = None, not_builds: Collection[str]
             msg = f"the record has more than {MOST_CLAIMS} calls to check"
             raise RecordError(msg)
     return Record(tuple(claims), tuple(unreadable), others, tuple(not_looked_at))
+
+
+def _lines_in(raw: bytes) -> list[JsonObject | None]:
+    return [_parsed(text) for text in raw.removesuffix(b"\n").split(b"\n")] if raw else []
 
 
 def _parsed(text: bytes) -> JsonObject | None:
