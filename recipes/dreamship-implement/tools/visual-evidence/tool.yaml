@@ -1,0 +1,33 @@
+name: visual-evidence
+description: Build a commit, open one surface of it, and return screenshots and a video.
+# As with build-service: the operator's registered program runs, never this line (ADR-082, D2).
+# No such program exists yet. Until one is registered, a change that can be seen is UNMEASURED.
+command: tool
+args: [visual-evidence]
+protocol: subprocess
+contract:
+  id: awehelm.visual-evidence
+  version: 1.0.0
+  implementation: { version: 0.1.0 }
+  credential: { ref: build-service, delivery: proxy-injected }
+  timeout_s: 3600
+  operations:
+    - name: capture
+      description: Return screenshots of one surface, a video of it, and frames of that video.
+      argv: [capture, "{repo}@{sha}", "{surface}"]
+      effects: remote-compute
+      returns_files: true
+      input:
+        type: object
+        additionalProperties: false
+        required: [repo, sha, surface]
+        properties:
+          repo: { type: string, pattern: "[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*" }
+          sha: { type: string, pattern: "[0-9a-f]{40}" }
+          surface: { type: string, pattern: "[a-z][a-z0-9-]{0,62}" }
+  exit_codes:
+    - { code: 0, class: pass, retry: never, meaning: "The surface was shown. That says nothing about how it looks" }
+    - { code: 1, class: fail, retry: after-change, meaning: "The commit does not build, or the surface broke while it was shown" }
+    - { code: 2, class: refused, retry: after-fix-of-request, meaning: "Refused before a job was queued" }
+    - { code: 3, class: no-verdict, retry: inspect-first, meaning: "The service could not show it, for example without a GPU" }
+    - { code: 4, class: unknown, retry: inspect-first, meaning: "A job may still be running" }

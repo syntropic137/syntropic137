@@ -118,6 +118,7 @@ Because `create_host_path: false` fails container start if the host directory do
 - **`allowed_paths`:** Non-empty list (max 32 entries) of canonical path prefixes starting with `/`, with no `..` or `.` segments, no `//`, no percent-encoding (`%`), no query/fragment, and no trailing `/` (except literal `/` if explicitly configured). Each non-root prefix `/a/b` uses path-boundary matching: it matches `/a/b` and `/a/b/...`, never `/a/bfoo`.
 - **`allowed_methods`:** Non-empty deduplicated list of uppercase HTTP methods from the closed safe set `{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}` (`CONNECT` and `TRACE` are unconditionally forbidden).
 - **`timeout_seconds`:** Integer in `1..120`.
+- **`access`** (optional): `"workspace"` (the default) or `"broker"` (D9).
 - **`auth`:** Discriminated union on `auth.type`:
   - `"bearer"`: requires `secret_file`; injects `Authorization: Bearer <secret>`.
   - `"header"`: requires `header_name` and `secret_file`, with optional `scheme` (ASCII token, no whitespace/control chars; if set, injects `<scheme> <secret>`, otherwise `<secret>`). `header_name` must be `authorization`, `x-api-key`, or match `^x-[a-z0-9-]+$` (case-normalized lowercase, max 64 chars) and MUST NOT be a reserved/hop-by-hop/internal header (`host`, `cookie`, `connection`, `content-length`, `transfer-encoding`, `x-forwarded-*`, `x-real-ip`, `x-envoy-*`, `x-syn-*`).
@@ -256,6 +257,42 @@ Phase 1 establishes the minimal, audited foundation. The following capabilities 
 5. **Per-tool audit logs and telemetry:** Structured audit records correlating tool name, normalized path, status, latency, `execution_id`, and `session_id` into Syntropic137 observability.
 6. **Bounded streaming and MCP support:** Support for SSE and streaming MCP tool connectors with explicit stream idle timeouts, max stream durations, and frame/body limits.
 
+### D9. Connectors That Only a Broker Reaches
+
+Added on 2026-12-31 for [ADR-082](ADR-082-declared-tools-through-a-job-broker.md) D4. A tool with
+`"access": "broker"` is for the broker of a job. No workspace can use it. Without the field, a tool
+works as before.
+
+1. **A second listener on a Unix socket.** `render_envoy.py` adds the listener `tools_broker` on
+   `/run/syn-tool-broker/broker.sock` if there is at least one such tool. It is a copy of the
+   workspaces' listener, with the same hardening, and has the routes of broker tools and nothing
+   else. On the workspaces' listener the name of a broker tool is unknown: the same `403` as for any
+   unknown host. A tool is never on both.
+2. **Who mounts the volume can use the tools.** Only `envoy-proxy` and `api` mount
+   `tool_broker_socket`, `api` read-only: it can use the socket and not replace it. The socket has
+   mode `0666`, because the two run as different users. A container that also mounts this volume
+   gets every broker tool.
+3. **The injector checks it again.** Each listener overwrites `x-syn-tools-listener` with its own
+   name before `ext_authz`, whatever the client sent. `token-injector` allows a broker tool only if
+   the header is there once and says `broker`. So one wrong route in Envoy does not give a workspace
+   the credential. On this listener the injector is also asked about a tool with `auth.type: none`.
+   The header is removed before the request leaves.
+4. **Contract and connector agree on the credential.** The broker sends `x-syn-tools-delivery` with
+   the `credential.delivery` of the contract. `token-injector` allows a broker tool only if the
+   header is there once and fits: `none` for `auth.type: none`, else `proxy-injected`. The
+   workspaces' listener removes the header, and no listener lets it out.
+5. **A refusal is marked.** What Envoy answers on this listener without the service has the header
+   `x-syn-tools-refused`: a path or method that is not allowed, a refusal of the injector, the rate
+   limit, no connection. A contract can call a `404` of the service a verdict, and the `404` of a
+   wrong `allowed_paths` is none. A timeout has no mark: the service may have acted. Every listener
+   removes the header from what a service answers, so no service can set it.
+
+The `executor` service of the `run-queue` profile does not mount the volume. A phase that runs
+there gets no answer from a broker tool.
+
+`docker/sidecar-proxy/tests/test_broker_listener.py` checks the configuration and the mounts, and
+`test_envoy_wire_integration.py` checks points 1, 3, 4 and 5 against a real Envoy.
+
 ## Consequences
 
 ### Positive
@@ -269,7 +306,7 @@ Phase 1 establishes the minimal, audited foundation. The following capabilities 
 
 - **Slightly larger `sidecar-proxy` image and wider Docker build context:** Adding `python3-minimal` to `docker/sidecar-proxy/Dockerfile` increases image size modestly (~15-25 MB), and widening the build context to `docker/` requires updating `docker/docker-compose.yaml`, `.github/workflows/_check-docker-dry-run.yml`, and `.github/workflows/release-containers.yaml` (plus keeping `.dockerignore` clean so unrelated `docker/` files do not bloat build context).
 - **Restart required on tool config or secret updates in Phase 1:** Operators must restart both `envoy-proxy` and `token-injector` after editing `tools.json` or rotating secret files until Phase 2 hot reload lands (staggered restarts fail closed cleanly via `x-syn-tools-generation`).
-- **Deployment-wide trust scope in Phase 1:** Every workspace in a deployment shares access to all tools registered in `tools.json`; operators running multi-tenant or mixed-trust workflows must wait for Phase 2 per-phase RBAC (or isolate deployments).
+- **Deployment-wide trust scope in Phase 1:** Every workspace in a deployment shares access to all tools registered in `tools.json` that are not for the broker only (D9); operators running multi-tenant or mixed-trust workflows must wait for Phase 2 per-phase RBAC (or isolate deployments).
 - **Host firewall responsibility for `tailscale_http` and `public_https` SSRF:** Because `agent-net` is not `internal: true` and Envoy's `LOGICAL_DNS` does not itself block DNS rebinding after startup, production operators must maintain the documented endpoint-scoped host firewall rules on `agent-net` and `envoy-proxy` egress.
 
 ## Appendix: Non-Normative Deployment Example

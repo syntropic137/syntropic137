@@ -8,29 +8,29 @@ closes it when the agent has ended.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.broker import RequestRefusedError, Submission, clean
+from syn_recipe.evals.broker import RequestRefusedError, Submission
 from syn_recipe.evals.sockets import holding
 from syn_recipe.evals.trees import (
     BadFilesError,
-    GitError,
     check_clone,
     commit_tree,
     git,
     printable,
-    write_whole,
 )
 from syn_recipe.jobs.broker import Desk
+from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import settle
 from syn_recipe.jobs.run import MOST_NAMED, builders_for, check_python, checked_out
 from syn_recipe.jobs.snapshot import Start, start_from
+from syn_recipe.jobs.steps import Closing, Step, conclude, noting
+from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.jobs.snapshot import Shared
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,9 @@ class Live:
     client_python: str
     # Must not exist yet. It holds the record.
     out: Path
+    connectors: Path = CONNECTORS
+    # For a recipe with a visual check.
+    brief: Brief = field(default_factory=Brief)
 
 
 @dataclass
@@ -95,14 +98,15 @@ def copy_history(checkout: Path, url: str, clone: Path) -> str:
 def opened(live: Live) -> Iterator[Open]:
     """Answer the agent until the block ends, and then say what passed for its last files."""
     # First: this is the last moment at which nobody else can have changed what is there.
-    with holding(live.client.parent.resolve()) as above, _opened(live, above) as job:
-        yield job
+    with Closing() as ours:
+        above = ours.enter(holding(live.client.parent.resolve()))
+        yield from _opened(live, above, ours)
 
 
-@contextlib.contextmanager
-def _opened(live: Live, above: int) -> Iterator[Open]:
+def _opened(live: Live, above: int, ours: Closing) -> Iterator[Open]:
     check_python(live.client_python)
     grants = settle(live.recipe, live.agent, live.registry)
+    live = replace(live, brief=ready(live.brief, live.recipe, live.agent))
     check_clone(live.clone)
     base = git("rev-parse", "--verify", f"{live.base}^{{commit}}", cwd=live.clone)
     live.out.mkdir(mode=0o700, parents=True)
@@ -126,24 +130,26 @@ def _opened(live: Live, above: int) -> Iterator[Open]:
             with live.files.copied(live.clone, start, live.out) as copy:
                 yield copy.files
 
-    with checked_out(live.clone, live.out) as checkout:
-        start = start_from(checkout, base)
-        submission = Submission(
-            *(checkout, base, (), (), ()), is_over=is_over, copied=partial(copied, start)
-        )
-        desk = _desk(live, grants, checkout, submission)
-        job = Open(live.client / "tool")
-        try:
-            with (
-                holding(Path(live.client.name), above) as place,
-                desk.open(place, live.client_python),
-            ):
-                yield job
-        finally:
-            # No request is running any more. Also if the caller failed: the agent may have worked.
-            job.done = _finished(live, start, desk)
+    checkout = ours.enter(checked_out(live.clone, live.out))
+    start = start_from(checkout, base)
+    submission = Submission(
+        *(checkout, base, (), (), ()), is_over=is_over, copied=partial(copied, start)
+    )
+    desk = _desk(live, grants, checkout, submission)
+    job = Open(live.client / "tool")
+    try:
+        place = ours.enter(holding(Path(live.client.name), above))
+        ours.enter(desk.open(place, live.client_python))
+        yield job
+    except BaseException as err:
+        # The agent may have worked all the same. ``ours`` raises it when the record is made.
+        ours.hold(err)
+    # The one way to the record, however the caller ended. First, so that no request runs any more.
+    ours.close()
+    # An error in here does not hide the caller's own either: ``ours`` holds both.
+    job.done = _finished(live, start, desk, ours.problems)
     if desk.broken:
-        raise desk.broken
+        ours.hold(desk.broken)
 
 
 def _stored(clone: Path) -> int:
@@ -155,12 +161,17 @@ def _stored(clone: Path) -> int:
 
 def _desk(live: Live, grants: dict[str, Grant], checkout: Path, submission: Submission) -> Desk:
     builders = builders_for(grants, repo=live.repo, checkout=checkout, out=live.out, job=live.job)
-    desk = Desk(live.job, grants, builders, submission, live.out / "calls.jsonl")
+    desk = Desk(
+        *(live.job, grants, builders, submission, live.out / "calls.jsonl"),
+        connectors=live.connectors,
+        only_shows=shows_only(live.recipe.visual),
+    )
     desk.record.touch()
     return desk
 
 
-def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
+def _finished(live: Live, start: Start, desk: Desk, problems: list[str]) -> JsonObject:
+    commit: str | None = None
     done: JsonObject = {
         "schema": "syn137.job/v1",
         "job": live.job,
@@ -176,17 +187,20 @@ def _finished(live: Live, start: Start, desk: Desk) -> JsonObject:
         "left_out_in_all": 0,
         "detail": "",
     }
-    try:
-        with live.files.copied(live.clone, start, live.out) as copy:
-            commit = commit_tree(live.clone, start.commit, copy.files)
-            left_out: list[JsonValue] = [printable(n) for n in copy.left_out[:MOST_NAMED]]
-        git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
-        tree = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)
-        done |= {"left_out": left_out, "left_out_in_all": len(copy.left_out)}
-    except (GitError, OSError) as err:
-        done["detail"] = clean(f"its files cannot be committed: {err}", ())
-    else:
-        passed = [] if desk.broken else desk.passed.get(commit, [])
-        done |= {"commit": commit, "tree": tree, "passed": [*passed]}
-    write_whole(live.out / "job.json", json.dumps(done, indent=2) + "\n")
-    return done
+    if desk.broken:
+        problems.append("the broker failed")
+    with Closing(problems, Step.COPY) as copying, noting(problems, Step.COMMIT):
+        copy = copying.enter(live.files.copied(live.clone, start, live.out))
+        commit = commit_tree(live.clone, start.commit, copy.files)
+        done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
+        done["left_out"] = [printable(name) for name in copy.left_out[:MOST_NAMED]]
+        done["left_out_in_all"] = len(copy.left_out)
+    if commit:
+        with noting(problems, Step.REF):
+            git("update-ref", f"refs/syn/jobs/{live.job}", commit, cwd=live.clone)
+        with noting(problems, Step.TREE):
+            done["tree"] = git("rev-parse", f"{commit}^{{tree}}", cwd=live.clone)
+    if check := live.recipe.visual:
+        end = Ending(desk, live.clone, start.commit, commit, problems)
+        done["visual"] = look(check, live.brief, end)
+    return conclude(live.out, done, problems)
