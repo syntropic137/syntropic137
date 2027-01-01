@@ -433,37 +433,38 @@ SPOKE: JsonObject = {"type": "turn.completed", "usage": {"output_tokens": 12}}
     ("prints", "kept", "why"),
     [
         # Stopped before anything was there, or before there was an answer.
-        ((), None, ""),
-        ((session(),), None, ""),
-        ((session(), talk("error")), None, ""),
-        ((session(),), ("t", ()), ""),
-        ((session(),), ("t", "model"), ""),
+        ((), {}, ""),
+        ((session(),), {}, ""),
+        ((session(), talk("error")), {}, ""),
+        ((session(),), {"t": False}, ""),
+        ((session(),), {"t": True}, ""),
         # Anything that only a model can have made.
-        ((session(), talk("agent_message")), None, "codex does not say which model ran"),
-        ((session(), talk("reasoning")), None, "codex does not say which model ran"),
-        ((session(), talk("command_execution")), None, "codex does not say which model ran"),
-        ((session(), SPOKE), None, "codex does not say which model ran"),
-        ((session(), SPOKE), ("t", ()), "codex does not say which model ran"),
-        ((session(), SPOKE), ("t", "model"), ""),
+        ((session(), talk("agent_message")), {}, "codex does not say which model ran"),
+        ((session(), talk("reasoning")), {}, "codex does not say which model ran"),
+        ((session(), talk("command_execution")), {}, "codex does not say which model ran"),
+        ((session(), SPOKE), {}, "codex does not say which model ran"),
+        ((session(), SPOKE), {"t": False}, "codex does not say which model ran"),
+        ((session(), SPOKE), {"t": True}, ""),
         # Of another thread, also if nobody answered.
-        ((session(), SPOKE), ("u", "model"), OF_ANOTHER_THREAD),
-        ((session(),), ("u", "model"), OF_ANOTHER_THREAD),
-        ((session(None),), ("t", "model"), OF_ANOTHER_THREAD),
-        ((), ("t", "model"), OF_ANOTHER_THREAD),
+        ((session(), SPOKE), {"t": False, "u": True}, OF_ANOTHER_THREAD),
+        ((session(), SPOKE), {"u": True}, OF_ANOTHER_THREAD),
+        ((session(),), {"u": True}, OF_ANOTHER_THREAD),
+        ((session(None),), {"t": True}, OF_ANOTHER_THREAD),
+        ((), {"t": True}, OF_ANOTHER_THREAD),
     ],
 )
 def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
     trial: Trial,
     prints: tuple[JsonObject, ...],
-    kept: tuple[str, str | tuple[()]] | None,
+    kept: dict[str, bool],
     why: str,
 ) -> None:
     log, home = trial.root / "log", trial.root / "a-home"
     log.write_text("".join(f"{json.dumps(line)}\n" for line in prints))
-    if kept:
-        thread, has_model = kept
-        context: JsonObject = {"type": "turn_context", "payload": {"model": MODEL}}
-        keep(home / ".codex", "rollout-a.jsonl", *([context] if has_model else []), thread=thread)
+    context: JsonObject = {"type": "turn_context", "payload": {"model": MODEL}}
+    for thread, has_model in kept.items():
+        name = f"rollout-{thread}.jsonl"
+        keep(home / ".codex", name, *([context] if has_model else []), thread=thread)
     seen = codex_arm.read(trial.arm, log, home, was_stopped=True)
     assert seen.problem == why
     assert seen.output_seen is (len(prints) > 1 and prints[1] != talk("error"))

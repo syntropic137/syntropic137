@@ -344,17 +344,17 @@ os.chmod(home, 0)
     assert stat.S_IMODE(ours.stat().st_mode) == 0o711
 
 
-def test_a_home_is_gone_before_the_work_is_graded(trial: Trial) -> None:
-    there: list[bool] = []
-    grade = Runner._grade
+def test_a_home_is_gone_before_anything_is_done_with_the_work(trial: Trial) -> None:
+    there: list[list[Path]] = []
+    submit = Runner._submit
 
-    def watched(self: Runner, home: Path, *more: object) -> object:
-        there.append((home / "home").exists())
-        return grade(self, home, *more)
+    def watched(self: Runner, *more: object) -> object:
+        there.append(list(self.out.glob("trials/*/home")))
+        return submit(self, *more)
 
-    trial.monkeypatch.setattr(Runner, "_grade", watched)
+    trial.monkeypatch.setattr(Runner, "_submit", watched)
     row = trial.with_login().run()
-    assert (row.outcome, there) == (Outcome.RESOLVED, [False])
+    assert (row.outcome, there) == (Outcome.RESOLVED, [[]])
     # What was in it has been read all the same.
     assert row.effective.observed_models == (trial.arm.model,)
 
