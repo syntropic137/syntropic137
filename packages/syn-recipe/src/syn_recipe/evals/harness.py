@@ -19,7 +19,7 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals import claude_models, codex_arm, codex_flags, logins
 from syn_recipe.evals.counts import count
 from syn_recipe.evals.logins import Login, NoPlanError
-from syn_recipe.evals.pack import Usage
+from syn_recipe.evals.pack import Usage, may_omit_its_model
 from syn_recipe.evals.plan_only import refuse_for_arms
 from syn_recipe.evals.prompts import project_instructions
 from syn_recipe.evals.sandbox import SandboxError
@@ -51,20 +51,19 @@ class Session:
     problem: str
     # As the harness reported them. Empty when it does not say.
     models: tuple[str, ...]
+    # Whether anything that it printed or wrote down shows an answer of a model.
+    output_seen: bool
     usage: Usage
     login: pack.Login = "unknown"
 
 
-_BINARIES = {Harness.CLAUDE: "claude", Harness.ANTIGRAVITY: "agy", Harness.CODEX: "codex"}
+_BINARIES = {Harness.CLAUDE: "claude", Harness.CODEX: "codex"}
 
 
 def program(harness: Harness) -> Path:
     """The file that the sandbox starts. Not even looked for if it could not log in."""
     logins.refuse_unusable(harness)
-    binary = _BINARIES.get(harness)
-    if binary is None:
-        msg = f"the eval runner cannot start {harness} yet"
-        raise ValueError(msg)
+    binary = _BINARIES[harness]
     return Path(shutil.which(binary) or binary).resolve()
 
 
@@ -109,28 +108,19 @@ def _argv(
 ) -> list[str]:
     """``recipe`` is what the compiled recipe adds, and ``instructions`` the project's AGENTS.md.
 
-    The other two harnesses read that file by themselves.
+    Codex reads that file by itself.
     """
     if arm.harness is Harness.CODEX:
         return codex_flags.for_an_arm(arm.model, str(arm.effort), prompt, recipe)
-    if arm.harness is Harness.CLAUDE:
-        return [
-            *("claude", "-p", prompt, "--output-format", "json"),
-            *("--model", arm.model, "--effort", str(arm.effort)),
-            *(() if budget_usd is None else ("--max-budget-usd", str(budget_usd))),
-            # Nothing from the machine it runs on: only the recipe may add to the agent.
-            *("--setting-sources", "", "--strict-mcp-config", "--dangerously-skip-permissions"),
-            *(("--append-system-prompt-file", str(instructions)) if instructions else ()),
-            *recipe,
-        ]
-    if arm.harness is Harness.ANTIGRAVITY:
-        return [
-            *("agy", "-p", prompt, "--output-format", "json", "--model", arm.model),
-            *("--dangerously-skip-permissions", "--no-server"),
-            *recipe,
-        ]
-    msg = f"the eval runner cannot start {arm.harness} yet"
-    raise ValueError(msg)
+    return [
+        *("claude", "-p", prompt, "--output-format", "json"),
+        *("--model", arm.model, "--effort", str(arm.effort)),
+        *(() if budget_usd is None else ("--max-budget-usd", str(budget_usd))),
+        # Nothing from the machine it runs on: only the recipe may add to the agent.
+        *("--setting-sources", "", "--strict-mcp-config", "--dangerously-skip-permissions"),
+        *(("--append-system-prompt-file", str(instructions)) if instructions else ()),
+        *recipe,
+    ]
 
 
 def run(
@@ -202,9 +192,10 @@ def _kind(login: Login) -> str:
 
 
 def _on_a_plan(session: Session, login: Login, before: str) -> Session:
-    """Whatever stopped the session: a loss on another login is no loss."""
+    """Whatever stopped the session: a loss on another login is no loss, and no free try either."""
     if why := login.objection(before):
-        return replace(session, problem=session.problem or why)
+        problem = "; ".join(filter(None, (f"lost its login: {why}", session.problem)))
+        return replace(session, login="lost", problem=problem)
     return replace(session, login="plan checked")
 
 
@@ -212,12 +203,14 @@ def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) ->
     if arm.harness is Harness.CODEX:
         seen = codex_arm.read(arm, log, home, was_stopped=timed_out)
         # It has no switch for a budget, so it cannot have stopped at one.
-        return Session(wall_s, timed_out, False, seen.problem, seen.models, seen.usage)
+        return Session(
+            wall_s, timed_out, False, seen.problem, seen.models, seen.output_seen, seen.usage
+        )
     try:
         report = parse_object(log.read_bytes(), "the report")
     except HookFailure:
         report = {}
-    return _read(arm, report, wall_s, timed_out)
+    return _read_claude(arm, report, wall_s, timed_out)
 
 
 def _price(value: JsonValue) -> float | None:
@@ -227,52 +220,33 @@ def _price(value: JsonValue) -> float | None:
     return float(value) if 0 <= value <= sys.float_info.max else None
 
 
-def _read(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
-    read = _read_antigravity if arm.harness is Harness.ANTIGRAVITY else _read_claude
-    return read(arm, report, wall_s, timed_out)
-
-
-def _read_antigravity(_: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
-    usage = as_object(report.get("usage"))
-    ok = report.get("status") == "SUCCESS"
-    return Session(
-        wall_s=wall_s,
-        timed_out=timed_out,
-        over_budget=False,
-        problem="" if ok or timed_out else f"agy ended with {report.get('status')}",
-        models=(),
-        usage=Usage(
-            input_tokens=count(usage.get("input_tokens")),
-            cache_read_tokens=count(usage.get("cache_read_tokens")),
-            output_tokens=count(usage.get("output_tokens")),
-        ),
-    )
-
-
 def _did_the_work(arm: Arm, models: JsonObject, usage: JsonObject) -> bool:
     is_declared = not models.keys() - {arm.model, *arm.helper_models}
     return is_declared and claude_models.is_from(arm.model, models, usage)
 
 
-def _problem(arm: Arm, report: JsonObject, models: JsonObject, *, was_stopped: bool) -> str:
+def _problem(
+    arm: Arm, report: JsonObject, models: JsonObject, *, was_stopped: bool, has_output: bool
+) -> str:
     ran = _did_the_work(arm, models, as_object(report.get("usage")))
     # Before the limits: a loss of another model is not a loss of this one.
     if models and not ran:
         return f"asked for {arm.model}, ran {', '.join(models)}"
-    if was_stopped:
-        return ""
     subtype = as_text(report.get("subtype"))
-    if subtype != "success" or report.get("is_error") is not False:
+    if not was_stopped and (subtype != "success" or report.get("is_error") is not False):
         return f"claude ended with {subtype or 'no report'}"
-    return "" if ran else "claude does not say which model ran"
+    if ran or may_omit_its_model(was_stopped=was_stopped, has_output=has_output):
+        return ""
+    return "claude does not say which model ran"
 
 
 def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
     usage, models = as_object(report.get("usage")), as_object(report.get("modelUsage"))
     over_budget = as_text(report.get("subtype")) == "error_max_budget_usd"
     was_stopped = timed_out or over_budget
+    has_output = claude_models.has_output(models, usage)
     # It can be stopped before its first answer, and then it is like one that says nothing.
-    is_silent = was_stopped and not claude_models.has_output(models, usage)
+    is_silent = may_omit_its_model(was_stopped=was_stopped, has_output=has_output)
     is_silent = is_silent and models.keys() <= {arm.model, *arm.helper_models}
     ran = {} if is_silent else models
     # Claude Code prices each model itself and says on what basis.
@@ -284,13 +258,14 @@ def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -
         wall_s=wall_s,
         timed_out=timed_out,
         over_budget=over_budget,
-        problem=_problem(arm, report, ran, was_stopped=was_stopped),
+        problem=_problem(arm, report, ran, was_stopped=was_stopped, has_output=has_output),
         models=tuple(sorted(ran)),
+        output_seen=has_output,
         usage=Usage(
             input_tokens=count(usage.get("input_tokens")),
             cache_read_tokens=count(usage.get("cache_read_input_tokens")),
             cache_write_tokens=count(usage.get("cache_creation_input_tokens")),
-            output_tokens=count(usage.get("output_tokens")),
+            output_tokens=claude_models.written(models, usage),
             cost_usd=cost,
             price_source=None if cost is None else "list price",
         ),

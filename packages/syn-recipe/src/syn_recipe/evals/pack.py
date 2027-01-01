@@ -222,9 +222,18 @@ class Outcome(StrEnum):
 SCORED = frozenset({Outcome.RESOLVED, Outcome.UNRESOLVED, Outcome.REGRESSED, Outcome.LIMIT})
 
 
-Login = Literal["plan checked", "unknown"]
+# "lost" is one that was a plan's before the session, and not the same after it.
+Login = Literal["plan checked", "lost", "unknown"]
 # Antigravity is missing: `agy login --status` says only whether there is a login, not which kind.
 _SAYS_ITS_LOGIN = frozenset({Harness.CLAUDE, Harness.CODEX})
+
+
+def may_omit_its_model(*, was_stopped: bool, has_output: bool) -> bool:
+    """Only a session that was stopped, if nothing shows that a model had answered by then.
+
+    One rule for every harness, and for a row that is read again.
+    """
+    return was_stopped and not has_output
 
 
 class Effective(Strict):
@@ -236,6 +245,8 @@ class Effective(Strict):
     model: str
     # Every model the harness said it ran. Empty when it does not say.
     observed_models: tuple[str, ...]
+    # Whether anything that the harness printed or wrote down shows an answer of a model.
+    output_seen: bool
     effort: str | None
     recipe_sha: str
     # The digest of the sandbox, tools and settings that the agent had.
@@ -315,16 +326,36 @@ class Row(Strict):
     detail: str = ""
 
     @property
-    def may_be_scored(self) -> bool:
-        """For the runner, the reader of rows and the scorecard alike. The type checks the version."""
+    def objection(self) -> str:
+        """Why it may not be scored, or empty. For the reader of rows and the scorecard alike."""
         used = self.effective
-        return used.harness in _SAYS_ITS_LOGIN and used.login == "plan checked"
+        if used.harness not in _SAYS_ITS_LOGIN or used.login != "plan checked":
+            return "on a login that nobody knows to be a plan's"
+        is_blank = may_omit_its_model(
+            was_stopped=self.outcome is Outcome.LIMIT,
+            has_output=used.output_seen or bool(self.usage.output_tokens),
+        )
+        return "" if used.observed_models or is_blank else "by a model that nobody knows"
+
+    @property
+    def may_be_scored(self) -> bool:
+        return not self.objection
+
+    @property
+    def lost_its_login(self) -> bool:
+        """An agent can do that itself, so it may not get another try for it."""
+        return self.outcome is Outcome.INVALID and self.effective.login == "lost"
+
+    @property
+    def is_final(self) -> bool:
+        """Its trial is used up."""
+        return self.outcome in SCORED or self.lost_its_login
 
     @model_validator(mode="after")
-    def _only_a_plan_is_scored(self) -> Self:
+    def _only_what_is_known_is_scored(self) -> Self:
         # A loss or a wait for the verdict counts too.
         if self.outcome is not Outcome.INVALID and not self.may_be_scored:
-            msg = f"{self.outcome} on a login that nobody knows to be a plan's"
+            msg = f"{self.outcome} {self.objection}"
             raise ValueError(msg)
         return self
 

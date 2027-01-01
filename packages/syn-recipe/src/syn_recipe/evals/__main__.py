@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.bundle import LaunchRefusedError
-from syn_recipe.evals import harness
+from syn_recipe.evals import harness, homes
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
 from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import opinion, read_judgements
@@ -105,6 +105,10 @@ def _run(args: argparse.Namespace) -> int:
     runner = _runner(args, pack)
     limit = pack.protocol.trials_per_arm
     with exclusive(args.out):
+        # First of all, because what follows can stop, or find that there is nothing to do.
+        if (runner.out / "experiment.json").exists():
+            runner.claim()
+            homes.clear(runner.out)
         if args.action == "check":
             return _check(runner, tasks)
         _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
@@ -127,6 +131,7 @@ def _judge(args: argparse.Namespace, pack: Pack, tasks: list[Task], arms: list[A
         raise JudgeRefusedError(msg)
     scan = scan_with(args.scan) if args.scan else None
     with exclusive(args.out):
+        homes.clear(args.out)
         ok = judge_runs(pack, args.clone, args.out, args.judge, scan=scan, arms=arms, tasks=tasks)
     return 0 if ok else 1
 

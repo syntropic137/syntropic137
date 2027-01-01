@@ -17,10 +17,23 @@ from syn_recipe.runtime.hook_dispatch import as_object, as_text, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+    from typing import Self
 
 
 class NoJudgementError(Exception):
     """The message says why, the kind of problem first. It is never turned into a score."""
+
+
+class JudgeRefusedError(RuntimeError):
+    """This judge may not go on with these runs."""
+
+    @classmethod
+    def after(cls, err: BaseException, message: str) -> Self:
+        """In place of ``err``, with everything that was noted beside it."""
+        made = cls(message)
+        for note in getattr(err, "__notes__", ()):
+            made.add_note(note)
+        return made
 
 
 # What a judge's program gets besides its login. Every other variable stays here.
@@ -92,11 +105,11 @@ def _codex_answer(raw: bytes, model: str, home: Path) -> str:
         raise NoJudgementError(f"codex ended with {said.end}: {clean(said.failure, ())}")
     if not said.has_one_answer:
         raise NoJudgementError("codex did not give exactly one final answer in exactly one turn")
-    _check_codex_model(model, home)
+    _check_codex_model(model, home, said.thread)
     return said.answer
 
 
-def _check_codex_model(model: str, home: Path) -> None:
+def _check_codex_model(model: str, home: Path, thread: str) -> None:
     """What it prints does not name the model, but what it writes down about the session does."""
     try:
         kept = codex_events.kept(home)
@@ -107,8 +120,11 @@ def _check_codex_model(model: str, home: Path) -> None:
     if kept.models != {model}:
         ran = ", ".join(sorted(kept.models)) or "nobody knows"
         raise NoJudgementError(f"asked for {model}, ran {ran}")
-    if not kept.tokens.output:
-        raise NoJudgementError(f"nothing says that {model} wrote anything")
+    mine = kept.threads.get(thread)
+    if mine is None:
+        raise NoJudgementError("codex wrote down nothing about the thread that answered")
+    if not mine.written:
+        raise NoJudgementError(f"nothing says that {model} wrote anything in that thread")
 
 
 def _codex_file() -> Path:
@@ -156,6 +172,7 @@ class Place:
 
 @contextlib.contextmanager
 def place(which: Harness) -> Iterator[Place]:
+    """Raises JudgeRefusedError if its home cannot be removed: another try would leave another."""
     root = Path(tempfile.mkdtemp())
     try:
         home, work = root / "home", root / "work"
@@ -166,8 +183,11 @@ def place(which: Harness) -> Iterator[Place]:
         argv = logins.command(which, str(harness.program(which)))
         yield Place(home, work, env, logins.Login(which, argv, env, work))
     except BaseException as err:
-        if left := homes.remove(root):
+        left = homes.remove(root)
+        if left and isinstance(err, NoJudgementError):
+            raise JudgeRefusedError.after(err, f"{err}; {left}") from err
+        if left:
             err.add_note(left)
         raise
     if left := homes.remove(root):
-        raise NoJudgementError(left)
+        raise JudgeRefusedError(left)

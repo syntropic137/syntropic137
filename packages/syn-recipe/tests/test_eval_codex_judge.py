@@ -27,7 +27,7 @@ world = claude_world
 
 ASTRA = "codex:gpt-6.3-astra"
 PRINTS = """
-say("thread.started", thread_id="t")
+say("thread.started", thread_id=report.get("thread", "t"))
 say("turn.started")
 item("reasoning", text="hm")
 for extra in report.get("before", []):
@@ -164,6 +164,13 @@ SAID = "{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': jso
         ("report = {'models': []}", "asked for gpt-6.3-astra, ran nobody knows"),
         ("report = {'models': ['gpt-5']}", "asked for gpt-6.3-astra, ran gpt-5"),
         ("report = {'models': [model, 'gpt-5']}", "ran gpt-5, gpt-6.3-astra"),
+        # A session of the right model is there, but not the one that answered.
+        ("report = {'thread': 'another'}", "nothing about the thread that answered"),
+        ("report = {'thread': None}", "nothing about the thread that answered"),
+        (
+            "report = {'before': [{'type': 'thread.started', 'thread_id': 'another'}]}",
+            "nothing about the thread that answered",
+        ),
         (
             "report = {'then': \"(places / 'rollout-0.jsonl').open('a').write('x')\"}",
             "wrote down about the session cannot be read",
@@ -180,6 +187,12 @@ SAID = "{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': jso
             "report = {'then': \"(places / 'rollout-9.jsonl').write_text(json.dumps("
             "{'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant'}}))\"}",
             "wrote down about the session cannot be read",
+        ),
+        # Only another thread wrote something.
+        (
+            "report = {'models': [model, model], 'then': \"file = places / 'rollout-0.jsonl'\\n"
+            "file.write_text(''.join(file.read_text().splitlines(True)[:2]))\"}",
+            "wrote anything in that thread",
         ),
         ("report = {'before': ['{}']}", "not one of its events"),
         ("report = {'written': 0}", "wrote down about the session cannot be read"),

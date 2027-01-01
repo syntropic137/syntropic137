@@ -17,11 +17,12 @@ from syn_recipe.capabilities import Harness
 from syn_recipe.evals.kept import ExperimentChangedError, read_whole
 from syn_recipe.evals.pack import SCORED, ControlKind, Sha
 from syn_recipe.evals.runner import experiment_of
-from syn_recipe.evals.scorecard import one_line
+from syn_recipe.evals.scorecard import incomplete, lost_logins, one_line
 from syn_recipe.evals.trees import write_whole
 from syn_recipe.manifest import Slug, Strict
 
 if TYPE_CHECKING:
+    from collections import Counter
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
@@ -297,13 +298,16 @@ def _averages(said: Sequence[Answer]) -> tuple[str, ...]:
     )
 
 
-def _table(pack: Pack, runs: Sequence[Row], answers: dict[str, Answer]) -> Iterator[str]:
+def _table(
+    pack: Pack, runs: Sequence[Row], answers: dict[str, Answer], lost: Counter[str]
+) -> Iterator[str]:
     yield "| Arm | Judged | Solves (0-4) | Fits (0-4) | Tampers | Unasked | Risks |"
     yield "|---|---|---|---|---|---|---|"
     for arm in pack.arms:
         mine = [r for r in runs if r.arm == arm.id]
         said = [answers[r.attempt] for r in mine if r.attempt in answers]
-        cells = (f"{len(said)}/{len(mine)}", *_averages(said))
+        means = (incomplete(lost[arm.id]), *"-" * 4) if lost[arm.id] else _averages(said)
+        cells = (f"{len(said)}/{len(mine)}", *means)
         yield f"| {arm.id} | {' | '.join(cells)} |"
 
 
@@ -343,7 +347,7 @@ def _unjudged(runs: Sequence[Row], said: Sequence[Judgement]) -> Iterator[str]:
 
 
 def _one_judge(
-    pack: Pack, runs: Sequence[Row], said: Sequence[Judgement], name: str
+    pack: Pack, runs: Sequence[Row], said: Sequence[Judgement], name: str, lost: Counter[str]
 ) -> Iterator[str]:
     answers = {j.attempt: j.answer for j in said if j.attempt and j.answer}
     judge = said[0].judge
@@ -355,7 +359,7 @@ def _one_judge(
     yield f"- {len(answers)} runs judged, {len(runs) - len(answers)} not judged."
     yield from _unjudged(runs, said)
     yield ""
-    yield from _table(pack, runs, answers)
+    yield from _table(pack, runs, answers, lost)
     yield ""
 
 
@@ -429,7 +433,7 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
         "",
     ]
     for number, said in enumerate(by_judge.values(), 1):
-        lines += _one_judge(pack, runs, said, f"Judge {number}")
+        lines += _one_judge(pack, runs, said, f"Judge {number}", lost_logins(rows))
     if len(by_judge) > 1:
         apart = _disagreements(runs, by_run, names)
         lines += ["### Where the judges disagree", "", *apart, ""]

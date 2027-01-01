@@ -83,6 +83,7 @@ def row(
                 "harness_version": version,
                 "model": model or declared.model,
                 "observed_models": [observed or declared.model],
+                "output_seen": True,
                 "effort": declared.effort,
                 "recipe_sha": recipe,
                 "environment_sha": environment,
@@ -392,7 +393,9 @@ def test_what_harnesses_read_by_themselves_is_said() -> None:
 GEM: JsonObject = {"harness": "antigravity"}
 
 
-@pytest.mark.parametrize("change", [{"login": "unknown"}, GEM], ids=["login", "harness"])
+@pytest.mark.parametrize(
+    "change", [{"login": "unknown"}, {"login": "lost"}, GEM], ids=["login", "lost", "harness"]
+)
 @pytest.mark.parametrize(
     "outcome", [Outcome.RESOLVED, Outcome.UNRESOLVED, Outcome.LIMIT, Outcome.INFRA]
 )
@@ -405,10 +408,86 @@ def test_only_a_run_on_a_plan_counts(outcome: Outcome, change: JsonObject) -> No
     # The scorecard asks too, whoever made the row.
     used = good.effective.model_copy(update=change)
     if outcome is not Outcome.INFRA:
-        with pytest.raises(BadRowsError, match="nobody knows whether a run of a was on a coding"):
+        with pytest.raises(BadRowsError, match="was on a login that nobody knows to be a plan's"):
             render(PACK, [good.model_copy(update={"effective": used})])
     # One that is not scored may say so.
     assert Row.model_validate(about | {"outcome": "invalid"}).outcome is Outcome.INVALID
+
+
+@pytest.mark.parametrize(
+    ("outcome", "output_seen", "tokens", "is_fine"),
+    [
+        (Outcome.LIMIT, False, 0, True),
+        (Outcome.LIMIT, True, 0, False),
+        # Whatever the row says about itself.
+        (Outcome.LIMIT, False, 12, False),
+        (Outcome.UNRESOLVED, False, 0, False),
+        (Outcome.INFRA, False, 0, False),
+        (Outcome.INVALID, True, 12, True),
+    ],
+)
+def test_only_a_stopped_run_without_an_answer_may_lack_its_model(
+    outcome: Outcome, output_seen: bool, tokens: int, is_fine: bool
+) -> None:
+    good = row("a", "t1", 1, outcome)
+    used = good.effective.model_copy(update={"observed_models": (), "output_seen": output_seen})
+    usage = good.usage.model_copy(update={"output_tokens": tokens})
+    made = good.model_copy(update={"effective": used, "usage": usage})
+    if is_fine:
+        assert Row.model_validate_json(made.model_dump_json(by_alias=True)) == made
+        render(PACK, [made])
+        return
+    with pytest.raises(ValueError, match="by a model that nobody knows"):
+        Row.model_validate_json(made.model_dump_json(by_alias=True))
+    if outcome is not Outcome.INFRA:
+        with pytest.raises(BadRowsError, match="was by a model that nobody knows"):
+            render(PACK, [made])
+
+
+def lost_login(arm: str, task: str, trial: int) -> Row:
+    gone = row(arm, task, trial, Outcome.INVALID)
+    return gone.model_copy(
+        update={"effective": gone.effective.model_copy(update={"login": "lost"})}
+    )
+
+
+def test_an_arm_that_lost_a_login_is_not_compared() -> None:
+    # It would be the best one, because what it lost is no loss.
+    mine = [r for r in rows("b", TASKS) if (r.task, r.trial) not in (("t1", 1), ("t2", 1))]
+    gone = [lost_login("b", "t1", 1), lost_login("b", "t2", 1)]
+    every = [*rows("a", ("t1",)), *mine, *gone, row("b", "t3", 1, Outcome.INVALID)]
+    first, second = score_arms(PACK, every)
+    assert (second.rate, second.interval, second.value_per_usd) == (None, None, None)
+    assert (second.runs, second.reruns, second.lost_logins) == (0, 1, 2)
+    assert compare(PACK, every, "a", "b") is None
+    page = render(PACK, every)
+    assert "| b |" not in page
+    assert "- **b is not compared**: incomplete: 2 runs lost their login." in page
+    assert "- a and b are not compared: b is incomplete: 2 runs lost their login." in page
+    assert "b also cost $3.00 in 3 invalid sessions" in page
+    assert " minus " not in page
+    assert "Not in the table" not in page
+    # The other arm is shown as if it had been alone.
+    assert (first.rate, first.runs) == (pytest.approx(1 / 6), 18)
+    assert "about 6 of 6 tasks" in page
+
+
+def test_a_lost_login_takes_no_task_from_the_others() -> None:
+    page = render(PACK, [*rows("a", ("t1",)), row("b", "t1", 1), lost_login("b", "t2", 1)])
+    assert "about 6 of 6 tasks" in page
+    assert "Left out" not in page
+
+
+def test_a_lost_login_is_said_also_if_no_arm_is_left() -> None:
+    page = render(PACK, [lost_login("b", "t1", 1), row("b", "t1", 2)])
+    assert "**There is no table**" in page
+    assert "- **b is not compared**: incomplete: 1 runs lost their login." in page
+
+
+def test_a_trial_that_lost_its_login_has_no_second_run() -> None:
+    with pytest.raises(BadRowsError, match="scored more than once"):
+        render(PACK, [lost_login("a", "t1", 1), row("a", "t1", 1)])
+    assert render(PACK, [row("a", "t1", 1, Outcome.INVALID), row("a", "t1", 1)])
 
 
 def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
@@ -451,7 +530,7 @@ def test_the_page_says_what_it_cannot_show() -> None:
         ([row("a", "t1", 1), row("a", "t2", 1, version="2")], "claude changed between runs"),
         ([row("a", "t1", 1, model="other")], "did not use what the pack declares"),
         ([row("a", "t1", 1, observed="other")], "did not use what the pack declares"),
-        ([UNNAMED], "did not use what the pack declares"),
+        ([UNNAMED], "counts as resolved, but was by a model that nobody knows"),
         ([row("a", "t1", 1), row("b", "t1", 1, recipe="other")], "recipe changed"),
         ([row("a", "t9", 1)], "is not from this demo@1"),
         ([row("a", "t1", 4)], "is not from this demo@1"),

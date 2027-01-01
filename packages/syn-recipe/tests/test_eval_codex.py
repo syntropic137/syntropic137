@@ -18,7 +18,7 @@ from test_eval_trial import runner as claude_runner
 from syn_recipe.adapters import ADAPTERS
 from syn_recipe.bundle import LaunchRefusedError
 from syn_recipe.capabilities import Harness
-from syn_recipe.evals import codex_events, codex_flags, harness
+from syn_recipe.evals import codex_arm, codex_events, codex_flags, harness
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.codex_events import TooLargeError
 from syn_recipe.evals.differences import DIFFERENCES
@@ -320,6 +320,7 @@ def rerouted(model: str) -> JsonObject:
     return {"type": "item.completed", "item": {"id": "i", "type": "error", "message": said}}
 
 
+OF_ANOTHER_THREAD = "codex does not say which model ran in the thread that it printed"
 UNREADABLE = "some of what codex left cannot be read, so nobody knows if another model ran"
 
 
@@ -330,6 +331,9 @@ UNREADABLE = "some of what codex left cannot be read, so nobody knows if another
         ({"models": [MODEL, "gpt-5"]}, f"asked for {MODEL}, ran gpt-5, {MODEL}"),
         ({"lines": [rerouted("gpt-5.2")]}, f"asked for {MODEL}, ran gpt-5.2, {MODEL}"),
         ({"models": []}, "codex does not say which model ran"),
+        ({"thread": "another"}, OF_ANOTHER_THREAD),
+        ({"thread": None}, OF_ANOTHER_THREAD),
+        ({"lines": [{"type": "thread.started", "thread_id": "another"}]}, OF_ANOTHER_THREAD),
         ({"ends": False}, "codex ended with turn.started"),
         (
             {"ends": False, "lines": [{"type": "turn.failed", "error": {"message": "x"}}]},
@@ -414,6 +418,57 @@ def test_the_clock_stops_codex_too(trial: Trial, models: list[str], outcome: Out
     assert row.effective.login == "plan checked"
 
 
+def session(thread: str | None = "t") -> JsonObject:
+    return {"type": "thread.started", "thread_id": thread}
+
+
+def talk(kind: str) -> JsonObject:
+    return {"type": "item.completed", "item": {"id": "i", "type": kind}}
+
+
+SPOKE: JsonObject = {"type": "turn.completed", "usage": {"output_tokens": 12}}
+
+
+@pytest.mark.parametrize(
+    ("prints", "kept", "why"),
+    [
+        # Stopped before anything was there, or before there was an answer.
+        ((), None, ""),
+        ((session(),), None, ""),
+        ((session(), talk("error")), None, ""),
+        ((session(),), ("t", ()), ""),
+        ((session(),), ("t", "model"), ""),
+        # Anything that only a model can have made.
+        ((session(), talk("agent_message")), None, "codex does not say which model ran"),
+        ((session(), talk("reasoning")), None, "codex does not say which model ran"),
+        ((session(), talk("command_execution")), None, "codex does not say which model ran"),
+        ((session(), SPOKE), None, "codex does not say which model ran"),
+        ((session(), SPOKE), ("t", ()), "codex does not say which model ran"),
+        ((session(), SPOKE), ("t", "model"), ""),
+        # Of another thread, also if nobody answered.
+        ((session(), SPOKE), ("u", "model"), OF_ANOTHER_THREAD),
+        ((session(),), ("u", "model"), OF_ANOTHER_THREAD),
+        ((session(None),), ("t", "model"), OF_ANOTHER_THREAD),
+        ((), ("t", "model"), OF_ANOTHER_THREAD),
+    ],
+)
+def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
+    trial: Trial,
+    prints: tuple[JsonObject, ...],
+    kept: tuple[str, str | tuple[()]] | None,
+    why: str,
+) -> None:
+    log, home = trial.root / "log", trial.root / "a-home"
+    log.write_text("".join(f"{json.dumps(line)}\n" for line in prints))
+    if kept:
+        thread, has_model = kept
+        context: JsonObject = {"type": "turn_context", "payload": {"model": MODEL}}
+        keep(home / ".codex", "rollout-a.jsonl", *([context] if has_model else []), thread=thread)
+    seen = codex_arm.read(trial.arm, log, home, was_stopped=True)
+    assert seen.problem == why
+    assert seen.output_seen is (len(prints) > 1 and prints[1] != talk("error"))
+
+
 def test_the_scorecard_says_what_is_different(trial: Trial) -> None:
     page = render(trial.runner.pack, [trial.run()])
     assert "astra did not run in quite the same way" in page
@@ -460,7 +515,13 @@ def test_a_count_that_is_none_is_not_counted(wrong: object) -> None:
 CONTEXT: JsonObject = {"type": "turn_context", "payload": {"model": "m"}}
 
 
-def keep(home: Path, name: str, *lines: JsonObject) -> Path:
+def keep(home: Path, name: str, *lines: JsonObject, thread: str = "") -> Path:
+    """With an id of its own, as Codex begins each of its files."""
+    about: JsonObject = {"type": "session_meta", "payload": {"id": thread or name}}
+    return keep_just(home, name, about, *lines)
+
+
+def keep_just(home: Path, name: str, *lines: JsonObject) -> Path:
     path = home / "sessions/2026/12/31" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(f"{json.dumps(line)}\n" for line in lines))
@@ -533,6 +594,37 @@ def test_each_session_has_to_prove_its_own_answer(
     assert (found.models, found.unreadable, found.cut) == ({"m"}, unreadable, cut)
 
 
+def named(thread: JsonValue, key: str = "id") -> JsonObject:
+    return {"type": "session_meta", "payload": {key: thread}}
+
+
+@pytest.mark.parametrize(
+    ("lines", "unreadable"),
+    [
+        ((named("b"), CONTEXT, tokens(5)), 0),
+        ((CONTEXT, tokens(5)), 1),
+        ((named(""), CONTEXT, tokens(5)), 1),
+        ((named(7), CONTEXT, tokens(5)), 1),
+        # That one is the id of the first thread, also in the file of a helper.
+        ((named("b", "session_id"), CONTEXT, tokens(5)), 1),
+        # That of the other file, and two in one file.
+        ((named("a"), CONTEXT, tokens(5)), 1),
+        ((named("b"), named("c"), CONTEXT, tokens(5)), 1),
+        # It was made and nothing was written yet.
+        ((), 0),
+    ],
+)
+def test_each_session_has_an_id_of_its_own(
+    tmp_path: Path, lines: tuple[JsonObject, ...], unreadable: int
+) -> None:
+    keep_just(tmp_path, "rollout-a.jsonl", named("a"), CONTEXT, tokens(3))
+    keep_just(tmp_path, "rollout-b.jsonl", *lines)
+    found = codex_events.kept(tmp_path)
+    assert found.unreadable == unreadable
+    # What the first one wrote stays its own.
+    assert found.threads["a"].written == 3
+
+
 def test_the_record_of_the_tokens_can_name_another_model(tmp_path: Path) -> None:
     other: JsonObject = {"type": "token_usage_record", "payload": {"model": "n"}}
     keep(tmp_path, "rollout-a.jsonl", CONTEXT, other, tokens(5))
@@ -541,7 +633,7 @@ def test_the_record_of_the_tokens_can_name_another_model(tmp_path: Path) -> None
 
 def test_a_session_that_wrote_nothing_is_no_run(trial: Trial) -> None:
     # Its answer is not in the session file either, so nothing there is incomplete.
-    lines = (CONTEXT | {"payload": {"model": MODEL}}, tokens(0))
+    lines = (named("t"), CONTEXT | {"payload": {"model": MODEL}}, tokens(0))
     text = "".join(f"{json.dumps(line)}\n" for line in lines)
     row = trial.run(f"{SOLVE}\n(kept / 'rollout-0.jsonl').write_text({text!r})")
     assert row.outcome is Outcome.INVALID

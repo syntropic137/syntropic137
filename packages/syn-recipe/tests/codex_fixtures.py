@@ -81,9 +81,10 @@ def keep(models, **total):
     kept = Path(os.environ["CODEX_HOME"]) / "sessions/2026/12/31"
     kept.mkdir(parents=True)
     for number, model in enumerate(models):
+        about = {"id": f"helper-{number}" if number else "t", "session_id": "t"}
         count = {"type": "token_count", "info": {"total_token_usage": total}}
         lines = [
-            {"type": "session_meta", "payload": {"cli_version": "0.179.0"}},
+            {"type": "session_meta", "payload": about},
             {"type": "turn_context", "payload": {"model": model}},
             {"type": "response_item", "payload": {"type": "message", "role": "assistant"}},
             {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
@@ -118,7 +119,7 @@ seen = {
 total = {"input_tokens": 100, "cached_input_tokens": 60, "cache_write_input_tokens": 10,
          "output_tokens": 7, "reasoning_output_tokens": 3}
 kept = keep(report.get("models", [flags["--model"]]), **total)
-say("thread.started", thread_id="t")
+say("thread.started", thread_id=report.get("thread", "t"))
 say("turn.started")
 exec(os.environ["AGENT"])
 item("command_execution", command="ls", aggregated_output="", exit_code=0, status="completed")

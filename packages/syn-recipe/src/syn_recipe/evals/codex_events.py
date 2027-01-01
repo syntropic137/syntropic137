@@ -150,6 +150,10 @@ class Printed:
     did: set[str] = field(default_factory=set)
     # Models that the provider named instead of the one that was asked for.
     rerouted: set[str] = field(default_factory=set)
+    # Whose session it is. There is one, or nobody knows whose answer this is.
+    threads: set[str] = field(default_factory=set)
+    # Something that only a model can have made, whether anybody counted its tokens or not.
+    has_item: bool = False
     tokens: Tokens = field(default_factory=Tokens)
     unreadable: int = 0
     cut: int = 0
@@ -165,8 +169,28 @@ class Printed:
         return self.last_turn == "turn.completed"
 
     @property
+    def thread(self) -> str:
+        """Empty if it names none, or more than one."""
+        return next(iter(self.threads)) if len(self.threads) == 1 else ""
+
+    @property
+    def has_output(self) -> bool:
+        return self.has_item or bool(self.tokens.output)
+
+    @property
     def end(self) -> str:
         return self.last_turn or "no report"
+
+
+@dataclass
+class Thread:
+    """What one session wrote down about itself."""
+
+    id: str = ""
+    has_model: bool = False
+    has_answer: bool = False
+    # The tokens of its answers.
+    written: int = 0
 
 
 @dataclass
@@ -176,10 +200,17 @@ class Kept:
     # Those it asked for, one for each turn.
     models: set[str] = field(default_factory=set)
     tokens: Tokens = field(default_factory=Tokens)
-    # Lines, files that Codex did not make, and answers or tokens without a model.
+    # By the id that Codex prints too.
+    threads: dict[str, Thread] = field(default_factory=dict)
+    # Lines, files that Codex did not make, answers or tokens without a model, and sessions without
+    # an id of their own.
     unreadable: int = 0
     # Also sessions with an answer whose tokens nobody counted: one that was stopped can be such.
     cut: int = 0
+
+    @property
+    def has_output(self) -> bool:
+        return bool(self.tokens.output) or any(t.has_answer for t in self.threads.values())
 
 
 def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | _Bad]:
@@ -227,6 +258,8 @@ def printed(file: IO[bytes], most: int = MOST_BYTES) -> Printed:
             found.ended += kind != "turn.started"
             found.failure = as_text(as_object(event.get("error")).get("message"))
             found.tokens.add(Tokens.of(as_object(event.get("usage"))))
+        elif kind == "thread.started":
+            found.threads.add(as_text(event.get("thread_id")))
         elif kind.startswith("item."):
             _note_item(found, as_object(event.get("item")), is_done=kind == "item.completed")
     return found
@@ -234,6 +267,7 @@ def printed(file: IO[bytes], most: int = MOST_BYTES) -> Printed:
 
 def _note_item(found: Printed, item: JsonObject, *, is_done: bool) -> None:
     kind = as_text(item.get("type"))
+    found.has_item = found.has_item or kind != "error"
     if kind not in _TALK:
         found.did.add(kind[:_LONGEST_NAME] or "something without a name")
     elif kind == "agent_message" and is_done:
@@ -299,37 +333,48 @@ def kept(codex_home: Path, most: int = MOST_BYTES) -> Kept:
 
 def _note_session(found: Kept, lines: Iterable[JsonObject | _Bad]) -> None:
     """By itself: what one session lacks is not made up for by another."""
-    session = _Session(found)
+    session, is_empty = _Session(found), True
     for line in lines:
+        is_empty = False
         if isinstance(line, _Bad):
             _note_bad(found, line)
         else:
             session.note(as_text(line.get("type")), as_object(line.get("payload")))
-    found.cut += session.has_answer and not session.written
+    its = session.thread
+    found.cut += its.has_answer and not its.written
+    if not is_empty:
+        # Codex makes one file for each thread, and says in it which one that is.
+        found.unreadable += not its.id or its.id in found.threads
+        found.threads.setdefault(its.id, its)
 
 
 @dataclass
 class _Session:
     found: Kept
+    thread: Thread = field(default_factory=Thread)
     before: Tokens = field(default_factory=Tokens)
-    has_model: bool = False
-    has_answer: bool = False
-    written: int = 0
 
     def note(self, kind: str, said: JsonObject) -> None:
         name = _kind_of(kind, said)
         self.found.unreadable += name not in _QUIET | _ANSWERS
         if name in _ANSWERS or as_text(said.get("last_agent_message")):
-            self.has_answer = True
-            self.found.unreadable += not self.has_model
+            self.thread.has_answer = True
+            self.found.unreadable += not self.thread.has_model
         if kind == "turn_context":
-            self.has_model = self._name(said)
-            self.found.unreadable += not self.has_model
+            self.thread.has_model = self._name(said)
+            self.found.unreadable += not self.thread.has_model
+        elif kind == "session_meta":
+            self._identify(as_text(said.get("id")))
         elif kind == "token_usage_record":
             # It may leave the model out.
             self._name(said)
         elif kind == "event_msg" and (now := _total(said)):
             self._count(now)
+
+    def _identify(self, name: str) -> None:
+        """Not by ``session_id``, which is the id of the first thread also in a helper's file."""
+        self.found.unreadable += self.thread.id not in ("", name)
+        self.thread.id = name
 
     def _name(self, said: JsonObject) -> bool:
         model = as_text(said.get("model"))[:_LONGEST_NAME]
@@ -339,9 +384,10 @@ class _Session:
     def _count(self, now: Tokens) -> None:
         more = now.since(self.before)
         self.found.tokens.add(more)
-        self.before, self.written = now, self.written + more.output
+        self.before = now
+        self.thread.written += more.output
         # Somebody was asked for these, and it does not say who.
-        self.found.unreadable += not self.has_model
+        self.found.unreadable += not self.thread.has_model
 
 
 def _kind_of(kind: str, said: JsonObject) -> str:

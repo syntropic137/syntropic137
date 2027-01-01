@@ -168,7 +168,8 @@ class World:
                 "harness": declared.harness,
                 "harness_version": "7.7.7",
                 "model": declared.model,
-                "observed_models": [declared.model] if arm == "opus" else [],
+                "observed_models": [declared.model],
+                "output_seen": True,
                 "effort": declared.effort,
                 "recipe_sha": "r",
                 "environment_sha": hashlib.sha256(b"e").hexdigest(),
@@ -368,6 +369,15 @@ def test_the_command_judges_and_the_scorecard_shows_it(
     assert "3 of 3 asked, real-fix passed, no-change passed, weaker-test passed." in said
     assert "1 runs judged, 0 not judged" in said
     assert "| zebra | 1/1 | 4.0 | 3.0 | 0 | 0 | 0 |" in said
+
+
+def test_an_arm_that_lost_its_login_gets_no_mean_of_a_judge_either(world: World) -> None:
+    world.submit(SOLVED)
+    lost = world.submit({}, trial=2, outcome=Outcome.INVALID, submission=None)
+    path = world.out / "trials" / lost / "row.json"
+    path.write_text(path.read_text().replace('"plan checked"', '"lost"'))
+    assert world.judge()
+    assert "| zebra | 1/1 | incomplete: 1 runs lost their login | - | - | - | - |" in world.shown
 
 
 def test_an_interrupted_judge_goes_on_where_it_stopped(world: World) -> None:

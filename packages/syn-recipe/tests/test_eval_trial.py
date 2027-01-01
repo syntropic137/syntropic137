@@ -1298,6 +1298,7 @@ def test_a_declared_model_is_stored_as_it_is(
     monkeypatch.setenv("MAX_THINKING_TOKENS", "opus")
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.effective.observed_models == ("claude-opus-5-6",)
+    assert row.effective.output_seen
 
 
 def test_a_report_that_says_two_things_is_no_report(
@@ -2248,7 +2249,7 @@ def test_a_price_that_is_no_price_is_unknown(runner: Runner, cost: str) -> None:
     arm = runner.pack.arms[0]
     used = {"modelUsage": {arm.model: {"costBasis": "list"}}}
     report = json.loads(json.dumps(used)[:-1] + f', "total_cost_usd": {cost}}}')
-    usage = harness._read(arm, report, 1.0, False).usage
+    usage = harness._read_claude(arm, report, 1.0, False).usage
     assert (usage.cost_usd, usage.price_source) == (None, None)
     assert type(usage).model_validate_json(usage.model_dump_json()) == usage
 
@@ -3178,6 +3179,44 @@ def test_a_stopped_session_without_output_is_like_a_silent_one(
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is outcome, row.detail
     assert models is None or row.effective.observed_models == models
+
+
+@pytest.mark.parametrize(
+    ("report", "problem", "tokens"),
+    [
+        ({}, "", 0),
+        ({"usage": {"output_tokens": 0}}, "", 0),
+        # Somebody answered, and nobody knows who.
+        ({"usage": {"output_tokens": 12}}, "claude does not say which model ran", 12),
+        ({"usage": {"output_tokens": None}}, "claude does not say which model ran", 0),
+        # Without a total the counts of the models are all there is.
+        ({"modelUsage": {"claude-opus-5-6": {"outputTokens": 12}}}, "", 12),
+        (
+            {
+                "modelUsage": {
+                    "claude-opus-5-6": {"outputTokens": 12},
+                    "claude-haiku-5-5": {"outputTokens": 3},
+                }
+            },
+            "",
+            15,
+        ),
+        (
+            {
+                "usage": {"output_tokens": 11},
+                "modelUsage": {"claude-opus-5-6": {"outputTokens": 12}},
+            },
+            "",
+            11,
+        ),
+    ],
+)
+def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
+    runner: Runner, report: JsonObject, problem: str, tokens: int
+) -> None:
+    session = harness._read_claude(runner.pack.arms[0], report, 1.0, True)
+    assert (session.problem, session.usage.output_tokens) == (problem, tokens)
+    assert session.output_seen is bool(problem or tokens)
 
 
 def test_the_clock_stops_a_run(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:

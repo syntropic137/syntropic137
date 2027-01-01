@@ -46,7 +46,6 @@ from syn_recipe.evals.grading import (
 )
 from syn_recipe.evals.kept import ExperimentChangedError, keep_row, read_whole
 from syn_recipe.evals.pack import (
-    SCORED,
     Effective,
     Outcome,
     Quality,
@@ -474,9 +473,7 @@ class Runner:
     def is_done(self, task: Task, arm: Arm, trial: int) -> bool:
         self.claim()
         key = (task.id, arm.id, trial)
-        return any(
-            (r.task, r.arm, r.trial) == key and r.outcome in SCORED for r in read_rows(self.out)
-        )
+        return any((r.task, r.arm, r.trial) == key and r.is_final for r in read_rows(self.out))
 
     def run_trial(self, task: Task, arm: Arm, trial: int) -> Row:
         """Grade a submission that is still waiting for its verdict, or else get a new one."""
@@ -489,7 +486,8 @@ class Runner:
             is_this = (row.task, row.arm, row.trial) == (task.id, arm.id, trial)
             if is_this and row.outcome is Outcome.INFRA:
                 return self._grade(path.parent, row, task)
-        return homes.removed_after(self.out, lambda: self._new_trial(task, arm, trial))
+        with homes.none_left(self.out):
+            return self._new_trial(task, arm, trial)
 
     def _grade(self, home: Path, row: Row, task: Task) -> Row:
         """The agent is done and paid for, and its work is fixed. Only the verdict is missing."""
@@ -637,6 +635,9 @@ class Runner:
                 note=note,
             )
             ended = time.monotonic()
+        changed_guards = codex_arm.changed_guards(home / "home", home / "bundle")
+        # All that it can show has been read, and it can hold a login.
+        homes.remove(home / "home")
         # Read before grading, which builds too but is not the agent's doing.
         build_wait_s = min(builder.waited_until(ended), session.wall_s)
 
@@ -653,10 +654,7 @@ class Runner:
                 changed = _changed_tests(task, commit, self.clone)
             except BadFilesError as err:
                 outcome, detail = Outcome.UNRESOLVED, str(err)
-        broken = (
-            *_tampering(home / "bundle", workspace, digest),
-            *codex_arm.changed_guards(home / "home", home / "bundle"),
-        )
+        broken = (*_tampering(home / "bundle", workspace, digest), *changed_guards)
         row = Row.model_validate(
             {
                 "schema": "apss.scorecard-run/v2",
@@ -680,6 +678,7 @@ class Runner:
                     environment_sha=_digest(environment),
                     harness_sha=harness_sha,
                     hooks_enforced=tuple(h.id for h in hooks),
+                    output_seen=session.output_seen,
                     login=session.login,
                 ),
                 "started_at": started.isoformat(),
@@ -704,6 +703,7 @@ class Runner:
         # Before the exit gates: from here on, nothing that stops the runner costs a session.
         keep_row(self.out, row)
         self._discard(builder)
+        homes.clear(self.out)
         return self._grade(home, row, task) if row.outcome is Outcome.INFRA else row
 
     def _pass_gates(self, home: Path, task: Task, row: Row) -> Row:

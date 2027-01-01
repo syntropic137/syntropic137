@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from syn_recipe.evals import codex_events, codex_flags
 from syn_recipe.evals.broker import clean
-from syn_recipe.evals.pack import Usage
+from syn_recipe.evals.pack import Usage, may_omit_its_model
 from syn_recipe.evals.sandbox import SandboxError
 
 if TYPE_CHECKING:
@@ -93,6 +93,7 @@ class Seen:
 
     problem: str
     models: tuple[str, ...]
+    output_seen: bool
     usage: Usage
 
 
@@ -102,11 +103,12 @@ def read(arm: Arm, log: Path, home: Path, *, was_stopped: bool) -> Seen:
             said = codex_events.printed(file)
         wrote = codex_events.kept(home / _OWN)
     except codex_events.TooLargeError as err:
-        return Seen(f"codex left too much to read: {err}", (), Usage())
+        return Seen(f"codex left too much to read: {err}", (), True, Usage())
     models = tuple(sorted(wrote.models | said.rerouted))
     return Seen(
         problem=_problem(arm, said, wrote, models, was_stopped=was_stopped),
         models=models,
+        output_seen=said.has_output or wrote.has_output,
         usage=_usage(said, wrote),
     )
 
@@ -125,13 +127,23 @@ def _problem(
         return f"asked for {arm.model}, ran {', '.join(models)}"
     if not _is_readable(said, wrote, was_stopped=was_stopped):
         return "some of what codex left cannot be read, so nobody knows if another model ran"
-    if was_stopped:
-        return ""
-    if not said.is_complete:
+    if not was_stopped and not said.is_complete:
         return f"codex ended with {said.end}"
-    if not models:
+    return _lack_of_evidence(said, wrote, was_stopped=was_stopped)
+
+
+def _lack_of_evidence(said: Printed, wrote: Kept, *, was_stopped: bool) -> str:
+    """The thread that it printed has to be the one whose model it wrote down."""
+    has_output = said.has_output or wrote.has_output
+    is_blank = may_omit_its_model(was_stopped=was_stopped, has_output=has_output)
+    if is_blank and not wrote.threads:
+        return ""
+    if not (is_blank or wrote.models):
         return "codex does not say which model ran"
-    return "" if wrote.tokens.output else "codex does not say that the model wrote anything"
+    mine = wrote.threads.get(said.thread)
+    if mine is None or not (is_blank or mine.has_model):
+        return "codex does not say which model ran in the thread that it printed"
+    return "" if was_stopped or mine.written else "codex does not say that the model wrote anything"
 
 
 def _usage(said: Printed, wrote: Kept) -> Usage:

@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
-from syn_recipe.capabilities import Harness
 from syn_recipe.evals.differences import differences
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
@@ -66,7 +65,9 @@ class ArmScore:
     # From here on it is about all tasks, or something would be missing unseen.
     # Sessions that say nothing about the arm and need another one. Many are a finding.
     reruns: int
-    # What is known to have been paid for those, and how many have no price.
+    # Those that broke or lost their login get none. With one of them an arm is not compared.
+    lost_logins: int
+    # What is known to have been paid for both kinds, and how many have no price.
     rerun_cost_usd: float
     reruns_without_price: int
     # Submissions whose verdict is still missing. They need no new session.
@@ -157,7 +158,8 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
     _check_sources(rows)
     scored = [r for r in rows if r.outcome in SCORED]
     # A submission that waits for its verdict is a second result to come.
-    counts = Counter((r.arm, r.task, r.trial) for r in rows if r.outcome is not Outcome.INVALID)
+    used = [r for r in rows if r.is_final or r.outcome is Outcome.INFRA]
+    counts = Counter((r.arm, r.task, r.trial) for r in used)
     twice = [key for key, count in counts.items() if count > 1]
     if twice:
         msg = f"scored more than once, or scored and still waiting: {twice[0]}"
@@ -166,7 +168,7 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
     arms = {arm.id: arm for arm in pack.arms}
     for row in scored:
         if not row.may_be_scored:
-            msg = f"nobody knows whether a run of {row.arm} was on a coding plan"
+            msg = f"a run of {row.arm} counts as {row.outcome}, but was {row.objection}"
             raise BadRowsError(msg)
         if not _is_as_declared(arms[row.arm], row):
             msg = f"a run of {row.arm} did not use what the pack declares for it"
@@ -178,9 +180,8 @@ def _is_as_declared(arm: Arm, row: Row) -> bool:
     if (e.harness, e.model, e.effort) != (arm.harness, arm.model, arm.effort):
         return False
     seen = set(e.observed_models)
-    # Antigravity never says which model ran, and a stopped run may not get to.
-    may_be_silent = arm.harness is Harness.ANTIGRAVITY or row.outcome is Outcome.LIMIT
-    return seen - set(arm.helper_models) == {arm.model} or (may_be_silent and not seen)
+    # `Row.objection` says which row may name none.
+    return not seen or seen - set(arm.helper_models) == {arm.model}
 
 
 def _check_sources(rows: Sequence[Row]) -> None:
@@ -223,12 +224,25 @@ def score_arms(pack: Pack, rows: Sequence[Row]) -> list[ArmScore]:
 
 
 def _shared(pack: Pack, rows: Sequence[Row]) -> tuple[str, ...]:
-    """The tasks that every arm has a scored run of. An arm without any does not count."""
+    """The tasks that every arm in the comparison has a scored run of."""
     ran: dict[str, set[str]] = defaultdict(set)
+    lost = lost_logins(rows)
     for row in rows:
-        if row.outcome in SCORED:
+        if row.outcome in SCORED and row.arm not in lost:
             ran[row.arm].add(row.task)
     return tuple(t.id for t in pack.tasks if ran and all(t.id in tasks for tasks in ran.values()))
+
+
+def lost_logins(rows: Sequence[Row]) -> Counter[str]:
+    """How many runs of an arm lost their login. An arm with none is not in it.
+
+    Without those runs the others look better than the arm is, so nothing may be concluded.
+    """
+    return Counter(r.arm for r in rows if r.lost_its_login)
+
+
+def incomplete(lost: int) -> str:
+    return f"incomplete: {lost} runs lost their login"
 
 
 def _further(scored: Sequence[Row]) -> Further | None:
@@ -267,9 +281,11 @@ def _weight(pack: Pack, solved: Sequence[Row]) -> int:
 
 def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> ArmScore:
     every = [r for r in mine if r.outcome in SCORED]
-    scored = [r for r in every if r.task in shared]
-    solved = _ended(scored, Outcome.RESOLVED)
     lost = _ended(mine, Outcome.INVALID)
+    gone = lost_logins(mine)[arm.id]
+    inside = [] if gone else every
+    scored = [r for r in inside if r.task in shared]
+    solved = _ended(scored, Outcome.RESOLVED)
     expected = len(pack.tasks) * pack.protocol.trials_per_arm
     rates = list(_rates(scored).values())
     paid, unknown = _paid(scored)
@@ -283,13 +299,14 @@ def _score(pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...]) -> Ar
         uneven=_uneven(scored),
         all_runs=len(every),
         expected_runs=expected,
-        further=_further([r for r in every if r.task not in shared]),
+        further=_further([r for r in inside if r.task not in shared]),
         interval=_rate_range(rates, is_complete=len(every) == expected),
         cost_usd=cost,
         value_per_usd=_weight(pack, solved) / cost if cost else None,
         median_wall_s=_median([r.wall_s for r in scored]),
         median_build_wait_s=_median([r.build_wait_s for r in scored]),
-        reruns=len(lost),
+        reruns=len(lost) - gone,
+        lost_logins=gone,
         rerun_cost_usd=lost_paid,
         reruns_without_price=lost_unknown,
         waiting=len(_ended(mine, Outcome.INFRA)),
@@ -316,8 +333,13 @@ def _paid(rows: Sequence[Row]) -> tuple[float, int]:
 
 
 def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Difference | None:
-    """Paired by task, so a hard task counts against both arms alike."""
+    """Paired by task, so a hard task counts against both arms alike.
+
+    None without a task in common, or if a run of either lost its login.
+    """
     _check(pack, rows)
+    if {first, second} & lost_logins(rows).keys():
+        return None
     a, b = (
         _by_task([r for r in rows if r.arm == arm and r.outcome in SCORED])
         for arm in (first, second)
@@ -401,11 +423,11 @@ def _notes(s: ArmScore) -> Iterator[str]:
         )
     if s.waiting:
         yield f"- {s.arm} has {s.waiting} submissions waiting for a verdict."
-    if s.reruns:
+    if invalid := s.reruns + s.lost_logins:
         unknown = s.reruns_without_price
         yield (
             f"- {s.arm} also cost {'at least ' if unknown else ''}${s.rerun_cost_usd:.2f} in "
-            f"{s.reruns} invalid sessions{f', {unknown} without a price' if unknown else ''}."
+            f"{invalid} invalid sessions{f', {unknown} without a price' if unknown else ''}."
         )
     for run in s.to_look_at:
         yield f"- Look at {s.arm} {run}. The agent changed this test."
@@ -421,9 +443,10 @@ def _lack(rows: Sequence[Row], arm: str, task: str) -> str:
 
 def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> Iterator[str]:
     """Which tasks the table is about, and which arm lacks each of the others."""
-    shared, inside = _shared(pack, rows), [s.arm for s in scores if s.all_runs]
+    shared = _shared(pack, rows)
+    inside = [s.arm for s in scores if s.all_runs and not s.lost_logins]
     if not inside:
-        yield "**There is no table**: no arm has a scored run."
+        yield "**There is no table**: no arm has a scored run that may be compared."
     elif not shared:
         yield "**Nothing to compare, so there is no table**: no task was run by every arm."
     else:
@@ -437,7 +460,13 @@ def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> It
         lacking = (_lack(rows, arm, task) for arm in inside if (arm, task) not in scored)
         yield f"- Left out: {task}. No scored run by {', '.join(lacking)}."
     for score in scores:
-        if inside and score.arm not in inside:
+        if score.lost_logins:
+            yield (
+                f"- **{score.arm} is not compared**: {incomplete(score.lost_logins)}. They are no "
+                "loss and are not repeated, so its other runs would flatter it. Another try takes "
+                "a new experiment."
+            )
+        elif inside and score.arm not in inside:
             yield f"- **{score.arm} is not compared**: it has no scored run."
 
 
@@ -453,7 +482,9 @@ def _table(scores: Sequence[ArmScore]) -> Iterator[str]:
 
 
 def _gap(pack: Pack, rows: Sequence[Row], first: str, second: str) -> str:
-    d = compare(pack, rows, first, second)
+    d, lost = compare(pack, rows, first, second), lost_logins(rows)
+    if why := [f"{arm} is {incomplete(lost[arm])}" for arm in (first, second) if lost[arm]]:
+        return f"- {first} and {second} are not compared: {', '.join(why)}."
     if d is None:
         return f"- {first} and {second} have no task in common."
     spread = "the same on every task" if d.is_complete else "no range yet"

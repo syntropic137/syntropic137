@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import harness
-from syn_recipe.evals.judge_clis import CLIS, NoJudgementError, place
+from syn_recipe.evals.judge_clis import CLIS, JudgeRefusedError, NoJudgementError, place
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
     LONGEST_REASON,
@@ -73,10 +73,6 @@ _MOST_BYTES = 4 * _MOST_CHARACTERS
 _SHORTEST_QUOTE, _LONGEST_QUOTE = 5, 500
 _LONGEST_PROBLEM = 300
 _LONGEST_NAME = 80
-
-
-class JudgeRefusedError(RuntimeError):
-    """This judge may not judge these runs, so nothing was asked."""
 
 
 def _shortened(text: str, most: int) -> str:
@@ -143,7 +139,7 @@ def _plan(login: Login) -> str:
     try:
         return login.kind()
     except NoPlanError as err:
-        raise JudgeRefusedError(str(err)) from err
+        raise JudgeRefusedError.after(err, str(err)) from err
 
 
 def _printed(start: _Start) -> tuple[bytes, int]:
@@ -563,10 +559,10 @@ def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | No
     try:
         answer = _read(_ask(judge, request), material)
     except NoJudgementError as err:
-        problem = "; ".join((str(err), *getattr(err, "__notes__", ())))
+        problem = str(err)
     except OSError as err:
         msg = f"{judge.harness} could not be started: {err}"
-        raise JudgeRefusedError(msg) from err
+        raise JudgeRefusedError.after(err, msg) from err
     _refuse_another_version(judge)
     return answer, problem
 
@@ -605,11 +601,8 @@ def _judge(which: Harness, model: str, pack: Pack) -> Judge:
     version = _version(which)
     if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
-    try:
-        with place(which) as its:
-            _plan(its.login)
-    except NoJudgementError as err:
-        raise JudgeRefusedError(str(err)) from err
+    with place(which) as its:
+        _plan(its.login)
     return Judge(
         harness=which,
         harness_version=version,

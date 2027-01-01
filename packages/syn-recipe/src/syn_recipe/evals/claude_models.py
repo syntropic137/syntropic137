@@ -27,6 +27,13 @@ def is_from(model: str, models: JsonObject, usage: JsonObject) -> bool:
     return total >= count(usage.get("output_tokens")) and mine > total - mine
 
 
+def written(models: JsonObject, usage: JsonObject) -> int:
+    """The tokens of all models together. The report can leave out the total."""
+    if "output_tokens" in usage:
+        return count(usage["output_tokens"])
+    return sum(count(as_object(used).get("outputTokens")) for used in models.values())
+
+
 def has_output(models: JsonObject, usage: JsonObject) -> bool:
     """False only if every count is there and is zero."""
     written = [as_object(used).get("outputTokens") for used in models.values()]

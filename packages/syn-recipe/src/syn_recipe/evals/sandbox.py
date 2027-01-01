@@ -42,6 +42,12 @@ class SandboxError(RuntimeError):
     """The agent cannot be kept away from the answers, so no trial may run."""
 
 
+def _refuse_logins(whose: str, names: tuple[str, ...]) -> None:
+    if logins := [name for name in names if _LOGIN.fullmatch(name)]:
+        msg = f"{logins[0]} is a login; hand it over with --{whose}-secret, not --{whose}-env"
+        raise SandboxError(msg)
+
+
 @dataclass(frozen=True)
 class View:
     """The paths of one trial that the agent gets."""
@@ -209,9 +215,8 @@ class Host:
             if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
                 msg = f"{option} takes the name of a variable alone, without its value"
                 raise SandboxError(msg)
-        if logins := [name for name in self.pass_env if _LOGIN.fullmatch(name)]:
-            msg = f"{logins[0]} is a login; hand it over with --agent-secret, not --agent-env"
-            raise SandboxError(msg)
+        _refuse_logins("agent", self.pass_env)
+        _refuse_logins("build", self.build_env)
         login = self.codex_login
         if login and (login.is_symlink() or not login.is_file()):
             msg = f"--codex-login takes a regular file and no link, which {login} is not"
