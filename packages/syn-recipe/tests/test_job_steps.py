@@ -474,17 +474,19 @@ def _hidden(how: str, interrupt: BaseException) -> None:
         msg = "git failed"
         if how == "from None":
             raise GitError(msg) from None
-        other = GitError(msg)
+        # These two are raised outside of this block, so there is no context.
+        other: Exception = GitError(msg)
         if how == "only as the cause":
-            # Raised outside of this block, so there is no context.
             other.__cause__ = err
+        elif how == "in a group":
+            other = ExceptionGroup(msg, [ValueError(msg), err])
         else:
             err.__context__, interrupt.__context__ = interrupt, err
             raise other from err
     raise other
 
 
-HIDDEN = ["directly", "from None", "only as the cause", "in a circle"]
+HIDDEN = ["directly", "from None", "only as the cause", "in a circle", "in a group"]
 
 
 @pytest.mark.parametrize("how", HIDDEN)

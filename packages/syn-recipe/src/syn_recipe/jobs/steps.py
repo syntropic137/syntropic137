@@ -49,6 +49,8 @@ def _behind(err: BaseException | None) -> list[BaseException]:
         if one is not None and not any(one is other for other in found):
             found.append(one)
             after += (one.__cause__, one.__context__)
+            if isinstance(one, BaseExceptionGroup):
+                after += one.exceptions
     return found
 
 
