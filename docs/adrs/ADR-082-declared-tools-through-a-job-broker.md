@@ -317,9 +317,10 @@ under `passed`. They name a commit and a job, as a build does, so the proof of t
 `UNPROVEN`, and so the whole job. The record cannot say that they need no check, because anybody may
 have written it. Whoever runs the proof can, with `--not-looked-at` and the id of the contract. That
 says nothing about the tool, which may well build the commit to show it. It only says: do not check
-these lines. A line with that contract is then not checked if nothing else in it is of a build: not the
-name of the build tool, none of its operations, no cost, no place and nothing left out. Otherwise it is
-never left out, by this rule or by another. The result names each line that was not checked. `PROVEN`
+these lines. A line with that contract is then not checked if it names a tool and an operation in the
+form that a contract allows, and nothing else in it is of a build: not the name of the build tool, none
+of its operations, no cost, no place and nothing left out. Otherwise it is never left out, by this rule
+or by another. The result names each line that was not checked. `PROVEN`
 then means: every other verdict in the record is a build and is proven, apart from calls in which nothing
 is of a build. The listed lines were not checked, and if their tool built something, that is not proven.
 

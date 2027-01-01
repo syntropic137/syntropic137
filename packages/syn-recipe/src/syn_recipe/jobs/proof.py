@@ -1,9 +1,9 @@
 """Did the builds in a job's record really run? Ask the build service about each of them.
 
 The record (``calls.jsonl``) is the claim, and only the service's own answer is evidence. Each call
-that claims a verdict is PROVEN, CONTRADICTED or UNPROVEN, and so is the whole job. JSON goes to
-stdout, a summary to stderr. Exit code: 0 proven, 3 unproven, 4 contradicted, 2 if nothing was
-checked.
+that claims a verdict is PROVEN, CONTRADICTED or UNPROVEN, and so is the whole job, except for the
+calls that the caller's options leave out. JSON goes to stdout, a summary to stderr. Exit code: 0
+proven, 3 unproven, 4 contradicted, 2 if nothing was checked.
 
 Who is trusted:
 
@@ -519,8 +519,8 @@ def _parser() -> argparse.ArgumentParser:
         metavar="CONTRACT_ID",
         action="append",
         default=[],
-        help="do not check the calls of this tool, and name each in the result. If the tool built "
-        "something, that is not proven",
+        help="do not check a pass or fail of this tool if nothing else in the call is of a build, and "
+        "name each such call in the result. If the tool built something, that is not proven",
     )
     return parser
 
