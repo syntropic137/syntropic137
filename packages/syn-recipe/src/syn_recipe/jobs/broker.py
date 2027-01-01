@@ -199,6 +199,16 @@ class Ask:
         return shlex.join((self.ref, self.operation, *said))
 
 
+@dataclass(frozen=True)
+class Showing:
+    """A call that may have returned files, and the commit that it was about, if any."""
+
+    ask: Ask
+    outcome: ExitClass
+    commit: str
+    returned: Returned
+
+
 @dataclass
 class Desk:
     """One job's tools and the record of their use."""
@@ -212,6 +222,16 @@ class Desk:
     record: Path
     # Commits that passed, and what each passed.
     passed: dict[str, list[str]] = field(default_factory=dict)
+    # A tool and its operation that only show a commit. A pass says that there are pictures, and not
+    # that they are good.
+    only_shows: tuple[str, str] = ("", "")
+    showings: list[Showing] = field(default_factory=list)
+    # What a tool that returns files has found broken, and in which commit. Kept as soon as that
+    # is checked: whatever goes wrong with its files or its record afterwards, this stays. It can
+    # only count against the job.
+    failures: list[tuple[Ask, str]] = field(default_factory=list)
+    # Digests of the files that the agent has asked for.
+    handed_over: set[str] = field(default_factory=set)
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
     # The socket on which the connectors listen that only a broker reaches.
@@ -264,16 +284,31 @@ class Desk:
             result, returned = self._failed(ask), _withheld(returned)
         if returned:
             self.files.offer(returned)
-        if result.outcome is ExitClass.PASS and ask.ref in self.builders:
-            about = ask.in_words()
-            self.passed.setdefault(as_text(result.data.get("commit")), []).append(about)
+        self._remember(ask, result, returned)
         return 200, self._shown(ask.ref, result) | _files_in(returned)
+
+    def _keep(self, ask: Ask, result: ToolResult) -> None:
+        """Also if the record has no room for the verdict later: this is of what the tool said."""
+        if result.outcome is ExitClass.FAIL:
+            self.failures.append((ask, as_text(result.data.get("commit"))))
+
+    def _remember(self, ask: Ask, result: ToolResult, returned: Returned | None) -> None:
+        """What counts at the end of the job, for the commit that it is about."""
+        commit = as_text(result.data.get("commit")) if ask.ref in self.builders else ""
+        if returned:
+            self.showings.append(Showing(ask, result.outcome, commit, returned))
+        is_proof = ask.ref in self.builders and (ask.ref, ask.operation) != self.only_shows
+        if result.outcome is ExitClass.PASS and is_proof:
+            self.passed.setdefault(commit, []).append(ask.in_words())
 
     def _file(self, request: JsonObject) -> Attachment | None:
         """Bytes that a call of this job returned. Not on record, as the call itself names them."""
         if self.broken or {*request} != {"file"}:
             return None
-        return self.files.find(as_text(request["file"]))
+        digest = as_text(request["file"])
+        if found := self.files.find(digest):
+            self.handed_over.add(digest)
+        return found
 
     def _kept(self, ask: Ask, *, is_accepted: bool, is_sent: bool) -> JsonObject:
         """What goes on record of a request, whatever became of it. Nothing else decides that."""
@@ -398,7 +433,8 @@ class Desk:
         try:
             if ask.ref not in self.builders:
                 return self._call(ask, attempt, outbox)
-            submission = replace(self.submission, inputs=ask.inputs, outbox=outbox)
+            keep = partial(self._keep, ask) if outbox else None
+            submission = replace(self.submission, inputs=ask.inputs, outbox=outbox, keep=keep)
             return build_workspace(self.builders[ask.ref], submission, ask.operation)
         except RequestRefusedError as err:
             return self._refused(ask, str(err))

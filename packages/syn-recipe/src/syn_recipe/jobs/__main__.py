@@ -16,6 +16,8 @@ from syn_recipe.http_manifest import HttpContract
 from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import file_digest
 from syn_recipe.jobs.run import Order, run
+from syn_recipe.jobs.visual import Brief, is_in_the_way, read_criteria
+from syn_recipe.jobs.visual_judge import Judge
 from syn_recipe.loader import RecipeError, load_recipe, load_tool
 from syn_recipe.manifest import Effects
 
@@ -66,6 +68,13 @@ def _parser() -> argparse.ArgumentParser:
         default=CONNECTORS,
         help="for tools with protocol: http, the socket of the connectors that only a broker reaches",
     )
+    start.add_argument(
+        "--visual-criteria",
+        type=Path,
+        help="what the task wants to be seen, one in each line, for one surface: [NAME] WHAT",
+    )
+    start.add_argument("--judge", type=Path, help="program that shows pictures to a model")
+    start.add_argument("--judge-maker", help="who made that model, for example openai")
     start.add_argument("command", nargs="+", help="after --")
     return parser
 
@@ -121,12 +130,17 @@ def _run(args: argparse.Namespace) -> int:
         wall_limit_s=args.wall_limit_s,
         client_python=args.client_python,
         connectors=args.connectors,
+        brief=Brief(
+            criteria=read_criteria(args.visual_criteria) if args.visual_criteria else (),
+            judge=Judge.at(args.judge, args.judge_maker) if args.judge else None,
+        ),
     )
     done = run(order)
     print(json.dumps(done, indent=2))
-    if done["exit_code"] != 0 or not done["commit"]:
+    # Also if only a step at its end failed: ``detail`` says which one.
+    if done["exit_code"] != 0 or not done["commit"] or done["detail"]:
         return 1
-    return 0 if done["passed"] else EXIT_UNPROVEN
+    return 0 if done["passed"] and not is_in_the_way(done.get("visual")) else EXIT_UNPROVEN
 
 
 def main() -> None:

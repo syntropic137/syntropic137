@@ -22,6 +22,7 @@ from syn_recipe.http_manifest import HttpContract, HttpOperation
 from syn_recipe.jobs.record_line import MOST_TEXT_BYTES
 from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
 from syn_recipe.manifest import LONGEST_CONTRACT_NAME, Effects, Strict, is_contract_name
+from syn_recipe.runtime.hook_dispatch import as_text
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -150,6 +151,19 @@ def agent_for(recipe: RecipeExtensions, harness: str) -> str:
     return fitting[0]
 
 
+class _AgentModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    model: object = None
+
+
+def maker_of(recipe: RecipeExtensions, agent: str) -> str | None:
+    """Who made the agent's model, as its file names it: ``MAKER/MODEL``. None if it does not."""
+    model = read_yaml(recipe.root / "agents" / f"{agent}.yaml", _AgentModel).model
+    parts = as_text(model.get("name")).lower().split("/") if isinstance(model, dict) else []
+    # With more parts the first one is a shop that sells the models of others.
+    return parts[0] if len(parts) == 2 and all(parts) else None
+
+
 def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
     """The tools with a contract that this agent lists."""
     path = recipe.root / "agents" / f"{agent}.yaml"
@@ -163,10 +177,19 @@ def asked_for(recipe: RecipeExtensions, agent: str) -> tuple[Tool, ...]:
     return tuple(own[ref] for ref in listed if ref in own and own[ref].manifest.contract)
 
 
+def _to_look_with(recipe: RecipeExtensions, known: Mapping[str, Registration]) -> tuple[Tool, ...]:
+    """The tool of the visual check, if the operator has it. If not, the job can still do all that
+    nobody has to see, and says of the rest that nobody has seen it."""
+    tool = recipe.tool(recipe.visual.capture.tool) if recipe.visual else None
+    contract = tool.manifest.contract if tool else None
+    return (tool,) if tool and contract and contract.id in known else ()
+
+
 def settle(recipe: RecipeExtensions, agent: str, registry: Path) -> dict[str, Grant]:
     """Every tool the agent asks for, as the operator registered it, or a refusal."""
     known = read_yaml(registry, Registry).tools
-    grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked_for(recipe, agent)}
+    asked = (*asked_for(recipe, agent), *_to_look_with(recipe, known))
+    grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked}
     if not grants:
         msg = f"the agent {agent} lists no tool with a contract, so there is nothing to broker"
         raise NotSettledError(msg)

@@ -143,8 +143,76 @@ tool issues list page:=2 closed:=true   # := for a number, true or false; = is a
   **`job.json`** has the final files as a commit on the base (kept in the clone as `refs/syn/jobs/ID`) and, under `passed`,
   what passed for exactly that commit. An edit after the last build empties that list. `left_out` names what a `.gitignore`
   keeps out of the commit; no build saw those files either.
-- **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
-  did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+  If a step at the end of the job fails, the others still run: `detail` names it, `passed` is empty, and
+  the commit stays on record if there is one. Without its ref git can delete it, so then it is not
+  delivered. A checkout that cannot be removed stays, and `detail` has its path. If `job.json` itself
+  cannot be written, the job ends with that error, and the error has the text of the record.
+- **Exit code:** 0 if the command succeeded, something passed for the final files, and the visual
+  check below is not in the way. 3 if one of the last two is not so, 1 if the command
+  failed or a step at the end did, 2 if the job was refused, or if something of the
+  operator's changed during it. In that last case there is a `job.json` all the same.
+
+### Have a change looked at
+
+A recipe with a `visual-check.yaml` says which changes can be seen. The file has to be in `extra_paths`
+of `recipe.yaml`, and [the DreamShip recipe](../../recipes/dreamship-implement/visual-check.yaml) is an
+example. After the agent has ended, code compares its lists with the changed files:
+
+- Every changed file is under `not_visible`: the check is not needed.
+- One of them can be seen: the job counts as done only after a judge has passed pictures of exactly the
+  final files.
+- One of them is on no list: `needed` is `"unknown"`, and that is never a pass. Add a surface that shows
+  the file, or declare it under `not_visible`.
+
+[ADR-082](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md), D8, says why.
+
+```bash
+uv run python -m syn_recipe.jobs run ... --visual-criteria WANTED.txt --judge PROGRAM --judge-maker NAME -- COMMAND
+```
+
+`WANTED.txt` has what the task wants to be seen, one thing in each line, at most 20. A line holds for
+every surface, or for one if it begins with its name: `[site] The title is blue.` `job.json` has the
+result under `visual`. A job of a recipe without a `visual-check.yaml` has no such field.
+
+```json
+{
+  "schema": "syn137.visual/v1", "needed": true, "outcome": "FAIL", "commit": "<the final files>",
+  "because": ["site/page.css"], "because_in_all": 1, "unclassified": [], "unclassified_in_all": 0,
+  "problems": [], "broken_surfaces": [],
+  "pictures": [{"label": "P01", "surface": "site", "kind": "still", "names": ["home.png"],
+                "sha256": "...", "shows": "...", "defects": ["the title is cut off"]}],
+  "videos": [{"surface": "site", "name": "tour.mp4", "sha256": "...", "frames": 3}],
+  "criteria": [{"surface": "site", "criterion": "...", "met": "yes", "reason": "...",
+                "pictures": ["<sha256>"]}],
+  "passed_over": 0,
+  "judged_by": {"program": "ask-a-model", "sha256": "...", "tries": 1,
+                "maker": "google", "agent_maker": "openai", "same_maker": false}
+}
+```
+
+- `outcome` is `PASS`, `FAIL` or `UNMEASURED`, and `null` only if `needed` is false. A defect is a
+  `FAIL`, whatever else is missing. `UNMEASURED` is never a pass. `problems` says what was missing.
+  `judged_by` is `null` if no judge was asked, or if it gave no answer that counts.
+  `NEW_DIRECTORY/files` has the bytes of each picture under its SHA-256.
+- **The capture tool** returns for each surface at least one screenshot (PNG, 8 bits, RGB or RGBA, not
+  interlaced, at most 4,000,000 points and 16,384 on a side), a video (`NAME.mp4` or `NAME.webm`), and
+  at least 3 frames of each video, named `NAME-frame-01.png`, `NAME-frame-02.png` and so on. It is
+  a program, and no tool with `protocol: http`, and is registered with
+  `workspace-commit` and `--may-return-files`, so its report has to name the repository, the commit and
+  a new job id, like that of a build.
+- **The judge** is a program of yours. It gets one JSON object on stdin, with `instructions`, `material`
+  and `pictures` (each with `name` and `path`), shows all of that to a model, and prints the model's
+  answer and nothing else. Of your variables it gets `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL` and `TZ`,
+  as far as they are set, and no other. An answer in the wrong form is asked for again, twice at most,
+  and all tries together have 15 minutes. An answer that you do not like is not asked for again.
+  **There is no such program for a real model here yet.**
+- `same_maker` is true if the judge's model and the agent's are of the same maker, and `null` if one of
+  them is not known. The judge's is what you say with `--judge-maker`, and the agent's is the part before
+  the slash of `model.name` in its file. It is only a mark, and changes no outcome.
+- A judge can be wrong, and nobody has tried yet how often. It has to read a number from a picture made
+  for the request. That shows that it can see pictures, and not that it judges the others well. A picture
+  that talks it into a good answer in the right form is not noticed here.
+- On macOS no tool returns files, so there every change that can be seen is `UNMEASURED`.
 
 ### Check that the builds really ran
 
@@ -209,6 +277,8 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.
+  A call that took pictures for a visual check names a commit and a job. So it is `UNPROVEN`, and so
+  is its job, also if every build in it is proven.
 - **What the record could not hold.** If a build tool says more about its result than fits, the line
   has none of it, `left_out` names the fields, and a `pass` or `fail` is `unknown`. Every line with
   `left_out` is `UNPROVEN` with that reason, whatever its outcome, unless it is about another tool as

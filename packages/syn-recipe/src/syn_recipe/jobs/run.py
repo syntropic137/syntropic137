@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
 import signal
@@ -27,11 +26,12 @@ from syn_recipe.evals.trees import (
     ignored_files,
     printable,
     restore_git,
-    write_whole,
 )
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import settle
+from syn_recipe.jobs.steps import Closing, Step, conclude, noting
+from syn_recipe.jobs.visual import Brief, Ending, look, ready, shows_only
 from syn_recipe.loader import RecipeError
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
     from syn_recipe.jobs.registry import Grant
     from syn_recipe.loader import RecipeExtensions
-    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
+    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 
 # A whole build directory is one entry.
@@ -63,6 +63,8 @@ class Order:
     # What starts the client where ``command`` runs it. Its first line has room for a plain path.
     client_python: str = field(default_factory=python)
     connectors: Path = CONNECTORS
+    # For a recipe with a visual check.
+    brief: Brief = field(default_factory=Brief)
 
     def __post_init__(self) -> None:
         check_python(self.client_python)
@@ -82,22 +84,34 @@ def checked_out(clone: Path, out: Path) -> Iterator[Path]:
     try:
         yield checkout
     finally:
-        git("worktree", "remove", "--force", str(checkout), cwd=clone)
+        try:
+            git("worktree", "remove", "--force", str(checkout), cwd=clone)
+        except (GitError, OSError) as err:
+            # It stays. Whoever cleans up needs to know where.
+            msg = f"{checkout} could not be removed: {err}"
+            raise GitError(msg) from err
 
 
-def _run(order: Order, workspace: Path, client: Path) -> int | None:
-    """How the command ended, or None if it took too long."""
+@contextlib.contextmanager
+def _started(order: Order, workspace: Path, client: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """The command, until nothing of it runs any more."""
     env = os.environ | {"PATH": f"{client.parent}{os.pathsep}{os.environ['PATH']}"}
     process = subprocess.Popen(order.command, cwd=workspace, env=env, start_new_session=True)
     try:
-        return process.wait(timeout=order.wall_limit_s)
-    except subprocess.TimeoutExpired:
-        return None
+        yield process
     finally:
         # Also what it left behind, which could go on writing while the files are committed.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+
+
+def _exit_code(process: subprocess.Popen[bytes], limit_s: float) -> int | None:
+    """How the command ended, or None if it took too long."""
+    try:
+        return process.wait(timeout=limit_s)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def builders_for(
@@ -131,12 +145,14 @@ def builders_for(
 def run(order: Order) -> JsonObject:
     """What the command left, as a commit on ``base``, and what passed for exactly that commit."""
     grants = settle(order.recipe, order.agent, order.registry)
+    brief = ready(order.brief, order.recipe, order.agent)
     check_clone(order.clone)
     base = git("rev-parse", "--verify", f"{order.base}^{{commit}}", cwd=order.clone)
     order.out.mkdir(mode=0o700, parents=True)
     job, workspace = uuid.uuid4().hex, order.out / "workspace"
     export_base(order.clone, base, workspace)
-    with checked_out(order.clone, order.out) as checkout:
+    with Closing() as serving:
+        checkout = serving.enter(checked_out(order.clone, order.out))
         builders = builders_for(grants, repo=order.repo, checkout=checkout, out=order.out, job=job)
         desk = Desk(
             job,
@@ -145,14 +161,26 @@ def run(order: Order) -> JsonObject:
             Submission(workspace, base, (), (), ()),
             order.out / "calls.jsonl",
             connectors=order.connectors,
+            only_shows=shows_only(order.recipe.visual),
         )
         desk.record.touch()
         client = order.out / "bin/tool"
         client.parent.mkdir()
-        with holding(client.parent) as place, desk.open(place, order.client_python):
-            code = _run(order, workspace, client)
+        place = serving.enter(holding(client.parent))
+        serving.enter(desk.open(place, order.client_python))
+        command = serving.enter(_started(order, workspace, client))
+        code = _exit_code(command, order.wall_limit_s)
+    done = _finished(order, brief, desk, code, serving.problems)
     if desk.broken:
         raise desk.broken
+    return done
+
+
+def _finished(
+    order: Order, brief: Brief, desk: Desk, code: int | None, problems: list[str]
+) -> JsonObject:
+    job, base, workspace = desk.job, desk.submission.base, order.out / "workspace"
+    commit: str | None = None
     done: JsonObject = {
         "schema": "syn137.job/v1",
         "job": job,
@@ -165,21 +193,22 @@ def run(order: Order) -> JsonObject:
         "left_out": [],
         "detail": "" if code is not None else f"stopped after {order.wall_limit_s:g} s",
     }
-    try:
+    if desk.broken:
+        problems.append("the broker failed")
+    # An agent can also have removed the whole directory.
+    with noting(problems, Step.COMMIT):
         # The agent could have named programs in its own repository's settings.
         restore_git(order.clone, base, workspace)
         commit = commit_tree(order.clone, base, workspace)
-        # Named, or git would clean it up one day.
-        git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
-        ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
-        left_out: list[JsonValue] = [printable(name) for name in ignored]
-    except (GitError, OSError) as err:
-        # The command ran, so this is how the job ended, and no refusal of it. An agent can also
-        # have removed the whole directory.
-        done["detail"] = clean(f"its files cannot be committed: {err}", ())
-    else:
         # The same files on the same base are the same commit.
         done |= {"commit": commit, "passed": [*desk.passed.get(commit, [])]}
-        done["left_out"] = left_out
-    write_whole(order.out / "job.json", json.dumps(done, indent=2) + "\n")
-    return done
+    if commit:
+        with noting(problems, Step.REF):
+            # Or git would clean it up one day.
+            git("update-ref", f"refs/syn/jobs/{job}", commit, cwd=order.clone)
+        with noting(problems, Step.LEFT_OUT):
+            ignored = ignored_files(order.clone, commit, workspace)[:MOST_NAMED]
+            done["left_out"] = [printable(name) for name in ignored]
+    if check := order.recipe.visual:
+        done["visual"] = look(check, brief, Ending(desk, order.clone, base, commit, problems))
+    return conclude(order.out, done, problems)

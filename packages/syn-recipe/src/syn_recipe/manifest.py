@@ -57,6 +57,12 @@ def is_contract_name(text: str) -> bool:
     return is_short and re.fullmatch(f"{_CONTRACT_ID}@{_VERSION}", text) is not None
 
 
+def is_inside(pattern: str) -> bool:
+    """Paths are compared relative to the workspace and normalized: "/src/**", "./a" and "a/../b"
+    would never match, and a rule about them would watch nothing."""
+    return not any(part in ("", ".", "..") for part in pattern.split("/"))
+
+
 class Strict(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -108,9 +114,7 @@ class HookMatch(Strict):
 
     @model_validator(mode="after")
     def _paths_need_a_file_tool(self) -> Self:
-        # Paths are compared relative to the workspace and normalized: "/src/**", "./a" and
-        # "a/../b" would never match, and a guard on them would watch nothing.
-        if any(part in ("", ".", "..") for path in self.paths for part in path.split("/")):
+        if not all(map(is_inside, self.paths)):
             msg = "paths must be relative to the workspace, without empty, . or .. parts"
             raise ValueError(msg)
         if self.paths and ToolKind.SHELL in self.tools:

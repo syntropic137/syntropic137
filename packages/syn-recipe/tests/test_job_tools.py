@@ -978,8 +978,11 @@ def test_files_that_git_cannot_commit_are_how_the_job_ended(setup: Setup) -> Non
 
 def test_a_commit_that_git_cannot_name_is_how_the_job_ended(setup: Setup) -> None:
     git("update-ref", "refs/syn/jobs", "HEAD", cwd=setup.clone)
-    done = run(setup.order("true"))
-    assert (done["exit_code"], done["commit"], done["passed"]) == (0, None, [])
+    done = run(setup.order("echo good > value.txt; tool builder test package=core"))
+    assert (done["exit_code"], done["passed"]) == (0, [])
+    # It is still known which one it was, and that git can delete it.
+    assert git("show", f"{done['commit']}:value.txt", cwd=setup.clone) == "good"
+    assert "no ref keeps its commit" in str(done["detail"])
     assert (setup.root / "out/job.json").exists()
 
 
