@@ -1,7 +1,7 @@
 """What the lines of a job's record claim, before anybody asks the build service (``proof``).
 
 Anybody may have written any line. So a verdict is left out only if nothing in the line is about a
-build, or if whoever runs the proof says that its tool builds nothing, and then it is named.
+build, or if whoever runs the proof wants no look at that contract, and then it is named.
 """
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ class CallProof(Strict):
 
 
 class NotLookedAt(Strict):
-    """A verdict that only the caller's word keeps from being a claim."""
+    """A verdict that was not checked, because the caller said so."""
 
     # Counted from 1.
     line: int
@@ -170,9 +170,9 @@ class Record:
     not_looked_at: tuple[NotLookedAt, ...] = ()
 
 
-def read_record(raw: bytes, tool: str | None = None, not_builds: Collection[str] = ()) -> Record:
+def read_record(raw: bytes, tool: str | None = None, skipped: Collection[str] = ()) -> Record:
     """``tool``: the id of the build tool's contract. Without it every verdict has to be a build.
-    ``not_builds``: ids of contracts that build nothing, as the caller says."""
+    ``skipped``: ids of contracts whose verdicts the caller does not want to be looked at."""
     claims: list[tuple[int, Claim]] = []
     unreadable: list[CallProof] = []
     not_looked_at: list[NotLookedAt] = []
@@ -180,12 +180,12 @@ def read_record(raw: bytes, tool: str | None = None, not_builds: Collection[str]
     lines = _lines_in(raw)
     names = _names_of(tool, lines)
     for number, line in enumerate(lines, 1):
-        if line and _is_no_build(line, names, not_builds):
+        if line and _is_skipped(line, names, skipped):
             contract, operation = _tool_of(line), as_text(line["operation"])
             word = NotLookedAt(line=number, contract=contract, operation=operation)
             not_looked_at.append(word)
             continue
-        found = {"line"} if line is None else _claim_in(line, tool, names)
+        found = {"line"} if line is None else _claim_in(line, tool, names, skipped)
         if found is None:
             others += 1
         elif isinstance(found, Claim):
@@ -219,12 +219,17 @@ def _names_of(tool: str | None, lines: list[JsonObject | None]) -> set[str]:
     return {as_text(x.get("tool")) for x in lines if x and _tool_of(x) == tool}
 
 
-def _claim_in(line: JsonObject, tool: str | None, names: set[str]) -> Claim | set[str] | None:
+def _claim_in(
+    line: JsonObject, tool: str | None, names: set[str], skipped: Collection[str]
+) -> Claim | set[str] | None:
     """What it claims, or the fields that are wrong, or None if it claims nothing of a build."""
     # It is no evidence for a build, whatever its outcome is, and may not pass unseen either.
     is_cut = LEFT_OUT in line
     has_a_verdict = is_cut or line.get("outcome") in [*_VERDICTS]
-    if not has_a_verdict or (tool and _is_of_another(line, tool, names)):
+    if not has_a_verdict:
+        return None
+    # A contract that the caller named is skipped by that rule, or not at all.
+    if tool and _tool_of(line) not in skipped and _is_of_another(line, tool, names):
         return None
     if is_cut:
         return {LEFT_OUT}
@@ -257,11 +262,11 @@ def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
     return contract != tool and name not in names and operation not in KINDS
 
 
-def _is_no_build(line: JsonObject, names: set[str], not_builds: Collection[str]) -> bool:
-    """Whether the caller's word is about this verdict, and nothing in the line speaks against it.
+def _is_skipped(line: JsonObject, names: set[str], skipped: Collection[str]) -> bool:
+    """Whether the caller named its contract, and nothing in the line speaks against that.
 
     Its commit and its job do not: a tool that shows a commit has both."""
-    if _tool_of(line) not in not_builds or line.get("outcome") not in [*_VERDICTS]:
+    if _tool_of(line) not in skipped or line.get("outcome") not in [*_VERDICTS]:
         return False
     name, operation = as_text(line.get("tool")), as_text(line.get("operation"))
     if not name or not _OPERATION.fullmatch(operation):

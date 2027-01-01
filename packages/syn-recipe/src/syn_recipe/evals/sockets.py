@@ -42,6 +42,8 @@ class Attachment:
 
     file: BinaryIO
     size: int
+    # Called once every byte went out. Not if the client left, was too slow, or the file ended early.
+    sent: Callable[[], object] = lambda: None
 
 
 type Answer = Callable[[JsonObject], tuple[int, JsonObject | Attachment]]
@@ -229,6 +231,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(max(0.001, until - time.monotonic()))
                 self.wfile.write(part)
                 left -= len(part)
+            if not left:
+                said.sent()
 
     def log_message(self, format: str, *args: object) -> None:
         """The runner keeps its own record."""

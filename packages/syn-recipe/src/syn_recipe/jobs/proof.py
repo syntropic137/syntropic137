@@ -98,13 +98,15 @@ class JobProof(Strict):
     schema_: Literal["syn137.build-proof/v2"] = Field(
         default="syn137.build-proof/v2", alias="schema"
     )
-    # Proven: every build that the record claims is, and ``not_looked_at`` was not looked at.
+    # Proven: every other verdict in the record is a build and is proven, apart from calls in which
+    # nothing is of a build. ``not_looked_at`` was not checked. If its tool built something, that is
+    # not proven.
     verdict: Verdict
     repo: str
     calls: tuple[CallProof, ...]
     # Lines that claim no verdict of a build: refused, without a verdict, or of another tool.
     lines_without_a_claim: int
-    # Only because the caller said that these tools build nothing (``--not-a-build``).
+    # Because the caller said so (``--not-looked-at``).
     not_looked_at: tuple[NotLookedAt, ...]
 
 
@@ -485,7 +487,8 @@ def in_words(proof: JobProof) -> str:
             said.append(f"    {_asked_for(claim, call.checks)}")
     if left := proof.not_looked_at:
         said.append(
-            f"NOT LOOKED AT: {len(left)}. Only you say, with --not-a-build, that these build nothing:"
+            f"NOT LOOKED AT, because of --not-looked-at: {len(left)}. "
+            "If their tool built something, that is not proven:"
         )
         said += [f"  line {one.line}: {one.contract} {one.operation}" for one in left]
     return "\n".join(said)
@@ -512,11 +515,12 @@ def _parser() -> argparse.ArgumentParser:
         help="the build tool, if the job also had tools that build nothing",
     )
     parser.add_argument(
-        "--not-a-build",
+        "--not-looked-at",
         metavar="CONTRACT_ID",
         action="append",
         default=[],
-        help="you state that this tool builds nothing, though its calls name a commit and a job",
+        help="do not check the calls of this tool, and name each in the result. If the tool built "
+        "something, that is not proven",
     )
     return parser
 
@@ -525,23 +529,23 @@ def _checked(args: argparse.Namespace) -> None:
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", args.repo):
         msg = "--repo has to be OWNER/NAME"
         raise RecordError(msg)
-    _check_contracts(args.tool, args.not_a_build)
+    _check_contracts(args.tool, args.not_looked_at)
     if args.clone and not args.clone.is_dir():
         msg = "--clone is no directory"
         raise RecordError(msg)
 
 
-def _check_contracts(tool: str | None, not_builds: list[str]) -> None:
+def _check_contracts(tool: str | None, skipped: list[str]) -> None:
     named = [("--tool", tool)] if tool is not None else []
-    for option, name in (*named, *(("--not-a-build", one) for one in not_builds)):
+    for option, name in (*named, *(("--not-looked-at", one) for one in skipped)):
         if not is_contract_name(f"{name}@1.0.0"):
             msg = f"{option} has to be the id of a contract, without its version"
             raise RecordError(msg)
-    if not_builds and tool is None:
-        msg = "--not-a-build needs --tool: say which tool builds as well"
+    if skipped and tool is None:
+        msg = "--not-looked-at needs --tool: say which tool is looked at"
         raise RecordError(msg)
-    if tool in not_builds:
-        msg = "--tool and --not-a-build name the same contract"
+    if tool in skipped:
+        msg = "--tool and --not-looked-at name the same contract"
         raise RecordError(msg)
 
 
@@ -549,7 +553,7 @@ def main() -> None:
     args = _parser().parse_args()
     try:
         _checked(args)
-        record = read_record(load_record(args.record), args.tool, args.not_a_build)
+        record = read_record(load_record(args.record), args.tool, args.not_looked_at)
         history = History.from_env(os.environ, Path.home())
     except RecipeError as err:
         print(f"refused: {err}", file=sys.stderr)

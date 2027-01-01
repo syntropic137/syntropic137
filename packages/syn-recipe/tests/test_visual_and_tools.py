@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import shutil
+import socket
 import subprocess
 import threading
 from dataclasses import replace
@@ -28,6 +30,7 @@ from syn_recipe.jobs import __main__ as command
 from syn_recipe.jobs import live
 from syn_recipe.jobs.live import opened
 from syn_recipe.jobs.record_line import MOST_TOLD_BYTES
+from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.run import run
 from syn_recipe.loader import RecipeError, load_recipe
 
@@ -140,6 +143,72 @@ def test_a_tool_that_is_only_a_request_cannot_take_the_pictures(site: Site) -> N
     site.ask(described())
     with pytest.raises(RecipeError, match="only a program returns files"):
         load_recipe(site.setup.recipe)
+
+
+@pytest.mark.parametrize("asks_for", [["builder", "shots-too"], ["builder"]], ids=len)
+def test_the_capture_contract_cannot_have_a_second_name(site: Site, asks_for: list[str]) -> None:
+    """A call by the other name would be a build that passed, and a defect that it found unknown."""
+    tools = site.setup.recipe / "tools"
+    shutil.copytree(tools / "visual-evidence", tools / "shots-too")
+    site.setup.agent(f"tools: [{', '.join(asks_for)}]")
+    with pytest.raises(NotSettledError, match="shots-too and visual-evidence are both"):
+        site.done("tool shots-too capture surface=site")
+    assert not (site.root / "out").exists()
+
+
+@pytest.mark.parametrize("name", ["builder", "issues"])
+def test_no_contract_can_have_a_second_name(site: Site, name: str) -> None:
+    tools = site.setup.recipe / "tools"
+    shutil.copytree(tools / name, tools / "zz")
+    with pytest.raises(NotSettledError, match=f"{name} and zz are both"):
+        site.done("true")
+    assert not (site.root / "out").exists()
+
+
+# --- a picture that did not arrive ----------------------------------------------
+
+
+def _post(request: JsonObject) -> http.client.HTTPConnection:
+    """As the client does it, in the directory of the socket."""
+    broker = http.client.HTTPConnection("broker")
+    broker.sock = socket.socket(socket.AF_UNIX)
+    broker.sock.settimeout(60)
+    broker.sock.connect("tool.sock")
+    broker.request("POST", "/", json.dumps(request))
+    return broker
+
+
+@pytest.mark.parametrize(("asks_again", "outcome"), [(False, "UNMEASURED"), (True, "PASS")])
+def test_a_file_counts_only_when_its_last_byte_was_sent(
+    platform: Platform,
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    asks_again: bool,
+    outcome: str,
+) -> None:
+    # More than a socket holds, so the broker sees that nobody reads the rest.
+    site.act("(place / 'tour.mp4').open('ab').write(bytes(8 * 2**20))")
+    _edit(platform)
+    order = replace(platform.live(), brief=site.brief())
+    # The directory is gone when the job has ended.
+    with opened(order) as job, monkeypatch.context() as inside:
+        inside.chdir(job.client.parent)
+        asked: JsonObject = {"tool": "visual-evidence", "operation": "capture"}
+        said = json.loads(_post(asked | {"inputs": {"surface": "site"}}).getresponse().read())
+        files = {file["name"]: file for file in said["returned_files"]["files"]}
+        video = files.pop("tour.mp4")
+        for file in files.values():
+            assert len(_post({"file": file["sha256"]}).getresponse().read()) == file["size"]
+        leaving = _post({"file": video["sha256"]})
+        with leaving.getresponse() as answer:
+            assert len(answer.read(1000)) == 1000
+        leaving.close()
+        if asks_again:
+            assert len(_post({"file": video["sha256"]}).getresponse().read()) == video["size"]
+    seen = _visual(job.done)
+    assert seen["outcome"] == outcome
+    missing = [] if asks_again else ["site: the agent did not fetch tour.mp4"]
+    assert seen["problems"] == missing
 
 
 # --- what the record has no room for --------------------------------------------

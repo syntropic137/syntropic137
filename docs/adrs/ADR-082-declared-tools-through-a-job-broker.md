@@ -60,6 +60,7 @@ before each job. The phase is settled before anything is provisioned:
 | Requested, not registered, or the wrong version | The phase is refused at dispatch |
 | The recipe's contract differs from the registered one, except for the release of the program behind it | The phase is refused at dispatch |
 | Not requested | The broker answers `refused` |
+| One contract under two names in a recipe, requested or not | The phase is refused at dispatch. What counts for a tool is by its name |
 
 `required_capabilities` keeps its meaning from ADR-081: what the *harness* must be able to enforce.
 A tool is a separate grant from the *platform*, so it gets its own list and its own error.
@@ -239,8 +240,10 @@ until somebody has said what it is: with a surface that shows it, or under `not_
 
 **2. The pictures are those the agent was given.** The agent calls the operation itself, so that it can
 look and correct its work. At the end only calls count that are about exactly the final commit, whose
-files were taken, and all of whose files the agent fetched. **That proves that the agent got the
-pictures, and not that it looked at them.** The alternative was a call of our own after the agent has
+files were taken, and all of whose files the agent fetched. A file counts as fetched when its last byte
+went out without an error. If that breaks off, the agent can ask again. **That shows that the broker sent
+every whole file to the agent's client, and not that the client read it to its end, or that a model
+looked at it.** The alternative was a call of our own after the agent has
 ended. It costs a second remote build for each job, and an agent that never even asked for pictures would
 get through. The price is that an agent that forgets to ask has to be run again.
 
@@ -311,11 +314,14 @@ is not bound to a commit (D7). A recipe that names one for its visual check is r
 
 **A visual check is no evidence for a build.** Its calls are in `calls.jsonl` as any other, and never
 under `passed`. They name a commit and a job, as a build does, so the proof of the builds calls them
-`UNPROVEN`, and so the whole job. The record cannot say that they are no builds, because anybody may
-have written it. Whoever runs the proof can, with `--not-a-build` and the id of the contract. A line is
-then not looked at if nothing else in it is of a build: not the name of the build tool, none of its
-operations, no cost, no place and nothing left out. The result names each of these lines. `PROVEN` then
-means: every build that the record claims is proven, and these lines were not looked at.
+`UNPROVEN`, and so the whole job. The record cannot say that they need no check, because anybody may
+have written it. Whoever runs the proof can, with `--not-looked-at` and the id of the contract. That
+says nothing about the tool, which may well build the commit to show it. It only says: do not check
+these lines. A line with that contract is then not checked if nothing else in it is of a build: not the
+name of the build tool, none of its operations, no cost, no place and nothing left out. Otherwise it is
+never left out, by this rule or by another. The result names each line that was not checked. `PROVEN`
+then means: every other verdict in the record is a build and is proven, apart from calls in which nothing
+is of a build. The listed lines were not checked, and if their tool built something, that is not proven.
 
 **The tool may be missing.** D2 refuses a job whose tool is not registered. The tool of the visual check
 is the one exception, or no job of the recipe could run before that tool exists. If it is not registered,

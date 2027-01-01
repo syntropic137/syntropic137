@@ -185,8 +185,23 @@ def _to_look_with(recipe: RecipeExtensions, known: Mapping[str, Registration]) -
     return (tool,) if tool and contract and contract.id in known else ()
 
 
+def _check_one_name_each(recipe: RecipeExtensions) -> None:
+    """What a job counts for a tool is by its name in the recipe. With two names for one contract,
+    what is said of one would not hold for the other."""
+    names = dict[str, str]()
+    for tool in recipe.tools:
+        if contract := tool.manifest.contract:
+            first = names.setdefault(contract.id, tool.ref)
+            if first != tool.ref:
+                msg = (
+                    f"{first} and {tool.ref} are both {contract.id}: a recipe names a contract once"
+                )
+                raise NotSettledError(msg)
+
+
 def settle(recipe: RecipeExtensions, agent: str, registry: Path) -> dict[str, Grant]:
     """Every tool the agent asks for, as the operator registered it, or a refusal."""
+    _check_one_name_each(recipe)
     known = read_yaml(registry, Registry).tools
     asked = (*asked_for(recipe, agent), *_to_look_with(recipe, known))
     grants = {t.ref: _grant(t, known, registry.resolve().parent) for t in asked}

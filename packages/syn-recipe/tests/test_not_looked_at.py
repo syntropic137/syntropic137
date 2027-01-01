@@ -1,4 +1,4 @@
-"""``--not-a-build``: the word of whoever runs the proof, about tools that only show a commit."""
+"""``--not-looked-at``: whoever runs the proof does not want the calls of a tool to be checked."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ __all__ = ["_a_system_that_can_say_it", "builds", "checker", "platform", "site"]
 
 TOOL = ("--tool", "example.build-service")
 SHOTS = "example.shots"
-WORD = (*TOOL, "--not-a-build", SHOTS)
+WORD = (*TOOL, "--not-looked-at", SHOTS)
 
 
 def shown(**changes: JsonValue) -> JsonObject:
@@ -56,13 +56,14 @@ def test_the_builds_beside_real_pictures_can_be_proven(
         assert (code, _verdict(out)) == (3, ("UNPROVEN", []))
         assert [one["verdict"] for one in json.loads(out)["calls"]] == ["PROVEN", "UNPROVEN"]
     builds.asked.clear()
-    code, out = checker.on(build(), line, options=(*TOOL, "--not-a-build", contract))
+    code, out = checker.on(build(), line, options=(*TOOL, "--not-looked-at", contract))
     named = {"line": 2, "contract": contract, "operation": "capture"}
     assert (code, _verdict(out)) == (0, ("PROVEN", [named]))
     assert (len(json.loads(out)["calls"]), json.loads(out)["lines_without_a_claim"]) == (1, 0)
     # Nobody who reads only the summary can overlook it either.
     *_, heading, last = checker.text.splitlines()
-    assert heading.startswith("NOT LOOKED AT: 1. Only you say")
+    assert heading.startswith("NOT LOOKED AT, because of --not-looked-at: 1.")
+    assert "If their tool built something, that is not proven" in heading
     assert last == f"  line 2: {contract} capture"
     assert len(builds.asked) == 1
 
@@ -101,6 +102,29 @@ def test_the_word_is_not_about_a_line_that_says_more(
         assert len(json.loads(out)["calls"]) == 2
 
 
+@pytest.mark.parametrize(
+    "refused",
+    [
+        {"left_out": ["commit", "build_job"]},
+        {"operation": "not an operation"},
+        {"operation": "Capture"},
+    ],
+    ids=str,
+)
+def test_a_line_that_may_not_be_skipped_does_not_pass_as_another_tool(
+    builds: Builds, checker: Checker, refused: JsonObject
+) -> None:
+    """With nothing of a build in it, the rule for other tools would let it go without a word."""
+    builds.knows(tested())
+    line = shown(commit=None, build_job=None, **refused)
+    code, out = checker.on(build(), line, options=TOOL)
+    assert (code, json.loads(out)["lines_without_a_claim"]) == (0, 1)
+    code, out = checker.on(build(), line, options=WORD)
+    said = json.loads(out)
+    assert (code, said["lines_without_a_claim"], said["not_looked_at"]) == (3, 0, [])
+    assert [one["verdict"] for one in said["calls"]] == ["PROVEN", "UNPROVEN"]
+
+
 def test_a_build_under_another_contract_is_not_dismissed(builds: Builds, checker: Checker) -> None:
     builds.knows(tested(), tested(job_id=OTHER_JOB))
     renamed = build(contract=f"{SHOTS}@1.0.0", build_job=OTHER_JOB, place="near")
@@ -135,7 +159,7 @@ def test_the_word_can_be_given_for_more_than_one_tool(builds: Builds, checker: C
     builds.knows(tested())
     other = shown(contract="example.film@1.0.0", tool="film", outcome="fail")
     assert checker.on(build(), shown(), other, options=WORD)[0] == 3
-    both = (*WORD, "--not-a-build", "example.film")
+    both = (*WORD, "--not-looked-at", "example.film")
     code, out = checker.on(build(), shown(), other, options=both)
     assert (code, [one["line"] for one in json.loads(out)["not_looked_at"]]) == (0, [2, 3])
 
@@ -158,12 +182,12 @@ def test_an_operation_that_is_the_credential_is_not_printed(
 @pytest.mark.parametrize(
     ("options", "says"),
     [
-        (("--not-a-build", SHOTS), "needs --tool"),
-        ((*TOOL, "--not-a-build", TOOL[1]), "name the same contract"),
-        ((*WORD, "--not-a-build", TOOL[1]), "name the same contract"),
-        ((*TOOL, "--not-a-build", f"{SHOTS}@1.0.0"), "without its version"),
-        ((*TOOL, "--not-a-build", ""), "without its version"),
-        ((*WORD, "--not-a-build", "my shots"), "without its version"),
+        (("--not-looked-at", SHOTS), "needs --tool"),
+        ((*TOOL, "--not-looked-at", TOOL[1]), "name the same contract"),
+        ((*WORD, "--not-looked-at", TOOL[1]), "name the same contract"),
+        ((*TOOL, "--not-looked-at", f"{SHOTS}@1.0.0"), "without its version"),
+        ((*TOOL, "--not-looked-at", ""), "without its version"),
+        ((*WORD, "--not-looked-at", "my shots"), "without its version"),
     ],
 )
 def test_a_word_that_is_not_clear_is_refused(

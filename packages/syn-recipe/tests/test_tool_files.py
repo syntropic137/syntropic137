@@ -1538,6 +1538,24 @@ def test_a_client_that_reads_slowly_does_not_hold_the_job(
     assert not is_held
 
 
+def test_a_file_that_is_shorter_than_it_was_does_not_count_as_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path, sent = _serving(tmp_path, 1000), list[int]()
+    for size in (1000, 1001):
+        said = Attachment(path.open("rb"), size, sent=partial(sent.append, size))
+        # The end waits until the answer is out.
+        with (
+            holding(tmp_path) as here,
+            answering(here, "s", lambda _, said=said: (200, said)),
+            _connected() as client,
+        ):
+            while client.recv(65536):
+                pass
+    assert sent == [1000]
+
+
 def test_a_large_file_is_sent_in_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     size, got = 16 * 1024 * 1024, 0

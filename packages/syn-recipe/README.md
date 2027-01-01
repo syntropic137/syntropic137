@@ -98,7 +98,8 @@ tool issues list page:=2 closed:=true   # := for a number, true or false; = is a
 ```
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
-  recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
+  recipe's, a file that is not the registered one, or a recipe with one contract under two names. The
+  recipe's own `command` never runs.
 - **The operator says where builds run.** `--env` passes a variable of the operator on to the tool.
   For the example build tool that has to include `BS_PLACE`, set where the job is started. The agent
   and the recipe cannot change what the tool gets. What was asked for is `place` in the lines of
@@ -277,21 +278,24 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.
-- **Tools that show a commit and build nothing**, such as the one that takes the pictures of a visual
-  check. Their calls name a commit and a job, so they are `UNPROVEN`, and so is the whole job. If you
-  know that such a tool builds nothing, say so: `--tool ID --not-a-build OTHER_ID`, once for each of
-  them. This is your word. The record cannot give it, because anybody may have written it. A `pass` or
-  `fail` of that contract is then not looked at, unless something else in the line is of a build: a tool
-  name that the record also has for the build tool, one of the build tool's operations, a cost, a place
-  or `left_out`. It also stays `UNPROVEN` without a tool name, or with an operation that no contract can
-  have. `not_looked_at` in the JSON and the end of the summary name each such line, with its number,
-  contract and operation. **`PROVEN` then means: every build that the record claims is proven, and these
-  lines were not looked at.** So such a tool must not report `build_secs`, `crates_compiled` or a
-  `place`. Version 1 of the JSON had no `not_looked_at`.
+- **Calls that you do not want checked**, such as those of the tool that takes the pictures of a visual
+  check. They name a commit and a job, so they are `UNPROVEN`, and so is the whole job. With
+  `--tool ID --not-looked-at OTHER_ID`, once for each contract, they are not checked. That says nothing
+  about the tool, which may well build the commit to show it. It has to come from you, because anybody
+  may have written the record. A `pass` or `fail` of that contract is checked all the same if something
+  else in the line is of a build: a tool name that the record also has for the build tool, one of the
+  build tool's operations, a cost, a place or `left_out`. Without a tool name, or with an operation that
+  no contract can have, it is too. Such a line is never left out, also not by the point above, and it
+  cannot be `PROVEN`. `not_looked_at` in the JSON and the end of the summary name each line that was not
+  checked, with its number, contract and operation. **`PROVEN` then means: every other verdict in the
+  record is a build and is proven, apart from calls in which nothing is of a build. The listed lines were
+  not checked, and if their tool built something, that is not proven.** A capture tool must not report
+  `build_secs`, `crates_compiled` or a `place`, or its lines are checked. Version 1 of the JSON had no
+  `not_looked_at`.
 - **What the record could not hold.** If a build tool says more about its result than fits, the line
   has none of it, `left_out` names the fields, and a `pass` or `fail` is `unknown`. Every line with
   `left_out` is `UNPROVEN` with that reason, whatever its outcome, unless it is about another tool as
-  in the point above.
+  under "Other tools".
 - **Limits.** The whole record may have 16 MiB, or nothing is checked. One line may be as long as the
   broker can write it, which is less. One request may take 20 s and the whole check 300 s, git included. What was not reached is `UNPROVEN`.
 - **Address and credential** come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to

@@ -230,7 +230,7 @@ class Desk:
     # is checked: whatever goes wrong with its files or its record afterwards, this stays. It can
     # only count against the job.
     failures: list[tuple[Ask, str]] = field(default_factory=list)
-    # Digests of the files that the agent has asked for.
+    # Digests of the files that were sent to the agent's client, to the last byte.
     handed_over: set[str] = field(default_factory=set)
     # Why the job cannot be trusted any more, if something of the operator's changed.
     broken: Exception | None = None
@@ -306,9 +306,8 @@ class Desk:
         if self.broken or {*request} != {"file"}:
             return None
         digest = as_text(request["file"])
-        if found := self.files.find(digest):
-            self.handed_over.add(digest)
-        return found
+        found = self.files.find(digest)
+        return found and replace(found, sent=partial(self.handed_over.add, digest))
 
     def _kept(self, ask: Ask, *, is_accepted: bool, is_sent: bool) -> JsonObject:
         """What goes on record of a request, whatever became of it. Nothing else decides that."""
