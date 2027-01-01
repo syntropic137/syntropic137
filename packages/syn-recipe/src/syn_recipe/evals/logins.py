@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -129,6 +130,13 @@ class Login:
         return "" if now == before else f"the login changed in the session: {before}, then {now}"
 
     def _said(self, status: _Status) -> str:
+        """A program that is only slow gets one more try. An answer is an answer."""
+        for _ in range(2):
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                return self._asked(status)
+        return "nothing"
+
+    def _asked(self, status: _Status) -> str:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             try:
                 done = subprocess.run(
@@ -141,7 +149,7 @@ class Login:
                     timeout=_LIMIT_S,
                     check=False,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError:
                 return "nothing"
             out.seek(0)
             err.seek(0)

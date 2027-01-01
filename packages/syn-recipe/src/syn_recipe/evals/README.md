@@ -47,12 +47,12 @@ The home is deleted as soon as the runner has read what the harness left in it, 
 renewed in its copy is lost too, and may have ended the original, so prefer a token. The agent can still have written its login into its workspace or its output: search them before you show them to anybody.
 
 **For the security review.** A Codex judge gets a link to your real `~/.codex/auth.json` and may renew the login through it, because a copy would end the original at the next renewal; the link is in a throwaway home that only this one session uses.
-No real login is used, for an arm or a judge, before security-lead has approved this.
+No real login is used, for an arm or a judge, before the security review has approved this.
 
 ### A run that lost its login
 
 If the login was that of a plan before the session and is not the same after it, nobody knows who paid, so the run is not scored. But an agent can break the login in its own home,
-and may not get another try for that. So the run keeps its trial, is not repeated, and its result says "lost its login". The same goes if the harness's program just did not answer in time.
+and may not get another try for that. So the run keeps its trial, is not repeated, and its result says "lost its login". The same goes if the harness's program does not answer in time twice in a row. An answer that is not that of a plan gets no second try.
 **An arm with such a run is not compared**: it gets no mean, no value per $ and no place beside another arm, only "incomplete: N runs lost their login". To try it again, start a new experiment.
 A login that is not right before the session stops `run` and uses up nothing.
 
@@ -255,6 +255,7 @@ time; its result then names that test. **A change that fixes nothing can still b
 - **Mean task resolution** is the mean of the tasks' own rates, so each task counts the same, however often it was run. **Resolved runs** beside it counts runs, so the two need not agree. If an arm did not run every task equally
   often, the page says so: money and time are still counted by run.
 - **Invalid** is about all tasks of the pack, also those that are not in the table. Runs that lost their login are not in it. They are named below the table, and the arm is not in the table at all.
+- **Mean if invalid runs are losses** is the same mean, with every run that ended without a valid result as a loss. Such a run is repeated, because a harness can fail by itself; but an agent can also make it fail, and must not look better for that. So one arm is called better than another only if that holds with both numbers, also if only the better arm's runs are doubted; otherwise the page says "not certain: N runs ended without a valid result". The same goes for value per $ and cost per solve. A fault before the session started has no run and counts nowhere. A session that the runner itself did not survive has no result either: it is not in this mean, and the last line of the page counts those.
 - **Value per $** is the weight of the resolved tasks over the cost of all scored runs in the table, failures
   included. If a run has no list price there is none: nothing is estimated. What invalid
   sessions cost is listed below the table.

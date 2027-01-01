@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import stat
+import subprocess
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -140,6 +141,42 @@ def test_a_program_that_does_not_answer_is_not_logged_in(
     slow = [python(), "-c", "import time; time.sleep(60)"]
     with pytest.raises(NoPlanError, match="says: nothing"):
         Login(Harness.CLAUDE, slow, {}, tmp_path).kind()
+
+
+@pytest.mark.parametrize(
+    ("slow", "says", "is_plan", "times"),
+    [
+        (0, GOOD, True, 1),
+        (1, GOOD, True, 2),
+        (2, GOOD, False, 2),
+        # An answer is an answer.
+        (0, GOOD.replace("true", "false"), False, 1),
+        (1, GOOD.replace("true", "false"), False, 2),
+        (0, "", False, 1),
+    ],
+)
+def test_only_a_status_that_does_not_come_in_time_is_asked_for_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slow: int,
+    says: str,
+    is_plan: bool,
+    times: int,
+) -> None:
+    asked: list[float] = []
+    run = subprocess.run
+
+    def late(argv: list[str], **how: object) -> object:
+        asked.append(1)
+        if len(asked) <= slow:
+            raise subprocess.TimeoutExpired(argv, 60)
+        return run(argv, **how)
+
+    monkeypatch.setattr(logins.subprocess, "run", late)
+    answers = [python(), "-c", f"print({says!r})"]
+    login = Login(Harness.CLAUDE, answers, {TOKEN: "x"}, tmp_path)
+    assert bool(login.objection("oauth_token")) is not is_plan
+    assert len(asked) == times
 
 
 def with_login(program: Path, said: str) -> None:

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from syn_recipe.evals import means
 from syn_recipe.evals.pack import Arm, Outcome, Pack, Row
 from syn_recipe.evals.scorecard import BadRowsError, _percent, compare, render, score_arms
 
@@ -338,8 +339,10 @@ def test_the_table_is_only_about_tasks_that_every_arm_has_run() -> None:
     # Without the 5 that t6 weighs, which only one of them could win.
     assert first.value_per_usd == second.value_per_usd == pytest.approx(3 / 12)
     page = render(PACK, mine + theirs + lost)
-    assert "| a | 25% | 3 of 12 |" in page
-    assert "| b | 25% | 3 of 12 |" in page
+    # With its invalid run as a loss, both have run t6 too.
+    assert "| a | 25% | 40% | 3 of 12 |" in page
+    assert "| b | 25% | 20% | 3 of 12 |" in page
+    assert "- The mean with invalid runs as losses is also about t6, where an arm has" in page
     assert "about 4 of 6 tasks" in page
     assert "- Left out: t5. No scored run by b (not run)." in page
     assert "- Left out: t6. No scored run by b (1 invalid, 1 waiting for a verdict)." in page
@@ -370,7 +373,7 @@ def test_without_a_shared_task_there_is_no_table() -> None:
 def test_an_arm_that_never_ran_does_not_empty_the_table() -> None:
     page = render(PACK, [*rows("a", ("t1",)), row("b", "t1", 1, Outcome.INVALID)])
     assert "about 6 of 6 tasks" in page
-    assert "| a | 17% | 3 of 18 |" in page
+    assert "| a | 17% | 17% | 3 of 18 |" in page
     assert "| b |" not in page
     assert "- **b is not compared**: it has no scored run." in page
 
@@ -484,6 +487,100 @@ def test_a_lost_login_is_said_also_if_no_arm_is_left() -> None:
     assert "- **b is not compared**: incomplete: 1 runs lost their login." in page
 
 
+def invalid(arm: str, *tasks: str, cost: float | None = 1.0) -> list[Row]:
+    return [row(arm, task, 1, Outcome.INVALID, cost) for task in tasks]
+
+
+DOUBT = "runs ended without a valid result"
+
+
+def solved(arm: str, times: int) -> list[Row]:
+    """Of three trials of each task."""
+    return [
+        row(arm, t, n, Outcome.RESOLVED if n <= times else Outcome.UNRESOLVED)
+        for t in TASKS
+        for n in (1, 2, 3)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("doubts", "is_certain"),
+    [
+        ({}, True),
+        # 3/3 against 2/3. One more loss for each task is 3/4, which still wins; two are 3/5.
+        ({"a": 1}, True),
+        ({"a": 2}, False),
+        # With both as losses it is 3/5 against 2/5, but those of b can be its harness's.
+        ({"a": 2, "b": 2}, False),
+        # The other one only gets worse.
+        ({"b": 2}, True),
+    ],
+)
+@pytest.mark.parametrize("is_first", [True, False])
+def test_invalid_runs_take_a_win_away_only_if_they_could(
+    doubts: dict[str, int], is_certain: bool, is_first: bool
+) -> None:
+    runs = [r for arm, times in doubts.items() for r in invalid(arm, *TASKS * times)]
+    names = ("a", "b") if is_first else ("b", "a")
+    found = compare(PACK, [*solved("a", 3), *solved("b", 2), *runs], *names)
+    assert found is not None
+    # What is shown is the plain difference.
+    assert found.rate == pytest.approx(1 / 3 if is_first else -1 / 3)
+    count = 6 * sum(doubts.values())
+    assert found.verdict == (
+        "a real gap on these tasks" if is_certain else f"not certain: {count} {DOUBT}"
+    )
+
+
+def test_both_means_are_in_the_table() -> None:
+    every = [*solved("a", 3), *invalid("a", "t1", "t1", "t1"), *solved("b", 2)]
+    first, second = score_arms(PACK, every)
+    assert (first.rate, first.rate_with_losses) == (1, pytest.approx(5.5 / 6))
+    assert (second.rate, second.rate_with_losses) == (pytest.approx(2 / 3),) * 2
+    assert first.value_with_losses == pytest.approx(3 * 10 / 21)
+    page = render(PACK, every)
+    assert "| Mean task resolution | Mean if invalid runs are losses |" in page
+    assert "| a | 100% | 92% | 18 of 18 |" in page
+    # A lost login is a matter of its own, and so is one that waits for a verdict.
+    others = [lost_login("a", "t1", 1), row("b", "t2", 3, Outcome.INFRA)]
+    assert not any(r.ended_without_valid_result for r in others)
+
+
+@pytest.mark.parametrize(
+    ("doubts", "cells"),
+    [
+        ([], "| 1.67 | $1.00 | $18.00 |"),
+        # 30 for 18 against 20 for 18 dollars.
+        (invalid("a", "t1", cost=1.0), "| 1.67 | $1.00 | $18.00 |"),
+        (invalid("a", "t1", cost=90.0), f"| not certain: 1 {DOUBT} | not certain | $18.00 |"),
+        # Nobody knows what it cost.
+        (invalid("a", "t1", cost=None), f"| not certain: 1 {DOUBT} | not certain | $18.00 |"),
+        # Nothing is in doubt about a itself.
+        (invalid("b", "t1", cost=90.0), "| 1.67 | $1.00 | $18.00 |"),
+    ],
+)
+def test_value_is_shown_only_if_its_place_is_certain(doubts: list[Row], cells: str) -> None:
+    page = render(PACK, [*solved("a", 3), *solved("b", 2), *doubts])
+    (line,) = (x for x in page.splitlines() if x.startswith("| a |"))
+    assert cells in line
+
+
+def test_a_value_without_a_rival_is_shown() -> None:
+    page = render(PACK, [*solved("a", 3), *invalid("a", "t1", cost=90.0)])
+    assert "| 1.67 | $1.00 | $18.00 |" in page
+
+
+def test_a_comparison_that_would_take_too_long_is_not_certain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    every = [*solved("a", 3), *solved("b", 2), *invalid("a", "t1")]
+    assert "a real gap" in render(PACK, every)
+    monkeypatch.setattr(means, "_MOST_WORK", 1000)
+    assert f"not certain: 1 {DOUBT}" in render(PACK, every)
+    # Without doubts there is nothing more to work out.
+    assert "a real gap" in render(PACK, [*solved("a", 3), *solved("b", 2)])
+
+
 def test_a_trial_that_lost_its_login_has_no_second_run() -> None:
     with pytest.raises(BadRowsError, match="scored more than once"):
         render(PACK, [lost_login("a", "t1", 1), row("a", "t1", 1)])
@@ -500,8 +597,8 @@ def test_a_task_that_was_tried_more_often_counts_no_more() -> None:
     assert gap is not None
     assert gap.rate == 0
     page = render(PACK, ours + theirs)
-    assert "| a | 50% | 3 of 4 |" in page
-    assert "| b | 50% | 1 of 4 |" in page
+    assert "| a | 50% | 50% | 3 of 4 |" in page
+    assert "| b | 50% | 50% | 1 of 4 |" in page
     assert "- a did not run each task equally often (t1 3, t2 1)." in page
     assert "- b did not run each task equally often (t1 1, t2 3)." in page
     assert "equally often" not in render(PACK, rows("a", ("t1",)) + rows("b", ()))

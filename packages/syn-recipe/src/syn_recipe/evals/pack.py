@@ -347,6 +347,11 @@ class Row(Strict):
         return self.outcome is Outcome.INVALID and self.effective.login == "lost"
 
     @property
+    def ended_without_valid_result(self) -> bool:
+        """It is repeated. There is no row at all for a fault before the agent's session started."""
+        return self.outcome is Outcome.INVALID and not self.lost_its_login
+
+    @property
     def is_final(self) -> bool:
         """Its trial is used up."""
         return self.outcome in SCORED or self.lost_its_login
