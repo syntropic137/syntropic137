@@ -2250,7 +2250,7 @@ def test_a_price_that_is_no_price_is_unknown(runner: Runner, cost: str) -> None:
     arm = runner.pack.arms[0]
     used = {"modelUsage": {arm.model: {"costBasis": "list"}}}
     report = json.loads(json.dumps(used)[:-1] + f', "total_cost_usd": {cost}}}')
-    usage = harness._read_claude(arm, report, 1.0, False).usage
+    usage = harness._read_claude(arm, report, 1.0, False, has_output=True).usage
     assert (usage.cost_usd, usage.price_source) == (None, None)
     assert type(usage).model_validate_json(usage.model_dump_json()) == usage
 
@@ -3219,11 +3219,34 @@ def test_a_stopped_session_without_output_is_like_a_silent_one(
     ],
 )
 def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
-    runner: Runner, report: JsonObject, problem: str, tokens: int
+    runner: Runner, tmp_path: Path, report: JsonObject, problem: str, tokens: int
 ) -> None:
-    session = harness._read_claude(runner.pack.arms[0], report, 1.0, True)
+    (tmp_path / "log").write_text(json.dumps(report))
+    session = harness._session(runner.pack.arms[0], tmp_path / "log", tmp_path, 1.0, True)
     assert (session.problem, session.usage.output_tokens) == (problem, tokens)
     assert session.output_seen is bool(problem or tokens)
+
+
+@pytest.mark.parametrize(
+    ("printed", "outcome"),
+    [
+        ("", Outcome.LIMIT),
+        ("\n", Outcome.LIMIT),
+        # It was stopped in the middle of its report, which can have held an answer.
+        ('{"result": "All done.", "usage":', Outcome.INVALID),
+        ("Done!", Outcome.INVALID),
+    ],
+)
+def test_a_report_that_was_cut_off_is_no_silence(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, printed: str, outcome: Outcome
+) -> None:
+    says = f"print({printed!r}, end='', flush=True)"
+    monkeypatch.setenv("AGENT", f"import time; {says}; time.sleep(120)")
+    protocol = runner.pack.protocol.model_copy(update={"wall_limit_s": 5})
+    pack = runner.pack.model_copy(update={"protocol": protocol})
+    row = replace(runner, pack=pack).run_trial(pack.tasks[0], pack.arms[0], 1)
+    assert row.outcome is outcome, row.detail
+    assert row.effective.output_seen is (outcome is Outcome.INVALID)
 
 
 def test_the_clock_stops_a_run(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:

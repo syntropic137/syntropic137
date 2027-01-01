@@ -61,7 +61,8 @@ class ArmScore:
     interval: Interval | None
     cost_usd: float | None
     # Weight of resolved tasks per dollar, failures included. The strict one also counts what the
-    # invalid sessions cost, so it is never better. Infinite without a solve, for the second.
+    # invalid sessions cost, so it is never better. Infinite if solves cost nothing, and for the
+    # second if nothing was solved.
     value_per_usd: _Both
     usd_per_solve: _Both
     median_wall_s: float | None
@@ -98,12 +99,11 @@ class Difference:
     is_complete: bool
     rate: float
     interval: Interval | None
-    # 1 if the first is better, -1 if the second is, 0 if nobody can say.
+    # 1 if the first is better, -1 if the second is. 0 unless there are enough tasks, every run is
+    # done, and it is so too if either arm, or both, are counted the strict way.
     better: int
-    # Runs of both arms that ended without a valid result.
+    # If only the strict way takes that away: how many runs ended without a valid result.
     doubtful: int
-    # Whether that is so too if either arm, or both, are counted the strict way.
-    is_certain: bool
 
     @property
     def verdict(self) -> str:
@@ -111,11 +111,9 @@ class Difference:
             return "too few tasks to say"
         if not self.is_complete:
             return "no conclusion before every run is done"
-        if not self.better:
-            return "no clear difference"
-        if not self.is_certain:
+        if self.doubtful:
             return f"not certain: {self.doubtful} runs ended without a valid result"
-        return "a real gap on these tasks"
+        return "a real gap on these tasks" if self.better else "no clear difference"
 
 
 def _check(pack: Pack, rows: Sequence[Row]) -> None:
@@ -258,11 +256,15 @@ def _weight(pack: Pack, solved: Sequence[Row]) -> int:
 
 def _money(pack: Pack, runs: Sequence[Row], *, strict: bool) -> _Both:
     """The value per dollar and the cost per solve."""
-    paid, unknown = _paid([r for r in runs if strict or r.outcome in SCORED])
-    if unknown or not paid:
+    used = [r for r in runs if strict or r.outcome in SCORED]
+    paid, unknown = _paid(used)
+    if unknown or not used:
         return None, None
     solved = [row for row, won in counted(runs, strict=strict) if won]
-    return _weight(pack, solved) / paid, paid / len(solved) if solved else math.inf
+    if not solved:
+        return 0.0, math.inf
+    # A price of zero is a price.
+    return _weight(pack, solved) / paid if paid else math.inf, paid / len(solved)
 
 
 def _score(
@@ -336,25 +338,27 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
         return None
     ours, theirs = ([r for r in rows if r.arm == arm] for arm in (first, second))
     # All four ways, because the failures of one arm can be its own, and those of the other not.
-    gaps, *others = (
+    ways = [
         tuple(a - b for a, b in zip(mine, other, strict=True))
         for mine in (rates(ours, tasks, strict=s) for s in (False, True))
         for other in (rates(theirs, tasks, strict=s) for s in (False, True))
-    )
+    ]
     every = len(pack.tasks) * pack.protocol.trials_per_arm
     is_complete = all(len(_scored(of)) == every for of in (ours, theirs))
     # Before that, tasks differ in their number of runs, and the exact count explodes.
-    better = side(gaps) if is_complete else 0
+    ranges = {gaps: exact_interval(gaps) for gaps in ways} if is_complete else {}
+    sides = [side(gaps, found) for gaps, found in ranges.items()] or [0]
+    is_enough, is_same = len(tasks) >= _ENOUGH_TASKS, len(set(sides)) == 1
+    doubtful = sum(r.ended_without_valid_result for r in (*ours, *theirs))
     return Difference(
         first,
         second,
         len(tasks),
         is_complete,
-        float(mean(gaps)),
-        exact_interval(gaps) if is_complete else None,
-        better,
-        doubtful=sum(r.ended_without_valid_result for r in (*ours, *theirs)),
-        is_certain=is_complete and all(side(other) == better for other in {*others} - {gaps}),
+        float(mean(ways[0])),
+        ranges.get(ways[0]),
+        better=sides[0] if is_enough and is_same else 0,
+        doubtful=doubtful if sides[0] and not is_same else 0,
     )
 
 
@@ -391,7 +395,7 @@ def _span(both: _Both, shown: Callable[[float], str]) -> str:
 
 def _dollars(s: ArmScore) -> str:
     """The three cells about money."""
-    value = _span(s.value_per_usd, lambda x: f"{x:.2f}")
+    value = _span(s.value_per_usd, lambda x: "no cost" if math.isinf(x) else f"{x:.2f}")
     each = _span(s.usd_per_solve, lambda x: "no solves" if math.isinf(x) else f"${x:.2f}")
     return f"{value} | {each} | {'no price' if s.cost_usd is None else f'${s.cost_usd:.2f}'}"
 

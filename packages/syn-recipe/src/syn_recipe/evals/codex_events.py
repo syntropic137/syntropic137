@@ -175,7 +175,8 @@ class Printed:
 
     @property
     def has_output(self) -> bool:
-        return self.has_item or bool(self.tokens.output)
+        # A line without its end can have been one.
+        return self.has_item or bool(self.tokens.output or self.cut)
 
     @property
     def end(self) -> str:
@@ -210,7 +211,9 @@ class Kept:
 
     @property
     def has_output(self) -> bool:
-        return bool(self.tokens.output) or any(t.has_answer for t in self.threads.values())
+        return bool(self.tokens.output or self.cut) or any(
+            t.has_answer for t in self.threads.values()
+        )
 
 
 def _objects(file: IO[bytes], most: int) -> Iterator[JsonObject | _Bad]:

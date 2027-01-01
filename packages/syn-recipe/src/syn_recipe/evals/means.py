@@ -55,11 +55,11 @@ def exact_interval(gaps: Sequence[Fraction]) -> Interval | None:
     fall on either side of the limit by luck, and this decides who wins. None when every
     draw agrees: that is too little data for this method, not certainty.
     """
-    ways = {Fraction(): 1}
+    ways, each = {Fraction(): 1}, Counter(gaps)
     for _ in gaps:
         longer: Counter[Fraction] = Counter()
         for total, count in ways.items():
-            for gap, times in Counter(gaps).items():
+            for gap, times in each.items():
                 longer[total + gap] += count * times
         ways = dict(longer)
     if len(ways) == 1:
@@ -73,9 +73,8 @@ def exact_interval(gaps: Sequence[Fraction]) -> Interval | None:
     return Interval(*map(float, bounds))
 
 
-def side(gaps: Sequence[Fraction]) -> int:
+def side(gaps: Sequence[Fraction], found: Interval | None) -> int:
     """1 if the first arm is better, -1 if the second one is, and 0 if nobody can say."""
-    found = exact_interval(gaps)
     # Without a range every task has the same gap.
     low, high = (found.low, found.high) if found else (gaps[0], gaps[0])
     return (low > 0) - (high < 0)

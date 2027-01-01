@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import itertools
 import json
@@ -45,6 +44,7 @@ from syn_recipe.evals.grading import (
     submit,
 )
 from syn_recipe.evals.kept import ExperimentChangedError, keep_row, read_whole
+from syn_recipe.evals.lock import Lock
 from syn_recipe.evals.pack import (
     Effective,
     Outcome,
@@ -477,7 +477,6 @@ class Runner:
 
     def run_trial(self, task: Task, arm: Arm, trial: int) -> Row:
         """Grade a submission that is still waiting for its verdict, or else get a new one."""
-        homes.clear(self.out)
         self._refuse_foreign(task, arm, trial)
         if self.is_done(task, arm, trial):
             msg = f"{arm.id}/{task.id}/{trial} already has a result"
@@ -487,8 +486,8 @@ class Runner:
             is_this = (row.task, row.arm, row.trial) == (task.id, arm.id, trial)
             if is_this and row.outcome is Outcome.INFRA:
                 return self._grade(path.parent, row, task)
-        with homes.none_left(self.out):
-            return self._new_trial(task, arm, trial)
+        with homes.made(self.out) as its_home:
+            return self._new_trial(task, arm, trial, its_home)
 
     def _grade(self, home: Path, row: Row, task: Task) -> Row:
         """The agent is done and paid for, and its work is fixed. Only the verdict is missing."""
@@ -571,7 +570,7 @@ class Runner:
         lines = (self._experiment(), *sorted(names))
         write_whole(self.out / _REDACTED, "".join(f"{line}\n" for line in lines))
 
-    def _new_trial(self, task: Task, arm: Arm, trial: int) -> Row:
+    def _new_trial(self, task: Task, arm: Arm, trial: int, its_home: Path) -> Row:
         self.prepare(task)
         if self.host is None:
             msg = "running a trial needs a host with a sandbox"
@@ -606,7 +605,6 @@ class Runner:
         ours = self._our_files(adapter, layout)
         recipe_sha = tree_digest(self.recipe.root)
         state.mkdir()
-        its_home = homes.make(self.out)
         view = View(
             workspace=workspace,
             writable=(state, its_home),
@@ -704,7 +702,7 @@ class Runner:
         # Before the exit gates: from here on, nothing that stops the runner costs a session.
         keep_row(self.out, row)
         self._discard(builder)
-        homes.clear(self.out)
+        homes.check_gone(its_home)
         return self._grade(home, row, task) if row.outcome is Outcome.INFRA else row
 
     def _pass_gates(self, home: Path, task: Task, row: Row) -> Row:
@@ -826,28 +824,14 @@ def exclusive(out: Path) -> Iterator[None]:
     """Two runs in one directory would pay twice for the same trial."""
     _set_umask()
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = Lock(out)
     try:
-        # Neither emptied nor followed: behind a link it could be a result.
-        lock = os.open(out / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError as err:
-        msg = f"cannot lock {out}: {err.strerror}"
-        raise ExperimentChangedError(msg) from err
-    try:
-        about = os.fstat(lock)
-        if not stat.S_ISREG(about.st_mode) or about.st_nlink > 1:
-            msg = f"{out / 'lock'} is not a file of its own"
-            raise ExperimentChangedError(msg)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as err:
-            msg = f"another run is using {out}"
-            raise ExperimentChangedError(msg) from err
-        # First of all: whatever refuses to go on, no login stays in the home of a killed session.
-        homes.clear(out)
         _refuse_open(out)
+        # Before anything else can refuse to go on: no login stays in the home of a killed session.
+        homes.sweep(lock)
         yield
     finally:
-        os.close(lock)
+        lock.close()
 
 
 def unfinished(out: Path) -> int:

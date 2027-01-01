@@ -172,8 +172,7 @@ class Place:
 def place(which: Harness, out: Path) -> Iterator[Place]:
     """Raises HomeLeftError if its home cannot be removed: another try would leave another."""
     # It does not start in ``out``, whose name can say what is compared there.
-    with homes.none_left(out), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
-        home = homes.make(out)
+    with homes.made(out) as home, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         env = {name: os.environ[name] for name in VARIABLES if name in os.environ}
         env |= {"HOME": str(home)} | dict(CLIS[which].settle(home))
         argv = logins.command(which, str(harness.program(which)))

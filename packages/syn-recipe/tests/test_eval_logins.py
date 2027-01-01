@@ -29,6 +29,7 @@ from syn_recipe.evals.grading import UnusableTaskError
 from syn_recipe.evals.homes import HomeLeftError
 from syn_recipe.evals.judge import JudgeRefusedError
 from syn_recipe.evals.kept import ExperimentChangedError
+from syn_recipe.evals.lock import Lock
 from syn_recipe.evals.logins import Login, NoPlanError
 from syn_recipe.evals.pack import Arm, Outcome
 from syn_recipe.evals.plan_only import PAID_BY_USE
@@ -342,6 +343,7 @@ def test_a_row_of_another_version_is_refused(
 # --- Nothing stays in a home --------------------------------------------------------------
 
 SECRET = "hunter2-the-login"
+MARKER = "made-by-syn-recipe-evals"
 
 
 @pytest.mark.parametrize("ends", ["well", "badly"])
@@ -352,7 +354,10 @@ def test_a_trial_leaves_no_login_behind(
     ours.mkdir(mode=0o711)
     (ours / "auth.json").write_text(SECRET)
     # Of a trial that was interrupted.
-    old = runner.out / "session-homes/0123456789abcdef/.codex"
+    runner.claim()
+    old = left_over(runner.out)
+    (old / ".codex").chmod(0)
+    old.chmod(0)
     copies = f"""
 home = os.environ["HOME"]
 os.makedirs(home + "/deep/er")
@@ -360,9 +365,6 @@ open(home + "/deep/er/copy", "w").write({SECRET!r})
 os.symlink({str(ours)!r}, home + "/outside")
 os.chmod(home + "/deep/er", 0)
 os.chmod(home + "/deep", 0)
-os.makedirs({str(old)!r})
-open({str(old / "auth.json")!r}, "w").write({SECRET!r})
-os.chmod({str(old.parent)!r}, 0)
 {SOLVE}
 os.chmod(home, 0)
 """
@@ -372,12 +374,13 @@ os.chmod(home, 0)
     mine = replace(runner, out=Path(runner.out.name))
     if ends == "badly":
         monkeypatch.setattr(harness, "_session", lambda *_: os.chdir("/") or 1 / 0)
-        with pytest.raises(ZeroDivisionError):
+        with pytest.raises(ZeroDivisionError), exclusive(mine.out):
             mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
     else:
-        row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
+        with exclusive(mine.out):
+            row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
         assert row.outcome is Outcome.RESOLVED, row.detail
-    assert not (runner.out / "session-homes").exists()
+    assert homes_in(runner.out) == []
     # Only what was in there is gone, and nothing behind a link of the agent was touched.
     assert (ours / "auth.json").read_text() == SECRET
     assert stat.S_IMODE(ours.stat().st_mode) == 0o711
@@ -388,7 +391,7 @@ def test_a_home_is_gone_before_anything_is_done_with_the_work(trial: Trial) -> N
     submit = Runner._submit
 
     def watched(self: Runner, *more: object) -> object:
-        there.append(list(self.out.glob("session-homes/*")))
+        there.append(homes_in(self.out))
         return submit(self, *more)
 
     trial.monkeypatch.setattr(Runner, "_submit", watched)
@@ -409,15 +412,16 @@ def test_a_home_that_cannot_be_removed_stops_before_the_grading(
         runner.run_trial(task, arm, 1)
     # The session is paid for, and its work is kept.
     (waiting,) = read_rows(runner.out)
-    (home,) = (runner.out / "session-homes").iterdir()
+    (home,) = homes_in(runner.out)
     assert str(left.value) == f"delete {home}, which can hold a login"
     assert waiting.outcome is Outcome.INFRA
     # Nothing else is done before it is gone.
-    with pytest.raises(HomeLeftError, match="which can hold a login"):
-        runner.run_trial(task, arm, 1)
+    with pytest.raises(HomeLeftError, match="which can hold a login"), exclusive(runner.out):
+        raise AssertionError
     # Once it can be removed, it is, and the same work is graded.
     monkeypatch.setattr(homes, "try_to_remove", trees.try_to_remove)
-    assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
+    with exclusive(runner.out):
+        assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
     assert not home.exists()
     assert (tmp_path / "control/sessions").read_text() == "x"
 
@@ -429,10 +433,8 @@ def test_an_error_and_a_home_that_stays_are_both_said(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: BaseException, said: str
 ) -> None:
     monkeypatch.setattr(homes, "try_to_remove", lambda _: None)
-    with pytest.raises(HomeLeftError) as stopped, homes.none_left(tmp_path):
-        homes.make(tmp_path)
+    with pytest.raises(HomeLeftError) as stopped, homes.made(tmp_path) as home:
         raise first
-    (home,) = (tmp_path / "session-homes").iterdir()
     assert str(stopped.value) == f"{said}; delete {home}, which can hold a login"
 
 
@@ -450,24 +452,30 @@ def test_a_submission_that_waits_is_graded_without_a_home(
         return grade(self, *more)
 
     monkeypatch.setattr(Runner, "_grade", watched)
-    assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
+    with exclusive(runner.out):
+        assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
 
 
 def left_over(out: Path, name: str = "0123456789abcdef") -> Path:
     """Of a runner that was killed in the middle of a session."""
     home = out / "session-homes" / name
+    home.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (home.parent / MARKER).touch(mode=0o600)
     (home / ".codex").mkdir(parents=True)
     (home / ".codex/auth.json").write_text(SECRET)
     return home
 
 
+def homes_in(out: Path) -> list[Path]:
+    return sorted(path for path in (out / "session-homes").iterdir() if path.name != MARKER)
+
+
 def test_a_start_removes_homes_before_it_looks_for_work(trial: Trial) -> None:
     trial.run()
-    ours, theirs = left_over(trial.runner.out), left_over(trial.runner.out, "somebody-else")
+    ours = left_over(trial.runner.out)
     # There is nothing left to do, and it does not matter where it is started.
     assert run_here(trial, "--trials", "1") == "0"
     assert not ours.exists()
-    assert theirs.exists()
     left_over(trial.runner.out, "fedcba9876543210")
     with trial.monkeypatch.context() as patch:
         patch.setattr(homes, "try_to_remove", lambda _: None)
@@ -475,18 +483,6 @@ def test_a_start_removes_homes_before_it_looks_for_work(trial: Trial) -> None:
     assert said.startswith("stopped: delete ")
     assert "/session-homes/fedcba9876543210, which can hold a login" in said
     assert len(read_rows(trial.runner.out)) == 1
-
-
-@pytest.mark.parametrize("linked", ["session-homes", "session-homes/0123456789abcdef"])
-def test_no_home_is_removed_through_a_link(tmp_path: Path, linked: str) -> None:
-    elsewhere, out = tmp_path / "elsewhere", tmp_path / "out"
-    home = left_over(elsewhere)
-    (out / linked).parent.mkdir(parents=True)
-    (out / linked).symlink_to(elsewhere / linked)
-    with pytest.raises(HomeLeftError, match=f"{out.resolve() / linked} is a link"):
-        homes.clear(out)
-    assert (home / ".codex/auth.json").read_text() == SECRET
-    assert (out / linked).is_symlink()
 
 
 WHY_NOT = ("another recipe", "another pack", "no pack", "no such task", "no experiment", "a key")
@@ -545,11 +541,177 @@ def test_what_a_killed_judge_left_is_removed_and_the_login_stays(
     monkeypatch.setenv("HOME", str(tmp_path / "mine"))
     done = subprocess.run([sys.executable, "-c", KILLED, str(out)], check=False)
     assert done.returncode == -9
-    (home,) = (out / "session-homes").iterdir()
+    (home,) = homes_in(out)
     assert (home / "auth.json").resolve() == login.resolve()
     with exclusive(out):
         assert not os.path.lexists(home)
     assert login.read_text() == SECRET
+
+
+def test_a_trial_without_the_lock_removes_only_its_own_home(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody else can be in a session, and its home looks like one that was left."""
+    monkeypatch.setenv("AGENT", SOLVE)
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    runner.claim()
+    used = left_over(runner.out)
+    assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
+    assert homes_in(runner.out) == [used]
+
+
+def test_a_judge_without_the_lock_removes_only_its_own_home(world: World) -> None:
+    world.submit(SOLVED)
+    used = left_over(world.out)
+    assert world.judge()
+    assert homes_in(world.out) == [used]
+
+
+def test_all_homes_are_removed_only_with_the_lock_in_hand(tmp_path: Path) -> None:
+    home, lock = left_over(tmp_path), Lock(tmp_path)
+    with pytest.raises(ExperimentChangedError, match="another run is using"):
+        Lock(tmp_path)
+    lock.close()
+    with pytest.raises(ExperimentChangedError, match="is not locked any more"):
+        homes.sweep(lock)
+    assert home.exists()
+    homes.sweep(Lock(tmp_path))
+    assert not home.exists()
+
+
+def all_of(root: Path) -> list[tuple[str, int, int, str]]:
+    """Every name below it, with what a deletion or a change of permissions would change."""
+    return [
+        (str(p), p.lstat().st_mode, p.lstat().st_nlink, p.read_text() if p.is_file() else "")
+        for p in sorted(root.rglob("*"))
+    ]
+
+
+OURS = "session-homes/0123456789abcdef"
+
+
+def no_marker(out: Path) -> None:
+    (out / "session-homes" / MARKER).unlink()
+
+
+def marker_of_another(out: Path) -> None:
+    (out / "session-homes" / MARKER).unlink()
+    (out / "session-homes" / MARKER).hardlink_to(out / "result")
+
+
+def open_to_others(out: Path) -> None:
+    (out / "session-homes").chmod(0o750)
+
+
+def place_behind_a_link(out: Path) -> None:
+    (out / "session-homes").rename(out / "elsewhere")
+    (out / "session-homes").symlink_to("elsewhere")
+
+
+def place_is_a_file(out: Path) -> None:
+    (out / "session-homes").rename(out / "elsewhere")
+    (out / "session-homes").write_text("x")
+
+
+def a_file(out: Path) -> None:
+    (out / OURS).rename(out / "elsewhere")
+    (out / OURS).write_text("x")
+    (out / OURS).chmod(0o600)
+
+
+def a_hard_link(out: Path) -> None:
+    (out / OURS).rename(out / "elsewhere")
+    (out / OURS).hardlink_to(out / "result")
+
+
+def a_link(out: Path) -> None:
+    (out / OURS).rename(out / "elsewhere")
+    (out / OURS).symlink_to(out / "elsewhere")
+
+
+def another_name(out: Path) -> None:
+    (out / OURS).rename(out / "session-homes/somebody-else")
+
+
+PLACES = (no_marker, marker_of_another, open_to_others, place_behind_a_link, place_is_a_file)
+ENTRIES = (a_file, a_hard_link, a_link)
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        *((change, "session-homes is not a directory that was made here") for change in PLACES),
+        *((change, "0123456789abcdef is no home that was made here") for change in ENTRIES),
+        (another_name, "somebody-else is no home that was made here"),
+    ],
+)
+def test_what_was_not_made_here_is_named_and_left_as_it_is(
+    tmp_path: Path, change: Callable[[Path], None], named: str
+) -> None:
+    left_over(tmp_path)
+    (tmp_path / "result").write_text("x")
+    (tmp_path / "result").chmod(0o600)
+    (tmp_path / "lock").touch(mode=0o600)
+    change(tmp_path)
+    before = all_of(tmp_path)
+    with pytest.raises(HomeLeftError, match=named), exclusive(tmp_path):
+        raise AssertionError
+    assert all_of(tmp_path) == before
+
+
+@pytest.mark.parametrize("change", PLACES)
+def test_no_home_is_made_in_a_place_of_somebody_else(
+    tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    left_over(tmp_path)
+    (tmp_path / "result").write_text("x")
+    change(tmp_path)
+    before = all_of(tmp_path)
+    with pytest.raises(HomeLeftError, match="was made here"), homes.made(tmp_path):
+        raise AssertionError
+    assert all_of(tmp_path) == before
+
+
+def test_what_belongs_to_another_user_is_left_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, lock = left_over(tmp_path), Lock(tmp_path)
+    user = os.getuid()
+    monkeypatch.setattr(homes.os, "getuid", lambda: user + 1)
+    with pytest.raises(HomeLeftError, match="session-homes is not a directory"):
+        homes.sweep(lock)
+    assert "is no home" in homes.remove(home)
+    assert home.exists()
+
+
+def test_homes_of_ours_go_also_beside_something_else(tmp_path: Path) -> None:
+    ours, theirs = left_over(tmp_path), left_over(tmp_path, "somebody-else")
+    with pytest.raises(HomeLeftError, match="somebody-else is no home"), exclusive(tmp_path):
+        raise AssertionError
+    assert homes_in(tmp_path) == [theirs]
+    assert not ours.exists()
+
+
+def test_a_directory_that_others_can_enter_is_not_swept(tmp_path: Path) -> None:
+    home = left_over(tmp_path)
+    tmp_path.chmod(0o755)
+    with pytest.raises(ExperimentChangedError, match="chmod 700"), exclusive(tmp_path):
+        raise AssertionError
+    assert home.exists()
+
+
+@pytest.mark.parametrize("mode", [0o300, 0o400, 0o000], ids=["no list", "no way in", "closed"])
+def test_a_place_that_cannot_be_read_is_not_an_empty_one(tmp_path: Path, mode: int) -> None:
+    home = left_over(tmp_path)
+    home.parent.chmod(mode)
+    try:
+        with pytest.raises(HomeLeftError, match=r"cannot (list|look at) .*session-homes"):
+            homes.sweep(Lock(tmp_path))
+        if mode != 0o300:
+            assert "cannot look at" in homes.remove(home)
+    finally:
+        home.parent.chmod(0o700)
+    assert home.exists()
 
 
 @pytest.fixture
@@ -580,10 +742,11 @@ def test_what_went_wrong_before_a_home_stayed_is_not_lost(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fails(_: object) -> None:
-        raise OSError("too busy")
+        raise OSError("too busy: of-a-plan")
 
     monkeypatch.setattr(judge, "_printed", fails)
-    with pytest.raises(HomeLeftError, match=r"^too busy; delete .*, which can hold a login$"):
+    said = r"^too busy: \[removed\]; delete .*, which can hold a login$"
+    with pytest.raises(HomeLeftError, match=said):
         world.judge()
 
 

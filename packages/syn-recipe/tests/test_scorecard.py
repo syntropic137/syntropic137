@@ -94,7 +94,7 @@ def row(
             "started_at": "2026-12-25T00:00:00+00:00",
             "wall_s": 60,
             "build_wait_s": 0,
-            "usage": {"cost_usd": cost, "price_source": "list price" if cost else None},
+            "usage": {"cost_usd": cost, "price_source": None if cost is None else "list price"},
             "outcome": outcome,
             "quality": {
                 "fail_to_pass": good,
@@ -535,6 +535,55 @@ def test_invalid_runs_take_a_win_away_only_if_they_could(
     assert found.verdict == (
         "a real gap on these tasks" if is_certain else f"not certain: {count} {DOUBT}"
     )
+    # Nobody can read a winner from it that the page does not name.
+    assert found.better == ((1 if is_first else -1) if is_certain else 0)
+    assert found.doubtful == (0 if is_certain else count)
+
+
+def test_a_defeat_can_get_uncertain_and_never_a_win() -> None:
+    before = compare(PACK, [*solved("a", 1), *solved("b", 2)], "a", "b")
+    assert before
+    assert (before.better, before.verdict) == (-1, "a real gap on these tasks")
+    for trials in ((2,), (2, 3)):
+        spoiled = [row("a", task, n, Outcome.INVALID) for task in TASKS for n in trials]
+        after = compare(PACK, [*solved("a", 1 + len(trials)), *spoiled, *solved("b", 2)], "a", "b")
+        assert after
+        assert after.better == 0
+
+
+def test_too_few_tasks_name_no_winner() -> None:
+    few = PACK.model_copy(update={"tasks": PACK.tasks[:4]})
+    runs = [r for arm, n in (("a", 3), ("b", 0)) for r in solved(arm, n) if r.task in TASKS[:4]]
+    runs = [r.model_copy(update={"pack_sha": few.sha}) for r in runs]
+    found = compare(few, runs, "a", "b")
+    assert found
+    assert (found.is_complete, found.better, found.verdict) == (True, 0, "too few tasks to say")
+
+
+@pytest.mark.parametrize(
+    ("runs", "cells"),
+    [
+        ([(1, Outcome.RESOLVED, 0.0)], "| no cost | $0.00 | $0.00 |"),
+        ([(1, Outcome.UNRESOLVED, 0.0)], "| 0.00 | no solves | $0.00 |"),
+        (
+            [(1, Outcome.INVALID, 2.0), (1, Outcome.RESOLVED, 0.0)],
+            "| no cost to 0.00 | $0.00 to no solves | $0.00 |",
+        ),
+        (
+            [(1, Outcome.INVALID, 2.0), (1, Outcome.RESOLVED, 0.0), (2, Outcome.RESOLVED, 0.0)],
+            "| no cost to 0.50 | $0.00 to $2.00 | $0.00 |",
+        ),
+        (
+            [(1, Outcome.INVALID, None), (1, Outcome.RESOLVED, 0.0)],
+            "| no cost to unknown | $0.00 to unknown | $0.00 |",
+        ),
+        ([(1, Outcome.RESOLVED, None)], "| no price | no price | no price |"),
+    ],
+)
+def test_a_price_of_zero_is_a_price(
+    runs: list[tuple[int, Outcome, float | None]], cells: str
+) -> None:
+    assert cells in render(PACK, [row("a", "t1", n, how, cost) for n, how, cost in runs])
 
 
 def test_a_loss_that_was_made_invalid_wins_nothing() -> None:

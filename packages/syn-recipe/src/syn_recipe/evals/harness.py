@@ -213,11 +213,14 @@ def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) ->
         return Session(
             wall_s, timed_out, False, seen.problem, seen.models, seen.output_seen, seen.usage
         )
+    printed = log.read_bytes()
     try:
-        report = parse_object(log.read_bytes(), "the report")
+        report = parse_object(printed, "the report")
+        has_output = claude_models.has_output(report)
     except HookFailure:
-        report = {}
-    return _read_claude(arm, report, wall_s, timed_out)
+        # It can have held an answer, and nobody can say that it did not.
+        report, has_output = {}, bool(printed.strip())
+    return _read_claude(arm, report, wall_s, timed_out, has_output=has_output)
 
 
 def _price(value: JsonValue) -> float | None:
@@ -247,11 +250,12 @@ def _problem(
     return "claude does not say which model ran"
 
 
-def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -> Session:
+def _read_claude(
+    arm: Arm, report: JsonObject, wall_s: float, timed_out: bool, *, has_output: bool
+) -> Session:
     usage, models = as_object(report.get("usage")), as_object(report.get("modelUsage"))
     over_budget = as_text(report.get("subtype")) == "error_max_budget_usd"
     was_stopped = timed_out or over_budget
-    has_output = claude_models.has_output(report)
     # It can be stopped before its first answer, and then it is like one that says nothing.
     is_silent = may_omit_its_model(was_stopped=was_stopped, has_output=has_output)
     is_silent = is_silent and models.keys() <= {arm.model, *arm.helper_models}

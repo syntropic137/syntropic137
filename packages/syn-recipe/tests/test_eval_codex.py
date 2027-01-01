@@ -241,11 +241,19 @@ def test_an_api_key_stops_an_arm_of_claude_code(trial: Trial, variable: str) -> 
         trial.runner.run_trial(task, first, 1)
 
 
+KEEPS_ENV = "json.dump(dict(os.environ), open(os.environ['CONTROL'] + '/env', 'w'))"
+
+
 def test_the_login_of_a_plan_is_taken(trial: Trial) -> None:
     trial.monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "of-a-plan")
+    trial.monkeypatch.setenv("CODEX_ACCESS_TOKEN", "of-another")
     assert trial.runner.host
-    replace(trial.runner.host, pass_secrets=("CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN"))
-    assert trial.run().outcome is Outcome.RESOLVED
+    names = (*trial.runner.host.pass_secrets, "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN")
+    host = replace(trial.runner.host, pass_secrets=names)
+    row = replace(trial, runner=replace(trial.runner, host=host)).run(f"{KEEPS_ENV}\n{SOLVE}")
+    assert row.outcome is Outcome.RESOLVED, row.detail
+    seen = json.loads((trial.root / "control/env").read_text())
+    assert seen["CODEX_ACCESS_TOKEN"] == "of-another"
 
 
 def test_a_codex_that_does_not_know_the_flags_is_refused(trial: Trial) -> None:
@@ -389,7 +397,9 @@ def test_a_session_file_that_cannot_be_read_makes_a_run_invalid(trial: Trial, ag
     row = trial.run(f"{SOLVE}\n{agent}")
     assert (row.outcome, row.detail) == (Outcome.INVALID, UNREADABLE)
     # Also what the agent has closed, because a login could be in it.
-    assert not list(trial.runner.out.glob("trials/*/home"))
+    assert [p.name for p in trial.runner.out.glob("session-homes/*")] == [
+        "made-by-syn-recipe-evals"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -471,6 +481,20 @@ def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
     seen = codex_arm.read(trial.arm, log, home, was_stopped=True)
     assert seen.problem == why
     assert seen.output_seen is (len(prints) > 1 and prints[1] != talk("error"))
+
+
+@pytest.mark.parametrize("where", ["printed", "written down"])
+def test_a_line_that_was_cut_off_can_have_been_an_answer(trial: Trial, where: str) -> None:
+    log, home = trial.root / "log", trial.root / "a-home"
+    cut = '{"type": "item.completed", "item": {"text": "All done'
+    log.write_text(json.dumps(session()) + "\n" + (cut if where == "printed" else ""))
+    path = keep(home / ".codex", "rollout-t.jsonl", thread="t")
+    if where != "printed":
+        with path.open("a") as file:
+            file.write(cut)
+    seen = codex_arm.read(trial.arm, log, home, was_stopped=True)
+    assert seen.output_seen
+    assert seen.problem == "codex does not say which model ran"
 
 
 def test_the_scorecard_says_what_is_different(trial: Trial) -> None:
