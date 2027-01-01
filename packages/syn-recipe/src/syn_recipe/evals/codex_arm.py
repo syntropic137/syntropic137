@@ -132,17 +132,19 @@ def _problem(
     return _lack_of_evidence(said, wrote, was_stopped=was_stopped)
 
 
+_OF_ANOTHER_THREAD = "codex does not say which model ran in the thread that it printed"
+
+
 def _lack_of_evidence(said: Printed, wrote: Kept, *, was_stopped: bool) -> str:
     """The thread that it printed has to be the one whose model it wrote down."""
-    has_output = said.has_output or wrote.has_output
-    is_blank = may_omit_its_model(was_stopped=was_stopped, has_output=has_output)
-    if is_blank and not wrote.threads:
-        return ""
-    if not (is_blank or wrote.models):
-        return "codex does not say which model ran"
     mine = wrote.threads.get(said.thread)
-    if mine is None or not (is_blank or mine.has_model):
-        return "codex does not say which model ran in the thread that it printed"
+    has_output = said.has_output or wrote.has_output
+    if may_omit_its_model(was_stopped=was_stopped, has_output=has_output):
+        return _OF_ANOTHER_THREAD if wrote.threads and mine is None else ""
+    if not wrote.models:
+        return "codex does not say which model ran"
+    if mine is None or not mine.has_model:
+        return _OF_ANOTHER_THREAD
     return "" if was_stopped or mine.written else "codex does not say that the model wrote anything"
 
 

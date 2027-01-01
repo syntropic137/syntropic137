@@ -156,14 +156,8 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
             msg = f"{row.arm}/{row.task}/{row.trial} is not from this {pack.name}"
             raise BadRowsError(msg)
     _check_sources(rows)
+    _check_trials(rows)
     scored = [r for r in rows if r.outcome in SCORED]
-    # A submission that waits for its verdict is a second result to come.
-    used = [r for r in rows if r.is_final or r.outcome is Outcome.INFRA]
-    counts = Counter((r.arm, r.task, r.trial) for r in used)
-    twice = [key for key, count in counts.items() if count > 1]
-    if twice:
-        msg = f"scored more than once, or scored and still waiting: {twice[0]}"
-        raise BadRowsError(msg)
     _check_surroundings(scored)
     arms = {arm.id: arm for arm in pack.arms}
     for row in scored:
@@ -173,6 +167,16 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
         if not _is_as_declared(arms[row.arm], row):
             msg = f"a run of {row.arm} did not use what the pack declares for it"
             raise BadRowsError(msg)
+
+
+def _check_trials(rows: Sequence[Row]) -> None:
+    # A submission that waits for its verdict is a second result to come.
+    used = [r for r in rows if r.is_final or r.outcome is Outcome.INFRA]
+    counts = Counter((r.arm, r.task, r.trial) for r in used)
+    twice = [key for key, count in counts.items() if count > 1]
+    if twice:
+        msg = f"scored more than once, or scored and still waiting: {twice[0]}"
+        raise BadRowsError(msg)
 
 
 def _is_as_declared(arm: Arm, row: Row) -> bool:
@@ -459,6 +463,10 @@ def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> It
     for task in (t.id for t in pack.tasks if inside and t.id not in shared):
         lacking = (_lack(rows, arm, task) for arm in inside if (arm, task) not in scored)
         yield f"- Left out: {task}. No scored run by {', '.join(lacking)}."
+    yield from _not_compared(scores, inside)
+
+
+def _not_compared(scores: Sequence[ArmScore], inside: Sequence[str]) -> Iterator[str]:
     for score in scores:
         if score.lost_logins:
             yield (
