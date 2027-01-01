@@ -28,6 +28,7 @@ from syn_recipe.http_inputs import HttpBoolean, HttpInteger
 from syn_recipe.http_manifest import HttpContract, HttpOperation
 from syn_recipe.jobs.files import Files, Returned
 from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
+from syn_recipe.jobs.record_limits import LONGEST_DETAIL
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -336,16 +337,21 @@ class Desk:
         """Inputs that are fine by themselves, and cannot be used like this."""
         if isinstance(operation, HttpOperation):
             part = operation.misfit_in_path(ask.values)
-            why = "is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
-            return f"{part} {why}" if part else ""
-        # The socket may take more than this for the sake of another tool.
-        is_long = len(json.dumps(dict(ask.inputs))) > LONGEST_REQUEST
+            if part:
+                why = "is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
+                return f"{part} {why}"
+            inputs, room = ask.values, operation.most_text_bytes
+        else:
+            inputs, room = {**dict(ask.inputs)}, 0
+        # The socket may take more than this for the sake of another tool, and JSON without escapes
+        # is shorter there than on record.
+        is_long = len(json.dumps(inputs)) > LONGEST_REQUEST + room
         return f"{operation.name} does not accept that much" if is_long else ""
 
     def _longest_request(self) -> int:
         """Room for the free text that an operation of this job takes, however it is escaped."""
         texts = (
-            sum(kind.most_bytes for kind in operation.input.properties.values())
+            operation.most_text_bytes
             for grant in self.grants.values()
             if isinstance(grant.contract, HttpContract)
             for operation in grant.contract.operations
@@ -449,7 +455,7 @@ class Desk:
             "contract": result.contract,
             "outcome": result.outcome.value,
             # Why something is refused can name a file, and so say whatever the agent likes.
-            "detail": "" if result.outcome is ExitClass.REFUSED else result.detail,
+            "detail": "" if result.outcome is ExitClass.REFUSED else result.detail[:LONGEST_DETAIL],
             "seconds": round(seconds, 1),
             "commit": said.get("commit"),
             "build_job": said.get("job_id"),

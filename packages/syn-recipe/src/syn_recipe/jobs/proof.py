@@ -33,7 +33,14 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import AwareDatetime, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 # The broker's rules for a report that can count. They must not differ from the ones here.
 from syn_recipe.evals.broker import _REPORTED, _contradicts_itself
@@ -50,6 +57,7 @@ from syn_recipe.jobs.build_history import (
     NotNegative,
     thousandths,
 )
+from syn_recipe.jobs.record_limits import LONGEST_CONTRACT, MOST_LINE_BYTES
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict
 from syn_recipe.runtime.hook_dispatch import HookFailure, as_text, parse_object
@@ -61,7 +69,6 @@ if TYPE_CHECKING:
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
 MOST_RECORD_BYTES = 16 * 1024 * 1024
-MOST_LINE_BYTES = 256 * 1024
 # Each is a request to the service.
 MOST_CLAIMS = 200
 # For everything after the record was read. What is not reached is unproven.
@@ -122,7 +129,8 @@ class _Inputs(Strict):
 class _File(Strict):
     name: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
     type: Literal["image/png", "image/jpeg", "video/webm", "video/mp4"]
-    size: Annotated[int, Field(ge=0)]
+    # Strict, or true and "9" would be numbers.
+    size: Annotated[int, Field(strict=True, ge=0)]
     sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 
@@ -153,7 +161,9 @@ class Claim(Loose):
     # Names are what the build tool accepts (`places_in`), which sets no limit on their length.
     place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
+    contract: Annotated[
+        str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=LONGEST_CONTRACT)
+    ]
     # When the call had ended, and how long it took.
     at: AwareDatetime
     seconds: Annotated[float, Field(ge=0, le=7 * 86_400), ROUNDED]
@@ -165,6 +175,14 @@ class Claim(Loose):
     inputs: _Inputs
     build_secs: NotNegative | None
     crates_compiled: Annotated[int, Field(ge=0)] | None
+
+    @field_validator("returned_files", mode="before")
+    @classmethod
+    def _is_left_out_if_there_is_none(cls, value: object) -> object:
+        if value is None:
+            msg = "the broker writes no null here"
+            raise ValueError(msg)
+        return value
 
 
 class Check(Strict):

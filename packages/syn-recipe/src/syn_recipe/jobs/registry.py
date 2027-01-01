@@ -18,14 +18,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.broker import is_named_like_a_secret
-from syn_recipe.http_manifest import HttpContract
+from syn_recipe.http_manifest import HttpContract, HttpOperation
+from syn_recipe.jobs.record_limits import LONGEST_CONTRACT, MOST_TEXT_BYTES
 from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
 from syn_recipe.manifest import Effects, Strict
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from syn_recipe.http_manifest import HttpOperation
     from syn_recipe.loader import RecipeExtensions
     from syn_recipe.manifest import Operation, ToolContract
 
@@ -192,6 +192,9 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
     if contract is None or contract.id != wanted.id:
         msg = f"{tool.directory} is not {wanted.id}"
         raise NotSettledError(msg)
+    if len(f"{contract.id}@{contract.version}") > LONGEST_CONTRACT:
+        msg = f"{tool.directory}: id and version of the contract are too long for the record"
+        raise NotSettledError(msg)
     # Which release of the program stands behind a contract is the operator's business.
     same = wanted.model_copy(update={"implementation": contract.implementation})
     if _spelled(contract) != _spelled(same):
@@ -212,10 +215,13 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
 def _check_http(grant: Grant) -> None:
     """Nothing in its registration may promise what a tool without a process cannot keep."""
     about, name = grant.registration, grant.contract.id
+    operations = grant.contract.operations
+    texts = [o.most_text_bytes for o in operations if isinstance(o, HttpOperation)]
     problems = (
         (about.binds != "none", "is only a request, so register it with binds: none"),
         (bool(about.programs or about.env), "starts nothing, so it has no programs and no env"),
         (about.may_return_files, "answers with JSON alone, so it may not say may_return_files"),
+        (max(texts) > MOST_TEXT_BYTES, "has an operation with more free text than a record holds"),
         (not grant.operations, "has only operations with effects that its registration forbids"),
     )
     for is_bad, why in problems:

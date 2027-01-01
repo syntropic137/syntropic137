@@ -261,7 +261,12 @@ def test_files_of_a_build_do_not_hinder_its_proof(
 
 @pytest.mark.parametrize(
     "returned",
-    [{}, {"refused": ""}, {"files": [], "refused": "x"}, {"files": [PICTURE | {"name": "../a"}]}],
+    [
+        *(None, True, [], {}, {"files": None}, {"refused": None}, {"refused": ""}),
+        {"files": [], "refused": "x"},
+        {"files": [PICTURE | {"name": "../a"}]},
+        *({"files": [PICTURE | {"size": size}]} for size in (None, True, "9", 9.0, -1)),
+    ],
     ids=str,
 )
 def test_files_in_another_form_are_not_of_the_broker(

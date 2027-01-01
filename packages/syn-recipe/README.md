@@ -121,7 +121,7 @@ tool issues list page:=2 closed:=true   # := for a number, true or false; = is a
   in `tools.json`. `register DIRECTORY` alone allows operations that are `read-only`. Add
   `--allow read-only --allow mutating` for one that changes something. `run` finds the connectors at
   `/run/syn-tool-broker/broker.sock`, or where `--connectors` says. The answer of the API is
-  under `data.body`.
+  under `data.body`. All `max_length` of one operation together may be at most 800,000.
 - **A program can return pictures and video** (ADR-082 D9), if its operation says
   `returns_files: true` and you register it with `--may-return-files`. With that flag you state that
   nothing it shows can be a secret. The tool finds an empty directory in `APSS_TOOL_FILES`. It leaves PNG, JPEG, WebM or MP4
@@ -209,7 +209,8 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.
-- **Limits.** One request may take 20 s and the whole check 300 s, git included. What was not reached is `UNPROVEN`.
+- **Limits.** The whole record may have 16 MiB, or nothing is checked. One line may be as long as the
+  broker can write it, which is less. One request may take 20 s and the whole check 300 s, git included. What was not reached is `UNPROVEN`.
 - **Address and credential** come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to
   be the credential that started the builds, because the service shows a job only to its caller. It
   needs 16 characters or more: a shorter one could not be removed safely from what is printed.

@@ -212,6 +212,11 @@ class HttpOperation(Strict):
             raise ValueError(msg)
         return self
 
+    @property
+    def most_text_bytes(self) -> int:
+        """Of all its free text, however it is escaped."""
+        return sum(kind.most_bytes for kind in self.input.properties.values())
+
     def misfit_in_path(self, inputs: Mapping[str, JsonValue]) -> str:
         """The name of an accepted input that still cannot be a part of the path, or nothing."""
         for name in filter(None, map(input_in, self.http.segments)):

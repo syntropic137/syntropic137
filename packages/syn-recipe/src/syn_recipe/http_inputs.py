@@ -16,6 +16,9 @@ from syn_recipe.manifest import FieldName, Strict, ToolInput
 
 # What every JSON implementation reads as the same number.
 LARGEST = 2**53 - 1
+# Of free text, in code points, and the most bytes that JSON makes of one: two escaped halves.
+LONGEST_TEXT = 100_000
+ESCAPED_BYTES = 12
 _Whole = Annotated[int, Field(strict=True, ge=-LARGEST, le=LARGEST)]
 _CONTROL = re.compile("[\x00-\x1f\x7f]")
 # Of a surrogate pair. It cannot be written as UTF-8.
@@ -62,13 +65,13 @@ class HttpString(_Input):
     pattern: str | None = None
     enum: tuple[str, ...] | None = None
     # In code points.
-    max_length: Annotated[int, Field(strict=True, ge=1, le=100_000)] | None = None
+    max_length: Annotated[int, Field(strict=True, ge=1, le=LONGEST_TEXT)] | None = None
     description: str = ""
 
     @property
     def most_bytes(self) -> int:
-        """Of free text in a request to the broker: twelve for what JSON escapes as two halves."""
-        return 12 * (self.max_length or 0)
+        """Of free text in a request to the broker, and on record."""
+        return ESCAPED_BYTES * (self.max_length or 0)
 
     @model_validator(mode="after")
     def _is_bounded(self) -> Self:
