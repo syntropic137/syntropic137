@@ -57,7 +57,7 @@ passed = "good" in Path("value.txt").read_text()
 print(json.dumps({{
     "outcome": "PASS" if passed else "BUILD_FAIL", "repo": repo, "commit": sha,
     "packages": [package], "job_id": f"job-{{len(turn.read_text())}}",
-    "build_secs": 1.5, "crates_compiled": 7, "log_tail": " ".join(sorted(os.environ)),
+    "build_secs": 1.5, "crates_compiled": 7, "place": "near", "log_tail": " ".join(sorted(os.environ)),
 }}))
 sys.exit(0 if passed else 1)
 """
@@ -189,12 +189,12 @@ def test_every_call_is_one_record_with_its_cost(setup: Setup) -> None:
     run(setup.order(script))
     real, refused = setup.calls()
     assert (real["operation"], real["inputs"]) == ("test", {"package": "core"})
-    assert (real["build_secs"], real["crates_compiled"]) == (1.5, 7)
+    assert (real["build_secs"], real["crates_compiled"], real["place"]) == (1.5, 7, "near")
     assert (real["outcome"], real["build_job"]) == ("fail", "job-1")
     # What it cost is not for the agent, and what the agent made up is not for the record.
     assert "crates_compiled" not in json.dumps(setup.said())
     assert refused["outcome"] == "refused"
-    assert "operation" not in refused
+    assert not {"operation", "place"} & {*refused}
 
 
 def test_an_edit_after_the_last_build_is_not_proven(setup: Setup) -> None:
@@ -362,7 +362,7 @@ LOOKUP = """
 import json, os, sys
 print(json.dumps({
     "asked": sys.argv[1:], "files": os.listdir(), "env": sorted(os.environ),
-    "commit": "c" * 40, "job_id": "job-7", "build_secs": 9,
+    "commit": "c" * 40, "job_id": "job-7", "build_secs": 9, "place": "x",
     "found": [{"link": "https://me:hunter2@example.org/x", "n": 3, "ok": None}],
 }))
 """
@@ -396,6 +396,8 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(
     (record,) = setup.calls()
     assert (record["outcome"], record["inputs"]) == ("pass", {"query": "a/b", "limit": "5"})
     assert (record["commit"], record["build_job"], record["build_secs"]) == (None, None, None)
+    # Only a build has a place, whatever another tool calls one.
+    assert "place" not in record
 
 
 def test_a_tool_without_a_binding_that_changes_ends_the_job(setup: Setup) -> None:

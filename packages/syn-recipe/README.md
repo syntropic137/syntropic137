@@ -66,9 +66,12 @@ shown to guards. The list is `_NO_GUARD_NEEDED` in `runtime/hook_dispatch.py`.
 See [`examples/verified-builder/tools/build-service/tool.yaml`](examples/verified-builder/tools/build-service/tool.yaml).
 
 ```bash
-uv run syn-recipe call examples/verified-builder build-service test \
+BS_PLACE=PLACE uv run syn-recipe call examples/verified-builder build-service test \
   repo=OWNER/NAME sha=FULL_COMMIT_SHA package=NAME
 ```
+
+`BS_PLACE` says on which workers this example may build: one of the values that `bs remote --help`
+lists for `--place`. Without it nothing is built.
 
 The outcome is `pass`, `fail`, `refused`, `no-verdict` or `unknown`, with retry advice. The exit
 code is 0, 1 and 2 for the first three, and 3 when there is no answer.
@@ -80,7 +83,7 @@ credential. The recipe's agent lists such a tool, the operator registers it, and
 the sandbox runs it ([ADR-082](../../docs/adrs/ADR-082-declared-tools-through-a-job-broker.md)).
 
 ```bash
-uv run python -m syn_recipe.jobs register DIRECTORY --program NAME --env HOME > registry.yaml
+uv run python -m syn_recipe.jobs register DIRECTORY --program NAME --env HOME --env BS_PLACE > registry.yaml
 uv run python -m syn_recipe.jobs run RECIPE --agent main --registry registry.yaml \
   --repo OWNER/NAME --clone CLONE --base SHA --out NEW_DIRECTORY -- COMMAND
 ```
@@ -94,6 +97,13 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
 
 - **Refused before anything starts:** a tool that is not registered, another contract than the
   recipe's, or a file that is not the registered one. The recipe's own `command` never runs.
+- **The operator says where builds run.** `--env` passes a variable of the operator on to the tool.
+  For the example build tool that has to include `BS_PLACE`, set where the job is started. The agent
+  and the recipe cannot change what the tool gets. What was asked for is `place` in the lines of
+  `calls.jsonl` about builds.
+- **That binds the tool, not the agent.** `run` starts its command as you, with your whole
+  environment. If `bs` and its login are on that machine, the command can call `bs` itself and build
+  anywhere. The setting holds only where the agent has neither, as in a workspace container.
 - **The agent picks only what the contract leaves open.** For a tool that is registered with
   `binds: workspace-commit`, the broker commits the files as they are and fills in `repo` and
   `sha`. Every other input in the contract is the agent's.
@@ -110,6 +120,75 @@ tool build-service test package=NAME    # exit code 0 pass, 1 fail, 2 refused, 3
   keeps out of the commit; no build saw those files either.
 - **Exit code:** 0 if the command succeeded and something passed for the final files, 3 if nothing
   did, 1 if the command failed or its files cannot be submitted, 2 if the job was refused.
+
+### Check that the builds really ran
+
+`calls.jsonl` says what the job got. Whether the builds happened, only the build service can say:
+
+```bash
+uv run python -m syn_recipe.jobs.proof NEW_DIRECTORY/calls.jsonl --repo OWNER/NAME
+```
+
+For each call that claims a pass or a fail it reads that job from the service. It starts nothing.
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `PROVEN` | 0 | Everything in the next table was compared, for every such call, and agreed |
+| `UNPROVEN` | 3 | Something was missing, unknown, not reached or in a form that is not known; or there is no build |
+| `CONTRADICTED` | 4 | The service says something else, or two calls name one job. The field is named |
+
+It ends with 2 if nothing was checked: no usable record, address or credential. JSON
+(`syn137.build-proof/v1`) goes to stdout and a summary to stderr.
+
+| Compared | Reported by |
+|---|---|
+| id of the build job, repository, commit, operation, state, outcome | the service's own record, and again by the worker, as far as it repeats them. All have to agree |
+| commit and tree that were built, and that nothing else was there (`source`) | the worker |
+| package, arguments (there may be none), when the tests ran | the worker, out of the container in which the tested code ran |
+| counts, failed and unfinished tests: only that they support the outcome, by the broker's own rules | the same |
+| `build_secs` and `crates_compiled` | the same; the broker took its numbers from there too |
+
+Commits have to be 40 lower-case hex digits on both sides. If the service and the worker both name
+the attempt and the worker, those have to agree, and so have the worker's times with each other. The
+job may not have run for longer than the call took. A line with a field that the broker does not
+write is `UNPROVEN`.
+
+**Whom it trusts.** The record is trusted in nothing: anybody may have written it. The service's own
+part of an answer is trusted if it is well formed. The worker's part can be wrong, because the tested
+code ran where it was made, so it has to agree with the rest. That finds a mistake, not every forgery.
+
+**Not covered:**
+
+- A service that lies, for example with an old answer or with fields that contradict each other
+  under names that are not known here.
+- What only the worker says: package, arguments, counts, costs and times. Tested code that can write
+  the worker's result can make these fit. The service itself names no times today.
+- Builds that are not in the record, and lines that were removed from it.
+- That the list of a `test-report` had every test. The record does not say what was in it.
+- The name of the job, the version of the contract, the exact `at` and `seconds` (only that the
+  tests ran between them, give or take 5 s), and lines without a verdict. The number of tests, the
+  worker and the toolchain are compared with no claim.
+- Where a build ran. The summary says which `place` the record asked for, or that none was recorded,
+  and never that it ran there. The service names the worker, and only the operator knows which
+  workers a place stands for. If the service's answer names a place itself, the two are compared.
+
+- **Only tests can be proven today.** That is what the service reports now, not a rule here: for
+  `build`, `check`, `clippy` and `doc`, and for a test whose code did not compile, it names no
+  package, no arguments and no time. Such a call is `UNPROVEN` at best, and so is its job.
+- **Files that nobody has pushed.** The build tool may send them under a commit of its own, with the
+  same files. `--clone CLONE`, a clone that has the job's commits, lets the check compare the trees.
+  Without it such a call is `UNPROVEN`. If the commit that was built is in the clone too, its real
+  tree is compared as well. If not, the tree is the worker's word, and the output says so. A commit
+  that is the same is also compared by its tree only with `--clone`.
+- **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
+  `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
+  another tool name, none of the build tool's operations, and no commit, build job, cost or place.
+- **Limits.** One request may take 20 s and the whole check 300 s, git included. What was not reached is `UNPROVEN`.
+- **Address and credential** come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to
+  be the credential that started the builds, because the service shows a job only to its caller. It
+  needs 16 characters or more: a shorter one could not be removed safely from what is printed.
+- `PROVEN` says that the builds ran, not that they passed, nor that one of them was of the final
+  files. That is what `passed` in `job.json` is for.
 
 ### When something else starts the agent
 
