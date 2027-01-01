@@ -565,6 +565,13 @@ def test_value_is_shown_only_if_its_place_is_certain(doubts: list[Row], cells: s
     assert cells in line
 
 
+def test_only_the_value_that_is_in_doubt_is_left_out() -> None:
+    page = render(PACK, [*solved("a", 2), *solved("b", 3), *invalid("b", "t1", cost=90.0)])
+    first, second = (x for x in page.splitlines() if x.startswith(("| a |", "| b |")))
+    assert "| 1.11 | $1.50 | $18.00 |" in first
+    assert f"| not certain: 1 {DOUBT} | not certain | $18.00 |" in second
+
+
 def test_a_value_without_a_rival_is_shown() -> None:
     page = render(PACK, [*solved("a", 3), *invalid("a", "t1", cost=90.0)])
     assert "| 1.67 | $1.00 | $18.00 |" in page
