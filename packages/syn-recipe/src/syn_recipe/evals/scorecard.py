@@ -258,6 +258,11 @@ def _value(pack: Pack, rows: Sequence[Row]) -> float | None:
     return None if unknown or not paid else _weight(pack, solved) / paid
 
 
+def _with_doubtful(mine: Sequence[Row], tasks: Sequence[str]) -> list[Row]:
+    every = [r for r in mine if r.task in tasks]
+    return [r for r in every if r.outcome in SCORED or r.ended_without_valid_result]
+
+
 def _score(
     pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...], strict: tuple[str, ...]
 ) -> ArmScore:
@@ -271,7 +276,6 @@ def _score(
     shared, strict = (shared, strict) if scored else ((), ())
     found = rates(tries(mine, arm.id, as_losses=False), shared)
     with_losses = rates(tries(mine, arm.id, as_losses=True), strict)
-    counted = [*every, *(r for r in mine if r.ended_without_valid_result)]
     paid, unknown = _paid(scored)
     cost = None if unknown or not scored else paid
     lost_paid, lost_unknown = _paid(lost)
@@ -288,7 +292,7 @@ def _score(
         interval=_rate_range(found, is_complete=len(every) == expected),
         cost_usd=cost,
         value_per_usd=_value(pack, scored),
-        value_with_losses=_value(pack, [r for r in counted if r.task in strict]),
+        value_with_losses=_value(pack, _with_doubtful(mine, strict)),
         median_wall_s=_median([r.wall_s for r in scored]),
         median_build_wait_s=_median([r.build_wait_s for r in scored]),
         reruns=len(lost) - gone,
@@ -438,6 +442,15 @@ def _lack(rows: Sequence[Row], arm: str, task: str) -> str:
     return f"{arm} ({', '.join(parts) or 'not run'})"
 
 
+def _more_with_losses(pack: Pack, rows: Sequence[Row], shared: Sequence[str]) -> Iterator[str]:
+    more = [t for t in _shared(pack, rows, as_losses=True) if t not in shared]
+    if shared and more:
+        yield (
+            f"- The mean with invalid runs as losses is also about {', '.join(more)}, where an arm "
+            "has nothing but such runs."
+        )
+
+
 def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> Iterator[str]:
     """Which tasks the table is about, and which arm lacks each of the others."""
     shared = _shared(pack, rows)
@@ -456,11 +469,7 @@ def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> It
     for task in (t.id for t in pack.tasks if inside and t.id not in shared):
         lacking = (_lack(rows, arm, task) for arm in inside if (arm, task) not in scored)
         yield f"- Left out: {task}. No scored run by {', '.join(lacking)}."
-    if shared and (more := [t for t in _shared(pack, rows, as_losses=True) if t not in shared]):
-        yield (
-            f"- The mean with invalid runs as losses is also about {', '.join(more)}, where an arm "
-            "has nothing but such runs."
-        )
+    yield from _more_with_losses(pack, rows, shared)
     yield from _not_compared(scores, inside)
 
 
