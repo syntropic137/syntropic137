@@ -65,6 +65,9 @@ class Lock:
     @contextlib.contextmanager
     def using(self, home: Path) -> Iterator[None]:
         """Around the whole life of a home, its removal included, whether that works or not."""
+        if home in self._in_use:
+            msg = f"a session already uses {home}"
+            raise ExperimentChangedError(msg)
         self._in_use.add(home)
         try:
             yield

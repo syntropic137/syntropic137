@@ -591,6 +591,15 @@ def test_no_command_takes_the_home_of_a_judge_in_use(
     assert seen
 
 
+def test_a_home_has_one_user(tmp_path: Path) -> None:
+    with contextlib.closing(Lock(tmp_path)) as lock, homes.made(lock) as home:
+        with pytest.raises(ExperimentChangedError, match="already uses"), lock.using(home):
+            raise AssertionError
+        with pytest.raises(ExperimentChangedError, match="still uses"):
+            homes.sweep(lock)
+        assert home.is_dir()
+
+
 def test_a_lock_is_about_one_place_wherever_the_process_goes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
