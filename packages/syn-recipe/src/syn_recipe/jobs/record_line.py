@@ -9,14 +9,14 @@ from syn_recipe.evals.sockets import LONGEST_REQUEST
 from syn_recipe.http_inputs import ESCAPED_BYTES, LONGEST_TEXT
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 # Free text that one operation may take: this many inputs of the longest kind, or more short ones.
 _MOST_TEXTS = 8
 MOST_TEXT_BYTES = _MOST_TEXTS * LONGEST_TEXT * ESCAPED_BYTES
-# For all that is no input. ``encoded`` makes it fit, whatever there is.
+# For all that is no input. It needs about half of this at most.
 OTHER_BYTES = 64 * 1024
 # Without the line feed. The broker refuses a call with inputs that are longer than their part.
 MOST_LINE_BYTES = LONGEST_REQUEST + MOST_TEXT_BYTES + OTHER_BYTES
@@ -41,32 +41,9 @@ def shortened(detail: str) -> str:
     return detail[:start] + mark + detail[-_END_OF_DETAIL:]
 
 
-def encoded(line: JsonObject, told: Mapping[str, JsonValue]) -> tuple[bytes, bool]:
-    """Never more than ``MOST_LINE_BYTES``, and whether everything is in it.
-
-    ``told`` is what a tool says about its result. It can be anything that JSON can say. All of it
-    is in the line or nothing, because a part could look like the whole.
-    """
-    if _fits(told):
-        whole, left_out = line | {**told}, set[str]()
-    else:
-        whole, left_out = line | dict.fromkeys(told), {*told}
-    raw = _as_bytes(whole, left_out)
-    while len(raw) > MOST_LINE_BYTES and (rest := whole.keys() - _ALWAYS):
-        # The inputs last: whoever looks what became of a request needs them.
-        sizes = {name: (name != "inputs", len(json.dumps(whole[name]))) for name in rest}
-        longest = max(sizes, key=lambda name: sizes[name])
-        del whole[longest]
-        left_out.add(longest)
-        raw = _as_bytes(whole, left_out)
-    return raw, not left_out
-
-
-def _as_bytes(line: JsonObject, left_out: set[str]) -> bytes:
-    return json.dumps(line | ({LEFT_OUT: [*sorted(left_out)]} if left_out else {})).encode()
-
-
-def _fits(told: Mapping[str, JsonValue]) -> bool:
+def within_budget(told: Mapping[str, JsonValue]) -> bool:
+    """Whether what a tool says about its result can be recorded. It can be anything that JSON can
+    say, and all of it is on record or nothing, because a part could look like the whole."""
     # Nested values can be too deep for whoever reads them.
     if any(isinstance(value, list | dict) for value in told.values()):
         return False
@@ -75,3 +52,22 @@ def _fits(told: Mapping[str, JsonValue]) -> bool:
     except ValueError:
         # 1e400 is infinite for Python, and JSON has no way to write that.
         return False
+
+
+def encoded(line: JsonObject, left_out: Iterable[str]) -> bytes:
+    """Never more than ``MOST_LINE_BYTES``. ``left_out`` is what the caller had to leave out.
+
+    The loop is only a last guard. Every field has a limit before anything is sent or run: inputs,
+    contract, detail, files and what a tool says, and names and ids are short. So nothing known
+    makes a line too long. If something does one day, the longest field goes and is named, the
+    inputs last, because whoever looks what became of a request needs them.
+    """
+    whole, gone = dict(line), {*left_out}
+    while True:
+        raw = json.dumps(whole | ({LEFT_OUT: [*sorted(gone)]} if gone else {})).encode()
+        rest = whole.keys() - _ALWAYS
+        if len(raw) <= MOST_LINE_BYTES or not rest:
+            return raw
+        longest = max(rest, key=lambda name: (name != "inputs", len(json.dumps(whole[name]))))
+        del whole[longest]
+        gone.add(longest)

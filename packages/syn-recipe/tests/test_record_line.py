@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from test_build_proof import bad_fields, checker, tested
@@ -19,7 +20,7 @@ from syn_recipe.evals import broker as evals_broker
 from syn_recipe.evals.sockets import LONGEST_REQUEST
 from syn_recipe.http_inputs import LONGEST_TEXT
 from syn_recipe.jobs import broker as jobs_broker
-from syn_recipe.jobs import proof
+from syn_recipe.jobs import proof, record_line
 from syn_recipe.jobs.files import Kept, Limits, Returned
 from syn_recipe.jobs.record_line import (
     LONGEST_DETAIL,
@@ -31,6 +32,8 @@ from syn_recipe.jobs.record_line import (
 )
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.run import run
+from syn_recipe.loader import load_recipe
+from syn_recipe.manifest import LONGEST_CONTRACT_NAME
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -209,7 +212,7 @@ def test_nothing_that_a_tool_says_hinders_the_record(
     _, out = checker.run(talker.root / "out/calls.jsonl")
     said = json.loads(out)
     assert (len(said["calls"]), bad_fields(out)) == (len(TOO_MUCH), {"left_out": "UNPROVEN"})
-    assert checker.text.count("left out what the tool said about its result") == len(TOO_MUCH)
+    assert checker.text.count("left out something of this call") == len(TOO_MUCH)
     assert builds.asked == []
 
 
@@ -236,22 +239,145 @@ def test_a_build_with_fields_left_out_is_not_hidden_by_another_one(
         assert (code, bad_fields(out)) == (3, {"left_out": "UNPROVEN"})
 
 
-def test_a_line_fits_whatever_else_is_in_it() -> None:
-    inputs: JsonObject = {"text": "x" * (MOST_LINE_BYTES - OTHER_BYTES)}
-    line: JsonObject = {"schema": "s", "outcome": "pass", "inputs": inputs, "tool": "t"}
-    told: dict[str, JsonValue] = {"place": "near"}
+def test_all_that_is_no_input_has_room_at_its_longest() -> None:
+    """Each field at its own limit. Nothing has to be left out."""
     limits = Limits()
     file = Kept("a" * 64, "image/jpeg", limits.file_bytes, "f" * 64)
-    files = Returned((file,) * limits.files).as_json()
-    usual: JsonObject = {"detail": shortened(WIDE * 9999), "returned_files": files}
-    raw, is_whole = encoded(line | usual, told)
-    assert (is_whole, json.loads(raw)) == (True, line | usual | told)
-    # Something that nobody thought of.
-    raw, is_whole = encoded(line | {"a": "x" * OTHER_BYTES, "b": "y" * OTHER_BYTES}, told)
-    assert (is_whole, len(raw) <= MOST_LINE_BYTES) == (False, True)
-    assert json.loads(raw) == line | told | {"left_out": ["a", "b"]}
-    raw, _ = encoded(line | {"inputs": "x" * MOST_LINE_BYTES}, told)
-    assert json.loads(raw)["left_out"] == ["inputs", "place", "tool"]
+    line: JsonObject = {
+        **dict.fromkeys(("schema", "at", "outcome", "seconds", "commit", "status"), "x" * 64),
+        "job": "j" * 200,
+        "contract": "c" * LONGEST_CONTRACT_NAME,
+        "operation": "o" * 63,
+        # The name of a directory.
+        "tool": WIDE * 255,
+        "detail": shortened(WIDE * 9999),
+        "returned_files": Returned((file,) * limits.files).as_json(),
+        "place": "p" * MOST_TOLD_BYTES,
+    }
+    assert len(encoded(line, [])) < OTHER_BYTES * 2 / 3
+
+
+def test_the_last_guard_names_what_it_leaves_out() -> None:
+    inputs: JsonObject = {"text": "x" * (MOST_LINE_BYTES - OTHER_BYTES)}
+    line: JsonObject = {"schema": "s", "outcome": "pass", "inputs": inputs, "tool": "t"}
+    assert json.loads(encoded(line, [])) == line
+    more: JsonObject = {"a": "x" * OTHER_BYTES, "b": "y" * OTHER_BYTES}
+    raw = encoded(line | more, ["place"])
+    assert len(raw) <= MOST_LINE_BYTES
+    # It adds to what was left out before, and takes nothing away.
+    assert json.loads(raw) == line | {"left_out": ["a", "b", "place"]}
+    raw = encoded(line | {"inputs": "x" * MOST_LINE_BYTES}, [])
+    assert json.loads(raw)["left_out"] == ["inputs", "tool"]
+
+
+# --- a line that is too long for another reason ---------------------------------
+
+
+def test_what_was_left_out_is_not_forgotten(
+    talker: Setup, builds: Builds, checker: Checker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The word about that is shorter than the detail it replaces. Then all the rest would fit."""
+    exits = [{"code": 0, "class": "pass", "retry": "never", "meaning": "m" * LONGEST_DETAIL}]
+    (talker.installed / "tool.yaml").write_text(tool_yaml("./build.py", exit_codes=exits))
+    talker.ask(exit_codes=exits)
+    talker.register()
+    control = talker.root / "control"
+    (control / "code").write_text("0")
+    (control / "good").write_text('"place": "near"')
+    (control / "long").write_text(TOO_MUCH["long"])
+    monkeypatch.setattr(record_line, "MOST_LINE_BYTES", 1000)
+    call = "tool builder test package"
+    root = talker.root
+    run(talker.order(f"{call}=good > {root}/good; {call}=long > {root}/long; true"))
+    good, long = talker.calls()
+    # Only a field of ours had to go, so the build is what it was, and the proof still sees it.
+    assert (good["outcome"], good["left_out"], good["place"]) == ("pass", ["detail"], "near")
+    assert talker.said("good")["outcome"] == "pass"
+    assert (long["outcome"], long["place"]) == ("unknown", None)
+    assert "place" in cast("list[str]", long["left_out"])
+    builds.knows(tested())
+    for line in (root / "out/calls.jsonl").read_bytes().splitlines():
+        code, out = checker.on(build(), line)
+        assert (code, bad_fields(out)) == (3, {"left_out": "UNPROVEN"})
+
+
+@pytest.mark.parametrize(("status", "outcome"), [(200, "pass"), (404, "fail")])
+def test_a_known_answer_stays_known_if_a_field_had_to_go(
+    http: HttpSetup, api: Api, monkeypatch: pytest.MonkeyPatch, status: int, outcome: str
+) -> None:
+    long = "m" * LONGEST_DETAIL
+    statuses: list[JsonValue] = [
+        {"status": 200, "class": "pass", "retry": "never", "meaning": long},
+        {"status": 404, "class": "fail", "retry": "never", "meaning": long},
+    ]
+    http.describe(described(statuses=statuses))
+    http.sign(allows=["mutating"])
+    api.say = lambda to: answer(to, status, b'{"id": 7}')
+    monkeypatch.setattr(record_line, "MOST_LINE_BYTES", 1000)
+    desk = desk_of(http, api)
+    inputs: JsonObject = {"id": "7", "text": "a"}
+    _, said = desk.answer({"tool": "issues", "operation": "comment", "inputs": inputs})
+    assert isinstance(said, dict)
+    assert (said["outcome"], said["retry"], said["status"]) == (outcome, "never", status)
+    assert (said["detail"], said["data"]) == (long, {"body": {"id": 7}})
+    record = json.loads(desk.record.read_text())
+    assert (record["outcome"], record["status"], record["inputs"]) == (outcome, status, inputs)
+    assert (record["left_out"], "detail" in record) == (["detail"], False)
+    # No evidence for a build, unless somebody says which tool builds, and that it is another one.
+    line = desk.record.read_bytes()
+    assert not proof.read_record(line).claims
+    assert len(proof.read_record(line).unreadable) == 1
+    assert proof.read_record(line, "example.build-service").others == 1
+
+
+# --- the name of a contract -----------------------------------------------------
+
+
+def _version_for(contract: str, length: int) -> str:
+    return "1.0." + "1" * (length - len(f"{contract}@1.0."))
+
+
+def test_an_http_contract_that_the_proof_would_not_take_is_refused_before_the_job(
+    http: HttpSetup, api: Api
+) -> None:
+    for more in (0, 1):
+        version = _version_for("example.issues", LONGEST_CONTRACT_NAME + more)
+        http.describe(described(version=version))
+        order = replace(http.order("tool issues search text=a limit=5"), connectors=api.place)
+        if more:
+            order = replace(order, out=http.root / "again")
+            with pytest.raises(NotSettledError, match="more than 200 characters together"):
+                run(order)
+        else:
+            run(order)
+        # Only the first one asked for anything.
+        assert len(api.seen) == 1
+
+
+def test_a_program_that_the_proof_would_not_take_is_refused_before_the_job(
+    talker: Setup, builds: Builds, checker: Checker
+) -> None:
+    (talker.root / "control/code").write_text("0")
+    (talker.root / "control/core").write_text('"place": "near"')
+    order = talker.order("tool builder test package=core; true")
+    for more in (0, 1):
+        about = {"version": _version_for("example.build", LONGEST_CONTRACT_NAME + more)}
+        (talker.installed / "tool.yaml").write_text(tool_yaml("./build.py", **about))
+        talker.ask(**about)
+        talker.register()
+        order = replace(order, recipe=load_recipe(talker.recipe))
+        if more:
+            with pytest.raises(NotSettledError, match="more than 200 characters together"):
+                run(replace(order, out=talker.root / "again"))
+            assert not (talker.root / "again").exists()
+        else:
+            run(order)
+    # What a job takes, the proof takes, and nothing longer.
+    (line,) = talker.calls()
+    builds.knows(tested())
+    assert checker.on(build(contract=line["contract"]))[0] == 0
+    code, out = checker.on(build(contract=f"{line['contract']}1"))
+    assert (code, bad_fields(out)) == (3, {"contract": "UNPROVEN"})
 
 
 # --- why there is no verdict ----------------------------------------------------

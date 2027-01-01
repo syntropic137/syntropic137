@@ -103,8 +103,13 @@ function writes every line of `calls.jsonl`, and it and the proof of the builds 
 (`jobs/record_line.py`). What a build tool says about its result (its job, its cost, the place) may
 have 2 KiB together, and no lists or objects. If it does not fit, the line has none of it, and
 `left_out` names the fields. A `pass` or `fail` is then `unknown`, for the agent too, because nobody
-could check it. Any other outcome stays. The proof calls each such build `UNPROVEN`. A `detail` of
-more than 2000 characters is cut in the middle, and says so: the reason for a failure is at its end.
+could check it. Any other outcome stays. A `detail` of more than 2000 characters is cut in the
+middle, and says so: the reason for a failure is at its end. A contract whose id and version have
+more than 200 characters together is refused before the job starts, by the same rule that the proof
+has for a record. So no other field can make a line too long. If one ever does, the writer leaves it
+out and names it in `left_out`, and the call keeps its outcome, for the agent and on record: a change
+that is known to be done stays known. A line with `left_out` is never evidence for a build. The proof
+calls it `UNPROVEN`, unless it is clearly about another tool than the one that `--tool` names.
 
 ### D6. The core names no tool
 

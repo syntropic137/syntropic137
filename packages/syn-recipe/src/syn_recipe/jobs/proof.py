@@ -59,7 +59,7 @@ from syn_recipe.jobs.build_history import (
 )
 from syn_recipe.jobs.record_line import LEFT_OUT, MOST_LINE_BYTES
 from syn_recipe.loader import RecipeError
-from syn_recipe.manifest import ExitClass, Strict
+from syn_recipe.manifest import ExitClass, Strict, is_contract_name
 from syn_recipe.runtime.hook_dispatch import HookFailure, as_text, parse_object
 
 if TYPE_CHECKING:
@@ -96,7 +96,6 @@ _OF_A_BUILD = ("commit", "build_job", "build_secs", "crates_compiled", "place")
 _VERDICTS = (ExitClass.PASS, ExitClass.FAIL)
 _WITHOUT_A_VERDICT = ("queued", "running", "failed", "cancelled")
 _NOT_SAID = "the service does not say"
-_CONTRACT = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+@[0-9]+\.[0-9]+\.[0-9]+"
 
 
 class Verdict(StrEnum):
@@ -161,7 +160,7 @@ class Claim(Loose):
     # Names are what the build tool accepts (`places_in`).
     place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
+    contract: str
     # When the call had ended, and how long it took.
     at: AwareDatetime
     seconds: Annotated[float, Field(ge=0, le=7 * 86_400), ROUNDED]
@@ -173,6 +172,14 @@ class Claim(Loose):
     inputs: _Inputs
     build_secs: NotNegative | None
     crates_compiled: Annotated[int, Field(ge=0)] | None
+
+    @field_validator("contract")
+    @classmethod
+    def _is_one_that_a_job_takes(cls, value: str) -> str:
+        if not is_contract_name(value):
+            msg = "no id and version of a contract"
+            raise ValueError(msg)
+        return value
 
     @field_validator("returned_files", mode="before")
     @classmethod
@@ -325,7 +332,7 @@ def _names_of(tool: str | None, lines: list[JsonObject | None]) -> set[str]:
 
 def _claim_in(line: JsonObject, tool: str | None, names: set[str]) -> Claim | set[str] | None:
     """What it claims, or the fields that are wrong, or None if it claims nothing of a build."""
-    # Without these fields nobody can say what it was, whatever its outcome is.
+    # It is no evidence for a build, whatever its outcome is, and may not pass unseen either.
     is_cut = LEFT_OUT in line
     has_a_verdict = is_cut or line.get("outcome") in [*_VERDICTS]
     if not has_a_verdict or (tool and _is_of_another(line, tool, names)):
@@ -347,7 +354,7 @@ def _fields_in(err: ValidationError) -> set[str]:
 def _tool_of(line: JsonObject) -> str:
     """The id of the contract, if that is a proper one."""
     contract = as_text(line.get("contract"))
-    return contract.partition("@")[0] if re.fullmatch(_CONTRACT, contract) else ""
+    return contract.partition("@")[0] if is_contract_name(contract) else ""
 
 
 def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
@@ -364,9 +371,7 @@ def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
 def _unreadable(number: int, fields: set[str]) -> CallProof:
     why = "missing in the record, or not in its form"
     if fields == {LEFT_OUT}:
-        why = (
-            "the broker left out what the tool said about its result: it did not fit in the record"
-        )
+        why = "the broker left out something of this call that did not fit in the record"
     checks = tuple(_unproven(name, why) for name in sorted(fields))
     return CallProof(line=number, verdict=Verdict.UNPROVEN, claim=None, checks=checks)
 
@@ -706,7 +711,7 @@ def _checked(args: argparse.Namespace) -> None:
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", args.repo):
         msg = "--repo has to be OWNER/NAME"
         raise RecordError(msg)
-    if args.tool is not None and not re.fullmatch(_CONTRACT, f"{args.tool}@1.0.0"):
+    if args.tool is not None and not is_contract_name(f"{args.tool}@1.0.0"):
         msg = "--tool has to be the id of a contract, without its version"
         raise RecordError(msg)
     if args.clone and not args.clone.is_dir():

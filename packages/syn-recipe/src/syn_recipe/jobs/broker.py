@@ -28,7 +28,7 @@ from syn_recipe.http_inputs import HttpBoolean, HttpInteger
 from syn_recipe.http_manifest import HttpContract, HttpOperation
 from syn_recipe.jobs.files import Files, Returned
 from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
-from syn_recipe.jobs.record_line import encoded, shortened
+from syn_recipe.jobs.record_line import encoded, shortened, within_budget
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -459,20 +459,28 @@ class Desk:
         told = {name: result.data.get(key) if is_build else None for name, key in _TOLD.items()}
         if not is_build:
             del told["place"]
-        raw, is_whole = encoded(self._line(asked, result, seconds), told)
-        if not is_whole and result.outcome in (ExitClass.PASS, ExitClass.FAIL):
-            result = replace(
-                result,
-                outcome=ExitClass.UNKNOWN,
-                retry=Retry.INSPECT_FIRST,
-                detail="what the tool said about its result does not fit in the record",
-                # Without its PASS, which does not count.
-                data={"commit": result.data.get("commit")} if is_build else {},
-            )
-            raw, _ = encoded(self._line(asked, result, seconds), told)
+        # Decided once, before anything is written. Only this changes what a call is worth.
+        left_out = [] if within_budget(told) else [*told]
+        if left_out:
+            told = dict.fromkeys(told)
+            result = self._not_known(result)
+        raw = encoded(self._line(asked, result, seconds) | told, left_out)
         with self._writing, self.record.open("ab") as record:
             record.write(raw + b"\n")
         return result
+
+    def _not_known(self, result: ToolResult) -> ToolResult:
+        """A verdict of a build whose evidence cannot be recorded is none."""
+        if result.outcome not in (ExitClass.PASS, ExitClass.FAIL):
+            return result
+        return replace(
+            result,
+            outcome=ExitClass.UNKNOWN,
+            retry=Retry.INSPECT_FIRST,
+            detail="what the tool said about its result does not fit in the record",
+            # Without its PASS, which does not count.
+            data={"commit": result.data.get("commit")},
+        )
 
     def _line(self, asked: JsonObject, result: ToolResult, seconds: float) -> JsonObject:
         """What the broker itself knows of a call."""

@@ -210,7 +210,9 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.
 - **What the record could not hold.** If a build tool says more about its result than fits, the line
-  has `left_out` and no verdict, and the call is `UNPROVEN` with that reason.
+  has none of it, `left_out` names the fields, and a `pass` or `fail` is `unknown`. Every line with
+  `left_out` is `UNPROVEN` with that reason, whatever its outcome, unless it is about another tool as
+  in the point above.
 - **Limits.** The whole record may have 16 MiB, or nothing is checked. One line may be as long as the
   broker can write it, which is less. One request may take 20 s and the whole check 300 s, git included. What was not reached is `UNPROVEN`.
 - **Address and credential** come from where `bs` takes them (`BS_*`, else `~/.config/bs`). It has to

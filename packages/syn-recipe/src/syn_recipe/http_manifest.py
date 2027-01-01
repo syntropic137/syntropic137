@@ -30,6 +30,7 @@ from syn_recipe.http_inputs import (
     refuse_null,
 )
 from syn_recipe.manifest import (
+    ContractId,
     Credential,
     Effects,
     ExitClass,
@@ -251,7 +252,7 @@ class HttpStatus(Strict):
 
 
 class HttpContract(Strict):
-    id: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")]
+    id: ContractId
     version: SemVer
     implementation: Implementation
     # Not optional as for a program: it names the connector, and with it the host.
