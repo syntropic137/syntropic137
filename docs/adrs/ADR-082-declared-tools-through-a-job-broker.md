@@ -102,6 +102,8 @@ the dashboard and an eval scorecard read that record. Neither parses the agent's
 
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
+One module knows a particular service: `jobs/build_history.py` reads the history of the service
+behind the first tool, to check a job's record afterwards, and neither the broker nor a job uses it.
 
 ### D7. A REST API is a tool without a program
 
