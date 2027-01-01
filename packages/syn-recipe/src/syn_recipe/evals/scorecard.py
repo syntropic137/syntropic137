@@ -208,7 +208,7 @@ def _shared(pack: Pack, rows: Sequence[Row], *, as_losses: bool = False) -> tupl
     """The tasks that every arm in the comparison has run."""
     compared = {r.arm for r in rows if r.outcome in SCORED} - lost_logins(rows).keys()
     ran = [tries(rows, arm, as_losses=as_losses) for arm in compared]
-    return tuple(t.id for t in pack.tasks if ran and all(t.id in tasks for tasks in ran))
+    return tuple(t.id for t in pack.tasks if ran and all(t.id in of.by_task for of in ran))
 
 
 def lost_logins(rows: Sequence[Row]) -> Counter[str]:
@@ -335,7 +335,7 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     if not found:
         return None
     every = len(pack.tasks) * pack.protocol.trials_per_arm
-    is_complete = all(sum(map(len, of[0].values())) == every for of in (ours, theirs))
+    is_complete = all(sum(map(len, of[0].by_task.values())) == every for of in (ours, theirs))
     # Before that, tasks differ in their number of runs, and the exact count explodes.
     interval, rate = exact_interval(found) if is_complete else None, float(mean(found))
     return Difference(

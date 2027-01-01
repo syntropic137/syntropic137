@@ -20,8 +20,11 @@ if TYPE_CHECKING:
 _MOST_WORK = 50_000_000
 
 
-class Tries(defaultdict[str, list[int]]):
+@dataclass(frozen=True)
+class Tries:
     """Of one arm. For each task a 1 for every run that solved it, and a 0 for every other."""
+
+    by_task: dict[str, list[int]]
 
 
 def tries(rows: Sequence[Row], arm: str, *, as_losses: bool) -> Tries:
@@ -31,13 +34,13 @@ def tries(rows: Sequence[Row], arm: str, *, as_losses: bool) -> Tries:
     because the harness can have failed by itself. But the agent can have made it fail too, and may
     not look better for that.
     """
-    found = Tries(list)
+    found: defaultdict[str, list[int]] = defaultdict(list)
     for row in rows:
         if row.arm == arm and (
             row.outcome in SCORED or (as_losses and row.ended_without_valid_result)
         ):
             found[row.task].append(int(row.outcome is Outcome.RESOLVED))
-    return found
+    return Tries(dict(found))
 
 
 def views(rows: Sequence[Row], arm: str) -> list[Tries]:
@@ -53,7 +56,7 @@ def mean(values: Sequence[Fraction | int]) -> Fraction:
 
 def rates(of: Tries, tasks: Sequence[str]) -> list[Fraction]:
     """Of each task by itself, so that one which was tried more often counts no more."""
-    return [mean(of[task]) for task in tasks]
+    return [mean(of.by_task[task]) for task in tasks]
 
 
 @dataclass(frozen=True)
@@ -96,7 +99,7 @@ def exact_interval(gaps: Sequence[Fraction]) -> Interval | None:
 
 def gaps(ours: Tries, theirs: Tries) -> list[Fraction]:
     """On the tasks that both have run."""
-    shared = sorted(ours.keys() & theirs.keys())
+    shared = sorted(ours.by_task.keys() & theirs.by_task.keys())
     return [a - b for a, b in zip(rates(ours, shared), rates(theirs, shared), strict=True)]
 
 
