@@ -190,6 +190,11 @@ for an input, next to `path` and `json`.
   inputs from the moment the broker begins to send, also if that fails: something may have left, and
   whoever looks what became of it needs them. Before that it has only the tool and the operation, and
   an operation that the contract does not have is left out, because it is only the agent's text.
+- **A line of the record has a longest length**, so that whoever reads it can have a limit
+  (`jobs/record_limits.py`). One operation may take free text of 800,000 characters in all, eight
+  times the longest `max_length`. With more, the job is refused before it starts. Other inputs, with
+  all names, have 64 KiB as JSON. A call with more is `refused` and not sent. This is a limit of this
+  broker, not of the standard.
 
 ### D9. A program can return pictures and video, and the client fetches them
 
@@ -277,6 +282,15 @@ against a tool that leaves something running, and against the code of an agent t
 not hold against a program that attacks the broker itself, for example as a debugger, or that lets a
 service outside of the job, such as a container engine, write for it. Such a tool must not be registered
 with files.
+
+**A program beside the connectors' socket.** In a container that mounts that socket (ADR-080 D9),
+every program tool can open it, with files or without. So can the code of a repository that it runs.
+It can then use every connector for brokers, past `allows` and without a line in the record. No code
+prevents this today. So in such a container register only programs that run no code of a repository.
+A tool that renders what an agent wrote has to do that remotely.
+
+**A file tool can hold up a request.** While its keeper starts it holds the door of the job, and the
+deadline of an http call that waits there goes on, so that call can be `refused` without being sent.
 
 A picture can contain text that tries to steer whoever looks at it. The
 agent gains nothing, because its own code made the picture. For a judge it is untrusted material, like
