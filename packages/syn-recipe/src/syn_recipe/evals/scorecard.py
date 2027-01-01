@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import itertools
+import math
 import statistics
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import TYPE_CHECKING
 
-from syn_recipe.capabilities import Harness
+from syn_recipe.evals.differences import differences
+from syn_recipe.evals.means import Interval, counted, exact_interval, mean, rates, side
 from syn_recipe.evals.pack import SCORED, Outcome, Row
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
+    from fractions import Fraction
 
     from syn_recipe.evals.pack import Arm, Pack
 
@@ -21,31 +23,56 @@ if TYPE_CHECKING:
 _ENOUGH_TASKS = 5
 
 
+# A number as the runs are counted, and the same the strict way, see `means`. None if nobody knows.
+type _Both = tuple[float | None, float | None]
+
+
 class BadRowsError(ValueError):
     """The rows cannot be compared, so no scorecard is made."""
 
 
 @dataclass(frozen=True)
-class Interval:
-    low: float
-    high: float
+class Further:
+    """What an arm did on tasks that another arm lacks. It is no part of a comparison."""
+
+    tasks: tuple[str, ...]
+    runs: int
+    resolved: int
+    cost_usd: float | None
 
 
 @dataclass(frozen=True)
 class ArmScore:
+    """On the tasks that every arm with a scored run has run, unless a field says otherwise."""
+
     arm: str
     runs: int
-    expected_runs: int
     resolved: int
+    # The mean of the tasks' own rates, so a task that was tried more often counts no more.
+    rate: float | None
+    # The same if a trial with a run that ended without a valid result is a loss.
+    strict_rate: float | None
+    # The runs of each task, if they are not all as many.
+    uneven: str
+    # On all tasks of the pack.
+    all_runs: int
+    expected_runs: int
+    further: Further | None
     interval: Interval | None
     cost_usd: float | None
-    # Weight of resolved tasks per dollar spent on all scored runs, failures included.
-    value_per_usd: float | None
+    # Weight of resolved tasks per dollar, failures included. The strict one also counts what the
+    # invalid sessions cost, so it is never better. Infinite if solves cost nothing, and for the
+    # second if nothing was solved.
+    value_per_usd: _Both
+    usd_per_solve: _Both
     median_wall_s: float | None
     median_build_wait_s: float | None
-    # Sessions that say nothing about the arm and need another one. Many are a finding.
+    # From here on it is about all tasks, or something would be missing unseen.
+    # Sessions that say nothing about the arm. Many are a finding.
     reruns: int
-    # What is known to have been paid for those, and how many have no price.
+    # Why it is not compared, or empty.
+    kept_out: str
+    # What is known to have been paid for reruns, and how many have no price.
     rerun_cost_usd: float
     reruns_without_price: int
     # Submissions whose verdict is still missing. They need no new session.
@@ -54,12 +81,8 @@ class ArmScore:
     to_look_at: tuple[str, ...]
 
     @property
-    def rate(self) -> float | None:
-        return self.resolved / self.runs if self.runs else None
-
-    @property
     def is_complete(self) -> bool:
-        return self.runs == self.expected_runs
+        return self.all_runs == self.expected_runs
 
 
 @dataclass(frozen=True)
@@ -76,6 +99,11 @@ class Difference:
     is_complete: bool
     rate: float
     interval: Interval | None
+    # 1 if the first is better, -1 if the second is. 0 unless there are enough tasks, every run is
+    # done, and it is so too if either arm, or both, are counted the strict way.
+    better: int
+    # If only the strict way takes that away: how many runs ended without a valid result.
+    doubtful: int
 
     @property
     def verdict(self) -> str:
@@ -83,51 +111,9 @@ class Difference:
             return "too few tasks to say"
         if not self.is_complete:
             return "no conclusion before every run is done"
-        # Without a range every task has the same gap.
-        low, high = (self.interval.low, self.interval.high) if self.interval else (self.rate,) * 2
-        return "a real gap on these tasks" if low > 0 or high < 0 else "no clear difference"
-
-
-def _resolved(row: Row) -> int:
-    return int(row.outcome is Outcome.RESOLVED)
-
-
-def _mean(values: Sequence[Fraction | int]) -> Fraction:
-    """Exact. A range that ends at zero must not end a rounding error above it."""
-    return sum((Fraction(v) for v in values), Fraction()) / len(values)
-
-
-def _exact_interval(gaps: Sequence[Fraction]) -> Interval | None:
-    """95% bootstrap interval from every way to draw as many tasks as there are.
-
-    Trials of one task succeed or fail together, so drawing single runs would make three
-    tries at one task look like three results. Counted, not sampled: a random sample can
-    fall on either side of the limit by luck, and this decides who wins. None when every
-    draw agrees: that is too little data for this method, not certainty.
-    """
-    ways = {Fraction(): 1}
-    for _ in gaps:
-        longer: Counter[Fraction] = Counter()
-        for total, count in ways.items():
-            for gap in gaps:
-                longer[total + gap] += count
-        ways = dict(longer)
-    if len(ways) == 1:
-        return None
-    draws, seen, bounds = len(gaps) ** len(gaps), 0, list[Fraction]()
-    for total in sorted(ways):
-        before, seen = seen, seen + ways[total]
-        for limit in (25, 975):
-            if before * 1000 < limit * draws <= seen * 1000:
-                bounds.append(total / len(gaps))
-    return Interval(*map(float, bounds))
-
-
-def _by_task(rows: Sequence[Row]) -> dict[str, list[Row]]:
-    grouped: dict[str, list[Row]] = defaultdict(list)
-    for row in rows:
-        grouped[row.task].append(row)
-    return dict(grouped)
+        if self.doubtful:
+            return f"not certain: {self.doubtful} runs ended without a valid result"
+        return "a real gap on these tasks" if self.better else "no clear difference"
 
 
 def _check(pack: Pack, rows: Sequence[Row]) -> None:
@@ -138,19 +124,27 @@ def _check(pack: Pack, rows: Sequence[Row]) -> None:
             msg = f"{row.arm}/{row.task}/{row.trial} is not from this {pack.name}"
             raise BadRowsError(msg)
     _check_sources(rows)
-    scored = [r for r in rows if r.outcome in SCORED]
+    _check_trials(rows)
+    scored = _scored(rows)
+    _check_surroundings(scored)
+    arms = {arm.id: arm for arm in pack.arms}
+    for row in scored:
+        if not row.may_be_scored:
+            msg = f"a run of {row.arm} counts as {row.outcome}, but was {row.objection}"
+            raise BadRowsError(msg)
+        if not _is_as_declared(arms[row.arm], row):
+            msg = f"a run of {row.arm} did not use what the pack declares for it"
+            raise BadRowsError(msg)
+
+
+def _check_trials(rows: Sequence[Row]) -> None:
     # A submission that waits for its verdict is a second result to come.
-    counts = Counter((r.arm, r.task, r.trial) for r in rows if r.outcome is not Outcome.INVALID)
+    used = [r for r in rows if r.is_final or r.outcome is Outcome.INFRA]
+    counts = Counter(r.slot for r in used)
     twice = [key for key, count in counts.items() if count > 1]
     if twice:
         msg = f"scored more than once, or scored and still waiting: {twice[0]}"
         raise BadRowsError(msg)
-    _check_surroundings(scored)
-    arms = {arm.id: arm for arm in pack.arms}
-    for row in scored:
-        if not _is_as_declared(arms[row.arm], row):
-            msg = f"a run of {row.arm} did not use what the pack declares for it"
-            raise BadRowsError(msg)
 
 
 def _is_as_declared(arm: Arm, row: Row) -> bool:
@@ -158,9 +152,8 @@ def _is_as_declared(arm: Arm, row: Row) -> bool:
     if (e.harness, e.model, e.effort) != (arm.harness, arm.model, arm.effort):
         return False
     seen = set(e.observed_models)
-    # Antigravity never says which model ran, and a stopped run may not get to.
-    may_be_silent = arm.harness is Harness.ANTIGRAVITY or row.outcome is Outcome.LIMIT
-    return seen - set(arm.helper_models) == {arm.model} or (may_be_silent and not seen)
+    # `Row.objection` says which row may name none.
+    return not seen or seen - set(arm.helper_models) == {arm.model}
 
 
 def _check_sources(rows: Sequence[Row]) -> None:
@@ -198,36 +191,122 @@ def _median(values: Sequence[float]) -> float | None:
 
 def score_arms(pack: Pack, rows: Sequence[Row]) -> list[ArmScore]:
     _check(pack, rows)
-    return [_score(pack, arm, [r for r in rows if r.arm == arm.id]) for arm in pack.arms]
+    why, shared = kept_out(rows), _shared(pack, rows, _compared(pack, rows))
+    mine = {arm.id: [r for r in rows if r.arm == arm.id] for arm in pack.arms}
+    return [_score(pack, arm, mine[arm.id], shared, why.get(arm.id, "")) for arm in pack.arms]
 
 
-def _score(pack: Pack, arm: Arm, mine: list[Row]) -> ArmScore:
-    scored = [r for r in mine if r.outcome in SCORED]
-    solved = _ended(mine, Outcome.RESOLVED)
-    lost = _ended(mine, Outcome.INVALID)
-    rates = [_mean([_resolved(r) for r in runs]) for runs in _by_task(scored).values()]
+def _compared(pack: Pack, rows: Sequence[Row]) -> list[str]:
+    ran = {r.arm for r in rows if r.outcome in SCORED} - kept_out(rows).keys()
+    return [arm.id for arm in pack.arms if arm.id in ran]
+
+
+def _shared(pack: Pack, rows: Sequence[Row], arms: Sequence[str]) -> tuple[str, ...]:
+    """The tasks that each of these arms has run."""
+    ran = {(r.arm, r.task) for r in rows if r.outcome in SCORED}
+    return tuple(t.id for t in pack.tasks if arms and all((arm, t.id) in ran for arm in arms))
+
+
+def kept_out(rows: Sequence[Row]) -> dict[str, str]:
+    """Why an arm gets no place: a trial of it was begun and has no valid result.
+
+    Without those trials the others look better than the arm is, so nothing may be concluded.
+    """
+    lost = {r.slot for r in rows if r.lost_its_login}
+    begun = {r.slot for r in rows} - {r.slot for r in rows if r.outcome in SCORED} - lost
+    why: dict[str, list[str]] = {}
+    for slots, what in (
+        (lost, "runs lost their login"),
+        (begun, "trials have no valid result yet"),
+    ):
+        for arm, times in Counter(arm for arm, _, _ in slots).items():
+            why.setdefault(arm, []).append(f"{times} {what}")
+    return {arm: f"incomplete: {', '.join(parts)}" for arm, parts in why.items()}
+
+
+def _further(every: Sequence[Row], shared: Sequence[str]) -> Further | None:
+    scored = [r for r in every if r.task not in shared]
+    if not scored:
+        return None
+    paid, unknown = _paid(scored)
+    tasks = tuple(sorted({r.task for r in scored}))
+    solved = _ended(scored, Outcome.RESOLVED)
+    return Further(tasks, len(scored), len(solved), None if unknown else paid)
+
+
+def _rate(rates: Sequence[Fraction]) -> float | None:
+    return float(mean(rates)) if rates else None
+
+
+def _rate_range(rates: Sequence[Fraction], *, is_complete: bool) -> Interval | None:
+    """Before that, tasks differ in their number of runs, and the exact count explodes."""
+    return exact_interval(rates) if rates and is_complete else None
+
+
+def _uneven(scored: Sequence[Row]) -> str:
+    times = Counter(r.task for r in scored)
+    is_even = len(set(times.values())) < 2
+    return "" if is_even else ", ".join(f"{task} {n}" for task, n in sorted(times.items()))
+
+
+def _weight(pack: Pack, solved: Sequence[Row]) -> int:
+    times = Counter(r.task for r in solved)
+    return sum(t.weight * times[t.id] for t in pack.tasks)
+
+
+def _money(pack: Pack, runs: Sequence[Row], *, strict: bool) -> _Both:
+    """The value per dollar and the cost per solve."""
+    used = [r for r in runs if strict or r.outcome in SCORED]
+    paid, unknown = _paid(used)
+    if unknown or not used:
+        return None, None
+    solved = [row for row, won in counted(runs, strict=strict) if won]
+    if not solved:
+        return 0.0, math.inf
+    # A price of zero is a price.
+    return _weight(pack, solved) / paid if paid else math.inf, paid / len(solved)
+
+
+def _score(
+    pack: Pack, arm: Arm, mine: list[Row], shared: tuple[str, ...], kept_out: str
+) -> ArmScore:
+    every = _scored(mine)
+    inside = [] if kept_out else mine
+    runs = [r for r in inside if r.task in shared]
+    scored = _scored(runs)
+    found, strictly = (rates(runs, shared if runs else (), strict=s) for s in (False, True))
+    money, strict_money = (_money(pack, runs, strict=s) for s in (False, True))
     expected = len(pack.tasks) * pack.protocol.trials_per_arm
     paid, unknown = _paid(scored)
-    cost = None if unknown or not scored else paid
-    solved_tasks = Counter(r.task for r in solved)
-    value = sum(t.weight * solved_tasks[t.id] for t in pack.tasks)
+    lost = _ended(mine, Outcome.INVALID)
     lost_paid, lost_unknown = _paid(lost)
     return ArmScore(
         arm=arm.id,
         runs=len(scored),
+        resolved=len(_ended(scored, Outcome.RESOLVED)),
+        rate=_rate(found),
+        strict_rate=_rate(strictly),
+        uneven=_uneven(scored),
+        all_runs=len(every),
         expected_runs=expected,
-        resolved=len(solved),
-        interval=_exact_interval(rates) if len(scored) == expected else None,
-        cost_usd=cost,
-        value_per_usd=value / cost if cost else None,
+        further=_further(_scored(inside), shared),
+        interval=_rate_range(found, is_complete=len(every) == expected),
+        cost_usd=None if unknown or not scored else paid,
+        value_per_usd=(money[0], strict_money[0]),
+        usd_per_solve=(money[1], strict_money[1]),
         median_wall_s=_median([r.wall_s for r in scored]),
         median_build_wait_s=_median([r.build_wait_s for r in scored]),
         reruns=len(lost),
+        kept_out=kept_out,
         rerun_cost_usd=lost_paid,
         reruns_without_price=lost_unknown,
         waiting=len(_ended(mine, Outcome.INFRA)),
-        to_look_at=_to_look_at(solved),
+        to_look_at=_to_look_at(_ended(every, Outcome.RESOLVED)),
     )
+
+
+def _scored(rows: Sequence[Row]) -> list[Row]:
+    return [r for r in rows if r.outcome in SCORED]
 
 
 def _ended(rows: Sequence[Row], how: Outcome) -> list[Row]:
@@ -248,31 +327,55 @@ def _paid(rows: Sequence[Row]) -> tuple[float, int]:
     return sum(c for c in costs if c is not None), costs.count(None)
 
 
+def _gaps(
+    ours: Sequence[Row], theirs: Sequence[Row], tasks: Sequence[str]
+) -> list[tuple[Fraction, ...]]:
+    """For each task, the plain way first.
+
+    All four ways, because the failures of one arm can be its own, and those of the other not.
+    """
+    return [
+        tuple(a - b for a, b in zip(mine, other, strict=True))
+        for mine in (rates(ours, tasks, strict=s) for s in (False, True))
+        for other in (rates(theirs, tasks, strict=s) for s in (False, True))
+    ]
+
+
+def _winner(
+    ranges: dict[tuple[Fraction, ...], Interval | None], *, is_enough: bool
+) -> tuple[int, bool]:
+    """Who is better in every way of counting, and if there is one only in the plain way."""
+    sides = [side(gaps, found) for gaps, found in ranges.items()] or [0]
+    is_same = len(set(sides)) == 1
+    return sides[0] if is_enough and is_same else 0, bool(sides[0]) and not is_same
+
+
 def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Difference | None:
-    """Paired by task, so a hard task counts against both arms alike."""
+    """Paired by task, so a hard task counts against both arms alike.
+
+    None without a task in common, or if either arm gets no place.
+    """
     _check(pack, rows)
-    a, b = (
-        _by_task([r for r in rows if r.arm == arm and r.outcome in SCORED])
-        for arm in (first, second)
-    )
-    shared = sorted(set(a) & set(b))
-    if not shared:
+    tasks = _shared(pack, rows, (first, second))
+    if not tasks or {first, second} & kept_out(rows).keys():
         return None
-
-    gaps = {
-        t: _mean([_resolved(r) for r in a[t]]) - _mean([_resolved(r) for r in b[t]]) for t in shared
-    }
-
+    ours, theirs = ([r for r in rows if r.arm == arm] for arm in (first, second))
+    ways = _gaps(ours, theirs, tasks)
     every = len(pack.tasks) * pack.protocol.trials_per_arm
-    is_complete = all(sum(map(len, runs.values())) == every for runs in (a, b))
+    is_complete = {len(_scored(ours)), len(_scored(theirs))} == {every}
+    # Before that, tasks differ in their number of runs, and the exact count explodes.
+    ranges = {gaps: exact_interval(gaps) for gaps in dict.fromkeys(ways)} if is_complete else {}
+    better, is_doubtful = _winner(ranges, is_enough=len(tasks) >= _ENOUGH_TASKS)
+    doubtful = sum(r.ended_without_valid_result for r in (*ours, *theirs))
     return Difference(
         first,
         second,
-        len(shared),
+        len(tasks),
         is_complete,
-        float(_mean(list(gaps.values()))),
-        # Before that, tasks differ in their number of runs, and the exact count explodes.
-        _exact_interval(list(gaps.values())) if is_complete else None,
+        float(mean(ways[0])),
+        ranges.get(ways[0]),
+        better,
+        doubtful if is_doubtful else 0,
     )
 
 
@@ -300,19 +403,24 @@ def _minutes(seconds: float | None) -> str:
     return "-" if seconds is None else f"{seconds / 60:.0f} min"
 
 
-def _dollars(score: ArmScore) -> str:
+def _span(both: _Both, shown: Callable[[float], str]) -> str:
+    """Both ends, or one number if they are the same."""
+    if both[0] is None:
+        return "no price"
+    return " to ".join(dict.fromkeys("unknown" if x is None else shown(x) for x in both))
+
+
+def _dollars(s: ArmScore) -> str:
     """The three cells about money."""
-    if score.cost_usd is None:
-        return "no price | no price | no price"
-    each = f"${score.cost_usd / score.resolved:.2f}" if score.resolved else "no solves"
-    value = "no price" if score.value_per_usd is None else f"{score.value_per_usd:.2f}"
-    return f"{value} | {each} | ${score.cost_usd:.2f}"
+    value = _span(s.value_per_usd, lambda x: "no cost" if math.isinf(x) else f"{x:.2f}")
+    each = _span(s.usd_per_solve, lambda x: "no solves" if math.isinf(x) else f"${x:.2f}")
+    return f"{value} | {each} | {'no price' if s.cost_usd is None else f'${s.cost_usd:.2f}'}"
 
 
 def _line(s: ArmScore) -> str:
-    share = "" if s.rate is None else f" ({_percent(s.rate)})"
+    share, strict = ("-" if r is None else _percent(r) for r in (s.rate, s.strict_rate))
     return (
-        f"| {s.arm} | {s.resolved}/{s.runs}{share} "
+        f"| {s.arm} | {share} | {strict} | {s.resolved} of {s.runs} "
         f"| {_range(s.interval)} | {_dollars(s)} | {_minutes(s.median_wall_s)} "
         f"| {_minutes(s.median_build_wait_s)} | {s.reruns} |"
     )
@@ -320,7 +428,19 @@ def _line(s: ArmScore) -> str:
 
 def _notes(s: ArmScore) -> Iterator[str]:
     if not s.is_complete:
-        yield f"- **{s.arm} is incomplete**: {s.runs} of {s.expected_runs} runs."
+        yield f"- **{s.arm} is incomplete**: {s.all_runs} of {s.expected_runs} runs."
+    if s.uneven:
+        yield (
+            f"- {s.arm} did not run each task equally often ({s.uneven}). Every task counts the "
+            "same in its rate, but every run does in what is said about money and time."
+        )
+    if s.further:
+        f = s.further
+        cost = "no price" if f.cost_usd is None else f"${f.cost_usd:.2f}"
+        yield (
+            f"- Not in the table: {s.arm} also ran {', '.join(f.tasks)}, which another arm lacks. "
+            f"{f.resolved} of {f.runs} runs resolved, {cost}."
+        )
     if s.waiting:
         yield f"- {s.arm} has {s.waiting} submissions waiting for a verdict."
     if s.reruns:
@@ -333,8 +453,53 @@ def _notes(s: ArmScore) -> Iterator[str]:
         yield f"- Look at {s.arm} {run}. The agent changed this test."
 
 
+def _coverage(pack: Pack, rows: Sequence[Row], scores: Sequence[ArmScore]) -> Iterator[str]:
+    """Which tasks the table is about, and which arm lacks each of the others."""
+    inside = _compared(pack, rows)
+    shared = _shared(pack, rows, inside)
+    if not inside:
+        yield "**There is no table**: no arm has a scored run that may be compared."
+    elif not shared:
+        yield "**Nothing to compare, so there is no table**: no task was run by every arm."
+    else:
+        yield (
+            f"The table is about {len(shared)} of {len(pack.tasks)} tasks: those that every arm in "
+            "it has run."
+        )
+    yield ""
+    scored = {(r.arm, r.task) for r in rows if r.outcome in SCORED}
+    for task in (t.id for t in pack.tasks if inside and t.id not in shared):
+        lacking = (arm for arm in inside if (arm, task) not in scored)
+        yield f"- Left out: {task}. No scored run by {', '.join(lacking)}."
+    yield from _not_compared(scores, inside)
+
+
+def _not_compared(scores: Sequence[ArmScore], inside: Sequence[str]) -> Iterator[str]:
+    for score in scores:
+        if score.kept_out:
+            yield (
+                f"- **{score.arm} is not compared**: {score.kept_out}. Its other runs alone would "
+                "flatter it."
+            )
+        elif inside and score.arm not in inside:
+            yield f"- **{score.arm} is not compared**: it has no scored run."
+
+
+def _table(scores: Sequence[ArmScore]) -> Iterator[str]:
+    if inside := [s for s in scores if s.runs]:
+        yield (
+            "| Arm | Mean task resolution | Mean if invalid runs are losses | Resolved runs | 95% range | Value per $ | Cost per solve | Cost | Median time "
+            "| Median build wait | Invalid (all tasks) |"
+        )
+        yield "|---|---|---|---|---|---|---|---|---|---|---|"
+        yield from map(_line, inside)
+        yield ""
+
+
 def _gap(pack: Pack, rows: Sequence[Row], first: str, second: str) -> str:
-    d = compare(pack, rows, first, second)
+    d, out = compare(pack, rows, first, second), kept_out(rows)
+    if why := [f"{arm} is {out[arm]}" for arm in (first, second) if arm in out]:
+        return f"- {first} and {second} are not compared: {', '.join(why)}."
     if d is None:
         return f"- {first} and {second} have no task in common."
     spread = "the same on every task" if d.is_complete else "no range yet"
@@ -351,15 +516,14 @@ def render(pack: Pack, rows: Sequence[Row]) -> str:
     lines = [
         f"# {pack.name}",
         "",
-        "| Arm | Resolved | 95% range | Value per $ | Cost per solve | Cost | Median time | Median build wait | Invalid |",
-        "|---|---|---|---|---|---|---|---|---|",
-        *map(_line, scores),
-        "",
+        *_table(scores),
+        *_coverage(pack, rows, scores),
         *itertools.chain.from_iterable(map(_notes, scores)),
+        *differences(pack),
         *(_gap(pack, rows, a.arm, b.arm) for a, b in itertools.combinations(scores, 2)),
         "",
-        "Value per $ is the weight of the resolved tasks divided by the list price of all scored "
-        "runs. Ranges come from resampling whole tasks; with few tasks they are too narrow.",
+        "Mean task resolution is the mean of the tasks' own rates, and the range is about it. The mean beside it takes a trial as lost if any run in it ended without a valid result. Value per $ is the weight of the resolved tasks divided by the list price of the "
+        "runs in the table. Of two numbers about money, the second one is for that mean, with the price of the invalid sessions. Ranges come from resampling whole tasks; with few tasks they are too narrow.",
         "",
     ]
     return "\n".join(lines)

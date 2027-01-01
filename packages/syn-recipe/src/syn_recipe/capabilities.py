@@ -51,7 +51,7 @@ class Refusal:
     why: str
 
 
-def _version(text: str) -> tuple[int, ...]:
+def release(text: str) -> tuple[int, ...]:
     """Release versions only. A pre-release or unreadable version sorts below everything."""
     if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", text):
         return ()
@@ -71,7 +71,7 @@ def refusals(
             found.append(Refusal(capability, entry.how if entry else "not declared"))
         elif entry.tier is Tier.ADVISORY:
             found.append(Refusal(capability, f"documented but not proven here: {entry.how}"))
-        elif _version(installed_version) < _version(entry.probed_on or ""):
+        elif release(installed_version) < release(entry.probed_on or ""):
             found.append(
                 Refusal(capability, f"proven on {entry.probed_on}, found {installed_version}")
             )

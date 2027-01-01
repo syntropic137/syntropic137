@@ -325,9 +325,10 @@ def export_submission(clone: Path, base: str, commit: str, workspace: Path) -> N
     restore_git(clone, base, workspace)
 
 
-def _try_to_remove(root: Path) -> None:
-    """What cannot be removed stays: it is in nobody's way."""
+def try_to_remove(root: Path) -> None:
+    """A directory that an agent wrote in, which can have closed it. What it links to stays as it is."""
     with contextlib.suppress(OSError, RecursionError):
+        root.chmod(0o755)
         for place, names, _ in os.walk(root):
             for path in (Path(place, name) for name in names):
                 if not path.is_symlink():
@@ -353,7 +354,8 @@ def restore_git(clone: Path, base: str, workspace: Path) -> None:
         # not cost a session that is over and paid for.
         aside = Path(tempfile.mkdtemp(prefix="left-", dir=workspace.parent))
         theirs.rename(aside / "git")
-        _try_to_remove(aside)
+        # What cannot be removed is in nobody's way.
+        try_to_remove(aside)
     with tempfile.TemporaryDirectory() as tmp:
         fresh = Path(tmp, "fresh")
         export_base(clone, base, fresh)

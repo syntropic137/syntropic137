@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -22,7 +23,10 @@ from syn_recipe.bundle import GateResult, tree_digest
 from syn_recipe.evals import broker, grading, harness
 from syn_recipe.evals.broker import Submission, clean, serve
 from syn_recipe.evals.grading import NoVerdictError, UnusableTaskError
+from syn_recipe.evals.lock import Lock
+from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack
+from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, Runner, exclusive, read_rows, unfinished
 from syn_recipe.evals.sandbox import (
     Bubblewrap,
@@ -49,7 +53,7 @@ from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.tools import InvalidCallError, ToolResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from syn_recipe.evals.broker import Builder
     from syn_recipe.evals.pack import Task
@@ -148,12 +152,21 @@ import json, os, sys
 if sys.argv[1] == "--version":
     print("2.1.358 (Claude Code)")
     sys.exit()
+if sys.argv[1:] == ["auth", "status"]:
+    has_login = "CLAUDE_CODE_OAUTH_TOKEN" in os.environ
+    kind = "oauth_token" if has_login else "none"
+    # A test can keep that directory from the agent, and so from this.
+    if "CONTROL" in os.environ:
+        with open(os.environ["CONTROL"] + "/asked-in", "a") as asked:
+            print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
+    print(json.dumps({"loggedIn": has_login, "authMethod": kind, "email": "someone"}))
+    sys.exit()
 prompt = sys.argv[2]
 exec(os.environ["AGENT"])
 report = {
     "subtype": "success", "is_error": False, "total_cost_usd": 0.5,
     "usage": {"input_tokens": 1, "output_tokens": 2},
-    "modelUsage": {"claude-opus-5-6": {"costBasis": "list"}},
+    "modelUsage": {"claude-opus-5-6": {"costBasis": "list", "outputTokens": 2}},
 }
 print(json.dumps(report | json.loads(os.environ.get("REPORT", "{}"))))
 sys.exit(int(os.environ.get("AGENT_EXIT", "0")))
@@ -180,7 +193,7 @@ class Unprotected:
 
 
 @pytest.fixture
-def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
+def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Runner]:
     clone = tmp_path / "clone"
     (clone / "tests").mkdir(parents=True)
     git("init", "-q", cwd=clone)
@@ -208,6 +221,10 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
     (tmp_path / "control").mkdir()
     monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
     monkeypatch.setenv("AGENT", "pass")
+    # One on this machine must not decide a test.
+    for name in list(os.environ):
+        if PAID_BY_USE.fullmatch(name):
+            monkeypatch.delenv(name)
 
     pack = Pack.model_validate(
         {
@@ -244,10 +261,33 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
             ],
         }
     )
+    monkeypatch.setenv(PLAN_TOKEN, "of-a-plan")
     host = Host(
-        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"), build_env=("CONTROL",)
+        Unprotected(),
+        pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT"),
+        pass_secrets=(PLAN_TOKEN,),
+        build_env=("CONTROL",),
     )
-    return Runner(pack, load_recipe(root), clone, tmp_path / "out", host)
+    with contextlib.closing(Lock(tmp_path / "out")) as lock:
+        yield Runner(pack, load_recipe(root), clone, lock, host)
+
+
+@contextlib.contextmanager
+def let_go(lock: Lock) -> Iterator[Path]:
+    """For what takes the lock by itself. ``lock`` holds the directory again after that."""
+    out = lock.out
+    lock.close()
+    try:
+        yield out
+    finally:
+        lock.__init__(out)
+
+
+@contextlib.contextmanager
+def moved(runner: Runner, out: Path) -> Iterator[Runner]:
+    """The same with another directory, or with the same one by another name."""
+    with let_go(runner.lock), contextlib.closing(Lock(out)) as lock:
+        yield replace(runner, lock=lock)
 
 
 def forget_jobs(runner: Runner) -> None:
@@ -400,7 +440,8 @@ def test_the_agent_does_not_get_the_runners_environment(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GH_TOKEN", "runner-secret")
-    home = "os.path.basename(os.environ['HOME']) == 'home' and not os.listdir(os.environ['HOME'])"
+    # Its name says nothing, not even which trial it is.
+    home = "not os.listdir(os.environ['HOME']) and os.environ['HOME'].split('/')[-1] not in os.getcwd()"
     monkeypatch.setenv("AGENT", f"assert 'GH_TOKEN' not in os.environ; assert {home}")
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.UNRESOLVED, row.detail
@@ -430,11 +471,11 @@ def test_inside_the_sandbox_the_answers_do_not_exist(
 from pathlib import Path
 workspace = Path.cwd()
 trial = workspace.parent
-assert sorted(p.name for p in trial.iterdir()) == ["bin", "bundle", "home", "state", "workspace"]
+assert sorted(p.name for p in trial.iterdir()) == ["bin", "bundle", "state", "workspace"]
 assert not Path({str(runner.clone)!r}).exists()
 assert not Path({str(runner.recipe.root)!r}).exists()
 assert [p.name for p in trial.parent.iterdir()] == [trial.name]
-assert [p.name for p in trial.parent.parent.iterdir()] == ["trials"]
+assert sorted(p.name for p in trial.parent.parent.iterdir()) == ["session-homes", "trials"]
 for guard in (trial / "bundle/hooks.json", trial / "bin/build"):
     try:
         guard.write_text("")
@@ -452,7 +493,9 @@ assert build().returncode == 0
     probe.write_text(f"{first}\n{blind}\n{alone}\n{rest}")
     # The first trial leaves results behind that the second must not see.
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    host = Host(Bubblewrap(), pass_env=("AGENT",), build_env=("CONTROL",))
+    host = Host(
+        Bubblewrap(), pass_env=("AGENT",), pass_secrets=(PLAN_TOKEN,), build_env=("CONTROL",)
+    )
     for trial in (1, 2):
         row = replace(runner, host=host).run_trial(task, arm, trial)
         assert row.outcome is Outcome.RESOLVED, row.detail
@@ -472,8 +515,6 @@ def test_a_path_that_would_show_the_answers_is_refused(
     for path in (tmp_path, out, out / "references"):
         with pytest.raises(SandboxError, match="would see"):
             Bubblewrap(expose=(path,)).wrap(["claude"], view)
-        with pytest.raises(SandboxError, match="would see"):
-            Host(Bubblewrap(), home=path).make_home(tmp_path / "home", view.hidden)
 
 
 @pytest.mark.parametrize(
@@ -688,7 +729,10 @@ def test_every_run_gives_the_agent_the_same_environment(
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
     runner.run_trial(task, arm, 1)
     host = Host(
-        Unprotected(), pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"), build_env=("CONTROL",)
+        Unprotected(),
+        pass_env=("AGENT", "REPORT", "CONTROL", "EXTRA"),
+        pass_secrets=(PLAN_TOKEN,),
+        build_env=("CONTROL",),
     )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
         replace(runner, host=host).run_trial(task, arm, 2)
@@ -832,16 +876,17 @@ def test_tools_the_agent_can_read_are_part_of_its_environment(tmp_path: Path) ->
     assert host.describe() != after
 
 
-def test_a_directory_that_others_can_enter_is_refused(runner: Runner) -> None:
-    runner.out.mkdir(mode=0o755)
+def test_a_directory_that_others_can_enter_is_refused(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir(mode=0o755)
     with pytest.raises(ExperimentChangedError, match="chmod 700"):
-        runner.claim()
-    assert not list(runner.out.iterdir())
-    with pytest.raises(ExperimentChangedError, match="chmod 700"), exclusive(runner.out):
+        Lock(out)
+    with pytest.raises(ExperimentChangedError, match="chmod 700"), exclusive(out):
         pass
-    runner.out.chmod(0o700)
-    with exclusive(runner.out):
-        runner.claim()
+    assert not list(out.iterdir())
+    out.chmod(0o700)
+    with exclusive(out) as lock:
+        assert lock.out == out.resolve()
 
 
 def test_another_program_of_the_same_version_is_another_harness(runner: Runner) -> None:
@@ -868,12 +913,14 @@ def test_a_task_whose_tests_need_the_fix_to_compile(runner: Runner, tmp_path: Pa
     runner, task = changed(runner, change)
     assert runner.reference(task).must_pass == ("pkg::fixed",)
     bad, wrong = changed(runner, {"fail_to_pass": ("keep",)})
-    with pytest.raises(UnusableTaskError, match="keep already passes without the fix"):
-        replace(bad, out=tmp_path / "wrong").reference(wrong)
+    refused = pytest.raises(UnusableTaskError, match="keep already passes without the fix")
+    with refused, moved(bad, tmp_path / "wrong") as there:
+        there.reference(wrong)
     # A failure that does not say it was the compiler proves nothing.
     (tmp_path / "control/answer").write_text('{"outcome": "CRASH"}')
-    with pytest.raises(NoVerdictError, match="does not fit"):
-        replace(runner, out=tmp_path / "other").reference(task)
+    unclear = pytest.raises(NoVerdictError, match="does not fit")
+    with unclear, moved(runner, tmp_path / "other") as there:
+        there.reference(task)
 
 
 @pytest.mark.parametrize("lucky", ["always", "sometimes"])
@@ -1117,9 +1164,9 @@ def test_a_gate_runs_in_the_sandbox_and_cannot_change_the_submission(
     host = replace(runner.host or Host(Notes()), sandbox=Notes())
     row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
-    assert [argv[0] for argv in wrapped] == ["env", "claude", "env"]
+    assert [argv[0] for argv in wrapped] == ["env", "claude", "claude", "env"]
     # The merged fix and the submission are looked at in paths of the same length.
-    on_the_fix, _, on_the_work = places
+    on_the_fix, *_, on_the_work = places
     assert [len(p) for p in on_the_fix.parts] == [len(p) for p in on_the_work.parts]
 
 
@@ -1140,7 +1187,7 @@ def test_a_secret_in_a_model_name_is_not_stored(
 ) -> None:
     monkeypatch.setenv("MODEL_LOGIN", "runner-secret")
     monkeypatch.setenv("REPORT", json.dumps({"modelUsage": {"x-runner-secret": {}}}))
-    host = replace(runner.host or Host(Unprotected()), pass_secrets=("MODEL_LOGIN",))
+    host = replace(runner.host or Host(Unprotected()), pass_secrets=("MODEL_LOGIN", PLAN_TOKEN))
     row = replace(runner, host=host).run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.outcome is Outcome.INVALID
     assert "runner-secret" not in row.model_dump_json()
@@ -1278,6 +1325,7 @@ def test_a_declared_model_is_stored_as_it_is(
     monkeypatch.setenv("MAX_THINKING_TOKENS", "opus")
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert row.effective.observed_models == ("claude-opus-5-6",)
+    assert row.effective.output_seen
 
 
 def test_a_report_that_says_two_things_is_no_report(
@@ -1381,12 +1429,12 @@ def test_files_of_somebody_else_in_the_output_directory_are_never_touched(
     runner: Runner, name: str
 ) -> None:
     theirs = runner.out / name
-    theirs.parent.mkdir(parents=True)
+    theirs.parent.mkdir(exist_ok=True)
     theirs.write_text("work of a week\n")
     with pytest.raises(ExperimentChangedError, match="Use a new directory"):
         runner.reference(runner.pack.tasks[0])
     assert theirs.read_text() == "work of a week\n"
-    assert [p for p in runner.out.rglob("*") if p.is_file()] == [theirs]
+    assert {p for p in runner.out.rglob("*") if p.is_file()} == {theirs, runner.out / "lock"}
 
 
 def test_a_beginning_that_was_interrupted_is_not_written_over(
@@ -1785,6 +1833,7 @@ def test_results_behind_a_link_are_refused(runner: Runner, tmp_path: Path, part:
 def test_a_lock_that_is_a_link_destroys_nothing(tmp_path: Path, hard: bool) -> None:
     out, row = tmp_path / "out", tmp_path / "out/trials/a/row.json"
     row.parent.mkdir(parents=True)
+    out.chmod(0o700)
     row.write_text("a result")
     if hard:
         (out / "lock").hardlink_to(row)
@@ -1957,7 +2006,9 @@ def test_a_capped_session_without_a_list_price_is_no_result(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGENT", SOLVE)
-    monkeypatch.setenv("REPORT", json.dumps({"modelUsage": {"claude-opus-5-6": {"a": 1}}}))
+    monkeypatch.setenv(
+        "REPORT", json.dumps({"modelUsage": {"claude-opus-5-6": {"outputTokens": 2}}})
+    )
     row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
     assert (row.outcome, "no list price" in row.detail) == (Outcome.INVALID, True)
 
@@ -2075,6 +2126,7 @@ def test_gates_are_resumed_only_with_the_same_tools(
     host = Host(
         Unprotected(),
         pass_env=("AGENT", "REPORT", "CONTROL", "AGENT_EXIT", "EXTRA"),
+        pass_secrets=(PLAN_TOKEN,),
         build_env=("CONTROL",),
     )
     with pytest.raises(ExperimentChangedError, match="another agent environment"):
@@ -2225,7 +2277,7 @@ def test_a_price_that_is_no_price_is_unknown(runner: Runner, cost: str) -> None:
     arm = runner.pack.arms[0]
     used = {"modelUsage": {arm.model: {"costBasis": "list"}}}
     report = json.loads(json.dumps(used)[:-1] + f', "total_cost_usd": {cost}}}')
-    usage = harness._read(arm, report, 1.0, False).usage
+    usage = harness._read_claude(arm, report, 1.0, False, has_output=True).usage
     assert (usage.cost_usd, usage.price_source) == (None, None)
     assert type(usage).model_validate_json(usage.model_dump_json()) == usage
 
@@ -2362,8 +2414,9 @@ def test_a_build_with_a_changed_recipe_is_not_kept(
 
 
 def test_a_directory_inside_the_recipe_is_refused(runner: Runner) -> None:
-    with pytest.raises(ExperimentChangedError, match="inside the recipe"):
-        replace(runner, out=runner.recipe.root / "results").claim()
+    refused = pytest.raises(ExperimentChangedError, match="inside the recipe")
+    with refused, moved(runner, runner.recipe.root / "results") as there:
+        there.claim()
 
 
 def test_a_task_whose_tests_are_not_reliable_is_refused(runner: Runner) -> None:
@@ -2385,20 +2438,24 @@ def test_a_build_the_agent_left_running_is_waited_for(
     assert row.build_wait_s <= row.wall_s
 
 
-def test_relative_paths_work(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def relative(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> Iterator[Runner]:
     monkeypatch.chdir(runner.out.parent)
-    here = replace(runner, clone=Path("clone"), out=Path("out"))
-    assert here.reference(here.pack.tasks[0]).must_pass == ("pkg::fixed",)
-    assert not (runner.clone / "out").exists()
+    with moved(runner, Path("out")) as there:
+        yield replace(there, clone=Path("clone"))
+
+
+def test_relative_paths_work(relative: Runner) -> None:
+    assert relative.reference(relative.pack.tasks[0]).must_pass == ("pkg::fixed",)
+    assert not Path("clone/out").exists()
 
 
 def test_a_pending_gate_is_resumed_with_relative_paths(
-    runner: Runner, monkeypatch: pytest.MonkeyPatch
+    relative: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    monkeypatch.chdir(runner.out.parent)
+    here = relative
+    (task,), (arm,) = here.pack.tasks, here.pack.arms
     monkeypatch.setenv("AGENT", SOLVE)
-    here = replace(runner, clone=Path("clone"), out=Path("out"))
     here.prepare(task)
 
     def interrupted(*_: object) -> None:
@@ -2413,7 +2470,7 @@ def test_a_pending_gate_is_resumed_with_relative_paths(
     row = here.run_trial(task, arm, 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
     assert (row.attempt, row.submission) == (waiting.attempt, waiting.submission)
-    assert not (runner.clone / "out").exists()
+    assert not Path("clone/out").exists()
 
 
 def test_a_row_from_another_environment_is_refused(runner: Runner) -> None:
@@ -2487,8 +2544,8 @@ def test_a_skipped_test_is_no_namesake(counts: dict[str, int], namesakes: int) -
 
 def test_every_output_directory_is_an_experiment_of_its_own(runner: Runner, tmp_path: Path) -> None:
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    other = replace(runner, out=tmp_path / "other")
-    other.run_trial(task, arm, 1)
+    with moved(runner, tmp_path / "other") as other:
+        other.run_trial(task, arm, 1)
     runner.reference(task)
     runner.run_trial(task, arm, 2)
     # The same pack, recipe and environment. But nobody knows if the references are the same.
@@ -2580,7 +2637,9 @@ def test_a_session_that_could_not_start_is_not_an_interrupted_one(
         with pytest.raises(SandboxError, match="not installed"):
             runner.run_trial(task, arm, 1)
     with monkeypatch.context() as patch:
-        patch.setattr(Unprotected, "wrap", lambda *_: ["/does/not/exist"])
+        # Gone only after it was asked for its login.
+        gone = ["/does/not/exist"]
+        patch.setattr(Unprotected, "wrap", lambda _, argv, __: argv if "auth" in argv else gone)
         with pytest.raises(FileNotFoundError):
             runner.run_trial(task, arm, 1)
     assert (read_rows(runner.out), unfinished(runner.out)) == ([], 0)
@@ -2893,14 +2952,34 @@ assert not git("remote").stdout and not os.path.exists("tests/fixed.txt")
             {
                 "subtype": "error_max_budget_usd",
                 "is_error": True,
-                "modelUsage": {"claude-opus-5-6": {"costBasis": "subscription"}},
+                "modelUsage": {"claude-opus-5-6": {"costBasis": "subscription", "outputTokens": 2}},
             },
             Outcome.INVALID,
             "no list price",
         ),
         ({"modelUsage": {"other": {}}}, Outcome.INVALID, "asked for claude-opus-5-6, ran other"),
+        # Alone, but nothing says that it wrote anything.
+        (
+            {"modelUsage": {"claude-opus-5-6": {"costBasis": "list"}}},
+            Outcome.INVALID,
+            "asked for claude-opus-5-6",
+        ),
+        (
+            {
+                "usage": {"output_tokens": 0},
+                "modelUsage": {"claude-opus-5-6": {"outputTokens": 0}},
+            },
+            Outcome.INVALID,
+            "asked for claude-opus-5-6",
+        ),
         (
             {"modelUsage": {"claude-opus-5-6": {}, "other": {}}},
+            Outcome.INVALID,
+            "ran claude-opus-5-6, other",
+        ),
+        # Not declared, however little it did.
+        (
+            {"modelUsage": {"claude-opus-5-6": {"outputTokens": 9}, "other": {"outputTokens": 1}}},
             Outcome.INVALID,
             "ran claude-opus-5-6, other",
         ),
@@ -3087,6 +3166,119 @@ def test_a_run_that_did_not_happen_as_asked_is_not_graded(
     row = runner.run_trial(task, arm, 1)
     assert row.outcome is outcome
     assert detail in row.detail
+
+
+STOPS = {"subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 1.5}
+NOTHING = {"costBasis": "list", "outputTokens": 0}
+
+
+@pytest.mark.parametrize(
+    ("report", "outcome", "models"),
+    [
+        # Stopped before its first answer: like one that names no model.
+        ({"modelUsage": {}}, Outcome.INVALID, ()),
+        ({"modelUsage": {"claude-opus-5-6": NOTHING}, "usage": {}}, Outcome.LIMIT, ()),
+        # Another model is another model, and a missing or a wrong count is not zero.
+        ({"modelUsage": {"other": NOTHING}, "usage": {}}, Outcome.INVALID, ("other",)),
+        (
+            {"modelUsage": {"claude-opus-5-6": {"costBasis": "list"}}, "usage": {}},
+            Outcome.INVALID,
+            None,
+        ),
+        (
+            {"modelUsage": {"claude-opus-5-6": NOTHING}, "usage": {"output_tokens": 5}},
+            Outcome.INVALID,
+            None,
+        ),
+        # The total is compared only if it is there.
+        (
+            {
+                "modelUsage": {"claude-opus-5-6": {"costBasis": "list", "outputTokens": 9}},
+                "usage": {},
+            },
+            Outcome.LIMIT,
+            ("claude-opus-5-6",),
+        ),
+    ],
+)
+def test_a_stopped_session_without_output_is_like_a_silent_one(
+    runner: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    report: dict[str, object],
+    outcome: Outcome,
+    models: tuple[str, ...] | None,
+) -> None:
+    monkeypatch.setenv("REPORT", json.dumps(STOPS | report))
+    row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
+    assert row.outcome is outcome, row.detail
+    assert models is None or row.effective.observed_models == models
+
+
+@pytest.mark.parametrize(
+    ("report", "problem", "tokens"),
+    [
+        ({}, "", 0),
+        ({"usage": {"output_tokens": 0}}, "", 0),
+        # Somebody answered, and nobody knows who.
+        ({"usage": {"output_tokens": 12}}, "claude does not say which model ran", 12),
+        ({"usage": {"output_tokens": None}}, "claude does not say which model ran", 0),
+        (
+            {"subtype": "success", "is_error": False, "result": "All done."},
+            "claude does not say which model ran",
+            0,
+        ),
+        ({"subtype": "success", "is_error": False, "result": ""}, "", 0),
+        # Without a total the counts of the models are all there is.
+        ({"modelUsage": {"claude-opus-5-6": {"outputTokens": 12}}}, "", 12),
+        (
+            {
+                "modelUsage": {
+                    "claude-opus-5-6": {"outputTokens": 12},
+                    "claude-haiku-5-5": {"outputTokens": 3},
+                }
+            },
+            "",
+            15,
+        ),
+        (
+            {
+                "usage": {"output_tokens": 11},
+                "modelUsage": {"claude-opus-5-6": {"outputTokens": 12}},
+            },
+            "",
+            11,
+        ),
+    ],
+)
+def test_a_stopped_session_may_lack_its_model_only_if_nobody_answered(
+    runner: Runner, tmp_path: Path, report: JsonObject, problem: str, tokens: int
+) -> None:
+    (tmp_path / "log").write_text(json.dumps(report))
+    session = harness._session(runner.pack.arms[0], tmp_path / "log", tmp_path, 1.0, True)
+    assert (session.problem, session.usage.output_tokens) == (problem, tokens)
+    assert session.output_seen is bool(problem or tokens)
+
+
+@pytest.mark.parametrize(
+    ("printed", "outcome"),
+    [
+        ("", Outcome.LIMIT),
+        ("\n", Outcome.LIMIT),
+        # It was stopped in the middle of its report, which can have held an answer.
+        ('{"result": "All done.", "usage":', Outcome.INVALID),
+        ("Done!", Outcome.INVALID),
+    ],
+)
+def test_a_report_that_was_cut_off_is_no_silence(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, printed: str, outcome: Outcome
+) -> None:
+    says = f"print({printed!r}, end='', flush=True)"
+    monkeypatch.setenv("AGENT", f"import time; {says}; time.sleep(120)")
+    protocol = runner.pack.protocol.model_copy(update={"wall_limit_s": 5})
+    pack = runner.pack.model_copy(update={"protocol": protocol})
+    row = replace(runner, pack=pack).run_trial(pack.tasks[0], pack.arms[0], 1)
+    assert row.outcome is outcome, row.detail
+    assert row.effective.output_seen is (outcome is Outcome.INVALID)
 
 
 def test_the_clock_stops_a_run(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:

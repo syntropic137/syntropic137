@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -11,6 +12,7 @@ import sys
 import tracemalloc
 import unicodedata
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,10 +21,15 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import judge as judge_module
+from syn_recipe.evals import judge_clis
+from syn_recipe.evals import pack as pack_module
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
+from syn_recipe.evals.lock import Lock
+from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
+from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.runner import ExperimentChangedError, read_rows
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.scorecard import render, score_arms
@@ -30,7 +37,6 @@ from syn_recipe.evals.trees import commit_tree, git
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from syn_recipe.runtime.hook_dispatch import JsonObject
 
@@ -46,6 +52,15 @@ if sys.argv[1:] == ["--version"]:
     print("2.1.358 (Claude Code)")
     sys.exit()
 control = Path({control!r})
+if sys.argv[1:] == ["auth", "status"]:
+    login = control / "login"
+    said = login.read_text().splitlines() if login.exists() else ['{{"loggedIn": true, "authMethod": "oauth_token"}}']
+    if said[1:]:
+        login.write_text("\\n".join(said[1:]))
+    print(said[0])
+    with (control / "asked-in").open("a") as asked:
+        print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
+    sys.exit()
 model = sys.argv[sys.argv.index("--model") + 1]
 rules = sys.argv[sys.argv.index("--system-prompt") + 1]
 data = sys.stdin.buffer.read().decode()
@@ -53,7 +68,7 @@ marker = re.search(r'"BEGIN name (\\w+)"', rules)[1]
 def block(name):
     return data.split(f"BEGIN {{name}} {{marker}}\\n")[1].split(f"\\nEND {{name}} {{marker}}")[0]
 change = block("submission")
-seen = {{"argv": sys.argv[1:], "env": dict(os.environ), "files": os.listdir("."), "data": data,
+seen = {{"cwd": os.getcwd(), "argv": sys.argv[1:], "env": dict(os.environ), "files": os.listdir("."), "data": data,
         "marker": marker, "change": change, "model": model}}
 calls = control / "calls"
 number = len(list(calls.iterdir()))
@@ -77,7 +92,7 @@ exec((control / "brain").read_text())
 print(json.dumps({{
     "type": "result", "subtype": "success", "is_error": False,
     "result": json.dumps(answer) if said is None else said,
-    "modelUsage": {{model: {{"outputTokens": 9}}}},
+    "modelUsage": {{model: {{"outputTokens": 9}}}}, "usage": {{"output_tokens": 9}},
 }} | report))
 sys.exit(code)
 """
@@ -143,7 +158,7 @@ class World:
         outcome = more.pop("outcome", Outcome.RESOLVED)
         good = outcome is Outcome.RESOLVED
         row = {
-            "schema": "apss.scorecard-run/v1",
+            "schema": "apss.scorecard-run/v2",
             "experiment": "exp-q",
             "attempt": name,
             "pack": self.pack.name,
@@ -155,11 +170,13 @@ class World:
                 "harness": declared.harness,
                 "harness_version": "7.7.7",
                 "model": declared.model,
-                "observed_models": [declared.model] if arm == "opus" else [],
+                "observed_models": [declared.model],
+                "output_seen": True,
                 "effort": declared.effort,
                 "recipe_sha": "r",
                 "environment_sha": hashlib.sha256(b"e").hexdigest(),
                 "harness_sha": "h",
+                "login": "plan checked",
                 "hooks_enforced": (),
             },
             "started_at": f"2026-12-25T00:00:0{trial}+00:00",
@@ -221,13 +238,14 @@ class World:
         arms: Sequence[str] = ("zebra",),
         say: Callable[[str], None] = lambda _: None,
     ) -> bool:
-        return judge_runs(
-            *(self.pack, self.clone, self.out, judges or (OPUS,)),
-            scan=scan,
-            arms=[a for a in self.pack.arms if a.id in arms],
-            tasks=self.pack.tasks,
-            say=say,
-        )
+        with contextlib.closing(Lock(self.out)) as lock:
+            return judge_runs(
+                *(self.pack, self.clone, lock, judges or (OPUS,)),
+                scan=scan,
+                arms=[a for a in self.pack.arms if a.id in arms],
+                tasks=self.pack.tasks,
+                say=say,
+            )
 
     @property
     def kept(self) -> dict[str, Judgement]:
@@ -305,8 +323,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     for name in list(os.environ):
-        if judge_module._PAID_BY_USE.fullmatch(name):
+        if PAID_BY_USE.fullmatch(name):
             monkeypatch.delenv(name)
+    monkeypatch.setenv(PLAN_TOKEN, "of-a-plan")
+    # As if its login could be checked. No other arm can have two judges of different makers.
+    monkeypatch.setattr(pack_module, "_SAYS_ITS_LOGIN", frozenset(Harness))
     made = World(tmp_path, clone, out, pack, base)
     made.use()
     return made
@@ -351,6 +372,15 @@ def test_the_command_judges_and_the_scorecard_shows_it(
     assert "3 of 3 asked, real-fix passed, no-change passed, weaker-test passed." in said
     assert "1 runs judged, 0 not judged" in said
     assert "| zebra | 1/1 | 4.0 | 3.0 | 0 | 0 | 0 |" in said
+
+
+def test_an_arm_that_lost_its_login_gets_no_mean_of_a_judge_either(world: World) -> None:
+    world.submit(SOLVED)
+    lost = world.submit({}, trial=2, outcome=Outcome.INVALID, submission=None)
+    path = world.out / "trials" / lost / "row.json"
+    path.write_text(path.read_text().replace('"plan checked"', '"lost"'))
+    assert world.judge()
+    assert "| zebra | 1/1 | incomplete: 1 runs lost their login | - | - | - | - |" in world.shown
 
 
 def test_an_interrupted_judge_goes_on_where_it_stopped(world: World) -> None:
@@ -456,7 +486,7 @@ def test_the_model_counts_and_not_only_its_harness(world: World, model: str, why
 
 
 @pytest.mark.parametrize(
-    "judge", ["codex:gpt-9", "antigravity:gemini-9", "claude", "claude:", "claude:--tools", "x:y"]
+    "judge", ["pi:gpt-9", "antigravity:gemini-9", "claude", "claude:", "claude:--tools", "x:y"]
 )
 def test_only_a_known_judge_is_started(world: World, judge: str) -> None:
     world.submit(SOLVED)
@@ -753,7 +783,7 @@ def edit(name: str, value: str) -> str:
 
 
 SIGNS = {"signs.txt": f"\n}}\n\n}}\n{'=' * 600} the end\n"}
-UNKNOWN = "claude does not say how much each model wrote"
+UNKNOWN = "which did not write most of it"
 USAGE = {
     "no count": ("{model: {}}", UNKNOWN),
     "nothing written": ("{model: {'outputTokens': 0}}", "asked for claude-opus-5-6"),
@@ -763,6 +793,10 @@ USAGE = {
     "not whole": ("{model: {'outputTokens': 9.5}}", UNKNOWN),
     "no record": ("{model: 9}", UNKNOWN),
     "a helper without a count": ("{model: {'outputTokens': 9}, 'other': {}}", UNKNOWN),
+    "more than each other, less than all others": (
+        "{model: {'outputTokens': 40}, 'x': {'outputTokens': 35}, 'y': {'outputTokens': 30}}",
+        UNKNOWN,
+    ),
     "no models": ("{}", "ran nobody knows"),
     "a list": ("[model]", "ran nobody knows"),
 }
@@ -839,7 +873,7 @@ BAD_ANSWERS = {
     ),
     "a key of any length": (
         "answer['x' * 5000] = 5",
-        "Extra inputs are not permitted, at " + "x" * 80 + " (shortened from 5000)",
+        "xxx (shortened from ",
     ),
     "an error of any length": (
         "report = {'subtype': 'error', 'result': 'y' * 5000}",
@@ -1016,7 +1050,10 @@ def test_the_judge_has_no_tools_no_files_and_none_of_our_variables(
     assert "runner-secret" not in json.dumps(call)
     # Python and macOS add some of their own.
     added = {"LC_CTYPE", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
-    assert set(call["env"]) - added <= set(judge_module._VARIABLES)
+    assert set(call["env"]) - added <= {*judge_clis.VARIABLES, "HOME", PLAN_TOKEN}
+    # Where it starts and where its home is were made for this, and are gone.
+    assert call["env"]["HOME"] != os.environ.get("HOME")
+    assert not any(Path(place).exists() for place in (call["cwd"], call["env"]["HOME"]))
 
 
 def test_a_judge_cannot_write_a_line_into_the_scorecard(world: World) -> None:
@@ -1170,6 +1207,12 @@ def test_an_api_key_stops_everything(
     assert not world.calls
 
 
+def test_the_login_of_a_plan_is_no_api_key(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.submit(SOLVED)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "of-a-plan")
+    assert world.judge()
+
+
 def test_a_real_run_is_not_judged_without_a_scan(world: World) -> None:
     world.use(*CONTROLS)
     # The controls are not from an agent.
@@ -1218,7 +1261,7 @@ def test_a_scan_that_breaks_stops_the_judge(world: World) -> None:
 
 
 def test_only_harnesses_with_known_flags_are_offered() -> None:
-    assert set(CLIS) == {Harness.CLAUDE}
+    assert set(CLIS) == {Harness.CLAUDE, Harness.CODEX}
 
 
 # --- 9: calibration ------------------------------------------------------------------------------------
@@ -1438,6 +1481,16 @@ def test_a_judge_that_is_started_in_another_way_is_another_one(
     world.judge()
     assert len(world.calls) == 2
     assert len({j.judge.key for j in read_judgements(world.out, world.pack)}) == 2
+
+
+def test_a_judgement_of_another_version_is_refused(world: World) -> None:
+    world.submit(SOLVED)
+    world.judge()
+    (path,) = world.out.glob("judgements/*/*.json")
+    path.write_text(path.read_text().replace("apss.judgement/v2", "apss.judgement/v1"))
+    for use in (world.judge, lambda: world.shown):
+        with pytest.raises(ExperimentChangedError, match="is not what this version writes"):
+            use()
 
 
 def test_the_same_model_is_asked_again_with_another_template(

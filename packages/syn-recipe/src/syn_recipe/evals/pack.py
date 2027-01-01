@@ -88,15 +88,19 @@ class Arm(Strict):
 
     @model_validator(mode="after")
     def _the_runner_can_start_it(self) -> Self:
-        if self.harness not in (Harness.CLAUDE, Harness.ANTIGRAVITY):
+        if self.harness not in (Harness.CLAUDE, Harness.CODEX, Harness.ANTIGRAVITY):
             msg = f"{self.id}: the eval runner cannot start {self.harness} yet"
             raise ValueError(msg)
-        if (self.effort is not None) != (self.harness is Harness.CLAUDE):
-            need = "needs an effort" if self.harness is Harness.CLAUDE else "takes no effort"
+        takes_effort = self.harness in (Harness.CLAUDE, Harness.CODEX)
+        if (self.effort is not None) != takes_effort:
+            need = "needs an effort" if takes_effort else "takes no effort"
             msg = f"{self.id}: {self.harness} {need}"
             raise ValueError(msg)
         if self.model in self.helper_models:
             msg = f"{self.id}: {self.model} cannot be its own helper"
+            raise ValueError(msg)
+        if self.helper_models and self.harness is Harness.CODEX:
+            msg = f"{self.id}: codex does not say how much a helper model did, so it gets none"
             raise ValueError(msg)
         return self
 
@@ -218,6 +222,23 @@ class Outcome(StrEnum):
 SCORED = frozenset({Outcome.RESOLVED, Outcome.UNRESOLVED, Outcome.REGRESSED, Outcome.LIMIT})
 
 
+# "lost" is one that was a plan's before the session, and not the same after it.
+Login = Literal["plan checked", "lost", "unknown"]
+# Antigravity is missing: `agy login --status` says only whether there is a login, not which kind.
+_SAYS_ITS_LOGIN = frozenset({Harness.CLAUDE, Harness.CODEX})
+
+
+def may_omit_its_model(*, was_stopped: bool, has_output: bool) -> bool:
+    """Only a session that was stopped, if nothing shows that a model had answered by then.
+
+    What was cut off and cannot be read is a sign of an answer. If the model is known all the same,
+    the time ran out for that model, and this is not asked.
+
+    One rule for every harness, and for a row that is read again.
+    """
+    return was_stopped and not has_output
+
+
 class Effective(Strict):
     harness: Harness
     harness_version: str
@@ -227,11 +248,15 @@ class Effective(Strict):
     model: str
     # Every model the harness said it ran. Empty when it does not say.
     observed_models: tuple[str, ...]
+    # Whether anything that the harness printed or wrote down shows an answer of a model.
+    output_seen: bool
     effort: str | None
     recipe_sha: str
     # The digest of the sandbox, tools and settings that the agent had.
     environment_sha: str
     hooks_enforced: tuple[str, ...]
+    # Whether the harness said before and after the session that a coding plan pays.
+    login: Login
 
 
 class Usage(Strict):
@@ -271,7 +296,8 @@ class Quality(Strict):
 class Row(Strict):
     """One trial of one task by one arm. Scorecards are computed from rows, never typed in."""
 
-    schema_: Literal["apss.scorecard-run/v1"] = Field(alias="schema")
+    # Rows of any other version are refused. A change to what makes one trustworthy is a new one.
+    schema_: Literal["apss.scorecard-run/v2"] = Field(alias="schema")
     # The id of the output directory. Only runs from one of them had the same conditions.
     experiment: str
     # The name of its directory. A second row with it is a copy, not another session.
@@ -301,6 +327,50 @@ class Row(Strict):
     # it may be an honest update, or a weaker test.
     changed_tests: tuple[str, ...] = ()
     detail: str = ""
+
+    @property
+    def objection(self) -> str:
+        """Why it may not be scored, or empty. For the reader of rows and the scorecard alike."""
+        used = self.effective
+        if used.harness not in _SAYS_ITS_LOGIN or used.login != "plan checked":
+            return "on a login that nobody knows to be a plan's"
+        is_blank = may_omit_its_model(
+            was_stopped=self.outcome is Outcome.LIMIT,
+            has_output=used.output_seen or bool(self.usage.output_tokens),
+        )
+        return "" if used.observed_models or is_blank else "by a model that nobody knows"
+
+    @property
+    def may_be_scored(self) -> bool:
+        return not self.objection
+
+    @property
+    def slot(self) -> tuple[str, str, int]:
+        """The trial that it used. Runs without a valid result can come before another one in it."""
+        return self.arm, self.task, self.trial
+
+    @property
+    def lost_its_login(self) -> bool:
+        """An agent can do that itself, so it may not get another try for it."""
+        return self.outcome is Outcome.INVALID and self.effective.login == "lost"
+
+    @property
+    def ended_without_valid_result(self) -> bool:
+        """It is repeated. There is no row at all for a fault before the agent's session started."""
+        return self.outcome is Outcome.INVALID and not self.lost_its_login
+
+    @property
+    def is_final(self) -> bool:
+        """Its trial is used up."""
+        return self.outcome in SCORED or self.lost_its_login
+
+    @model_validator(mode="after")
+    def _only_what_is_known_is_scored(self) -> Self:
+        # A loss or a wait for the verdict counts too.
+        if self.outcome is not Outcome.INVALID and not self.may_be_scored:
+            msg = f"{self.outcome} {self.objection}"
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _outcome_follows_from_quality(self) -> Self:

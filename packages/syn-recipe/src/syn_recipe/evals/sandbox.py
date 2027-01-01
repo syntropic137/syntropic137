@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Protocol
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.plan_only import objection
 
 # Programs, their libraries, and what name lookup and TLS read.
 _SYSTEM = (
@@ -181,8 +182,8 @@ class Host:
     pass_env: tuple[str, ...] = ()
     # The same for credentials. They may be renewed, so only their names have to stay.
     pass_secrets: tuple[str, ...] = ()
-    # Copied into every agent's otherwise empty home, for a harness that logs in with files.
-    home: Path | None = None
+    # Codex's own login file. A copy of it is all that ever comes into an agent's empty home.
+    codex_login: Path | None = None
     # Names of other variables whose values are removed from what the build tool says.
     redact: tuple[str, ...] = ()
     # Names of other variables for the build tool. Every build has to get the same values.
@@ -190,17 +191,39 @@ class Host:
     # The same for credentials, which are hidden too. They may be renewed, but not come or go.
     build_secrets: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        """Names are kept and shown. What is none is not repeated, because it may be NAME=SECRET."""
+        given = {
+            "--agent-env": self.pass_env,
+            "--agent-secret": self.pass_secrets,
+            "--redact": self.redact,
+            "--build-env": self.build_env,
+            "--build-secret": self.build_secrets,
+        }
+        for option, names in given.items():
+            if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
+                msg = f"{option} takes the name of a variable alone, without its value"
+                raise SandboxError(msg)
+            # What is only hidden is handed to nobody.
+            if option != "--redact" and (why := objection(option, names)):
+                raise SandboxError(why)
+        login = self.codex_login
+        if login and (login.is_symlink() or not login.is_file()):
+            msg = f"--codex-login takes a regular file and no link, which {login} is not"
+            raise SandboxError(msg)
+
     @property
     def hidden_names(self) -> tuple[str, ...]:
         return (*self.pass_secrets, *self.redact, *self.build_secrets)
 
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""
-        home = tree_digest(self.home) if self.home else None
+        # Only whether there is one, because it may be renewed.
+        login = self.codex_login is not None
         env = sorted(map(_setting, {*_VARIABLES, *self.pass_env} - {*self.pass_secrets}))
         secrets = _credentials(self.pass_secrets)
-        parts = {"env": env, "secrets": secrets, "home": home, "shows": self.sandbox.describe()}
-        return json.dumps(parts, sort_keys=True)
+        parts = {"env": env, "secrets": secrets, "codex login": login}
+        return json.dumps(parts | {"shows": self.sandbox.describe()}, sort_keys=True)
 
     def tool_env(self) -> dict[str, str]:
         names = (*_TOOL_VARIABLES, *self.build_env, *self.build_secrets)
@@ -210,14 +233,6 @@ class Host:
         """What can change how something is built, and no secret."""
         env = sorted(map(_setting, {*_TOOL_VARIABLES, *self.build_env} - {*self.build_secrets}))
         return json.dumps({"env": env, "secrets": _credentials(self.build_secrets)})
-
-    def make_home(self, target: Path, hidden: tuple[Path, ...]) -> None:
-        if self.home is None:
-            target.mkdir(mode=0o700)
-        else:
-            keep_apart((self.home.resolve(),), hidden)
-            shutil.copytree(self.home, target, symlinks=True)
-            target.chmod(0o700)
 
     def env(self, home: Path) -> dict[str, str]:
         names = (*_VARIABLES, *self.pass_env, *self.pass_secrets)

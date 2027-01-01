@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import harness
-from syn_recipe.evals.broker import clean
+from syn_recipe.evals.judge_clis import CLIS, JudgeRefusedError, NoJudgementError, place
 from syn_recipe.evals.judgements import (
     HIGHEST_SCORE,
     LONGEST_REASON,
@@ -38,7 +38,9 @@ from syn_recipe.evals.judgements import (
     read_judgements,
     to_judge,
 )
+from syn_recipe.evals.logins import NoPlanError
 from syn_recipe.evals.pack import ControlKind
+from syn_recipe.evals.plan_only import api_keys
 from syn_recipe.evals.runner import experiment_of, read_rows
 from syn_recipe.evals.scorecard import one_line, score_arms
 from syn_recipe.evals.trees import (
@@ -46,16 +48,16 @@ from syn_recipe.evals.trees import (
     check_path,
     commit_patch,
     git_at_most,
-    printable,
 )
-from syn_recipe.runtime.hook_dispatch import HookFailure, as_object, as_text, parse_object
+from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from syn_recipe.evals.lock import Lock
+    from syn_recipe.evals.logins import Login
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
-    from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
     # Whether a login can be read in these bytes. The caller knows the logins; nobody here does.
     Scan = Callable[[bytes], bool]
@@ -70,15 +72,6 @@ _MOST_BYTES = 4 * _MOST_CHARACTERS
 # Of a quote. A shorter one is in any diff, and a person has to read a longer one.
 _SHORTEST_QUOTE, _LONGEST_QUOTE = 5, 500
 _LONGEST_PROBLEM = 300
-_LONGEST_NAME = 80
-
-
-class JudgeRefusedError(RuntimeError):
-    """This judge may not judge these runs, so nothing was asked."""
-
-
-class NoJudgementError(Exception):
-    """The message says why, the kind of problem first. It is never turned into a score."""
 
 
 def _shortened(text: str, most: int) -> str:
@@ -88,62 +81,9 @@ def _shortened(text: str, most: int) -> str:
 # --- The vendors' programs ----------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Cli:
-    # The model, and the instructions. What it has to judge comes on stdin.
-    argv: Callable[[str, str], list[str]]
-    # Its report, and the model that had to answer.
-    answer: Callable[[JsonObject, str], str]
-
-
-def _claude_argv(model: str, instructions: str) -> list[str]:
-    return [
-        *("--print", "--output-format", "json", "--model", model),
-        *("--system-prompt", instructions),
-        # No tools: none of its own, none from a server, a browser or a skill.
-        *("--tools", "", "--strict-mcp-config", "--no-chrome", "--disable-slash-commands"),
-        # Nothing from the machine, whose settings could also name an API key.
-        *("--safe-mode", "--setting-sources", "", "--no-session-persistence"),
-    ]
-
-
-def _written(used: JsonValue) -> int:
-    count = as_object(used).get("outputTokens")
-    # For Python, true is a number too.
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise NoJudgementError("claude does not say how much each model wrote")
-    return count
-
-
-def _claude_answer(report: JsonObject, model: str) -> str:
-    said, ended = as_text(report.get("result")), as_text(report.get("subtype"))
-    if ended != "success" or report.get("is_error") is not False:
-        raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
-    written = {name: _written(used) for name, used in as_object(report.get("modelUsage")).items()}
-    # A small helper is normal. The answer itself has to be from the judge, who wrote something.
-    others = max((n for name, n in written.items() if name != model), default=0)
-    if written.get(model, 0) <= others:
-        raise NoJudgementError(f"asked for {model}, ran {', '.join(written) or 'nobody knows'}")
-    return said
-
-
-# The one place that knows a vendor's flags. Each is from the program's own --help: claude 2.1.358.
-# Codex is missing because the help of `codex exec` was not read yet. Antigravity is missing because
-# `agy --help` (1.6.5) names no switch that takes the tools away.
-CLIS: dict[Harness, Cli] = {Harness.CLAUDE: Cli(_claude_argv, _claude_answer)}
-
-# HOME, because the login of the coding plan is there. Every other variable stays here.
-_VARIABLES = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ")
-_PAID_BY_USE = re.compile(
-    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY|AZURE|VERTEX)\w*(API_?KEY|AUTH_TOKEN)"
-    r"|CLAUDE_CODE_USE_\w+|GOOGLE_APPLICATION_CREDENTIALS",
-    re.IGNORECASE,
-)
-
-
 def _refuse_api_keys() -> None:
     """None is handed over anyway. But who has one set may believe that it is used."""
-    if found := sorted(name for name in os.environ if _PAID_BY_USE.fullmatch(name)):
+    if found := api_keys():
         msg = f"a judge runs on a coding plan, never on an API key; unset {', '.join(found)}"
         raise JudgeRefusedError(msg)
 
@@ -166,22 +106,53 @@ def _refuse_another_version(judge: Judge) -> None:
         raise JudgeRefusedError(msg)
 
 
-def _ask(judge: Judge, request: _Request) -> str:
-    """One answer from a new process, in an empty directory."""
+@dataclass(frozen=True)
+class _Start:
+    argv: Sequence[str]
+    env: Mapping[str, str]
+    cwd: Path
+    data: str
+
+
+def _ask(judge: Judge, request: _Request, lock: Lock) -> str:
+    """One answer from a new process, on a login that is a plan's before and after."""
     cli = CLIS[judge.harness]
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
-    env = {name: os.environ[name] for name in _VARIABLES if name in os.environ}
+    with place(judge.harness, lock) as its:
+        before = _plan(its.login)
+        raw, code = _printed(_Start(argv, its.env, its.work, request.data))
+        if why := its.login.objection(before):
+            raise NoJudgementError(why)
+        try:
+            answer = cli.answer(raw, judge.model, its.home)
+        except HookFailure as err:
+            msg = f"{judge.harness} exited with {code} and no report"
+            raise NoJudgementError(msg) from err
+        # Before the home is removed: a failure there must not hide this one.
+        if code:
+            raise NoJudgementError(f"{judge.harness} exited with {code}")
+    return answer
+
+
+def _plan(login: Login) -> str:
+    try:
+        return login.kind()
+    except NoPlanError as err:
+        raise JudgeRefusedError(str(err)) from err
+
+
+def _printed(start: _Start) -> tuple[bytes, int]:
+    """All that it printed, and how it ended."""
     with (
-        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty,
         tempfile.TemporaryFile() as given,
         tempfile.TemporaryFile() as said,
     ):
-        given.write(request.data.encode())
+        given.write(start.data.encode())
         given.seek(0)
         process = subprocess.Popen(
-            argv,
-            cwd=empty,
-            env=env,
+            start.argv,
+            cwd=start.cwd,
+            env=start.env,
             stdin=given,
             stdout=said,
             stderr=subprocess.DEVNULL,
@@ -200,15 +171,7 @@ def _ask(judge: Judge, request: _Request) -> str:
         raw = said.read(_MOST_BYTES + 1)
     if len(raw) > _MOST_BYTES:
         raise NoJudgementError(f"the report is too large: more than {_MOST_BYTES} bytes")
-    try:
-        report = parse_object(raw, "the report")
-    except HookFailure as err:
-        msg = f"{judge.harness} exited with {process.returncode} and no report"
-        raise NoJudgementError(msg) from err
-    answer = cli.answer(report, judge.model)
-    if process.returncode:
-        raise NoJudgementError(f"{judge.harness} exited with {process.returncode}")
-    return answer
+    return raw, process.returncode
 
 
 # --- Who may judge whom ---------------------------------------------------------------
@@ -482,7 +445,7 @@ def _read(text: str, material: _Material) -> Answer:
     except ValidationError as err:
         first = err.errors(include_input=False, include_url=False)[0]
         # The judge can have made up a name of any length.
-        where = _shortened(one_line(".".join(map(str, first["loc"]))), _LONGEST_NAME)
+        where = ".".join(map(str, first["loc"]))
         msg = f"the answer has the wrong form: {first['msg']}, at {where or 'the top'}"
         raise NoJudgementError(msg) from err
     except (HookFailure, ValueError) as err:
@@ -516,7 +479,7 @@ class _Subject:
 @dataclass(frozen=True)
 class _Judging:
     pack: Pack
-    out: Path
+    lock: Lock
     experiment: str
     scan: Scan | None
     say: Callable[[str], None]
@@ -528,15 +491,15 @@ class _Judging:
             material = self._readable(subject)
             while answer is None and tries < _TRIES:
                 tries += 1
-                answer, problem = _one_try(judge, subject.task, material)
+                answer, problem = _one_try(judge, subject.task, material, self.lock)
             del material
         except NoJudgementError as err:
             problem = str(err)
         # What the judge or its program said can hold any character.
-        problem = _shortened(one_line(printable(problem)), _LONGEST_PROBLEM)
+        problem = _shortened(one_line(problem), _LONGEST_PROBLEM)
         judgement = Judgement.model_validate(
             {
-                "schema": "apss.judgement/v1",
+                "schema": "apss.judgement/v2",
                 "judge": judge,
                 "experiment": self.experiment,
                 "pack": self.pack.name,
@@ -551,7 +514,7 @@ class _Judging:
                 "passed": passes(subject.kind, answer) if subject.kind and answer else None,
             }
         )
-        keep(self.out, judgement)
+        keep(self.lock.out, judgement)
         said = f"no judgement: {problem}" if problem else "judged"
         self.say(f"{judge.name} on {subject.label}: {said}")
         return judgement
@@ -587,13 +550,13 @@ class _Judging:
         return True
 
 
-def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | None, str]:
-    request = _request(task, material.reference, material.submission)
+def _one_try(judge: Judge, task: Task, given: _Material, lock: Lock) -> tuple[Answer | None, str]:
+    request = _request(task, given.reference, given.submission)
     answer, problem = None, ""
     # Before, because a request costs something, and after, because an update can come meanwhile.
     _refuse_another_version(judge)
     try:
-        answer = _read(_ask(judge, request), material)
+        answer = _read(_ask(judge, request, lock), given)
     except NoJudgementError as err:
         problem = str(err)
     except OSError as err:
@@ -633,10 +596,15 @@ def _runs(
             yield _Subject(task, change, {"attempt": row.attempt}, label)
 
 
-def _judge(which: Harness, model: str, pack: Pack) -> Judge:
+def _judge(which: Harness, model: str, pack: Pack, lock: Lock) -> Judge:
+    version = _version(which)
+    if why := CLIS[which].objection(version):
+        raise JudgeRefusedError(why)
+    with place(which, lock) as its:
+        _plan(its.login)
     return Judge(
         harness=which,
-        harness_version=_version(which),
+        harness_version=version,
         model=model,
         flags_sha=_flags_sha(which),
         template_sha=_template_sha(pack),
@@ -666,7 +634,7 @@ def _with_one(
 def judge_runs(
     pack: Pack,
     clone: Path,
-    out: Path,
+    lock: Lock,
     asked: Sequence[str],
     *,
     # The caller's own search for logins, for example of the account that the trials used.
@@ -684,7 +652,7 @@ def judge_runs(
         raise JudgeRefusedError(msg)
     for which, model in named:
         _refuse_own_family(which, model, arms)
-    experiment, rows = experiment_of(out, pack), read_rows(out)
+    experiment, rows = experiment_of(lock.out, pack), read_rows(lock.out)
     # Refuses rows that do not belong together, or that did not run what their arm declares.
     score_arms(pack, rows)
     runs = list(_runs(rows, arms, tasks, clone))
@@ -694,10 +662,10 @@ def judge_runs(
     check_clone(clone)
     controls = list(_controls(pack, clone))
     # All of them first: each must be there before one is asked.
-    judges = [_judge(which, model, pack) for which, model in named]
-    kept = read_judgements(out, pack)
+    judges = [_judge(which, model, pack, lock) for which, model in named]
+    kept = read_judgements(lock.out, pack)
     check_runs(kept, rows)
-    judging = _Judging(pack, out, experiment, scan, say)
+    judging = _Judging(pack, lock, experiment, scan, say)
     # Every one gets its turn, also after one that was refused.
     ended = [_with_one(judging, judge, controls, runs, kept) for judge in judges]
     return all(ended)

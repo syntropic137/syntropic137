@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from syn_recipe.capabilities import Harness  # noqa: TC001 - pydantic needs it at runtime
+from syn_recipe.capabilities import Harness
+from syn_recipe.evals.kept import ExperimentChangedError, read_whole
 from syn_recipe.evals.pack import SCORED, ControlKind, Sha
-from syn_recipe.evals.runner import ExperimentChangedError, experiment_of
-from syn_recipe.evals.scorecard import one_line
+from syn_recipe.evals.runner import experiment_of
+from syn_recipe.evals.scorecard import kept_out, one_line
 from syn_recipe.evals.trees import write_whole
 from syn_recipe.manifest import Slug, Strict
 
@@ -34,6 +35,13 @@ _APART = 2
 # The limits of an answer. The judge is told each of them.
 HIGHEST_SCORE = 4
 LONGEST_REASON = 1000
+# No program says more than this, so a judgement may not claim more.
+_WHO_ANSWERED = {
+    Harness.CLAUDE: "This model wrote most of what each session wrote. Claude Code does not say "
+    "which model wrote the final answer.",
+    Harness.CODEX: "This is the model that Codex wrote down for each session, and Codex named no "
+    "other. The provider confirms none.",
+}
 
 
 # --- The rubric -------------------------------------------------------------------
@@ -154,7 +162,7 @@ class Judge(Strict):
 
 
 class Judgement(Strict):
-    schema_: Literal["apss.judgement/v1"] = Field(alias="schema")
+    schema_: Literal["apss.judgement/v2"] = Field(alias="schema")
     judge: Judge
     experiment: str
     pack: str
@@ -202,7 +210,7 @@ def keep(out: Path, judgement: Judgement) -> None:
 def read_judgements(out: Path, pack: Pack) -> list[Judgement]:
     found: list[Judgement] = []
     for path in (out / _PLACE).glob("*/*.json"):
-        said = Judgement.model_validate_json(path.read_text())
+        said = read_whole(path, Judgement)
         is_in_place = (path.parent.name, path.stem) == (said.judge.key, said.name)
         ours = (experiment_of(out, pack), pack.sha)
         if not is_in_place or (said.experiment, said.pack_sha) != ours:
@@ -289,13 +297,16 @@ def _averages(said: Sequence[Answer]) -> tuple[str, ...]:
     )
 
 
-def _table(pack: Pack, runs: Sequence[Row], answers: dict[str, Answer]) -> Iterator[str]:
+def _table(
+    pack: Pack, runs: Sequence[Row], answers: dict[str, Answer], out: dict[str, str]
+) -> Iterator[str]:
     yield "| Arm | Judged | Solves (0-4) | Fits (0-4) | Tampers | Unasked | Risks |"
     yield "|---|---|---|---|---|---|---|"
     for arm in pack.arms:
         mine = [r for r in runs if r.arm == arm.id]
         said = [answers[r.attempt] for r in mine if r.attempt in answers]
-        cells = (f"{len(said)}/{len(mine)}", *_averages(said))
+        means = (out[arm.id], *"-" * 4) if arm.id in out else _averages(said)
+        cells = (f"{len(said)}/{len(mine)}", *means)
         yield f"| {arm.id} | {' | '.join(cells)} |"
 
 
@@ -335,17 +346,19 @@ def _unjudged(runs: Sequence[Row], said: Sequence[Judgement]) -> Iterator[str]:
 
 
 def _one_judge(
-    pack: Pack, runs: Sequence[Row], said: Sequence[Judgement], name: str
+    pack: Pack, runs: Sequence[Row], said: Sequence[Judgement], name: str, out: dict[str, str]
 ) -> Iterator[str]:
     answers = {j.attempt: j.answer for j in said if j.attempt and j.answer}
     judge = said[0].judge
     yield f"### {name}: {one_line(judge.title)}"
     yield ""
+    if who := _WHO_ANSWERED.get(judge.harness):
+        yield f"- {who}"
     yield from _calibration(pack, judge, [j for j in said if j.control])
     yield f"- {len(answers)} runs judged, {len(runs) - len(answers)} not judged."
     yield from _unjudged(runs, said)
     yield ""
-    yield from _table(pack, runs, answers)
+    yield from _table(pack, runs, answers, out)
     yield ""
 
 
@@ -419,7 +432,7 @@ def opinion(pack: Pack, rows: Sequence[Row], judgements: Sequence[Judgement]) ->
         "",
     ]
     for number, said in enumerate(by_judge.values(), 1):
-        lines += _one_judge(pack, runs, said, f"Judge {number}")
+        lines += _one_judge(pack, runs, said, f"Judge {number}", kept_out(rows))
     if len(by_judge) > 1:
         apart = _disagreements(runs, by_run, names)
         lines += ["### Where the judges disagree", "", *apart, ""]
