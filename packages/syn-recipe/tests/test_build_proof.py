@@ -22,7 +22,7 @@ import yaml
 
 from syn_recipe.evals.broker import Builder, Submission
 from syn_recipe.evals.trees import git
-from syn_recipe.jobs import build_history, proof
+from syn_recipe.jobs import build_history, proof, proof_record, record_line
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.build_history import History, NoAnswerError, SettingsError
 from syn_recipe.loader import load_tool
@@ -233,7 +233,7 @@ def test_a_build_that_ran_is_proven(service: Service, checker: Checker) -> None:
     service.knows(tested())
     code, out = checker.on(call())
     said = json.loads(out)
-    assert (code, said["schema"], said["verdict"]) == (0, "syn137.build-proof/v1", "PROVEN")
+    assert (code, said["schema"], said["verdict"]) == (0, "syn137.build-proof/v2", "PROVEN")
     assert [check["field"] for check in said["calls"][0]["checks"]] == [
         *("record", "form", "build_job", "repo", "commit", "source", "operation", "package"),
         *("arguments", "outcome", "cost", "time", "attempt"),
@@ -694,7 +694,7 @@ def test_calls_of_two_jobs_are_not_one_job(service: Service, checker: Checker) -
         (call(outcome=["pass"]), {"line"}),
         (call(schema="syn137.tool-call/v2"), {"line"}),
         (call(detail="\ud800"), {"line"}),
-        (call(detail="x" * proof.MOST_LINE_BYTES), {"line"}),
+        (call(detail="x" * record_line.MOST_LINE_BYTES), {"line"}),
         (b"", {"line"}),
         (b"not json", {"line"}),
         (b"\xff", {"line"}),
@@ -731,7 +731,7 @@ def test_a_record_that_is_no_plain_small_file_is_refused(
 def test_too_many_calls_are_refused_before_the_first_question(
     service: Service, checker: Checker
 ) -> None:
-    lines = [call(build_job=f"{n:032x}") for n in range(proof.MOST_CLAIMS + 1)]
+    lines = [call(build_job=f"{n:032x}") for n in range(proof_record.MOST_CLAIMS + 1)]
     assert checker.on(*lines) == (2, "")
     assert not service.asked
 
@@ -974,11 +974,11 @@ def test_every_operation_of_the_build_tool_is_known() -> None:
     operations = contract["operations"]
     assert isinstance(operations, list)
     names = {str(as_object(operation)["name"]): operation for operation in operations}
-    assert set(names) == set(proof._KINDS)
+    assert set(names) == set(proof_record.KINDS)
     for name, operation in names.items():
         argv = as_object(operation)["argv"]
         assert isinstance(argv, list)
-        assert argv[0] == proof._KINDS[name]
+        assert argv[0] == proof_record.KINDS[name]
 
 
 def test_the_outcomes_are_those_that_the_build_tool_takes() -> None:
@@ -989,7 +989,7 @@ def test_the_outcomes_are_those_that_the_build_tool_takes() -> None:
     spec.loader.exec_module(adapter)
     counts = {"PASS": {"passed": 1, "failed": 0}}
     every = {o for some in adapter.VERDICTS.values() for o in some} | {"INFRA", ""}
-    for kind in sorted({*proof._KINDS.values()}):
+    for kind in sorted({*proof_record.KINDS.values()}):
         for code, exit_class in ((0, ExitClass.PASS), (1, ExitClass.FAIL)):
             taken = set()
             for outcome in every:

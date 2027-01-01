@@ -310,8 +310,12 @@ cannot tell that from an honest answer.** The pictures are kept, so a person can
 is not bound to a commit (D7). A recipe that names one for its visual check is refused.
 
 **A visual check is no evidence for a build.** Its calls are in `calls.jsonl` as any other, and never
-under `passed`. They name a commit and a job, so the proof of the builds cannot leave them out as
-calls of another tool, and says `UNPROVEN` for them, and so for the whole job.
+under `passed`. They name a commit and a job, as a build does, so the proof of the builds calls them
+`UNPROVEN`, and so the whole job. The record cannot say that they are no builds, because anybody may
+have written it. Whoever runs the proof can, with `--not-a-build` and the id of the contract. A line is
+then not looked at if nothing else in it is of a build: not the name of the build tool, none of its
+operations, no cost, no place and nothing left out. The result names each of these lines. `PROVEN` then
+means: every build that the record claims is proven, and these lines were not looked at.
 
 **The tool may be missing.** D2 refuses a job whose tool is not registered. The tool of the visual check
 is the one exception, or no job of the recipe could run before that tool exists. If it is not registered,

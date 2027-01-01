@@ -231,7 +231,7 @@ For each call that claims a pass or a fail it reads that job from the service. I
 | `CONTRADICTED` | 4 | The service says something else, or two calls name one job. The field is named |
 
 It ends with 2 if nothing was checked: no usable record, address or credential. JSON
-(`syn137.build-proof/v1`) goes to stdout and a summary to stderr.
+(`syn137.build-proof/v2`) goes to stdout and a summary to stderr.
 
 | Compared | Reported by |
 |---|---|
@@ -277,8 +277,17 @@ code ran where it was made, so it has to agree with the rest. That finds a mista
 - **Other tools.** If the job also had tools that build nothing, name the build tool's contract with
   `--tool ID`. A verdict is then left out only if nothing in it is about a build: another contract,
   another tool name, none of the build tool's operations, and no commit, build job, cost or place.
-  A call that took pictures for a visual check names a commit and a job. So it is `UNPROVEN`, and so
-  is its job, also if every build in it is proven.
+- **Tools that show a commit and build nothing**, such as the one that takes the pictures of a visual
+  check. Their calls name a commit and a job, so they are `UNPROVEN`, and so is the whole job. If you
+  know that such a tool builds nothing, say so: `--tool ID --not-a-build OTHER_ID`, once for each of
+  them. This is your word. The record cannot give it, because anybody may have written it. A `pass` or
+  `fail` of that contract is then not looked at, unless something else in the line is of a build: a tool
+  name that the record also has for the build tool, one of the build tool's operations, a cost, a place
+  or `left_out`. It also stays `UNPROVEN` without a tool name, or with an operation that no contract can
+  have. `not_looked_at` in the JSON and the end of the summary name each such line, with its number,
+  contract and operation. **`PROVEN` then means: every build that the record claims is proven, and these
+  lines were not looked at.** So such a tool must not report `build_secs`, `crates_compiled` or a
+  `place`. Version 1 of the JSON had no `not_looked_at`.
 - **What the record could not hold.** If a build tool says more about its result than fits, the line
   has none of it, `left_out` names the fields, and a `pass` or `fail` is `unknown`. Every line with
   `left_out` is `UNPROVEN` with that reason, whatever its outcome, unless it is about another tool as

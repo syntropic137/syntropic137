@@ -18,7 +18,6 @@ Who is trusted:
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import re
@@ -28,49 +27,44 @@ import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
-from enum import StrEnum
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import (
-    AwareDatetime,
-    ConfigDict,
-    Field,
-    StringConstraints,
-    ValidationError,
-    field_validator,
-)
+from pydantic import Field
 
 # The broker's rules for a report that can count. They must not differ from the ones here.
 from syn_recipe.evals.broker import _REPORTED, _contradicts_itself
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs.build_history import (
     COMMIT_ID,
-    JOB_ID,
     KNOWN_RESULT,
-    ROUNDED,
     BuildResult,
     History,
-    Loose,
     NoAnswerError,
-    NotNegative,
     thousandths,
 )
-from syn_recipe.jobs.record_line import LEFT_OUT, MOST_LINE_BYTES
+from syn_recipe.jobs.proof_record import (
+    KINDS,
+    CallProof,
+    Check,
+    Claim,
+    Inputs,
+    NotLookedAt,
+    Record,
+    RecordError,
+    Verdict,
+    read_record,
+)
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict, is_contract_name
-from syn_recipe.runtime.hook_dispatch import HookFailure, as_text, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from syn_recipe.jobs.build_history import BuildJob
-    from syn_recipe.runtime.hook_dispatch import JsonObject
 
 MOST_RECORD_BYTES = 16 * 1024 * 1024
-# Each is a request to the service.
-MOST_CLAIMS = 200
 # For everything after the record was read. What is not reached is unproven.
 COMMAND_LIMIT_S = 300.0
 _GIT_LIMIT_S = 20.0
@@ -82,26 +76,8 @@ _ROUNDING_MS = 10
 # The broker writes the length of a call with one decimal.
 _CALL_ROUNDING_MS = 50 + _ROUNDING_MS
 
-# What the service calls an operation of the contract.
-_KINDS = {
-    "test": "test",
-    "test-report": "test",
-    "build": "build",
-    "check": "check",
-    "clippy": "clippy",
-    "doc": "doc",
-}
-# What only a build has in its line. The broker leaves these empty for any other tool.
-_OF_A_BUILD = ("commit", "build_job", "build_secs", "crates_compiled", "place")
-_VERDICTS = (ExitClass.PASS, ExitClass.FAIL)
 _WITHOUT_A_VERDICT = ("queued", "running", "failed", "cancelled")
 _NOT_SAID = "the service does not say"
-
-
-class Verdict(StrEnum):
-    PROVEN = "PROVEN"
-    UNPROVEN = "UNPROVEN"
-    CONTRADICTED = "CONTRADICTED"
 
 
 EXIT_REFUSED = 2
@@ -117,115 +93,19 @@ NEEDED = frozenset(
 )
 
 
-class RecordError(RecipeError):
-    """The record is not one that can be checked at all."""
-
-
-class _Inputs(Strict):
-    package: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")]
-
-
-class _File(Strict):
-    name: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
-    type: Literal["image/png", "image/jpeg", "video/webm", "video/mp4"]
-    # Strict, or true and "9" would be numbers.
-    size: Annotated[int, Field(strict=True, ge=0)]
-    sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-
-
-class _Files(Strict):
-    files: tuple[_File, ...]
-
-
-class _NoFiles(Strict):
-    refused: Annotated[str, StringConstraints(min_length=1)]
-
-
-class Claim(Loose):
-    """What a line has to say before it can be compared with anything.
-
-    These are all fields that the broker writes, but for the schema, which was looked at before.
-    With any other, the line could say two things.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    # Words for people, which nobody confirms, so they are not repeated.
-    detail: str = Field(exclude=True)
-    # Of an operation that returns files (ADR-082, D9). The service knows nothing of them, so they
-    # are not repeated either.
-    returned_files: _Files | _NoFiles | None = Field(default=None, exclude=True)
-    tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    # Where the operator let it run, not where it ran. Records from before that have none.
-    # Names are what the build tool accepts (`places_in`).
-    place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")] | None = None
-    job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    contract: str
-    # When the call had ended, and how long it took.
-    at: AwareDatetime
-    seconds: Annotated[float, Field(ge=0, le=7 * 86_400), ROUNDED]
-    outcome: Literal["pass", "fail"]
-    operation: Literal["test", "test-report", "build", "check", "clippy", "doc"]
-    commit: Annotated[str, StringConstraints(pattern=COMMIT_ID)]
-    build_job: Annotated[str, StringConstraints(pattern=JOB_ID)]
-    # Another input would change the build in a way that nobody here can compare.
-    inputs: _Inputs
-    build_secs: NotNegative | None
-    crates_compiled: Annotated[int, Field(ge=0)] | None
-
-    @field_validator("contract")
-    @classmethod
-    def _is_one_that_a_job_takes(cls, value: str) -> str:
-        if not is_contract_name(value):
-            msg = "no id and version of a contract"
-            raise ValueError(msg)
-        return value
-
-    @field_validator("returned_files", mode="before")
-    @classmethod
-    def _is_left_out_if_there_is_none(cls, value: object) -> object:
-        if value is None:
-            msg = "the broker writes no null here"
-            raise ValueError(msg)
-        return value
-
-
-class Check(Strict):
-    """One field of a call, compared."""
-
-    field: str
-    verdict: Verdict
-    why: str = ""
-
-
-class CallProof(Strict):
-    # Counted from 1.
-    line: int
-    verdict: Verdict
-    # What the line claims, or nothing if it cannot be read.
-    claim: Claim | None
-    checks: tuple[Check, ...]
-
-
 class JobProof(Strict):
-    schema_: Literal["syn137.build-proof/v1"] = Field(
-        default="syn137.build-proof/v1", alias="schema"
+    # v1 had no ``not_looked_at``, and there every verdict of the record had to be proven.
+    schema_: Literal["syn137.build-proof/v2"] = Field(
+        default="syn137.build-proof/v2", alias="schema"
     )
+    # Proven: every build that the record claims is, and ``not_looked_at`` was not looked at.
     verdict: Verdict
     repo: str
     calls: tuple[CallProof, ...]
     # Lines that claim no verdict of a build: refused, without a verdict, or of another tool.
     lines_without_a_claim: int
-
-
-@dataclass(frozen=True)
-class Record:
-    """The lines of a record that matter here, with their numbers."""
-
-    claims: tuple[tuple[int, Claim], ...]
-    # Any of them could have been a claim.
-    unreadable: tuple[CallProof, ...]
-    others: int
+    # Only because the caller said that these tools build nothing (``--not-a-build``).
+    not_looked_at: tuple[NotLookedAt, ...]
 
 
 @dataclass(frozen=True)
@@ -292,90 +172,6 @@ def load_record(path: Path) -> bytes:
     return raw
 
 
-def read_record(raw: bytes, tool: str | None = None) -> Record:
-    """``tool``: the id of the build tool's contract. Without it every verdict has to be a build."""
-    claims: list[tuple[int, Claim]] = []
-    unreadable: list[CallProof] = []
-    others = 0
-    lines = [_parsed(text) for text in raw.removesuffix(b"\n").split(b"\n")] if raw else []
-    names = _names_of(tool, lines)
-    for number, line in enumerate(lines, 1):
-        found = {"line"} if line is None else _claim_in(line, tool, names)
-        if found is None:
-            others += 1
-        elif isinstance(found, Claim):
-            claims.append((number, found))
-        else:
-            unreadable.append(_unreadable(number, found))
-        if len(claims) + len(unreadable) > MOST_CLAIMS:
-            msg = f"the record has more than {MOST_CLAIMS} calls to check"
-            raise RecordError(msg)
-    return Record(tuple(claims), tuple(unreadable), others)
-
-
-def _parsed(text: bytes) -> JsonObject | None:
-    """The line, or None if it is no tool call."""
-    if len(text) > MOST_LINE_BYTES:
-        return None
-    try:
-        line = parse_object(text, "the line")
-    except HookFailure:
-        return None
-    is_known = line.pop("schema", None) == "syn137.tool-call/v1"
-    return line if is_known and line.get("outcome") in [*ExitClass] else None
-
-
-def _names_of(tool: str | None, lines: list[JsonObject | None]) -> set[str]:
-    """What the recipe calls the build tool."""
-    return {as_text(x.get("tool")) for x in lines if x and _tool_of(x) == tool}
-
-
-def _claim_in(line: JsonObject, tool: str | None, names: set[str]) -> Claim | set[str] | None:
-    """What it claims, or the fields that are wrong, or None if it claims nothing of a build."""
-    # It is no evidence for a build, whatever its outcome is, and may not pass unseen either.
-    is_cut = LEFT_OUT in line
-    has_a_verdict = is_cut or line.get("outcome") in [*_VERDICTS]
-    if not has_a_verdict or (tool and _is_of_another(line, tool, names)):
-        return None
-    if is_cut:
-        return {LEFT_OUT}
-    try:
-        return Claim.model_validate_json(json.dumps(line))
-    except ValidationError as err:
-        return _fields_in(err)
-
-
-def _fields_in(err: ValidationError) -> set[str]:
-    """The names of our fields that are wrong. Any other name was chosen by whoever wrote the line."""
-    names = {str((*error["loc"], "")[0]) for error in err.errors()}
-    return {name if name in Claim.model_fields else "line" for name in names}
-
-
-def _tool_of(line: JsonObject) -> str:
-    """The id of the contract, if that is a proper one."""
-    contract = as_text(line.get("contract"))
-    return contract.partition("@")[0] if is_contract_name(contract) else ""
-
-
-def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
-    """Whether everything in the line is about another tool, and nothing about a build."""
-    if any(line.get(key) is not None for key in _OF_A_BUILD):
-        return False
-    contract, name = _tool_of(line), as_text(line.get("tool"))
-    operation = as_text(line.get("operation"))
-    if not (contract and name and operation):
-        return False
-    return contract != tool and name not in names and operation not in _KINDS
-
-
-def _unreadable(number: int, fields: set[str]) -> CallProof:
-    why = "missing in the record, or not in its form"
-    if fields == {LEFT_OUT}:
-        why = "the broker left out something of this call that did not fit in the record"
-    checks = tuple(_unproven(name, why) for name in sorted(fields))
-    return CallProof(line=number, verdict=Verdict.UNPROVEN, claim=None, checks=checks)
-
-
 # --- the claim against the service's answer -----------------------------------
 
 
@@ -404,7 +200,7 @@ def _lowest(checks: Iterable[Check]) -> Check:
 def compare(claim: Claim, evidence: Evidence, job: BuildJob) -> tuple[Check, ...]:
     """Every check that needs the service's answer."""
     result = job.result or BuildResult()
-    kind = _KINDS[claim.operation]
+    kind = KINDS[claim.operation]
     ways = ("op", "operation")
     if result.schema_ not in (None, KNOWN_RESULT):
         # Its fields can mean anything, so none of them is read.
@@ -505,7 +301,7 @@ def _outcome(claim: Claim, job: BuildJob, result: BuildResult) -> Check:
         return _contradicted("outcome", f"the service says the job is {job.state}")
     if job.state != "done" or job.outcome is None:
         return _unproven("outcome", _NOT_SAID)
-    if job.outcome not in possible(_KINDS[claim.operation], ExitClass(claim.outcome)):
+    if job.outcome not in possible(KINDS[claim.operation], ExitClass(claim.outcome)):
         return _contradicted("outcome", f"the service says {_shown(job.outcome)}")
     # The worker's word on both, as far as it repeats them.
     ended = (_compare("outcome", "done", *result.said("state")),)
@@ -603,6 +399,7 @@ def check(record: Record, evidence: Evidence) -> JobProof:
         repo=evidence.repo,
         calls=tuple(sorted(calls, key=lambda call: call.line)),
         lines_without_a_claim=record.others,
+        not_looked_at=record.not_looked_at,
     )
 
 
@@ -656,7 +453,7 @@ def cleaned(proof: JobProof, clean: Callable[[str], str]) -> JobProof:
                 "tool": clean(claim.tool),
                 "build_job": clean(claim.build_job),
                 "place": claim.place and clean(claim.place),
-                "inputs": _Inputs.model_construct(package=clean(claim.inputs.package)),
+                "inputs": Inputs.model_construct(package=clean(claim.inputs.package)),
             }
         )
 
@@ -669,7 +466,12 @@ def cleaned(proof: JobProof, clean: Callable[[str], str]) -> JobProof:
         )
         for call in proof.calls
     )
-    return proof.model_copy(update={"repo": clean(proof.repo), "calls": calls})
+    not_looked_at = tuple(
+        one.model_copy(update={"contract": clean(one.contract), "operation": clean(one.operation)})
+        for one in proof.not_looked_at
+    )
+    update = {"repo": clean(proof.repo), "calls": calls, "not_looked_at": not_looked_at}
+    return proof.model_copy(update=update)
 
 
 def in_words(proof: JobProof) -> str:
@@ -681,6 +483,11 @@ def in_words(proof: JobProof) -> str:
         said += [f"    {one.field}: {one.verdict}, {one.why}" for one in call.checks if one.why]
         if claim:
             said.append(f"    {_asked_for(claim, call.checks)}")
+    if left := proof.not_looked_at:
+        said.append(
+            f"NOT LOOKED AT: {len(left)}. Only you say, with --not-a-build, that these build nothing:"
+        )
+        said += [f"  line {one.line}: {one.contract} {one.operation}" for one in left]
     return "\n".join(said)
 
 
@@ -704,6 +511,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="CONTRACT_ID",
         help="the build tool, if the job also had tools that build nothing",
     )
+    parser.add_argument(
+        "--not-a-build",
+        metavar="CONTRACT_ID",
+        action="append",
+        default=[],
+        help="you state that this tool builds nothing, though its calls name a commit and a job",
+    )
     return parser
 
 
@@ -711,11 +525,23 @@ def _checked(args: argparse.Namespace) -> None:
     if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", args.repo):
         msg = "--repo has to be OWNER/NAME"
         raise RecordError(msg)
-    if args.tool is not None and not is_contract_name(f"{args.tool}@1.0.0"):
-        msg = "--tool has to be the id of a contract, without its version"
-        raise RecordError(msg)
+    _check_contracts(args.tool, args.not_a_build)
     if args.clone and not args.clone.is_dir():
         msg = "--clone is no directory"
+        raise RecordError(msg)
+
+
+def _check_contracts(tool: str | None, not_builds: list[str]) -> None:
+    named = [("--tool", tool)] if tool is not None else []
+    for option, name in (*named, *(("--not-a-build", one) for one in not_builds)):
+        if not is_contract_name(f"{name}@1.0.0"):
+            msg = f"{option} has to be the id of a contract, without its version"
+            raise RecordError(msg)
+    if not_builds and tool is None:
+        msg = "--not-a-build needs --tool: say which tool builds as well"
+        raise RecordError(msg)
+    if tool in not_builds:
+        msg = "--tool and --not-a-build name the same contract"
         raise RecordError(msg)
 
 
@@ -723,7 +549,7 @@ def main() -> None:
     args = _parser().parse_args()
     try:
         _checked(args)
-        record = read_record(load_record(args.record), args.tool)
+        record = read_record(load_record(args.record), args.tool, args.not_a_build)
         history = History.from_env(os.environ, Path.home())
     except RecipeError as err:
         print(f"refused: {err}", file=sys.stderr)

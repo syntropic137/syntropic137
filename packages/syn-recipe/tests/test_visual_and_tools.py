@@ -11,9 +11,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 import yaml
-from test_build_proof import bad_fields, checker, tested
-from test_build_proof import call as build
-from test_build_proof import service as builds
 from test_http_contract import described
 from test_http_tools import HttpSetup, answer
 from test_http_tools import service as api
@@ -38,8 +35,6 @@ if TYPE_CHECKING:
     from http.server import BaseHTTPRequestHandler
     from pathlib import Path
 
-    from test_build_proof import Checker
-    from test_build_proof import Service as Builds
     from test_http_tools import Service as Api
 
     from syn_recipe.jobs.broker import Desk
@@ -49,10 +44,9 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.unit
 
-__all__ = ["_a_system_that_can_say_it", "api", "builds", "checker"]  # the fixtures
+__all__ = ["_a_system_that_can_say_it", "api"]  # the fixtures
 
 SEARCH = "tool issues search text=a limit=5"
-NAMED = ("--tool", "example.build-service")
 
 
 @pytest.fixture
@@ -163,24 +157,6 @@ def test_a_verdict_without_room_on_record_shows_nothing_and_hides_no_failure(
     seen = _visual(done)
     assert (seen["outcome"], seen["broken_surfaces"]) == (outcome, ["site"] * code)
     assert seen["problems"] == ["site: the tool gave no verdict: unknown"]
-
-
-# --- no evidence for a build ----------------------------------------------------
-
-
-def test_the_proof_of_the_builds_reads_pictures_and_takes_them_for_no_build(
-    site: Site, builds: Builds, checker: Checker
-) -> None:
-    site.done(_page("good"))
-    line = _lines(site.root / "out/calls.jsonl")["visual-evidence"]
-    assert (line["outcome"], "returned_files" in line) == ("pass", True)
-    builds.knows(tested())
-    assert checker.on(build(), options=NAMED)[0] == 0
-    for options in ((), NAMED):
-        code, out = checker.on(build(), line, options=options)
-        # It names a commit and a job, so nobody can say that it has nothing to do with a build.
-        assert (code, {*bad_fields(out)} >= {"operation", "inputs"}) == (3, True)
-        assert [one["verdict"] for one in json.loads(out)["calls"]] == ["PROVEN", "UNPROVEN"]
 
 
 # --- an interrupt ---------------------------------------------------------------
