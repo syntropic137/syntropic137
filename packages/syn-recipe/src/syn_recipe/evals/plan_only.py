@@ -6,8 +6,6 @@ import os
 import re
 from typing import TYPE_CHECKING
 
-from syn_recipe.evals.sandbox import SandboxError
-
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -22,6 +20,12 @@ PAID_BY_USE = re.compile(
     re.IGNORECASE,
 )
 
+# The values of settings would be kept as a digest that can be checked by guessing, and a renewed
+# login would stop the experiment.
+_LOGIN = re.compile(
+    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY)\w*TOKEN", re.IGNORECASE
+)
+
 
 def _paid_by_use(names: Iterable[str]) -> list[str]:
     return sorted({name for name in names if PAID_BY_USE.fullmatch(name)})
@@ -32,14 +36,16 @@ def api_keys() -> list[str]:
     return _paid_by_use(os.environ)
 
 
-def refuse_for_arms(handed: Iterable[str]) -> None:
-    """``handed`` are the variables that the agents would get, set or not."""
-    if found := _paid_by_use(handed):
-        msg = (
-            f"an arm runs on a coding plan, never on an API key; do not pass {', '.join(found)} "
-            "to the agent, but the login of a plan"
+def objection(option: str, names: Iterable[str]) -> str:
+    """Why this option may not hand these variables to an agent or a build tool, or empty."""
+    names = list(names)
+    if found := _paid_by_use(names):
+        return (
+            "evals run on a coding plan, never on an API key; do not pass "
+            f"{', '.join(found)} with {option}, but the login of a plan"
         )
-        raise SandboxError(msg)
-    if found := api_keys():
-        msg = f"an arm runs on a coding plan, never on an API key; unset {', '.join(found)}"
-        raise SandboxError(msg)
+    logins = [name for name in names if _LOGIN.fullmatch(name)]
+    if logins and option.endswith("-env"):
+        secret = option.removesuffix("-env") + "-secret"
+        return f"{logins[0]} is a login; hand it over with {secret}, not {option}"
+    return ""

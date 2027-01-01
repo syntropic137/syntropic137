@@ -23,7 +23,6 @@ from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.codex_events import TooLargeError
 from syn_recipe.evals.differences import DIFFERENCES
 from syn_recipe.evals.pack import Arm, Outcome, Pack, Row
-from syn_recipe.evals.plan_only import refuse_for_arms
 from syn_recipe.evals.runner import read_rows
 from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.evals.scorecard import render
@@ -152,8 +151,10 @@ def test_the_hooks_are_where_codex_looks_and_read_only(trial: Trial) -> None:
     trial.monkeypatch.setattr(kind, "wrap", watched)
     trial.run()
     (bundle,) = (trial.runner.out / "trials").glob("*/bundle")
-    home, env = bundle.resolve().parent / "home", trial.seen["env"]
+    env = trial.seen["env"]
     assert isinstance(env, dict)
+    home = Path(env["HOME"])
+    assert home.parent == trial.runner.out / "session-homes"
     assert env["CODEX_HOME"] == str(home / ".codex")
     assert trial.seen["hooks"] == (bundle / "codex-home/hooks.json").read_text()
     # Of the check and of the session.
@@ -242,7 +243,9 @@ def test_an_api_key_stops_an_arm_of_claude_code(trial: Trial, variable: str) -> 
 
 def test_the_login_of_a_plan_is_taken(trial: Trial) -> None:
     trial.monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "of-a-plan")
-    refuse_for_arms(("CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN"))
+    assert trial.runner.host
+    replace(trial.runner.host, pass_secrets=("CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN"))
+    assert trial.run().outcome is Outcome.RESOLVED
 
 
 def test_a_codex_that_does_not_know_the_flags_is_refused(trial: Trial) -> None:

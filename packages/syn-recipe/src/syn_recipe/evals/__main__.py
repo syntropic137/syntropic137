@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from syn_recipe.bundle import LaunchRefusedError
-from syn_recipe.evals import harness, homes
+from syn_recipe.evals import harness
 from syn_recipe.evals.grading import KeptReportError, NoVerdictError, UnusableTaskError
 from syn_recipe.evals.judge import JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import opinion, read_judgements
@@ -95,23 +95,23 @@ def _chosen[T: (Task, Arm)](asked: list[str] | None, known: Sequence[T]) -> list
 
 
 def _run(args: argparse.Namespace) -> int:
-    pack = load_pack(args.pack)
     if args.action == "score":
-        return _score(args, pack)
+        return _score(args, load_pack(args.pack))
+    # Before anything can refuse, because this also removes what a killed session left.
+    with exclusive(args.out):
+        return _work(args, load_pack(args.pack))
+
+
+def _work(args: argparse.Namespace, pack: Pack) -> int:
     _refuse_unknown(args, pack)
     tasks, arms = _chosen(args.task, pack.tasks), _chosen(args.arm, pack.arms)
     if args.action == "judge":
         return _judge(args, pack, tasks, arms)
     runner = _runner(args, pack)
     limit = pack.protocol.trials_per_arm
-    with exclusive(args.out):
-        # First of all, because what follows can stop, or find that there is nothing to do.
-        if (runner.out / "experiment.json").exists():
-            runner.claim()
-            homes.clear(runner.out)
-        if args.action == "check":
-            return _check(runner, tasks)
-        _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
+    if args.action == "check":
+        return _check(runner, tasks)
+    _run_trials(runner, tasks, arms, min(args.trials or limit, limit))
     return 0
 
 
@@ -130,9 +130,7 @@ def _judge(args: argparse.Namespace, pack: Pack, tasks: list[Task], arms: list[A
         msg = "judge needs --clone, and an --out with runs in it"
         raise JudgeRefusedError(msg)
     scan = scan_with(args.scan) if args.scan else None
-    with exclusive(args.out):
-        homes.clear(args.out)
-        ok = judge_runs(pack, args.clone, args.out, args.judge, scan=scan, arms=arms, tasks=tasks)
+    ok = judge_runs(pack, args.clone, args.out, args.judge, scan=scan, arms=arms, tasks=tasks)
     return 0 if ok else 1
 
 
@@ -172,7 +170,7 @@ def _check(runner: Runner, tasks: list[Task]) -> int:
 
 
 def _run_trials(runner: Runner, tasks: list[Task], arms: list[Arm], trials: int) -> None:
-    harness.refuse_early(arms, runner.recipe, runner.host)
+    harness.refuse_early(arms, runner.recipe)
     # All of them first: a task that cannot be used should not show up between paid sessions.
     for task in tasks:
         if not all(runner.is_done(task, arm, n + 1) for arm in arms for n in range(trials)):
@@ -188,7 +186,7 @@ def main() -> None:
     try:
         sys.exit(_run(_parser().parse_args()))
     except _STOPS as err:
-        sys.exit("\n".join((f"stopped: {err}", *getattr(err, "__notes__", ()))))
+        sys.exit(f"stopped: {err}")
 
 
 if __name__ == "__main__":

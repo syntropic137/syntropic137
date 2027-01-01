@@ -17,23 +17,21 @@ from syn_recipe.runtime.hook_dispatch import as_object, as_text, parse_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
-    from typing import Self
 
 
-class NoJudgementError(Exception):
+class _CleanError(Exception):
+    """What a program said can be in the message, so no secret gets any further than here."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(clean(message, ()))
+
+
+class NoJudgementError(_CleanError):
     """The message says why, the kind of problem first. It is never turned into a score."""
 
 
-class JudgeRefusedError(RuntimeError):
+class JudgeRefusedError(_CleanError):
     """This judge may not go on with these runs."""
-
-    @classmethod
-    def after(cls, err: BaseException, message: str) -> Self:
-        """In place of ``err``, with everything that was noted beside it."""
-        made = cls(message)
-        for note in getattr(err, "__notes__", ()):
-            made.add_note(note)
-        return made
 
 
 # What a judge's program gets besides its login. Every other variable stays here.
@@ -80,7 +78,7 @@ def _claude_answer(raw: bytes, model: str, _: Path) -> str:
     report = parse_object(raw, "the report")
     said, ended = as_text(report.get("result")), as_text(report.get("subtype"))
     if ended != "success" or report.get("is_error") is not False:
-        raise NoJudgementError(f"claude ended with {ended or 'no report'}: {clean(said, ())}")
+        raise NoJudgementError(f"claude ended with {ended or 'no report'}: {said}")
     # A small helper is normal. The rule is the one for an arm.
     models = as_object(report.get("modelUsage"))
     if not claude_models.is_from(model, models, as_object(report.get("usage"))):
@@ -102,7 +100,7 @@ def _codex_answer(raw: bytes, model: str, home: Path) -> str:
     if said.did:
         raise NoJudgementError(f"codex used a tool: {', '.join(sorted(said.did))}")
     if not said.is_complete:
-        raise NoJudgementError(f"codex ended with {said.end}: {clean(said.failure, ())}")
+        raise NoJudgementError(f"codex ended with {said.end}: {said.failure}")
     if not said.has_one_answer:
         raise NoJudgementError("codex did not give exactly one final answer in exactly one turn")
     _check_codex_model(model, home, said.thread)
@@ -171,23 +169,12 @@ class Place:
 
 
 @contextlib.contextmanager
-def place(which: Harness) -> Iterator[Place]:
-    """Raises JudgeRefusedError if its home cannot be removed: another try would leave another."""
-    root = Path(tempfile.mkdtemp())
-    try:
-        home, work = root / "home", root / "work"
-        home.mkdir()
-        work.mkdir()
+def place(which: Harness, out: Path) -> Iterator[Place]:
+    """Raises HomeLeftError if its home cannot be removed: another try would leave another."""
+    # It does not start in ``out``, whose name can say what is compared there.
+    with homes.none_left(out), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        home = homes.make(out)
         env = {name: os.environ[name] for name in VARIABLES if name in os.environ}
         env |= {"HOME": str(home)} | dict(CLIS[which].settle(home))
         argv = logins.command(which, str(harness.program(which)))
-        yield Place(home, work, env, logins.Login(which, argv, env, work))
-    except BaseException as err:
-        left = homes.remove(root)
-        if left and isinstance(err, NoJudgementError):
-            raise JudgeRefusedError.after(err, f"{err}; {left}") from err
-        if left:
-            err.add_note(left)
-        raise
-    if left := homes.remove(root):
-        raise JudgeRefusedError(left)
+        yield Place(home, Path(work), env, logins.Login(which, argv, env, Path(work)))

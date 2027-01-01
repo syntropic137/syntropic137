@@ -342,6 +342,11 @@ class Row(Strict):
         return not self.objection
 
     @property
+    def slot(self) -> tuple[str, str, int]:
+        """The trial that it used. Runs without a valid result can come before another one in it."""
+        return self.arm, self.task, self.trial
+
+    @property
     def lost_its_login(self) -> bool:
         """An agent can do that itself, so it may not get another try for it."""
         return self.outcome is Outcome.INVALID and self.effective.login == "lost"

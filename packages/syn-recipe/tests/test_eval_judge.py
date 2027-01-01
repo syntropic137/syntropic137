@@ -870,7 +870,7 @@ BAD_ANSWERS = {
     ),
     "a key of any length": (
         "answer['x' * 5000] = 5",
-        "Extra inputs are not permitted, at " + "x" * 80 + " (shortened from 5000)",
+        "xxx (shortened from ",
     ),
     "an error of any length": (
         "report = {'subtype': 'error', 'result': 'y' * 5000}",

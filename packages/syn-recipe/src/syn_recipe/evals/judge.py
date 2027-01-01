@@ -48,7 +48,6 @@ from syn_recipe.evals.trees import (
     check_path,
     commit_patch,
     git_at_most,
-    printable,
 )
 from syn_recipe.runtime.hook_dispatch import HookFailure, parse_object
 
@@ -72,7 +71,6 @@ _MOST_BYTES = 4 * _MOST_CHARACTERS
 # Of a quote. A shorter one is in any diff, and a person has to read a longer one.
 _SHORTEST_QUOTE, _LONGEST_QUOTE = 5, 500
 _LONGEST_PROBLEM = 300
-_LONGEST_NAME = 80
 
 
 def _shortened(text: str, most: int) -> str:
@@ -115,11 +113,11 @@ class _Start:
     data: str
 
 
-def _ask(judge: Judge, request: _Request) -> str:
+def _ask(judge: Judge, request: _Request, out: Path) -> str:
     """One answer from a new process, on a login that is a plan's before and after."""
     cli = CLIS[judge.harness]
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
-    with place(judge.harness) as its:
+    with place(judge.harness, out) as its:
         before = _plan(its.login)
         raw, code = _printed(_Start(argv, its.env, its.work, request.data))
         if why := its.login.objection(before):
@@ -139,7 +137,7 @@ def _plan(login: Login) -> str:
     try:
         return login.kind()
     except NoPlanError as err:
-        raise JudgeRefusedError.after(err, str(err)) from err
+        raise JudgeRefusedError(str(err)) from err
 
 
 def _printed(start: _Start) -> tuple[bytes, int]:
@@ -446,7 +444,7 @@ def _read(text: str, material: _Material) -> Answer:
     except ValidationError as err:
         first = err.errors(include_input=False, include_url=False)[0]
         # The judge can have made up a name of any length.
-        where = _shortened(one_line(".".join(map(str, first["loc"]))), _LONGEST_NAME)
+        where = ".".join(map(str, first["loc"]))
         msg = f"the answer has the wrong form: {first['msg']}, at {where or 'the top'}"
         raise NoJudgementError(msg) from err
     except (HookFailure, ValueError) as err:
@@ -492,12 +490,12 @@ class _Judging:
             material = self._readable(subject)
             while answer is None and tries < _TRIES:
                 tries += 1
-                answer, problem = _one_try(judge, subject.task, material)
+                answer, problem = _one_try(judge, subject.task, material, self.out)
             del material
         except NoJudgementError as err:
             problem = str(err)
         # What the judge or its program said can hold any character.
-        problem = _shortened(one_line(printable(problem)), _LONGEST_PROBLEM)
+        problem = _shortened(one_line(problem), _LONGEST_PROBLEM)
         judgement = Judgement.model_validate(
             {
                 "schema": "apss.judgement/v2",
@@ -551,18 +549,18 @@ class _Judging:
         return True
 
 
-def _one_try(judge: Judge, task: Task, material: _Material) -> tuple[Answer | None, str]:
+def _one_try(judge: Judge, task: Task, material: _Material, out: Path) -> tuple[Answer | None, str]:
     request = _request(task, material.reference, material.submission)
     answer, problem = None, ""
     # Before, because a request costs something, and after, because an update can come meanwhile.
     _refuse_another_version(judge)
     try:
-        answer = _read(_ask(judge, request), material)
+        answer = _read(_ask(judge, request, out), material)
     except NoJudgementError as err:
         problem = str(err)
     except OSError as err:
         msg = f"{judge.harness} could not be started: {err}"
-        raise JudgeRefusedError.after(err, msg) from err
+        raise JudgeRefusedError(msg) from err
     _refuse_another_version(judge)
     return answer, problem
 
@@ -597,11 +595,11 @@ def _runs(
             yield _Subject(task, change, {"attempt": row.attempt}, label)
 
 
-def _judge(which: Harness, model: str, pack: Pack) -> Judge:
+def _judge(which: Harness, model: str, pack: Pack, out: Path) -> Judge:
     version = _version(which)
     if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
-    with place(which) as its:
+    with place(which, out) as its:
         _plan(its.login)
     return Judge(
         harness=which,
@@ -663,7 +661,7 @@ def judge_runs(
     check_clone(clone)
     controls = list(_controls(pack, clone))
     # All of them first: each must be there before one is asked.
-    judges = [_judge(which, model, pack) for which, model in named]
+    judges = [_judge(which, model, pack, out) for which, model in named]
     kept = read_judgements(out, pack)
     check_runs(kept, rows)
     judging = _Judging(pack, out, experiment, scan, say)

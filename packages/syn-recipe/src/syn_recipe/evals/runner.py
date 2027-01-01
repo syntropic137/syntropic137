@@ -477,6 +477,7 @@ class Runner:
 
     def run_trial(self, task: Task, arm: Arm, trial: int) -> Row:
         """Grade a submission that is still waiting for its verdict, or else get a new one."""
+        homes.clear(self.out)
         self._refuse_foreign(task, arm, trial)
         if self.is_done(task, arm, trial):
             msg = f"{arm.id}/{task.id}/{trial} already has a result"
@@ -605,10 +606,10 @@ class Runner:
         ours = self._our_files(adapter, layout)
         recipe_sha = tree_digest(self.recipe.root)
         state.mkdir()
-        (home / "home").mkdir(mode=0o700)
+        its_home = homes.make(self.out)
         view = View(
             workspace=workspace,
-            writable=(state, home / "home"),
+            writable=(state, its_home),
             read_only=(bundle, home / "bin", *(workspace / name for name in ours)),
             hidden=hidden,
         )
@@ -627,7 +628,7 @@ class Runner:
                 launch,
                 self.host,
                 view,
-                home=home / "home",
+                home=its_home,
                 client=client,
                 wall_limit_s=self.pack.protocol.wall_limit_s,
                 budget_usd=self.pack.protocol.cost_limit_usd,
@@ -635,9 +636,9 @@ class Runner:
                 note=note,
             )
             ended = time.monotonic()
-        changed_guards = codex_arm.changed_guards(home / "home", home / "bundle")
+        changed_guards = codex_arm.changed_guards(its_home, home / "bundle")
         # All that it can show has been read, and it can hold a login.
-        homes.remove(home / "home")
+        homes.remove(its_home)
         # Read before grading, which builds too but is not the agent's doing.
         build_wait_s = min(builder.waited_until(ended), session.wall_s)
 
@@ -841,6 +842,8 @@ def exclusive(out: Path) -> Iterator[None]:
         except OSError as err:
             msg = f"another run is using {out}"
             raise ExperimentChangedError(msg) from err
+        # First of all: whatever refuses to go on, no login stays in the home of a killed session.
+        homes.clear(out)
         _refuse_open(out)
         yield
     finally:

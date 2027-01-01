@@ -20,7 +20,7 @@ from syn_recipe.evals import claude_models, codex_arm, codex_flags, logins
 from syn_recipe.evals.counts import count
 from syn_recipe.evals.logins import Login, NoPlanError
 from syn_recipe.evals.pack import Usage, may_omit_its_model
-from syn_recipe.evals.plan_only import refuse_for_arms
+from syn_recipe.evals.plan_only import api_keys
 from syn_recipe.evals.prompts import project_instructions
 from syn_recipe.evals.sandbox import SandboxError
 from syn_recipe.runtime.hook_dispatch import (
@@ -83,9 +83,16 @@ def installed_version(harness: Harness) -> str:
     return meant.split()[1 if harness is Harness.CODEX else 0]
 
 
-def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions, host: Host | None) -> None:
+def _refuse_api_keys() -> None:
+    """None is handed over anyway, see `Host`. But who has one set may believe that it is used."""
+    if found := api_keys():
+        msg = f"an arm runs on a coding plan, never on an API key; unset {', '.join(found)}"
+        raise SandboxError(msg)
+
+
+def refuse_early(arms: Sequence[Arm], recipe: RecipeExtensions) -> None:
     """What would stop an arm anyway, before the sessions of the other arms are paid for."""
-    refuse_for_arms(host.handed if host else ())
+    _refuse_api_keys()
     for arm in arms:
         logins.refuse_unusable(arm.harness)
     if any(arm.harness is Harness.CODEX for arm in arms):
@@ -138,7 +145,7 @@ def run(
     note: Callable[[bool], None],
 ) -> Session:
     """``note(True)`` is called before the harness starts, and ``note(False)`` if it cannot."""
-    refuse_for_arms(host.handed)
+    _refuse_api_keys()
     if arm.harness is Harness.CODEX:
         launch, view = codex_arm.ready(launch, host, view, home, client)
     env = host.env(home) | dict(launch.env)
@@ -244,7 +251,7 @@ def _read_claude(arm: Arm, report: JsonObject, wall_s: float, timed_out: bool) -
     usage, models = as_object(report.get("usage")), as_object(report.get("modelUsage"))
     over_budget = as_text(report.get("subtype")) == "error_max_budget_usd"
     was_stopped = timed_out or over_budget
-    has_output = claude_models.has_output(models, usage)
+    has_output = claude_models.has_output(report)
     # It can be stopped before its first answer, and then it is like one that says nothing.
     is_silent = may_omit_its_model(was_stopped=was_stopped, has_output=has_output)
     is_silent = is_silent and models.keys() <= {arm.model, *arm.helper_models}

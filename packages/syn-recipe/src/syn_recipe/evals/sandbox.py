@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Protocol
 
 from syn_recipe.bundle import tree_digest
+from syn_recipe.evals.plan_only import objection
 
 # Programs, their libraries, and what name lookup and TLS read.
 _SYSTEM = (
@@ -31,21 +32,9 @@ _VARIABLES = ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER")
 # For the build tool. It runs on the runner's side, so it has the runner's home too.
 _TOOL_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "USER")
 
-# The values of these would be kept as a digest that can be checked by guessing, and a renewed
-# login would stop the experiment.
-_LOGIN = re.compile(
-    r"(ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE|ANTIGRAVITY)\w*TOKEN", re.IGNORECASE
-)
-
 
 class SandboxError(RuntimeError):
     """The agent cannot be kept away from the answers, so no trial may run."""
-
-
-def _refuse_logins(whose: str, names: tuple[str, ...]) -> None:
-    if logins := [name for name in names if _LOGIN.fullmatch(name)]:
-        msg = f"{logins[0]} is a login; hand it over with --{whose}-secret, not --{whose}-env"
-        raise SandboxError(msg)
 
 
 @dataclass(frozen=True)
@@ -215,8 +204,9 @@ class Host:
             if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
                 msg = f"{option} takes the name of a variable alone, without its value"
                 raise SandboxError(msg)
-        _refuse_logins("agent", self.pass_env)
-        _refuse_logins("build", self.build_env)
+            # What is only hidden is handed to nobody.
+            if option != "--redact" and (why := objection(option, names)):
+                raise SandboxError(why)
         login = self.codex_login
         if login and (login.is_symlink() or not login.is_file()):
             msg = f"--codex-login takes a regular file and no link, which {login} is not"
@@ -225,11 +215,6 @@ class Host:
     @property
     def hidden_names(self) -> tuple[str, ...]:
         return (*self.pass_secrets, *self.redact, *self.build_secrets)
-
-    @property
-    def handed(self) -> tuple[str, ...]:
-        """The names of the variables that every agent gets besides the usual ones."""
-        return (*self.pass_env, *self.pass_secrets)
 
     def describe(self) -> str:
         """Everything here that can help or hinder an agent, and no secret."""

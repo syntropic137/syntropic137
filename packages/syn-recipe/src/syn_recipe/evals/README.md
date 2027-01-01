@@ -20,8 +20,8 @@ python -m syn_recipe.evals score pack.yaml --out OUT
 ```
 
 `run` starts agent sessions, which use up the allowance of a coding plan. **Only the login of a plan is meant to be used.** `run` does not start if a
-variable for a key that is billed by use is set, such as `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`, or if `--agent-env` or
-`--agent-secret` names one. That counts for the build tool's variables too, because they are set in the same place.
+variable for a key that is billed by use is set, such as `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`. `check` and `run` do
+not start either if `--agent-env`, `--agent-secret`, `--build-env` or `--build-secret` names one, set or not.
 These options take the name of a variable, never its value. The variable of a login belongs in `--agent-secret` or `--build-secret`; `--agent-env` and `--build-env` refuse it.
 
 **A home starts empty**, that of a trial and that of a judge. Nothing of yours is copied into it: no settings, no instructions, no other files. The login comes alone:
@@ -43,7 +43,7 @@ That also goes for a session that the clock stopped. No other run is ever scored
 
 Only the kind of login is compared. A change from one plan's account to another of the same kind is not noticed.
 
-The home is deleted as soon as the runner has read what the harness left in it, before anything is graded, and with it the harness's own session files. If the runner itself was killed in a session, its next start with the same `OUT` deletes that home before it does anything else; until then a login can be in it. If a home cannot be deleted, `run` and `judge` stop and name it. The work of a session that was paid for is kept and graded once the home is gone; an answer of a judge is not kept. A login that Codex
+All homes, of trials and of judges, are in `OUT/session-homes`. Each is deleted as soon as the runner has read what the harness left in it, before anything is graded, and with it the harness's own session files. **If `run` or `judge` itself was killed in a session, the home stays there, with a login or a link to one in it**, until the next `check`, `run` or `judge` with the same `OUT`. That deletes it as soon as it has `OUT` for itself, before it reads the pack or refuses anything, so also if it then asks for a new directory. `score` deletes nothing. If you start nothing more with that `OUT`, delete `OUT/session-homes` yourself; of a link only the link goes. If a home cannot be deleted, or its place is a link, every command but `score` stops and names it. The work of a session that was paid for is kept and graded once the home is gone; an answer of a judge is not kept. A login that Codex
 renewed in its copy is lost too, and may have ended the original, so prefer a token. The agent can still have written its login into its workspace or its output: search them before you show them to anybody.
 
 **For the security review.** A Codex judge gets a link to your real `~/.codex/auth.json` and may renew the login through it, because a copy would end the original at the next renewal; the link is in a throwaway home that only this one session uses.
@@ -125,7 +125,7 @@ tasks:
 ```
 
 Claude Code uses a small model for jobs of its own. Name it in `helper_models`; a run that used any other
-model, did not write most of its output with the arm's own model, or has no positive count of what that model wrote, is `invalid`. So is one whose counts by model do not cover the total, if there is one. Only a session that was stopped may name no model, and only if nothing that the harness printed or wrote down shows an answer. Claude Code prints its report at the end, so one that the clock stopped has none: it is a `limit`, which is a loss, and its row says that no model was seen.
+model, did not write most of its output with the arm's own model, or has no positive count of what that model wrote, is `invalid`. So is one whose counts by model do not cover the total, if there is one. Only a session that was stopped may name no model, and only if nothing that the harness printed or wrote down shows an answer: no text and no token. Claude Code prints its report at the end, so one that the clock stopped has none: it is a `limit`, which is a loss, and its row says that no model was seen.
 
 `cost_limit_usd` is allowed only when every arm is Claude Code. No other harness here has such a
 switch, and an arm must not lose at a limit that another never meets. Otherwise the clock stops
@@ -245,20 +245,21 @@ time; its result then names that test. **A change that fixes nothing can still b
 | `unresolved` | any of that is missing |
 | `regressed` | a test that passes both before and after the real fix now fails in every build, or is gone |
 | `limit` | stopped by the clock or the budget; counts as a loss |
-| `invalid`, `infra` | the wrong model ran, the harness broke, there was no verdict, or time ran out in a session that had a build without one; repeated, never scored. One that lost its login is not repeated |
+| `invalid` | the wrong model ran, the harness broke, or time ran out in a session that had a build without a verdict. Never scored; the next `run` starts another session for the same trial, unless it lost its login |
+| `infra` | the agent is done, and its submission waits for a verdict. The next `run` grades the same submission and starts no session |
 
 ## Reading the scorecard
 
 - **The table is only about tasks that every arm in it has run**, and says how many of the pack's tasks that is. Every other task is named
-  below it, with the arm that lacks it and why. If there is no such task, there is no table. An arm without any scored run is not in the table, and is named too. An `invalid` run is
-  no loss: its task is left out unless the arm has a scored run of it, and the run is counted. What an arm did on tasks that another one lacks is in a line of its own.
+  below it, with the arm that lacks it. If there is no such task, there is no table. **An arm is not in the table, and is compared with nobody, as long as a trial that it began has no valid result**: it is
+  `invalid` and was not repeated, waits for its verdict, or lost its login. Its other runs alone would flatter it. The page names it and says why, and also an arm that has no run. What an arm did on tasks that another one lacks is in a line of its own.
 - **Mean task resolution** is the mean of the tasks' own rates, so each task counts the same, however often it was run. **Resolved runs** beside it counts runs, so the two need not agree. If an arm did not run every task equally
   often, the page says so: money and time are still counted by run.
-- **Invalid** is about all tasks of the pack, also those that are not in the table. Runs that lost their login are not in it. They are named below the table, and the arm is not in the table at all.
-- **Mean if invalid runs are losses** is the same mean, with every run that ended without a valid result as a loss. Such a run is repeated, because a harness can fail by itself; but an agent can also make it fail, and must not look better for that. So one arm is called better than another only if that holds with both numbers, also if only the better arm's runs are doubted; otherwise the page says "not certain: N runs ended without a valid result". The same goes for value per $ and cost per solve. A fault before the session started has no run and counts nowhere. A session that the runner itself did not survive has no result either: it is not in this mean, and the last line of the page counts those.
-- **Value per $** is the weight of the resolved tasks over the cost of all scored runs in the table, failures
-  included. If a run has no list price there is none: nothing is estimated. What invalid
-  sessions cost is listed below the table.
+- **Invalid** is about all tasks of the pack, also those that are not in the table.
+- **Mean if invalid runs are losses** is about the same tasks and the same trials, and takes a trial as lost if any run in it was `invalid`, whatever a later run did. Such a run is repeated, because a harness can fail by itself; but an agent can also make it fail when it is about to lose, and must not win by that. So one arm is called better than another only if that holds
+  whichever of the two ways either arm is counted, in all four combinations; otherwise the page says "not certain: N runs ended without a valid result". A fault before the session started has no run and counts nowhere. A session that the runner itself did not survive has no result either: it is in neither mean, and the last line of the page counts those.
+- **Value per $** is the weight of the resolved tasks over what they and the failures cost, and **cost per solve** is that cost over the number of solves. Each is one number, or two that belong to the two means: as it is, with the cost of the scored runs, and "to" the other one, which also counts what the invalid sessions of these tasks cost.
+  They say something about one arm. Nothing is ranked by them, and an arm is only cheaper than another if their ranges do not overlap. A run without a list price makes the number "no price", or "unknown" if only an invalid session has none: nothing is estimated. What all invalid sessions cost is also listed below the table.
 - **Ranges** appear when an arm has done every run. They resample whole tasks, because three tries at one task are not three results. With few
   tasks they are still too narrow. Six tasks can show a large gap, not rank close models.
 - Two tasks may not be the same merged change, also not in two packages. Tasks from related changes are not independent either, and
@@ -310,7 +311,7 @@ models that were asked in the same words and had the same controls, and says so 
 - **Which model it was.** For Claude Code the rule is that of an arm: the model has to have written something, and more than all others together. Its report does not say which
   model wrote the final answer. For Codex it is the one model that Codex wrote down for the thread that answered, and nobody else confirms it. The scorecard says both.
 
-**Claude Code and Codex can judge.** Neither may judge its own maker, so an arm of one of these two has one judge at most, and two judges can only differ about an arm of a third maker, of which none can run today. How each is started is in the table `CLIS` in
+**Claude Code and Codex can judge.** Neither may judge its own maker, so an arm of one of these two can only have judges of the other maker. Those can be several models, and the page shows where they differ. Judges of two makers can only differ about an arm of a third one, of which none can run today. How each is started is in the table `CLIS` in
 `judge_clis.py`: the flags of `claude` are from its `--help`, those of `codex exec` from its source for version 0.179.0. `agy --help` names no switch that takes the tools away.
 Codex has no single switch for that either. The tools that have one are off, and the rest can write nothing. **An answer of Codex after the use of any tool is no judgement**,
 and neither is one that is not the only final answer in the only turn.

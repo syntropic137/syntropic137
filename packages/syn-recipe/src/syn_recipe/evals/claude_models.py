@@ -34,8 +34,9 @@ def written(models: JsonObject, usage: JsonObject) -> int:
     return sum(count(as_object(used).get("outputTokens")) for used in models.values())
 
 
-def has_output(models: JsonObject, usage: JsonObject) -> bool:
-    """False only if every count is there and is zero."""
+def has_output(report: JsonObject) -> bool:
+    """Any sign of an answer: a text, or a count of tokens that is not there or is not zero."""
+    models, usage = as_object(report.get("modelUsage")), as_object(report.get("usage"))
     written = [as_object(used).get("outputTokens") for used in models.values()]
     counts = (*written, usage.get("output_tokens", 0))
-    return not all(is_count(value) and not count(value) for value in counts)
+    return bool(report.get("result")) or any(not is_count(n) or count(n) for n in counts)

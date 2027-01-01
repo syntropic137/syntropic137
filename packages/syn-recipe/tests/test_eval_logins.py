@@ -7,7 +7,7 @@ import json
 import os
 import stat
 import subprocess
-import tempfile
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,11 +33,13 @@ from syn_recipe.evals.logins import Login, NoPlanError
 from syn_recipe.evals.pack import Arm, Outcome
 from syn_recipe.evals.plan_only import PAID_BY_USE
 from syn_recipe.evals.prompts import project_instructions, refuse_long_instructions
-from syn_recipe.evals.runner import Runner, read_rows
+from syn_recipe.evals.runner import Runner, exclusive, read_rows
 from syn_recipe.evals.sandbox import Host, SandboxError, python
 from syn_recipe.evals.trees import git
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from test_eval_codex import Trial
     from test_eval_judge import World
 
@@ -350,7 +352,7 @@ def test_a_trial_leaves_no_login_behind(
     ours.mkdir(mode=0o711)
     (ours / "auth.json").write_text(SECRET)
     # Of a trial that was interrupted.
-    old = runner.out / "trials/0123456789abcdef/home/.codex"
+    old = runner.out / "session-homes/0123456789abcdef/.codex"
     copies = f"""
 home = os.environ["HOME"]
 os.makedirs(home + "/deep/er")
@@ -375,7 +377,7 @@ os.chmod(home, 0)
     else:
         row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
         assert row.outcome is Outcome.RESOLVED, row.detail
-    assert not list(runner.out.glob("trials/*/home"))
+    assert not (runner.out / "session-homes").exists()
     # Only what was in there is gone, and nothing behind a link of the agent was touched.
     assert (ours / "auth.json").read_text() == SECRET
     assert stat.S_IMODE(ours.stat().st_mode) == 0o711
@@ -386,7 +388,7 @@ def test_a_home_is_gone_before_anything_is_done_with_the_work(trial: Trial) -> N
     submit = Runner._submit
 
     def watched(self: Runner, *more: object) -> object:
-        there.append(list(self.out.glob("trials/*/home")))
+        there.append(list(self.out.glob("session-homes/*")))
         return submit(self, *more)
 
     trial.monkeypatch.setattr(Runner, "_submit", watched)
@@ -407,28 +409,53 @@ def test_a_home_that_cannot_be_removed_stops_before_the_grading(
         runner.run_trial(task, arm, 1)
     # The session is paid for, and its work is kept.
     (waiting,) = read_rows(runner.out)
-    home = runner.out / "trials" / waiting.attempt / "home"
+    (home,) = (runner.out / "session-homes").iterdir()
     assert str(left.value) == f"delete {home}, which can hold a login"
     assert waiting.outcome is Outcome.INFRA
-    # The first error stays the first.
-    with monkeypatch.context() as patch:
-        patch.setattr(harness, "_session", lambda *_: 1 / 0)
-        with pytest.raises(ZeroDivisionError, match="division") as stopped:
-            runner.run_trial(task, arm, 2)
-    assert f"delete {home}, which can hold a login" in stopped.value.__notes__[0]
+    # Nothing else is done before it is gone.
+    with pytest.raises(HomeLeftError, match="which can hold a login"):
+        runner.run_trial(task, arm, 1)
     # Once it can be removed, it is, and the same work is graded.
     monkeypatch.setattr(homes, "try_to_remove", trees.try_to_remove)
-    homes.clear(runner.out)
-    assert not list(runner.out.glob("trials/*/home"))
-    for trial in runner.out.glob("trials/*"):
-        (trial / "given-up").touch()
     assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
-    assert (tmp_path / "control/sessions").read_text() == "xx"
+    assert not home.exists()
+    assert (tmp_path / "control/sessions").read_text() == "x"
+
+
+@pytest.mark.parametrize(
+    ("first", "said"), [(OSError("busy"), "busy"), (KeyboardInterrupt(), "KeyboardInterrupt")]
+)
+def test_an_error_and_a_home_that_stays_are_both_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: BaseException, said: str
+) -> None:
+    monkeypatch.setattr(homes, "try_to_remove", lambda _: None)
+    with pytest.raises(HomeLeftError) as stopped, homes.none_left(tmp_path):
+        homes.make(tmp_path)
+        raise first
+    (home,) = (tmp_path / "session-homes").iterdir()
+    assert str(stopped.value) == f"{said}; delete {home}, which can hold a login"
+
+
+def test_a_submission_that_waits_is_graded_without_a_home(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT", f"{SOLVE}\nopen(os.environ['CONTROL'] + '/down', 'w')")
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    assert runner.run_trial(task, arm, 1).outcome is Outcome.INFRA
+    (tmp_path / "control/down").unlink()
+    home, grade = left_over(runner.out), Runner._grade
+
+    def watched(self: Runner, *more: object) -> object:
+        assert not home.exists()
+        return grade(self, *more)
+
+    monkeypatch.setattr(Runner, "_grade", watched)
+    assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
 
 
 def left_over(out: Path, name: str = "0123456789abcdef") -> Path:
     """Of a runner that was killed in the middle of a session."""
-    home = out / "trials" / name / "home"
+    home = out / "session-homes" / name
     (home / ".codex").mkdir(parents=True)
     (home / ".codex/auth.json").write_text(SECRET)
     return home
@@ -446,13 +473,11 @@ def test_a_start_removes_homes_before_it_looks_for_work(trial: Trial) -> None:
         patch.setattr(homes, "try_to_remove", lambda _: None)
         said = run_here(trial, "--trials", "2")
     assert said.startswith("stopped: delete ")
-    assert "/trials/fedcba9876543210/home, which can hold a login" in said
+    assert "/session-homes/fedcba9876543210, which can hold a login" in said
     assert len(read_rows(trial.runner.out)) == 1
 
 
-@pytest.mark.parametrize(
-    "linked", ["trials", "trials/0123456789abcdef", "trials/0123456789abcdef/home"]
-)
+@pytest.mark.parametrize("linked", ["session-homes", "session-homes/0123456789abcdef"])
 def test_no_home_is_removed_through_a_link(tmp_path: Path, linked: str) -> None:
     elsewhere, out = tmp_path / "elsewhere", tmp_path / "out"
     home = left_over(elsewhere)
@@ -464,31 +489,73 @@ def test_no_home_is_removed_through_a_link(tmp_path: Path, linked: str) -> None:
     assert (out / linked).is_symlink()
 
 
-def test_a_judge_removes_homes_of_trials_first(world: World) -> None:
-    world.submit(SOLVED)
-    home = left_over(world.out)
-    line = ("judge", str(world.root / "pack.yaml"), "--clone", str(world.clone))
-    args = evals_main._parser().parse_args([*line, "--out", str(world.out)])
-    with pytest.raises(JudgeRefusedError, match="name at least one judge"):
-        evals_main._judge(args, world.pack, list(world.pack.tasks), list(world.pack.arms))
+WHY_NOT = ("another recipe", "another pack", "no pack", "no such task", "no experiment", "a key")
+
+
+@pytest.mark.parametrize("why", WHY_NOT)
+@pytest.mark.parametrize("action", ["check", "run", "judge"])
+def test_a_home_is_removed_before_anything_can_refuse(trial: Trial, action: str, why: str) -> None:
+    out, main = trial.runner.out, evals_main.main
+    more: tuple[str, ...] = ()
+    trial.runner.claim()
+    home = left_over(out)
+    if why == "another recipe":
+        (trial.runner.recipe.root / "more").write_text("x")
+    elif why == "another pack":
+        about = trial.runner.pack.model_copy(update={"version": "2"})
+        trial = replace(trial, runner=replace(trial.runner, pack=about))
+    elif why == "no experiment":
+        (out / "experiment.json").unlink()
+    elif why == "no such task":
+        more = ("--task", "nobody")
+    elif why == "a key":
+        trial.monkeypatch.setenv("OPENAI_API_KEY", "x")
+        more = ("--build-env", "OPENAI_API_KEY", "--judge", "codex:m")
+
+    def start() -> None:
+        if why == "no pack":
+            Path(sys.argv[2]).write_text("schema: none")
+        as_action(action, main)
+
+    trial.monkeypatch.setattr("test_eval_codex.main", start)
+    assert run_main(trial, *more).startswith("stopped: ")
     assert not home.exists()
 
 
-def test_the_command_shows_what_could_not_be_removed(trial: Trial) -> None:
-    def stopped(_: object) -> int:
-        err = SandboxError("no login")
-        err.add_note("delete /a/home")
-        raise err
+KILLED = """
+import os, sys
+from pathlib import Path
+from syn_recipe.evals.judge_clis import Harness, place
+with place(Harness.CODEX, Path(sys.argv[1])) as its:
+    (its.home / "sessions").mkdir()
+    os.kill(os.getpid(), 9)
+"""
 
-    trial.monkeypatch.setattr(evals_main, "_run", stopped)
-    assert run_main(trial) == "stopped: no login\ndelete /a/home"
+
+def test_what_a_killed_judge_left_is_removed_and_the_login_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    login, out = tmp_path / "mine/.codex/auth.json", tmp_path / "out"
+    login.parent.mkdir(parents=True)
+    login.write_text(SECRET)
+    out.mkdir(mode=0o700)
+    (tmp_path / "bin").mkdir()
+    install(tmp_path / "bin/codex", "")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path / "mine"))
+    done = subprocess.run([sys.executable, "-c", KILLED, str(out)], check=False)
+    assert done.returncode == -9
+    (home,) = (out / "session-homes").iterdir()
+    assert (home / "auth.json").resolve() == login.resolve()
+    with exclusive(out):
+        assert not os.path.lexists(home)
+    assert login.read_text() == SECRET
 
 
 @pytest.fixture
 def only_the_first_is_removed(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """The home for the question about the login, before there is a request."""
     world.submit(SOLVED)
-    monkeypatch.setattr(tempfile, "tempdir", str(world.root))
     turns = iter((trees.try_to_remove,))
     monkeypatch.setattr(homes, "try_to_remove", lambda p: next(turns, lambda _: None)(p))
 
@@ -497,37 +564,35 @@ def only_the_first_is_removed(world: World, monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("brain", ["", "code = 1"], ids=["with an answer", "without one"])
 def test_a_judge_whose_home_stays_is_not_asked_again(world: World, brain: str) -> None:
     world.think(brain)
-    with pytest.raises(JudgeRefusedError, match="which can hold a login") as stopped:
+    with pytest.raises(HomeLeftError, match="which can hold a login") as stopped:
         world.judge()
     said = str(stopped.value)
     # What went wrong in the first place comes first.
     assert said.startswith("claude exited with 1; delete " if brain else "delete ")
     (call,) = world.calls
-    assert str(Path(call["env"]["HOME"]).parent) in said
+    assert call["env"]["HOME"] in said
+    assert Path(call["env"]["HOME"]).parent == world.out / "session-homes"
     assert not world.kept
 
 
 @pytest.mark.usefixtures("only_the_first_is_removed")
-def test_what_was_noted_beside_an_error_is_not_lost(
+def test_what_went_wrong_before_a_home_stayed_is_not_lost(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fails(_: object) -> None:
         raise OSError("too busy")
 
     monkeypatch.setattr(judge, "_printed", fails)
-    with pytest.raises(JudgeRefusedError, match="could not be started: too busy") as stopped:
+    with pytest.raises(HomeLeftError, match=r"^too busy; delete .*, which can hold a login$"):
         world.judge()
-    (note,) = stopped.value.__notes__
-    assert "which can hold a login" in note
 
 
 def test_a_judge_does_not_start_if_its_first_home_stays(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world.submit(SOLVED)
-    monkeypatch.setattr(tempfile, "tempdir", str(world.root))
     monkeypatch.setattr(homes, "try_to_remove", lambda _: None)
-    with pytest.raises(JudgeRefusedError, match="which can hold a login"):
+    with pytest.raises(HomeLeftError, match="which can hold a login"):
         world.judge()
     assert not world.calls
 
@@ -547,11 +612,11 @@ def test_a_value_in_place_of_a_name_is_neither_kept_nor_shown(
     said = run_main(trial, option, given)
     assert f"{option} takes the name of a variable alone" in said
     assert "hunter2" not in said
-    assert not trial.runner.out.exists() or not list(trial.runner.out.iterdir())
+    assert [path.name for path in trial.runner.out.iterdir()] == ["lock"]
 
 
 def test_a_plain_name_is_taken() -> None:
-    assert Host(Unprotected(), pass_env=("http_proxy", "_A1")).handed == ("http_proxy", "_A1")
+    assert Host(Unprotected(), pass_env=("http_proxy", "_A1")).pass_env == ("http_proxy", "_A1")
 
 
 @pytest.mark.parametrize("whose", ["agent", "build"])
@@ -560,12 +625,40 @@ def test_a_login_is_never_handed_over_as_a_setting(trial: Trial, name: str, whos
     # A digest of a setting is kept, and a changed one stops the experiment.
     said = run_main(trial, f"--{whose}-env", name)
     assert f"{name} is a login; hand it over with --{whose}-secret" in said
-    assert not trial.runner.out.exists() or not list(trial.runner.out.iterdir())
-    assert Host(Unprotected(), pass_secrets=(name,)).handed == (name,)
+    assert [path.name for path in trial.runner.out.iterdir()] == ["lock"]
+    assert Host(Unprotected(), pass_secrets=(name,)).hidden_names == (name,)
     assert Host(Unprotected(), build_secrets=(name,)).hidden_names == (name,)
     # A limit is none.
     limit = ("CLAUDE_CODE_MAX_OUTPUT_TOKENS",)
     assert Host(Unprotected(), pass_env=limit, build_env=limit)
+
+
+def as_action(action: str, main: Callable[[], None]) -> None:
+    sys.argv[1] = action
+    main()
+
+
+@pytest.mark.parametrize("action", ["check", "run"])
+@pytest.mark.parametrize(
+    "option", ["--agent-env", "--agent-secret", "--build-env", "--build-secret"]
+)
+def test_an_api_key_is_handed_to_nobody(trial: Trial, option: str, action: str) -> None:
+    """Before anything is described: a digest of its value could be checked by guessing."""
+    trial.monkeypatch.setenv("OPENAI_API_KEY", "hunter2-the-key")
+    described: list[object] = []
+    trial.monkeypatch.setattr(Host, "describe_tool_env", described.append)
+    trial.monkeypatch.setattr(Host, "describe", described.append)
+    main = evals_main.main
+    trial.monkeypatch.setattr("test_eval_codex.main", lambda: as_action(action, main))
+    said = run_main(trial, option, "OPENAI_API_KEY")
+    assert f"do not pass OPENAI_API_KEY with {option}" in said
+    assert "hunter2" not in said
+    assert not described
+    assert [path.name for path in trial.runner.out.iterdir()] == ["lock"]
+
+
+def test_an_api_key_can_still_be_hidden() -> None:
+    assert Host(Unprotected(), redact=("OPENAI_API_KEY",)).hidden_names == ("OPENAI_API_KEY",)
 
 
 @pytest.mark.parametrize(
@@ -686,3 +779,42 @@ def test_a_link_to_the_host_is_no_instruction(tmp_path: Path) -> None:
     path.unlink()
     path.touch()
     assert project_instructions(workspace) is None
+
+
+# --- What a judge says --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "brain",
+    [
+        "report = {'subtype': 'of-a-plan', 'result': 'of-a-plan'}",
+        "report = {'modelUsage': {'of-a-plan': {'outputTokens': 9}}}",
+        # Also if only a part of it would have been left.
+        "answer['x' * 225 + 'of-a-plan'] = 5",
+    ],
+    ids=["how it ended", "a model", "a name"],
+)
+def test_no_login_gets_into_what_is_said_about_a_judge(world: World, brain: str) -> None:
+    world.submit(SOLVED)
+    world.think(brain)
+    said: list[str] = []
+    world.judge(say=said.append)
+    (kept,) = world.kept.values()
+    assert kept.problem
+    for text in (kept.problem, *said, world.shown):
+        assert "of-a" not in text
+        assert "[remov" in text
+
+
+def test_no_login_gets_into_a_refusal_of_a_judge(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.submit(SOLVED)
+
+    def fails(_: object) -> None:
+        raise OSError("no such thing: of-a-plan")
+
+    monkeypatch.setattr(judge, "_printed", fails)
+    with pytest.raises(JudgeRefusedError, match="could not be started: no such thing") as stopped:
+        world.judge()
+    assert "of-a-plan" not in str(stopped.value)

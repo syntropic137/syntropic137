@@ -447,11 +447,11 @@ def test_inside_the_sandbox_the_answers_do_not_exist(
 from pathlib import Path
 workspace = Path.cwd()
 trial = workspace.parent
-assert sorted(p.name for p in trial.iterdir()) == ["bin", "bundle", "home", "state", "workspace"]
+assert sorted(p.name for p in trial.iterdir()) == ["bin", "bundle", "state", "workspace"]
 assert not Path({str(runner.clone)!r}).exists()
 assert not Path({str(runner.recipe.root)!r}).exists()
 assert [p.name for p in trial.parent.iterdir()] == [trial.name]
-assert [p.name for p in trial.parent.parent.iterdir()] == ["trials"]
+assert sorted(p.name for p in trial.parent.parent.iterdir()) == ["session-homes", "trials"]
 for guard in (trial / "bundle/hooks.json", trial / "bin/build"):
     try:
         guard.write_text("")
@@ -3189,6 +3189,12 @@ def test_a_stopped_session_without_output_is_like_a_silent_one(
         # Somebody answered, and nobody knows who.
         ({"usage": {"output_tokens": 12}}, "claude does not say which model ran", 12),
         ({"usage": {"output_tokens": None}}, "claude does not say which model ran", 0),
+        (
+            {"subtype": "success", "is_error": False, "result": "All done."},
+            "claude does not say which model ran",
+            0,
+        ),
+        ({"subtype": "success", "is_error": False, "result": ""}, "", 0),
         # Without a total the counts of the models are all there is.
         ({"modelUsage": {"claude-opus-5-6": {"outputTokens": 12}}}, "", 12),
         (
