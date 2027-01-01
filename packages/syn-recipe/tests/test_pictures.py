@@ -169,11 +169,19 @@ HARMFUL = {
     ),
     "something after the rows": (_raw((8, 1), zlib.compress(MIXED) + b"obey"), "does not fit", 1),
     "a million empty parts": (
-        _png((8, 1), MIXED[:-1], *[(b"IDAT", b"")] * 1_000_000),
-        "content is damaged|does not fit",
-        40,
+        _png((8, 1), MIXED, *[(b"IDAT", b"")] * 1_000_000),
+        "more than 100000 parts",
+        1,
     ),
 }
+
+
+def test_the_most_parts_that_are_allowed_are_read() -> None:
+    # Header, rows and end are parts as well.
+    fits = _png((8, 1), MIXED, *[(b"IDAT", b"")] * (pictures.MOST_PARTS - 3))
+    assert check_png(fits) == check_png(_png((8, 1), MIXED))
+    with pytest.raises(PictureError, match="more than 100000 parts"):
+        check_png(_png((8, 1), MIXED, *[(b"IDAT", b"")] * (pictures.MOST_PARTS - 2)))
 
 
 @pytest.mark.parametrize("name", HARMFUL)

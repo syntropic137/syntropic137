@@ -20,6 +20,8 @@ _CHANNELS = {2: 3, 6: 4}
 _MOST_POINTS = 4_000_000
 # Each row costs some time of its own. No browser shows a page that is longer in one picture.
 LONGEST_SIDE = 16_384
+# Programs usually write 8 KiB or more into each part, so the largest picture needs about 2,000.
+MOST_PARTS = 100_000
 _NEEDED = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
 # Then a viewer can show something else than what is checked here.
 _CHANGES_THE_PICTURE = (b"acTL", b"fcTL", b"fdAT", b"tRNS")
@@ -92,6 +94,8 @@ def _parts(data: bytes) -> tuple[int, int, int, bytes]:
     """Width, height, channels and the packed rows."""
     header, packed = b"", bytearray()
     for number, (kind, body) in enumerate(_chunks(data)):
+        if number == MOST_PARTS:
+            raise _broken(f"it has more than {MOST_PARTS} parts")
         if (number == 0) != (kind == b"IHDR"):
             raise _broken("its header is not at the start")
         # A capital letter at the start: nobody may show it without knowing this part.
