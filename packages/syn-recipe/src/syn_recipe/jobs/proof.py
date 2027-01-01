@@ -57,7 +57,7 @@ from syn_recipe.jobs.build_history import (
     NotNegative,
     thousandths,
 )
-from syn_recipe.jobs.record_limits import LONGEST_CONTRACT, MOST_LINE_BYTES
+from syn_recipe.jobs.record_line import LEFT_OUT, MOST_LINE_BYTES
 from syn_recipe.loader import RecipeError
 from syn_recipe.manifest import ExitClass, Strict
 from syn_recipe.runtime.hook_dispatch import HookFailure, as_text, parse_object
@@ -158,12 +158,10 @@ class Claim(Loose):
     returned_files: _Files | _NoFiles | None = Field(default=None, exclude=True)
     tool: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
     # Where the operator let it run, not where it ran. Records from before that have none.
-    # Names are what the build tool accepts (`places_in`), which sets no limit on their length.
+    # Names are what the build tool accepts (`places_in`).
     place: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")] | None = None
     job: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,200}$")]
-    contract: Annotated[
-        str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=LONGEST_CONTRACT)
-    ]
+    contract: Annotated[str, StringConstraints(pattern=f"^{_CONTRACT}$", max_length=200)]
     # When the call had ended, and how long it took.
     at: AwareDatetime
     seconds: Annotated[float, Field(ge=0, le=7 * 86_400), ROUNDED]
@@ -327,9 +325,13 @@ def _names_of(tool: str | None, lines: list[JsonObject | None]) -> set[str]:
 
 def _claim_in(line: JsonObject, tool: str | None, names: set[str]) -> Claim | set[str] | None:
     """What it claims, or the fields that are wrong, or None if it claims nothing of a build."""
-    has_a_verdict = line.get("outcome") in [*_VERDICTS]
+    # Without these fields nobody can say what it was, whatever its outcome is.
+    is_cut = LEFT_OUT in line
+    has_a_verdict = is_cut or line.get("outcome") in [*_VERDICTS]
     if not has_a_verdict or (tool and _is_of_another(line, tool, names)):
         return None
+    if is_cut:
+        return {LEFT_OUT}
     try:
         return Claim.model_validate_json(json.dumps(line))
     except ValidationError as err:
@@ -361,6 +363,10 @@ def _is_of_another(line: JsonObject, tool: str, names: set[str]) -> bool:
 
 def _unreadable(number: int, fields: set[str]) -> CallProof:
     why = "missing in the record, or not in its form"
+    if fields == {LEFT_OUT}:
+        why = (
+            "the broker left out what the tool said about its result: it did not fit in the record"
+        )
     checks = tuple(_unproven(name, why) for name in sorted(fields))
     return CallProof(line=number, verdict=Verdict.UNPROVEN, claim=None, checks=checks)
 

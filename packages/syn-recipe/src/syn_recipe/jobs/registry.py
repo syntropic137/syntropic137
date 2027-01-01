@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.broker import is_named_like_a_secret
 from syn_recipe.http_manifest import HttpContract, HttpOperation
-from syn_recipe.jobs.record_limits import LONGEST_CONTRACT, MOST_TEXT_BYTES
+from syn_recipe.jobs.record_line import MOST_TEXT_BYTES
 from syn_recipe.loader import RecipeError, Tool, load_tool, read_yaml
 from syn_recipe.manifest import Effects, Strict
 
@@ -191,9 +191,6 @@ def _grant(asked: Tool, known: Mapping[str, Registration], place: Path) -> Grant
     contract = tool.manifest.contract
     if contract is None or contract.id != wanted.id:
         msg = f"{tool.directory} is not {wanted.id}"
-        raise NotSettledError(msg)
-    if len(f"{contract.id}@{contract.version}") > LONGEST_CONTRACT:
-        msg = f"{tool.directory}: id and version of the contract are too long for the record"
         raise NotSettledError(msg)
     # Which release of the program stands behind a contract is the operator's business.
     same = wanted.model_copy(update={"implementation": contract.implementation})

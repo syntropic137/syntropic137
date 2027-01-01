@@ -98,6 +98,14 @@ second line of defence. It finds known values and usual patterns, not every secr
 Tool, contract version, operation, inputs, outcome, duration and job, as a Lane 2 observation. Both
 the dashboard and an eval scorecard read that record. Neither parses the agent's shell history.
 
+**Nothing that a tool says can keep a line from being written, or make one that is not read.** One
+function writes every line of `calls.jsonl`, and it and the proof of the builds share one limit
+(`jobs/record_line.py`). What a build tool says about its result (its job, its cost, the place) may
+have 2 KiB together, and no lists or objects. If it does not fit, the line has none of it, and
+`left_out` names the fields. A `pass` or `fail` is then `unknown`, for the agent too, because nobody
+could check it. Any other outcome stays. The proof calls each such build `UNPROVEN`. A `detail` of
+more than 2000 characters is cut in the middle, and says so: the reason for a failure is at its end.
+
 ### D6. The core names no tool
 
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
@@ -190,11 +198,10 @@ for an input, next to `path` and `json`.
   inputs from the moment the broker begins to send, also if that fails: something may have left, and
   whoever looks what became of it needs them. Before that it has only the tool and the operation, and
   an operation that the contract does not have is left out, because it is only the agent's text.
-- **A line of the record has a longest length**, so that whoever reads it can have a limit
-  (`jobs/record_limits.py`). One operation may take free text of 800,000 characters in all, eight
-  times the longest `max_length`. With more, the job is refused before it starts. Other inputs, with
-  all names, have 64 KiB as JSON. A call with more is `refused` and not sent. This is a limit of this
-  broker, not of the standard.
+- **All inputs have room on record** (D5), or the request is not sent. One operation may take free
+  text of 800,000 characters in all, eight times the longest `max_length`. With more, the job is
+  refused before it starts. The other inputs, with the names of all, have 64 KiB as JSON. A call with
+  more is `refused`. This is a limit of this broker, not of the standard.
 
 ### D9. A program can return pictures and video, and the client fetches them
 

@@ -390,9 +390,9 @@ def test_a_tool_without_a_binding_answers_and_proves_nothing(
 ) -> None:
     desks, real = [], Desk._write
 
-    def write(desk: Desk, asked: JsonObject, result: ToolResult, seconds: float) -> None:
+    def write(desk: Desk, asked: JsonObject, result: ToolResult, seconds: float) -> ToolResult:
         desks.append(desk)
-        real(desk, asked, result, seconds)
+        return real(desk, asked, result, seconds)
 
     monkeypatch.setattr(Desk, "_write", write)
     commits = _watch_commits(monkeypatch)

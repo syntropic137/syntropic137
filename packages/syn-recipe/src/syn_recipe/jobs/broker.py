@@ -28,7 +28,7 @@ from syn_recipe.http_inputs import HttpBoolean, HttpInteger
 from syn_recipe.http_manifest import HttpContract, HttpOperation
 from syn_recipe.jobs.files import Files, Returned
 from syn_recipe.jobs.http_call import CONNECTORS, Attempt, call_http
-from syn_recipe.jobs.record_limits import LONGEST_DETAIL
+from syn_recipe.jobs.record_line import encoded, shortened
 from syn_recipe.jobs.registry import BOUND
 from syn_recipe.manifest import ExitClass, Retry, ToolInput
 from syn_recipe.runtime.hook_dispatch import as_object, as_text, as_texts
@@ -45,8 +45,14 @@ if TYPE_CHECKING:
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
     from syn_recipe.tool_files import Outbox
 
-# What a build says about its own cost. For the record, not for the agent.
-_COST = ("build_secs", "crates_compiled")
+# What a build says about its result, by the name on record. Where the operator let it run and what
+# it cost is not for the agent.
+_TOLD = {
+    "build_job": "job_id",
+    "build_secs": "build_secs",
+    "crates_compiled": "crates_compiled",
+    "place": "place",
+}
 # An answer that is nested deeper than this is cut there.
 _DEEPEST = 32
 # And after so many values. The end of the job waits until an answer has been cleaned.
@@ -250,7 +256,8 @@ class Desk:
         )
         asked = self._kept(ask, is_accepted=not problem, is_sent=attempt.is_sent)
         try:
-            self._write(asked | _files_in(returned), result, time.monotonic() - attempt.started)
+            seconds = time.monotonic() - attempt.started
+            result = self._write(asked | _files_in(returned), result, seconds)
         except OSError as err:
             # A verdict that is not on record does not count.
             self._stop(err)
@@ -340,12 +347,13 @@ class Desk:
             if part:
                 why = "is a part of a path: it may not be . or .. or have a /, a \\ or a % in it"
                 return f"{part} {why}"
-            inputs, room = ask.values, operation.most_text_bytes
+            # Free text has a limit of its own. Its name counts here.
+            inputs = ask.values | dict.fromkeys(operation.free_texts, "")
         else:
-            inputs, room = {**dict(ask.inputs)}, 0
-        # The socket may take more than this for the sake of another tool, and JSON without escapes
-        # is shorter there than on record.
-        is_long = len(json.dumps(inputs)) > LONGEST_REQUEST + room
+            inputs = {**dict(ask.inputs)}
+        # The socket may take more than this for the sake of free text, and JSON without escapes is
+        # shorter there than on record.
+        is_long = len(json.dumps(inputs)) > LONGEST_REQUEST
         return f"{operation.name} does not accept that much" if is_long else ""
 
     def _longest_request(self) -> int:
@@ -444,10 +452,31 @@ class Desk:
             data |= _tests_in(result.data, builder.clean)
         return result.as_json() | {"detail": clean(result.detail, ()), "data": data}
 
-    def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> None:
+    def _write(self, asked: JsonObject, result: ToolResult, seconds: float) -> ToolResult:
+        """Every line of the record comes from here. Gives back what the call is now worth."""
         # Another kind of tool may use the same names for something else.
         is_build = asked.get("tool") in self.builders
-        said = result.data if is_build else {}
+        told = {name: result.data.get(key) if is_build else None for name, key in _TOLD.items()}
+        if not is_build:
+            del told["place"]
+        raw, is_whole = encoded(self._line(asked, result, seconds), told)
+        if not is_whole and result.outcome in (ExitClass.PASS, ExitClass.FAIL):
+            result = replace(
+                result,
+                outcome=ExitClass.UNKNOWN,
+                retry=Retry.INSPECT_FIRST,
+                detail="what the tool said about its result does not fit in the record",
+                # Without its PASS, which does not count.
+                data={"commit": result.data.get("commit")} if is_build else {},
+            )
+            raw, _ = encoded(self._line(asked, result, seconds), told)
+        with self._writing, self.record.open("ab") as record:
+            record.write(raw + b"\n")
+        return result
+
+    def _line(self, asked: JsonObject, result: ToolResult, seconds: float) -> JsonObject:
+        """What the broker itself knows of a call."""
+        is_build = asked.get("tool") in self.builders
         line: JsonObject = {
             "schema": "syn137.tool-call/v1",
             "job": self.job,
@@ -455,20 +484,16 @@ class Desk:
             "contract": result.contract,
             "outcome": result.outcome.value,
             # Why something is refused can name a file, and so say whatever the agent likes.
-            "detail": "" if result.outcome is ExitClass.REFUSED else result.detail[:LONGEST_DETAIL],
+            "detail": "" if result.outcome is ExitClass.REFUSED else shortened(result.detail),
             "seconds": round(seconds, 1),
-            "commit": said.get("commit"),
-            "build_job": said.get("job_id"),
+            # The one that was sent: a report about another one is no verdict.
+            "commit": result.data.get("commit") if is_build else None,
         }
-        line |= asked | {key: said.get(key) for key in _COST}
-        if is_build:
-            # Where the operator let it run. Also for the record alone.
-            line["place"] = said.get("place")
+        line |= asked
         grant = self.grants.get(as_text(asked.get("tool")))
         if grant and isinstance(grant.contract, HttpContract):
             line["status"] = result.status
-        with self._writing, self.record.open("a") as record:
-            record.write(json.dumps(line) + "\n")
+        return line
 
     @contextlib.contextmanager
     def open(self, place: int, python: str) -> Iterator[None]:

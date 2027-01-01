@@ -213,6 +213,11 @@ class HttpOperation(Strict):
         return self
 
     @property
+    def free_texts(self) -> frozenset[str]:
+        """The names of the inputs that take any text up to a length."""
+        return frozenset(name for name, kind in self.input.properties.items() if kind.most_bytes)
+
+    @property
     def most_text_bytes(self) -> int:
         """Of all its free text, however it is escaped."""
         return sum(kind.most_bytes for kind in self.input.properties.values())
