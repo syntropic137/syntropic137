@@ -155,8 +155,10 @@ if sys.argv[1] == "--version":
 if sys.argv[1:] == ["auth", "status"]:
     has_login = "CLAUDE_CODE_OAUTH_TOKEN" in os.environ
     kind = "oauth_token" if has_login else "none"
-    with open(os.environ["CONTROL"] + "/asked-in", "a") as asked:
-        print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
+    # A test can keep that directory from the agent, and so from this.
+    if "CONTROL" in os.environ:
+        with open(os.environ["CONTROL"] + "/asked-in", "a") as asked:
+            print(json.dumps([os.getcwd(), dict(os.environ)]), file=asked)
     print(json.dumps({"loggedIn": has_login, "authMethod": kind, "email": "someone"}))
     sys.exit()
 prompt = sys.argv[2]
