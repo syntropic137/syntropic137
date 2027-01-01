@@ -1953,6 +1953,18 @@ def test_a_submission_must_be_buildable_too(runner: Runner) -> None:
         replace(runner, recipe=load_recipe(runner.recipe.root)).reference(task)
 
 
+def test_an_operation_that_returns_files_stops_before_any_session(runner: Runner) -> None:
+    path = runner.recipe.root / "tools/build/tool.yaml"
+    contract = json.loads(json.dumps(CONTRACT))
+    contract["contract"]["operations"][0]["returns_files"] = True
+    path.write_text(yaml.safe_dump(contract))
+    pack = runner.pack
+    changed = replace(runner, recipe=load_recipe(runner.recipe.root))
+    with pytest.raises(UnusableTaskError, match="returns files, and only a job can take them"):
+        changed.run_trial(pack.tasks[0], pack.arms[0], 1)
+    assert not (runner.out / "trials").exists()
+
+
 def test_a_capped_session_without_a_list_price_is_no_result(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

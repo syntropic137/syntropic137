@@ -220,6 +220,9 @@ services:
       # overlay files (dev, selfhost, ondemand) using env_file or environment
     volumes:
       - session_inventory_data:/app/data/session-inventory
+      # The connectors that only a job's broker reaches (ADR-080 D9). Read-only: the
+      # socket can be used, not replaced. No other service may mount this volume.
+      - tool_broker_socket:/run/syn-tool-broker:ro
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -304,6 +307,8 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Envoy makes a socket in here for connectors with "access": "broker" (ADR-080 D9).
+      - tool_broker_socket:/run/syn-tool-broker
     networks:
       - default
       - agent-net
@@ -361,6 +366,8 @@ networks:
 
 volumes:
   session_inventory_data:
+  # Shared by envoy-proxy and api alone: whoever mounts it can use every broker connector.
+  tool_broker_socket:
 
 configs:
   # docker-socket-proxy policy (#1398, #1806). Generated, never edit by hand:

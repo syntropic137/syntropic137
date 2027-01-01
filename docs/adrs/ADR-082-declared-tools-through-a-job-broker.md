@@ -70,8 +70,9 @@ A registration can bind inputs. For a build tool the repository and commit are b
 commits the workspace on the job's own base, so an agent can neither build another repository nor
 claim a verdict for files it did not write. The client shows only the unbound inputs.
 
-A tool that does not work on the job's files is registered with no binding. Its contract may not use
-the names that a binding fills in, and its `pass` is no proof about the files.
+A tool that does not work on the job's files is registered with no binding. Its `pass` is no proof
+about the files. If it is a program, its contract may not use the names that a binding fills in. For a
+request over HTTP they are ordinary names (D7).
 
 Where the broker sees more than the agent, as in the platform's own container, it never reads the
 workspace in place. The agent could put a link where a directory was, and get the broker's files
@@ -97,12 +98,217 @@ second line of defence. It finds known values and usual patterns, not every secr
 Tool, contract version, operation, inputs, outcome, duration and job, as a Lane 2 observation. Both
 the dashboard and an eval scorecard read that record. Neither parses the agent's shell history.
 
+**Nothing that a tool says can keep a line from being written, or make one that is not read.** One
+function writes every line of `calls.jsonl`, and it and the proof of the builds share one limit
+(`jobs/record_line.py`). What a build tool says about its result (its job, its cost, the place) may
+have 2 KiB together, and no lists or objects. If it does not fit, the line has none of it, and
+`left_out` names the fields. A `pass` or `fail` is then `unknown`, for the agent too, because nobody
+could check it. Any other outcome stays. A `detail` of more than 2000 characters is cut in the
+middle, and says so: the reason for a failure is at its end. A refused call has no `detail` on record,
+because the agent could choose its text. A contract whose id and version have
+more than 200 characters together is refused before the job starts, by the same rule that the proof
+has for a record. So no other field can make a line too long. If one ever does, the writer leaves it
+out and names it in `left_out`, and the call keeps its outcome, for the agent and on record: a change
+that is known to be done stays known. A line with `left_out` is never evidence for a build. The proof
+calls it `UNPROVEN`, unless it is clearly about another tool than the one that `--tool` names.
+
 ### D6. The core names no tool
 
 Tools arrive as recipe data and operator registration. A fitness test fails if platform code names
 one. The first real registration is AweHelm's build service, in AweHelm's deployment.
 One module knows a particular service: `jobs/build_history.py` reads the history of the service
 behind the first tool, to check a job's record afterwards, and neither the broker nor a job uses it.
+
+### D7. A REST API is a tool without a program
+
+Added on 2026-12-31. A contract with `protocol: http` says which request each operation is. The
+broker sends it itself, so there is no wrapper program to write, install or trust:
+
+```yaml
+name: issues
+protocol: http
+contract:
+  id: example.issues
+  version: 1.0.0
+  implementation: { version: 2.3.0 }
+  credential: { ref: issues, delivery: proxy-injected }
+  timeout_s: 30
+  operations:
+    - name: comment
+      effects: mutating
+      http:
+        method: POST
+        path: /v1/issues/{id}/comments
+        json: { body: "{text}" }
+      input:
+        type: object
+        additionalProperties: false
+        required: [id, text]
+        properties:
+          id: { type: string, pattern: "[0-9]{1,9}" }
+          text: { type: string, max_length: 2000 }
+  statuses:
+    - { status: 201, class: pass, retry: never, meaning: Commented }
+    - { status: 404, class: fail, retry: after-change, meaning: No such issue }
+```
+
+`http` takes the place of `argv`, and `statuses` that of `exit_codes`. `query` is the third place
+for an input, next to `path` and `json`.
+
+- **The contract names no host.** `credential.ref` is the name of the connector in `tools.json`.
+  The operator decides there which service it is, and that it has `"access": "broker"` (ADR-080
+  D9). A contract cannot set a header either. A connector has a host and a port and no path of its
+  own, so a contract writes the whole path.
+- **An input fills one whole value**: a segment of the path, a value of the query or a value in
+  the JSON. It is always encoded, so it adds no parameter, no key and no second segment. In a path,
+  `.`, `..`, `/`, `\` and `%` are refused.
+- **An input has a type.** `string` with one of `pattern`, `enum` and `max_length`, `integer` with
+  `minimum` and `maximum`, or `boolean`. The broker converts nothing: the text `5` is no
+  integer, so an agent writes `page:=5` for a number and `page=5` for text. In the JSON an integer
+  and a boolean are what they are, not strings. `max_length` is for free text: it may have line feeds
+  and tabs, and goes only into the JSON. A leading `-` is allowed, since there is no command line.
+  An operation may also take nothing.
+- **What the contract does not list is no verdict.** Another status, or an answer that is not one
+  JSON value, is `unknown`, never `pass`. Only a listed 204 needs no body.
+  A timeout or a broken connection is `unknown` too, once the broker began to send: the service may
+  have acted, and the advice is to look first.
+- **An answer has to be whole.** It has a length that is reached, or chunks up to the empty line
+  after the last one. The broker checks that itself, because Python's client does not. Without
+  either nobody can know, so it is `unknown`. Envoy adds chunks to a body without a length. Two
+  limits: an old service that ends its answer by closing the connection looks whole to Envoy even
+  if it was cut off. And bytes after a 204 are seen only if they reach the broker within 0.2
+  seconds, but Envoy reads no body after a 204 and is not expected to pass them on.
+- **The answer is under `data.body`**, whatever JSON value it is. After a 204, `data` is empty.
+- **One request, once.** No redirect is followed and nothing is sent again. No cookie is kept and no
+  proxy variable is read. A compressed answer and one over 4 MiB are not accepted.
+- **One deadline for the whole call.** It begins when the broker takes the call, and waiting for
+  other calls to start counts. If it is over before the broker begins to send, the call is `refused`
+  with `retry: after-change`: nothing happened, the request is not wrong, and it can be asked again.
+  The call ends when the whole answer has arrived. A whole answer that arrived in time keeps its
+  class, even if the broker's own work on it afterwards is slow. Calling a change `unknown` that is
+  known to be done would lose the truth. An answer whose last byte comes too late is `unknown`.
+- **The contract says if a credential is added**, and the connector refuses if that is not so
+  (ADR-080 D9). Recipe and registry have to agree on the JSON too: `false` is not `0`, and `1` is
+  not `1.0`.
+- **`repo` and `sha` are names like any other here.** Only a program gets them from the broker.
+- **Reading is the default.** An operation with other effects than `read-only` needs a yes in the
+  registration: `allows: [read-only, mutating]`. Without it the operation is not offered, and is
+  refused if it is asked for. If nothing is left, the job is refused before it starts. `PUT`,
+  `PATCH` and `DELETE` cannot be declared `read-only`. The effects of a `POST` are what the contract
+  says, and the operator reads that before registering it.
+- **One file is one request.** Such a `tool.yaml` is read by YAML 1.2, as in the standard, so `on`
+  and `1:30` are text. A number that two readers of 1.2 may read differently is refused, such as
+  `012` or `0b11`, and so is a tag: write it in quotes, or as a plain number. The file of a program is read as before.
+- **It proves nothing about the files.** Only `binds: none` is allowed.
+- The answer passes `clean`, as that of every tool. `calls.jsonl` also has the `status`. It has the
+  inputs from the moment the broker begins to send, also if that fails: something may have left, and
+  whoever looks what became of it needs them. Before that it has only the tool and the operation, and
+  an operation that the contract does not have is left out, because it is only the agent's text.
+- **All inputs have room on record** (D5), or the request is not sent. One operation may take free
+  text of 800,000 characters in all, eight times the longest `max_length`. With more, the job is
+  refused before it starts. The other inputs, with the names of all, have 64 KiB as JSON. A call with
+  more is `refused`. This is a limit of this broker, not of the standard.
+
+### D9. A program can return pictures and video, and the client fetches them
+
+An agent that builds something visual has to see it. The danger is the way into the workspace: the
+broker runs beside the platform's secrets, and an agent can put a link where the broker would write.
+So **the broker never writes into a workspace**. The client asks for each file by its digest over the
+job's socket, and writes it as the agent's own user.
+
+**Who may.** The operation says `returns_files: true` in the contract, and the operator registers the
+tool with `may_return_files: true`. The default for both is no. If they disagree, the phase is refused
+at dispatch. The operator's word means that no picture or video of this tool can show a secret. `clean`
+cannot search a picture, so D4's second line of defence is missing here.
+
+**What the tool gets.** A new empty directory in the job's own directory, named in `APSS_TOOL_FILES`.
+An operation without files never has this variable, even if the broker has it. The name and the rules
+are those of APS-V1-0005, section 5.5. Some rules here are stricter, and the numbers are ours.
+
+**What the broker takes**, whatever the verdict is, because a picture of a failed check is useful:
+
+| Rule | Value |
+|---|---|
+| Kind | Regular files with one name, opened without following a link and checked when open. No subdirectories |
+| Name | `[a-z0-9][a-z0-9._-]{0,63}`, with the ending of its type |
+| Type, by the first bytes and by the name | PNG, JPEG, WebM, MP4. Nothing is decoded. SVG and HTML are left out, because they can carry a program |
+| One call | 20 files, 16 MiB each, 64 MiB together |
+| One job | 256 MiB of different content |
+
+If one file breaks a rule, none is returned. The verdict stays as it is. After a timeout, and after a
+tool that was stopped or killed, there are none either. A stdout that is not JSON costs the verdict
+but not the files. A build whose report is about another commit has no verdict, and its files are still
+returned. They prove nothing about the commit of the agent, and neither do any others.
+
+**The outcome** is a value of its own, `returned_files`, beside what the tool said. It is
+`{"files": [...]}`, possibly with no file, or `{"refused": "WHY"}`. An operation that returns files
+always has it, in the answer and in the call record, also if the call was refused before the tool ran.
+An unknown tool or operation has none. What the client could not fetch is no part of the outcome: it
+lists such files without a `path`, and says why in `files_error`.
+
+**Only a program returns files.** The answer of a tool with `protocol: http` (D7) is one JSON value.
+For such a tool `returns_files: true` is an error in the contract, as in the standard, and
+`may_return_files: true` is one in the registration.
+
+**Only a job takes files.** `syn-recipe call` and the eval runner have no place for them. They refuse
+such an operation, and do not run it and lose the files. The eval runner does so before any session.
+
+**A tool that has not really ended.** A process that goes on could change a file between the check and
+the delivery, and it can leave the group and the session of the tool. So a tool that may return files
+is started by a small program, the keeper (`runtime/tool_keeper.py`). On Linux the keeper adopts every
+orphan of the tool (`PR_SET_CHILD_SUBREAPER`). When the tool has ended, it kills what is left until it
+has no child any more. **Proof of this is only the keeper's own exit status, which the kernel gives the
+broker.** What comes through the pipe between them is no proof, because the tool could write there: it
+only tells the exit code and the time, and with anything unexpected in it there is no verdict. The
+broker waits until the keeper goes by itself. If it has to stop it, there are no files. **On any other
+system nobody can say this, so no files are returned there, and the outcome says why.** A tool that
+returns no files is started as before. The keeper also says when the tool ended.
+Only that counts for the timeout, and not when the broker came to look. The time runs from before the
+keeper starts, so what the keeper needs to start is part of it.
+
+**What may still run.** If the keeper itself had to be killed, or was killed by the tool, the broker
+kills the group of the tool. A process that left this group is then adopted by nobody who ends it, and
+goes on for as long as it likes, also after the job. The same is true where the keeper cannot adopt.
+The files of that call are refused. Such a process is the same user, so it could still write into the
+directory of the job, and spoil the files of another call. What it writes there is not given out: see
+below, what is checked is what is sent.
+
+**What is given out** is what was checked. The broker copies each file once, never more than one byte
+over the limit, and checks and names only the copy. Before it sends one, it copies it again to a file
+without a name, and compares the digest of that. If the kept file has changed, the request is refused.
+
+**A disk that fills up before the check.** The broker looks at the directory twice a second while the
+tool runs. At 128 MiB or 1000 entries it stops the tool, and the outcome is `unknown`. This does not
+cover what a tool writes elsewhere, or a file that it deleted and still writes to. A directory of a
+call that cannot be deleted afterwards does not count for the limit of the job either.
+
+**Record.** The files stay in the job's directory as `files/<sha256>`. The result and the call record
+have the same outcome, with `name`, `type`, `size` and `sha256` of each file. So a reviewer sees what
+the agent was offered.
+
+**The socket.** The broker answers only for digests that a recorded call of this job returned. Any
+other request for a file is `refused` and counted. A file is sent in parts, and 30 seconds is the
+limit for all of them, so a client that reads slowly cannot hold up the end of the job.
+
+**What stays open to attack.** The tool runs as the same user as the broker. The rules above hold
+against a tool that leaves something running, and against the code of an agent that it runs. They do
+not hold against a program that attacks the broker itself, for example as a debugger, or that lets a
+service outside of the job, such as a container engine, write for it. Such a tool must not be registered
+with files.
+
+**A program beside the connectors' socket.** In a container that mounts that socket (ADR-080 D9),
+every program tool can open it, with files or without. So can the code of a repository that it runs.
+It can then use every connector for brokers, past `allows` and without a line in the record. No code
+prevents this today. So in such a container register only programs that run no code of a repository.
+A tool that renders what an agent wrote has to do that remotely.
+
+**A file tool can hold up a request.** While its keeper starts it holds the door of the job, and the
+deadline of an http call that waits there goes on, so that call can be `refused` without being sent.
+
+A picture can contain text that tries to steer whoever looks at it. The
+agent gains nothing, because its own code made the picture. For a judge it is untrusted material, like
+the diff. Whoever opens a video uses a decoder on bytes that an agent's code made. A page that shows
+these files has to send them with a fixed type and `nosniff`, and never from the platform's own origin.
 
 ## The first tool: a build service and its cache
 
@@ -162,8 +368,10 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 - `evals/broker.py` splits in two: a general broker, and the build-specific part that makes a commit
   and checks a build report.
 - Command-line tools need a registration of their own, next to `tools.json`.
-- ADR-080 lets any workspace in a deployment use any connector. It needs a second kind that only the
-  broker can reach, for example on a listener that is not on the workspace network.
+- ADR-080 let any workspace in a deployment use any connector. It has a second kind now that only the
+  broker can reach (ADR-080 D9).
+- An API that answers in another format than JSON, or needs two requests for one operation, still
+  needs a program.
 - Adding a tool needs an operator, not only a recipe. That is the price of running it outside the
   sandbox.
 - A Unix socket cannot be bind-mounted into a container from macOS through Docker Desktop. Linux
@@ -172,7 +380,8 @@ the same operations over MCP stdio to a harness that prefers it; the checks do n
 ## Order of work
 
 Built so far, in `syn_recipe.jobs`: the general broker (1), registration with digests and refusal
-before the start (2, without the connectors), and the call record (4, without the scorecard). A
+before the start (2, with connectors for tools that speak HTTP, D7), the call record (4, without the
+scorecard), and files from a tool (D9). The eval runner refuses an operation that returns files. A
 registration says `binds: workspace-commit` or `binds: none`. The eval runner shares the socket, the commit and the check
 of a verdict, and still has its own protocol. `syn_recipe.jobs.live` serves a job whose agent runs
 in a container of the platform, and a workflow phase starts one by naming a recipe (`recipe: NAME`).
@@ -188,5 +397,15 @@ not applied there yet: those stay what the phase says.
 
 ## Open
 
+- Whether an operator should have to allow effects other than `read-only` (D7) is a provisional yes.
+  A tool that is a program has no such rule yet.
+- A service that repeats its own credential in an answer would show it to the agent and put it in
+  the job's files. The broker does not know the credential, so `clean` finds it only by its form.
+- A connector of the class `tailscale_http` sends plain HTTP inside the private network. The standard
+  asks for https on every hop but the one to the proxy.
 - Whether provider logins (Codex, Antigravity) can use the same connector path, so that an agent
   never holds its own plan's token. It depends on each CLI accepting a proxy, which is not probed.
+- D9 is built, and a security review of it is still to come. It has to settle three things: whether a
+  client that fetches is acceptable as the only way in, whether the types and limits are right, and
+  whether the operator's word is enough. A contract with `delivery: proxy-injected` may return files
+  today, if the operator says so.

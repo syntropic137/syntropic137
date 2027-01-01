@@ -244,6 +244,39 @@ def test_a_build_that_ran_is_proven(service: Service, checker: Checker) -> None:
     ]
 
 
+PICTURE: JsonObject = {"name": "a.png", "type": "image/png", "size": 9, "sha256": "ab" * 32}
+
+
+@pytest.mark.parametrize(
+    "returned", [{"files": []}, {"files": [PICTURE]}, {"refused": "a.png is not a PNG"}], ids=str
+)
+def test_files_of_a_build_do_not_hinder_its_proof(
+    service: Service, checker: Checker, returned: JsonObject
+) -> None:
+    service.knows(tested())
+    code, out = checker.on(call(returned_files=returned))
+    # Nobody confirms them, so nothing is said about them.
+    assert (code, "a.png" in out, "returned_files" in out) == (0, False, False)
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        *(None, True, [], {}, {"files": None}, {"refused": None}, {"refused": ""}),
+        {"files": [], "refused": "x"},
+        {"files": [PICTURE | {"name": "../a"}]},
+        *({"files": [PICTURE | {"size": size}]} for size in (None, True, "9", 9.0, -1)),
+    ],
+    ids=str,
+)
+def test_files_in_another_form_are_not_of_the_broker(
+    service: Service, checker: Checker, returned: JsonObject
+) -> None:
+    service.knows(tested())
+    code, out = checker.on(call(returned_files=returned))
+    assert (code, bad_fields(out)) == (3, {"returned_files": "UNPROVEN"})
+
+
 @pytest.mark.parametrize(
     "times",
     [

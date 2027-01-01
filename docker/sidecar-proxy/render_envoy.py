@@ -27,8 +27,11 @@ for _candidate in (_HERE, _HERE.parent):
         break
 
 from syn_tools_schema import (  # noqa: E402
+    BROKER_LISTENER,
     DEFAULT_TOOLS_JSON_PATH,
+    DELIVERY_HEADER,
     GENERATION_HEADER,
+    LISTENER_HEADER,
     ToolConfig,
     ToolsManifest,
     ToolsSchemaError,
@@ -45,6 +48,12 @@ logger = logging.getLogger("render_envoy")
 DEFAULT_BASE_CONFIG_PATH = Path("/etc/envoy/envoy.base.json")
 DEFAULT_OUTPUT_CONFIG_PATH = Path("/var/lib/syn-envoy-runtime/envoy.json")
 CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
+# In a volume that only envoy-proxy and api mount (docker-compose.yaml). The broker of a
+# job has the same path in syn_recipe.jobs.http_call.
+BROKER_SOCKET_PATH = "/run/syn-tool-broker/broker.sock"
+# api runs as another user, and connecting takes write permission. Who may connect is
+# decided by who mounts the volume.
+BROKER_SOCKET_MODE = 0o666
 
 _EXT_AUTHZ_DISABLED: dict[str, JsonValue] = {
     "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
@@ -57,6 +66,20 @@ _STRIPPED_CLIENT_HEADERS: tuple[str, ...] = (
     "x-api-key",
     "cookie",
 )
+
+
+# On what Envoy answers itself on the broker's listener. Without it, "path not allowed" (404)
+# would look like the service's own "no such thing", which a contract can call a verdict.
+REFUSED_HEADER = "x-syn-tools-refused"
+_REFUSAL_MARK: dict[str, JsonValue] = {
+    "header": {"key": REFUSED_HEADER, "value": "1"},
+    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+}
+# The same for what Envoy answers because of one of these: token-injector refused or cannot be
+# asked (UAEX), the local rate limit (RL), no route (NR), no healthy upstream (UH), no connection
+# to it (UF). In none of these cases did the service see the request. A timeout is not in the
+# list: then it may have.
+_REFUSAL_FLAGS: tuple[str, ...] = ("UAEX", "RL", "NR", "UH", "UF")
 
 
 def _path_match_fields(path: str) -> dict[str, JsonValue]:
@@ -257,7 +280,7 @@ def _require_list(value: JsonValue, label: str) -> list[JsonValue]:
     return value
 
 
-def _locate_http_proxy_hcm(config: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def _locate_http_proxy(config: dict[str, JsonValue]) -> dict[str, JsonValue]:
     static_resources = _require_dict(config.get("static_resources"), "static_resources")
     listeners = _require_list(static_resources.get("listeners"), "static_resources.listeners")
     http_proxy = next(
@@ -266,6 +289,14 @@ def _locate_http_proxy_hcm(config: dict[str, JsonValue]) -> dict[str, JsonValue]
     )
     if http_proxy is None:
         raise ToolsSchemaError("envoy.base.json missing http_proxy listener")
+    return http_proxy
+
+
+def _locate_http_proxy_hcm(config: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return _hcm_of(_locate_http_proxy(config))
+
+
+def _hcm_of(http_proxy: dict[str, JsonValue]) -> dict[str, JsonValue]:
     chains = _require_list(http_proxy.get("filter_chains"), "http_proxy.filter_chains")
     if not chains:
         raise ToolsSchemaError("envoy.base.json http_proxy has empty filter_chains")
@@ -277,19 +308,19 @@ def _locate_http_proxy_hcm(config: dict[str, JsonValue]) -> dict[str, JsonValue]
     return _require_dict(first_filter.get("typed_config"), "http_proxy.typed_config")
 
 
-def _locate_ext_authz_response_patterns(hcm: dict[str, JsonValue]) -> list[JsonValue]:
+def _locate_filter_config(hcm: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     http_filters = _require_list(hcm.get("http_filters"), "http_filters")
-    ext_filter = next(
-        (
-            filt
-            for filt in http_filters
-            if isinstance(filt, dict) and filt.get("name") == "envoy.filters.http.ext_authz"
-        ),
+    found = next(
+        (filt for filt in http_filters if isinstance(filt, dict) and filt.get("name") == name),
         None,
     )
-    if ext_filter is None:
-        raise ToolsSchemaError("envoy.base.json missing envoy.filters.http.ext_authz filter")
-    typed_config = _require_dict(ext_filter.get("typed_config"), "ext_authz.typed_config")
+    if found is None:
+        raise ToolsSchemaError(f"envoy.base.json missing {name} filter")
+    return _require_dict(found.get("typed_config"), f"{name}.typed_config")
+
+
+def _locate_ext_authz_response_patterns(hcm: dict[str, JsonValue]) -> list[JsonValue]:
+    typed_config = _locate_filter_config(hcm, "envoy.filters.http.ext_authz")
     http_service = _require_dict(typed_config.get("http_service"), "ext_authz.http_service")
     auth_resp = _require_dict(
         http_service.get("authorization_response"), "ext_authz.authorization_response"
@@ -315,6 +346,81 @@ def _extend_ext_authz_allowed_headers(
         if header_name not in existing:
             patterns.append({"exact": header_name})
             existing.add(header_name)
+
+
+def _request_mutations(hcm: dict[str, JsonValue]) -> list[JsonValue]:
+    """What a listener changes on every request, before token-injector is asked."""
+    config = _locate_filter_config(hcm, "envoy.filters.http.header_mutation")
+    mutations = _require_dict(config.get("mutations"), "header_mutation.mutations")
+    return _require_list(mutations.get("request_mutations"), "request_mutations")
+
+
+def _believe_the_broker(hcm: dict[str, JsonValue]) -> None:
+    """The other listener removes ``DELIVERY_HEADER``. Here the injector gets it."""
+    mutations = _request_mutations(hcm)
+    mutations[:] = [item for item in mutations if item != {"remove": DELIVERY_HEADER}]
+
+
+def _name_listener(hcm: dict[str, JsonValue], name: str) -> None:
+    """Make this listener overwrite ``LISTENER_HEADER`` with ``name`` on every request."""
+    for mutation in _request_mutations(hcm):
+        append = mutation.get("append") if isinstance(mutation, dict) else None
+        header = append.get("header") if isinstance(append, dict) else None
+        if isinstance(header, dict) and header.get("key") == LISTENER_HEADER:
+            header["value"] = name
+            return
+    raise ToolsSchemaError(f"envoy.base.json does not overwrite {LISTENER_HEADER}")
+
+
+def _for_the_broker(virtual_host: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """The same routes, for the listener of the broker."""
+    for item in _require_list(virtual_host.get("routes"), "routes"):
+        route = _require_dict(item, "route")
+        per_filter = _require_dict(route.get("typed_per_filter_config"), "typed_per_filter_config")
+        if "direct_response" in route:
+            route["response_headers_to_add"] = [copy.deepcopy(_REFUSAL_MARK)]
+        else:
+            # Also a tool without a credential is checked by token-injector here, so that one
+            # wrong route is not enough to reach it from a workspace.
+            per_filter.pop("envoy.filters.http.ext_authz", None)
+            # Only Envoy may say this. Not for the whole listener: that would come after the
+            # mark of a direct response, and take it off again.
+            route["response_headers_to_remove"] = [REFUSED_HEADER]
+    return virtual_host
+
+
+def _build_broker_listener(
+    http_proxy: dict[str, JsonValue],
+    tools: list[ToolConfig],
+    blocked: JsonValue,
+    generation_sha256: str,
+) -> dict[str, JsonValue]:
+    """A copy of the workspaces' listener, so that no hardening of it can be forgotten here.
+
+    It listens on a Unix socket, has the broker's tools and nothing else, and names itself.
+    """
+    listener = copy.deepcopy(http_proxy)
+    listener["name"] = "tools_broker"
+    listener["address"] = {"pipe": {"path": BROKER_SOCKET_PATH, "mode": BROKER_SOCKET_MODE}}
+    hcm = _hcm_of(listener)
+    hcm["stat_prefix"] = "tools_broker"
+    _name_listener(hcm, BROKER_LISTENER)
+    _believe_the_broker(hcm)
+    hcm["local_reply_config"] = {
+        "mappers": [
+            {
+                "filter": {"response_flag_filter": {"flags": list(_REFUSAL_FLAGS)}},
+                "headers_to_add": [copy.deepcopy(_REFUSAL_MARK)],
+            }
+        ]
+    }
+    route_config = _require_dict(hcm.get("route_config"), "route_config")
+    route_config["name"] = "tools_broker"
+    route_config.pop("response_headers_to_remove", None)
+    hosts = [_build_tool_virtual_host(tool, generation_sha256) for tool in tools]
+    hosts.append(_require_dict(copy.deepcopy(blocked), "blocked"))
+    route_config["virtual_hosts"] = [_for_the_broker(host) for host in hosts]
+    return listener
 
 
 def _validate_manifest_dns(
@@ -359,14 +465,24 @@ def render_envoy_config(
     static_resources = _require_dict(rendered.get("static_resources"), "static_resources")
     clusters = _require_list(static_resources.get("clusters"), "clusters")
 
+    # A tool is on one listener only. On the other its name is unknown, and so blocked.
+    workspace_tools = [tool for tool in manifest.tools if tool.access != "broker"]
+    broker_tools = [tool for tool in manifest.tools if tool.access == "broker"]
+    blocked = virtual_hosts[blocked_idx]
     tool_vhosts: list[JsonValue] = [
-        _build_tool_virtual_host(tool, manifest.generation_sha256) for tool in manifest.tools
+        _build_tool_virtual_host(tool, manifest.generation_sha256) for tool in workspace_tools
     ]
     tool_clusters: list[JsonValue] = [_build_tool_cluster(tool) for tool in manifest.tools]
 
     virtual_hosts[blocked_idx:blocked_idx] = tool_vhosts
     clusters.extend(tool_clusters)
     _extend_ext_authz_allowed_headers(hcm, manifest.custom_auth_headers())
+    if broker_tools:
+        listeners = _require_list(static_resources.get("listeners"), "static_resources.listeners")
+        http_proxy = _locate_http_proxy(rendered)
+        listeners.append(
+            _build_broker_listener(http_proxy, broker_tools, blocked, manifest.generation_sha256)
+        )
     return rendered
 
 

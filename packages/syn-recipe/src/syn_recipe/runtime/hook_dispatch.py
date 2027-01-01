@@ -122,7 +122,7 @@ def _no_constant(name: str) -> JsonValue:
     raise ValueError(f"{name} is not JSON")
 
 
-def parse_object(raw: bytes, what: str) -> JsonObject:
+def parse_json(raw: bytes, what: str) -> JsonValue:
     """Strict: Python alone would keep the last of two keys, and accept NaN and bad UTF-8."""
     try:
         value: JsonValue = json.loads(
@@ -130,6 +130,11 @@ def parse_object(raw: bytes, what: str) -> JsonObject:
         )
     except (ValueError, RecursionError) as err:
         raise HookFailure(f"{what} is not valid JSON") from err
+    return value
+
+
+def parse_object(raw: bytes, what: str) -> JsonObject:
+    value = parse_json(raw, what)
     if not isinstance(value, dict):
         raise HookFailure(f"{what} is not a JSON object")
     return value

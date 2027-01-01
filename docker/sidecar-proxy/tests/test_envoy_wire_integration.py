@@ -35,6 +35,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
@@ -42,11 +43,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
+from syn_recipe.http_manifest import HttpContract
+from syn_recipe.jobs.http_call import Attempt, call_http
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -113,10 +119,23 @@ class Handler(BaseHTTPRequestHandler):
                 REQUEST_LOG.append(entry)
             payload = json.dumps(entry).encode()
 
-        self.send_response(200)
+        # The last part of the path can ask for another way to end the answer.
+        ends = self.path.rsplit("/", 1)[-1]
+        self.send_response(204 if ends == "no-content" else 200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
+        if ends == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+            half = len(payload) // 2
+            parts = [payload[:half], payload[half:], b""]
+            payload = b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in parts)
+        elif ends == "no-content":
+            payload = b""
+        # Without a length, the end of the connection is the end of the body.
+        elif ends != "no-length":
+            self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
+        # Only Envoy may say this, so it has to be gone from every answer.
+        self.send_header("X-Syn-Tools-Refused", "1")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -469,6 +488,24 @@ def wire_stack(built_images: tuple[str, str]) -> Iterator[dict[str, object]]:
                     "timeout_seconds": 2,
                     "auth": {"type": "bearer", "secret_file": "build-service"},
                 },
+                {
+                    "name": "job-only",
+                    "upstream": {"class": "tailscale_http", "url": f"http://{upstream_ip}:7878"},
+                    "allowed_paths": ["/v1/jobs"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 10,
+                    "auth": {"type": "bearer", "secret_file": "build-service"},
+                    "access": "broker",
+                },
+                {
+                    "name": "job-without-secret",
+                    "upstream": {"class": "tailscale_http", "url": f"http://{upstream_ip}:7878"},
+                    "allowed_paths": ["/v1/jobs"],
+                    "allowed_methods": ["GET"],
+                    "timeout_seconds": 10,
+                    "auth": {"type": "bearer", "secret_file": "not-there"},
+                    "access": "broker",
+                },
             ],
         }
         (tools_dir / "tools.json").write_text(json.dumps(tools_payload), encoding="utf-8")
@@ -717,6 +754,228 @@ def test_agent_curl_proxy_invocation_and_header_hygiene(wire_stack: dict[str, ob
     assert "cookie" not in headers
     assert "x-syn-tools-generation" not in headers
     assert "x-forwarded-host" not in headers
+
+
+def _over_the_brokers_socket(
+    wire_stack: dict[str, object],
+    url: str,
+    *more: str,
+    delivery: tuple[str, ...] = ("proxy-injected",),
+) -> tuple[int, dict[str, str], str]:
+    """As the user that the api runs as, who does not own the socket."""
+    more += tuple(part for said in delivery for part in ("-H", f"X-Syn-Tools-Delivery: {said}"))
+    ran = _docker(
+        *("exec", "--user", "1000:1000", str(wire_stack["envoy_ctr"]), "curl", "-sS", "-i"),
+        *("--max-time", "15", "--unix-socket", "/run/syn-tool-broker/broker.sock", *more, url),
+    )
+    # Text mode has made \n of every \r\n.
+    head, _, body = ran.stdout.partition("\n\n")
+    first, *lines = head.split("\n")
+    headers = dict(line.lower().split(": ", 1) for line in lines if ": " in line)
+    return int(first.split(" ")[1]), headers, body
+
+
+def test_a_brokers_tool_is_only_on_its_socket(wire_stack: dict[str, object]) -> None:
+    """ADR-080 D9: not on the workspaces' port, whatever a workspace says about itself."""
+    status, headers, body = _over_the_brokers_socket(
+        wire_stack,
+        "http://job-only.tool.syn/v1/jobs/a%20b?q=c%2Fd",
+        *("-H", "X-Syn-Tools-Listener: workspace"),
+    )
+    assert (status, "x-syn-tools-refused" in headers) == (200, False)
+    echo = json.loads(body)
+    assert echo["path"] == "/v1/jobs/a%20b?q=c%2Fd"
+    assert echo["headers"]["authorization"] == [f"Bearer {_TOOL_SECRET}"]
+    assert not [name for name in echo["headers"] if name.startswith("x-syn-")]
+
+    port = int(str(wire_stack["envoy_proxy_port"]))
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    for listener in ("", "X-Syn-Tools-Listener: broker\r\n"):
+        request = f"GET /v1/jobs HTTP/1.1\r\nHost: job-only.tool.syn\r\n{listener}"
+        status, _, reply = _raw_http(port, f"{request}Connection: close\r\n\r\n".encode())
+        assert (status, _TOOL_SECRET.encode() in reply) == (403, False)
+    assert _upstream_request_count(upstream) == before
+
+
+@pytest.mark.parametrize("delivery", [(), ("none",), ("proxy-injected", "proxy-injected")])
+def test_a_contract_that_does_not_fit_the_connector_is_refused(
+    wire_stack: dict[str, object], delivery: tuple[str, ...]
+) -> None:
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    status, headers, _ = _over_the_brokers_socket(
+        wire_stack, "http://job-only.tool.syn/v1/jobs", delivery=delivery
+    )
+    assert (status, headers.get("x-syn-tools-refused")) == (403, "1")
+    assert _upstream_request_count(upstream) == before
+
+
+def test_an_answer_without_a_length_gets_an_end(wire_stack: dict[str, object]) -> None:
+    """The broker accepts only an answer that says where it ends (ADR-082 D7)."""
+    url = "http://job-only.tool.syn/v1/jobs/no-length"
+    status, headers, body = _over_the_brokers_socket(wire_stack, url)
+    assert (status, headers.get("transfer-encoding")) == (200, "chunked")
+    assert json.loads(body)["path"] == "/v1/jobs/no-length"
+
+
+# Runs beside Envoy, and changes no byte. A socket in a container cannot be opened from outside on
+# every machine that these tests run on.
+_RELAY = """
+import os, socket, threading
+envoy = socket.socket(socket.AF_UNIX)
+envoy.connect("/run/syn-tool-broker/broker.sock")
+def up():
+    while data := os.read(0, 65536):
+        envoy.sendall(data)
+threading.Thread(target=up, daemon=True).start()
+with os.fdopen(1, "wb", buffering=0) as out:
+    while data := envoy.recv(65536):
+        while data:
+            data = data[out.write(data):]
+"""
+
+
+# For the relay to end after the broker has its answer.
+_RELAY_LIMIT_S = 15.0
+
+
+class _Relay(threading.Thread):
+    """Takes one connection to ``command``, and keeps what comes back as it is."""
+
+    def __init__(self, server: socket.socket, command: list[str]) -> None:
+        super().__init__(daemon=True)
+        self._server, self._command = server, command
+        self._process: subprocess.Popen[bytes] | None = None
+        self._status: int | None = None
+        self._problem: Exception | None = None
+        self.raw = bytearray()
+
+    def run(self) -> None:
+        try:
+            self._pass_on()
+        except Exception as err:  # A thread would only print it.
+            self._problem = err
+
+    def _pass_on(self) -> None:
+        here, _ = self._server.accept()
+        with here, subprocess.Popen(self._command, stdin=here, stdout=subprocess.PIPE) as process:
+            self._process = process
+            assert process.stdout is not None
+            while data := os.read(process.stdout.fileno(), 65536):
+                self.raw += data
+                here.sendall(data)
+            self._status = process.wait()
+
+    def finish(self) -> tuple[bool, int | None, Exception | None]:
+        """If it ended in time, its exit status, and what went wrong here."""
+        self.join(_RELAY_LIMIT_S)
+        is_over = not self.is_alive()
+        if not is_over and self._process is not None:
+            self._process.kill()
+            self.join(_RELAY_LIMIT_S)
+        return is_over, self._status, self._problem
+
+
+@pytest.mark.parametrize(
+    ("ends", "head", "last"),
+    [
+        ("length", b"\r\ncontent-length: ", b"}"),
+        ("chunked", b"\r\ntransfer-encoding: chunked\r\n", b"}\r\n0\r\n\r\n"),
+        ("no-length", b"\r\ntransfer-encoding: chunked\r\n", b"}\r\n0\r\n\r\n"),
+        ("no-content", b" 204 no content\r\n", b"\r\n\r\n"),
+    ],
+)
+def test_the_broker_itself_reads_what_envoy_sends(
+    wire_stack: dict[str, object], ends: str, head: bytes, last: bytes
+) -> None:
+    """With the code that a job uses. curl hides where an answer ends (ADR-082 D7)."""
+    passes = {"class": "pass", "retry": "never"}
+    contract = HttpContract.model_validate(
+        {
+            "id": "example.jobs",
+            "version": "1.0.0",
+            "implementation": {"version": "1.0.0"},
+            "credential": {"ref": "job-only", "delivery": "proxy-injected"},
+            "timeout_s": 30,
+            "operations": [
+                {
+                    "name": "show",
+                    "effects": "read-only",
+                    "http": {"method": "GET", "path": "/v1/jobs/{ends}"},
+                    "input": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["ends"],
+                        "properties": {"ends": {"type": "string", "pattern": "[a-z-]+"}},
+                    },
+                }
+            ],
+            "statuses": [{"status": 200, **passes}, {"status": 204, **passes}],
+        }
+    )
+    # As the user that the api runs as, who does not own the socket.
+    command = ["docker", "exec", "-i", "--user", "1000:1000", str(wire_stack["envoy_ctr"])]
+    command += ["python3", "-c", _RELAY]
+    # Not in tmp_path: the path of a socket has room for about 100 bytes.
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as root,
+        socket.socket(socket.AF_UNIX) as server,
+    ):
+        place = Path(root) / "s"
+        server.bind(str(place))
+        server.listen()
+        relay = _Relay(server, command)
+        relay.start()
+        attempt = Attempt(time.monotonic())
+        result = call_http(contract, "show", {"ends": ends}, place, nullcontext, attempt)
+        ended = relay.finish()
+    # Before anything else: what came through a broken relay shows nothing.
+    assert ended == (True, 0, None), result
+    raw = bytes(relay.raw)
+    assert (result.outcome.value, result.retry.value) == ("pass", "never"), (result, raw)
+    # Else this would not show what it is meant to show.
+    assert head in raw.partition(b"\r\n\r\n")[0].lower() + b"\r\n"
+    assert raw.endswith(last)
+    if ends == "no-content":
+        assert result.data == {}
+        return
+    body = result.data["body"]
+    assert isinstance(body, dict)
+    assert body["path"] == f"/v1/jobs/{ends}"
+
+
+def test_no_service_can_say_that_envoy_refused(wire_stack: dict[str, object]) -> None:
+    """The service of these tests says so in every answer."""
+    status, headers, _ = _over_the_brokers_socket(wire_stack, "http://job-only.tool.syn/v1/jobs")
+    assert (status, "x-syn-tools-refused" in headers) == (200, False)
+    port = int(str(wire_stack["envoy_proxy_port"]))
+    request = (
+        "GET /v1/health HTTP/1.1\r\nHost: build-service.tool.syn\r\n"
+        "X-Syn-Tools-Delivery: none\r\nConnection: close\r\n\r\n"
+    )
+    status, headers, reply = _raw_http(port, request.encode())
+    assert (status, "x-syn-tools-refused" in {name.lower() for name in headers}) == (200, False)
+    assert b"x-syn-tools-delivery" not in reply.lower()
+
+
+def test_the_brokers_socket_has_nothing_else_and_marks_its_refusals(
+    wire_stack: dict[str, object],
+) -> None:
+    """The broker takes no answer of Envoy itself for a word of the service."""
+    upstream = int(str(wire_stack["upstream_host_port"]))
+    before = _upstream_request_count(upstream)
+    for url, method, expected in (
+        ("http://build-service.tool.syn/v1/health", "GET", 403),
+        ("http://envoy-proxy:8081/v1/messages", "GET", 403),
+        ("http://job-only.tool.syn/v2", "GET", 404),
+        ("http://job-only.tool.syn/v1/jobs", "DELETE", 405),
+        # Envoy has a route for it, and token-injector has no credential.
+        ("http://job-without-secret.tool.syn/v1/jobs", "GET", 403),
+    ):
+        status, headers, _ = _over_the_brokers_socket(wire_stack, url, "-X", method)
+        assert (status, headers.get("x-syn-tools-refused")) == (expected, "1"), url
+    assert _upstream_request_count(upstream) == before
 
 
 def test_bidirectional_x_forwarded_host_spoofing_is_blocked(wire_stack: dict[str, object]) -> None:

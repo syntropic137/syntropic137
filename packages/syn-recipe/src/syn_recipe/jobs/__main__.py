@@ -12,9 +12,12 @@ from pathlib import Path
 from syn_recipe.bundle import tree_digest
 from syn_recipe.evals.sandbox import python
 from syn_recipe.evals.trees import GitError
+from syn_recipe.http_manifest import HttpContract
+from syn_recipe.jobs.http_call import CONNECTORS
 from syn_recipe.jobs.registry import file_digest
 from syn_recipe.jobs.run import Order, run
 from syn_recipe.loader import RecipeError, load_recipe, load_tool
+from syn_recipe.manifest import Effects
 
 EXIT_REFUSED = 2
 EXIT_UNPROVEN = 3
@@ -30,8 +33,20 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument(
         "--binds",
         choices=("workspace-commit", "none"),
-        default="workspace-commit",
-        help="workspace-commit: it builds the job's files; none: it only answers",
+        help="workspace-commit: it builds the job's files, the default for a program; none: it "
+        "only answers, the default for protocol: http",
+    )
+    add.add_argument(
+        "--allow",
+        action="append",
+        type=Effects,
+        choices=list(Effects),
+        help="only for protocol: http: effects that its operations may have (default: read-only)",
+    )
+    add.add_argument(
+        "--may-return-files",
+        action="store_true",
+        help="you state that no picture or video of this tool can show a secret",
     )
     start = sub.add_parser("run", help="run a command with the tools of a recipe's agent")
     start.add_argument("recipe", type=Path)
@@ -45,15 +60,33 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--client-python", default=python(), help="Python 3.11 or newer, where the command sees it"
     )
+    start.add_argument(
+        "--connectors",
+        type=Path,
+        default=CONNECTORS,
+        help="for tools with protocol: http, the socket of the connectors that only a broker reaches",
+    )
     start.add_argument("command", nargs="+", help="after --")
     return parser
 
 
+def _check_options(args: argparse.Namespace, *, is_http: bool) -> None:
+    if args.allow and not is_http:
+        msg = "--allow is only for a tool with protocol: http"
+        raise RecipeError(msg)
+    if args.may_return_files and is_http:
+        msg = "--may-return-files is not for a tool with protocol: http"
+        raise RecipeError(msg)
+
+
 def _register(args: argparse.Namespace) -> int:
     tool = load_tool(args.directory.resolve())
-    if tool.manifest.contract is None:
+    contract = tool.manifest.contract
+    if contract is None:
         msg = f"{tool.directory} has no contract"
         raise RecipeError(msg)
+    is_http = isinstance(contract, HttpContract)
+    _check_options(args, is_http=is_http)
     programs = {name: shutil.which(name) for name in args.program}
     if missing := [name for name, found in programs.items() if not found]:
         msg = f"{missing[0]} is not on PATH"
@@ -62,11 +95,15 @@ def _register(args: argparse.Namespace) -> int:
         "directory": str(tool.directory),
         "digest": tree_digest(tool.directory),
         "programs": {name: file_digest(Path(str(found))) for name, found in programs.items()},
-        "binds": args.binds,
+        "binds": args.binds or ("none" if is_http else "workspace-commit"),
         "env": args.env,
     }
+    if is_http:
+        entry["allows"] = args.allow or [Effects.READ_ONLY]
+    if args.may_return_files:
+        entry["may_return_files"] = True
     # JSON is YAML too, so this can be the whole registry or a part of one.
-    tools = {tool.manifest.contract.id: entry}
+    tools = {contract.id: entry}
     print(json.dumps({"schema": "syn137.tool-registry/v1", "tools": tools}, indent=2))
     return 0
 
@@ -83,6 +120,7 @@ def _run(args: argparse.Namespace) -> int:
         command=tuple(args.command),
         wall_limit_s=args.wall_limit_s,
         client_python=args.client_python,
+        connectors=args.connectors,
     )
     done = run(order)
     print(json.dumps(done, indent=2))

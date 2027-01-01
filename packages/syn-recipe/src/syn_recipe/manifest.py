@@ -10,10 +10,14 @@ import re
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,62}$")]
-SemVer = Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")]
+_CONTRACT_ID, _VERSION = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", r"[0-9]+\.[0-9]+\.[0-9]+"
+SemVer = Annotated[str, StringConstraints(pattern=f"^{_VERSION}$")]
+ContractId = Annotated[str, StringConstraints(pattern=f"^{_CONTRACT_ID}$")]
+# As ``id@version``, which is how every result and every record names a contract.
+LONGEST_CONTRACT_NAME = 200
 FieldName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,62}$")]
 
 _FIELD = re.compile(r"\{([a-z][a-z0-9_]*)\}")
@@ -45,6 +49,12 @@ def is_allowed_pattern(pattern: str) -> bool:
     return _PATTERN_GRAMMAR.fullmatch(pattern) is not None and not any(
         op in pattern for op in _SET_OPERATIONS
     )
+
+
+def is_contract_name(text: str) -> bool:
+    """The one rule for it: a job takes only such contracts, and the proof of its builds too."""
+    is_short = len(text) <= LONGEST_CONTRACT_NAME
+    return is_short and re.fullmatch(f"{_CONTRACT_ID}@{_VERSION}", text) is not None
 
 
 class Strict(BaseModel):
@@ -258,6 +268,8 @@ class Operation(Strict):
     argv: Annotated[tuple[str, ...], Field(min_length=1)]
     input: OperationInput
     effects: Effects
+    # It may leave pictures and videos in the directory that APSS_TOOL_FILES names (ADR-082, D9).
+    returns_files: StrictBool = False
 
     @model_validator(mode="after")
     def _inputs_line_up(self) -> Self:
@@ -310,7 +322,7 @@ class Credential(Strict):
 
 
 class ToolContract(Strict):
-    id: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")]
+    id: ContractId
     version: SemVer
     implementation: Implementation
     credential: Credential | None = None

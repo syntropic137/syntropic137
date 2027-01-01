@@ -518,3 +518,34 @@ def test_path_matches_allowed_prefix(
     request_path: str, allowed: tuple[str, ...], expected: bool
 ) -> None:
     assert schema.path_matches_allowed_prefix(request_path, allowed) is expected
+
+
+# ---------------------------------------------------------------------------
+# Who may use a tool (D9)
+# ---------------------------------------------------------------------------
+
+
+def _with_access(**more: schema.JsonValue) -> bytes:
+    tool: dict[str, schema.JsonValue] = {
+        "name": "docs",
+        "upstream": {"class": "public_https", "url": "https://docs.example.com"},
+        "allowed_paths": ["/v1"],
+        "allowed_methods": ["GET"],
+        "timeout_seconds": 10,
+        "auth": {"type": "none"},
+    }
+    return json.dumps({"version": 1, "tools": [tool | more]}).encode()
+
+
+def test_access_is_the_workspaces_if_nothing_is_said() -> None:
+    accesses = [
+        schema.parse_tools_json_bytes(_with_access(**more)).tools[0].access
+        for more in ({}, {"access": "workspace"}, {"access": "broker"})
+    ]
+    assert accesses == ["workspace", "workspace", "broker"]
+
+
+@pytest.mark.parametrize("access", ["Broker", "brokers", "", None, True, ["broker"]])
+def test_any_other_access_is_refused(access: schema.JsonValue) -> None:
+    with pytest.raises(schema.ToolsSchemaError, match="access"):
+        schema.parse_tools_json_bytes(_with_access(access=access))
