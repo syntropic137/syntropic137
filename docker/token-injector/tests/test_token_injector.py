@@ -225,6 +225,107 @@ def test_head_denial_sends_no_body(server: tuple[tuple[str, int], str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# A plan login belongs to the CLI: it passes unchanged and is never injected
+# ---------------------------------------------------------------------------
+
+PLAN = "sk-ant-oat01-test-plan-login"
+
+
+@pytest.fixture(scope="module")
+def plan_server(
+    injector: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[str, int]]:
+    """With an API key next to the plan login, as a deployment can have both."""
+    state = injector.build_injector_state(
+        tools_path=tmp_path_factory.mktemp("none") / "tools.json",
+        env={"CLAUDE_CODE_OAUTH_TOKEN": PLAN, "ANTHROPIC_API_KEY": API_KEY},
+    )
+    httpd = injector.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0), injector.TokenInjectorHandler, state=state
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield httpd.server_address[0], httpd.server_address[1]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("host", ["envoy-proxy:8081", "api.anthropic.com"])
+def test_the_plan_login_passes_and_nothing_is_added(
+    plan_server: tuple[str, int], host: str
+) -> None:
+    response = _check(plan_server, "POST", host, extra_headers={"Authorization": f"Bearer {PLAN}"})
+    assert response.status == 200
+    # Above all not the API key, because the run would be billed to it.
+    assert response.getheader("x-api-key") is None
+    assert response.getheader("authorization") is None
+    assert PLAN not in str(response.getheaders())
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer another-login"},
+        {"Authorization": f"Bearer {PLAN}x"},
+        {"Authorization": PLAN},
+        {"x-api-key": "another-key"},
+        {"Authorization": f"Bearer {PLAN}", "x-api-key": "another-key"},
+        {"Authorization": f"Bearer {PLAN}, Bearer another-login"},
+    ],
+)
+def test_any_other_login_is_refused_and_not_replaced(
+    plan_server: tuple[str, int], headers: dict[str, str]
+) -> None:
+    response = _check(plan_server, "POST", "envoy-proxy:8081", extra_headers=headers)
+    assert response.status == 403
+    assert response.getheader("x-api-key") is None
+    assert response.getheader("authorization") is None
+    assert PLAN.encode() not in response.read()
+
+
+def test_the_key_is_not_added_to_a_login(server: tuple[tuple[str, int], str]) -> None:
+    """A session that still has a plan login after the deployment changed to an API key."""
+    addr, _ = server
+    login = {"Authorization": f"Bearer {PLAN}"}
+    response = _check(addr, "POST", "envoy-proxy:8081", extra_headers=login)
+    assert response.status == 403
+    assert response.getheader("x-api-key") is None
+
+
+def test_a_second_login_header_is_refused(plan_server: tuple[str, int]) -> None:
+    with socket.create_connection(plan_server, timeout=5) as sock:
+        sock.sendall(
+            b"POST /v1/messages HTTP/1.0\r\nHost: envoy-proxy:8081\r\n"
+            + f"Authorization: Bearer {PLAN}\r\nAuthorization: Bearer another\r\n\r\n".encode()
+        )
+        assert sock.recv(4096).startswith(b"HTTP/1.0 403")
+
+
+@pytest.mark.parametrize("login", ["two\nlines", " ", "\n"])
+def test_a_plan_login_that_cannot_be_used_does_not_fall_back_to_the_key(
+    injector: ModuleType, login: str
+) -> None:
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": login, "ANTHROPIC_API_KEY": API_KEY}
+    assert injector._build_registry(env) == {}
+
+
+def test_an_empty_plan_login_is_none(injector: ModuleType) -> None:
+    """Compose sets it to an empty value if the operator has none."""
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_API_KEY": API_KEY}
+    assert injector._build_registry(env)["envoy-proxy"].header_value == API_KEY
+
+
+def test_the_registry_has_only_a_digest_of_the_plan_login(injector: ModuleType) -> None:
+    registry = injector._build_registry({"CLAUDE_CODE_OAUTH_TOKEN": PLAN})
+    assert set(registry) == set(injector._ANTHROPIC_HOSTS)
+    assert PLAN not in repr(registry)
+
+
+# ---------------------------------------------------------------------------
 # G1: Host-only authorization (X-Forwarded-Host never trusted)
 # ---------------------------------------------------------------------------
 

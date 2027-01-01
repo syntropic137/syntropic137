@@ -56,14 +56,14 @@ The selfhost stack runs as Docker Compose services on an internal bridge network
 | **redis** | Pub/sub + caching (AOF persistence) | `redis:7-alpine` | 6379 |
 | **minio** | S3-compatible object storage (artifacts, conversations) | `ghcr.io/syntropic137/minio` (mirror, see below) | 9000 |
 | **cloudflared** | Cloudflare Tunnel for external access (optional) | `cloudflare/cloudflared` | — |
-| **envoy-proxy** | Shared Envoy proxy — injects API credentials into agent requests (ISS-43) | Custom (Envoy + token injector) | 8081 |
+| **envoy-proxy** | Shared Envoy proxy: injects an API key into agent requests (ISS-43), passes a plan login unchanged (ADR-024) | Custom (Envoy + token injector) | 8081 |
 | **workspace-*** | Dynamically spawned agent containers (Claude CLI inside Docker, on `agent-net`) | `agentic-workspace-claude-cli` | — |
 
 ### Data Flow
 
 1. **GitHub webhook** hits `gateway` at `/api/v1/webhooks/github` (auth-exempt, HMAC-verified).
 2. **gateway** proxies to **api**, which matches the event against trigger rules.
-3. **api** spawns a **workspace container** on the internal `agent-net` network via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. API credentials are injected by the shared **envoy-proxy** — agent containers have no API keys in their environment (ISS-43).
+3. **api** spawns a **workspace container** on the `agent-net` network, which has internet access, via the Docker socket. The container runs Claude CLI inside an isolated environment with a cloned repo. Claude Code holds the credential it runs with (ADR-024) and calls the model through the shared **envoy-proxy**, which checks a plan login or injects the API key.
 4. Agent JSONL stdout flows to the **collector**, which batches events and writes directly to **timescaledb** via `AgentEventStore` (COPY-based batch inserts).
 5. Domain events (workflow state, aggregates) flow through the **event-store** (Rust gRPC) to **timescaledb**.
 6. The **api** reads events back for the SPA frontend via REST and WebSocket/SSE connections.
@@ -251,11 +251,11 @@ All configuration lives in `infra/.env`. Copy from `infra/.env.example` to get s
 
 ### Agent Credentials
 
-These credentials are loaded by the shared Envoy proxy (`envoy-proxy` service) and injected into outbound API requests. Agent containers never see these values directly (ISS-43).
+The agent's container gets the one it runs with, so an agent can read it (ADR-024). The `token-injector` service gets them too: to check a plan login, or to inject the API key.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `CLAUDE_CODE_OAUTH_TOKEN` | **One required** | — | Claude Code OAuth token (preferred, supports all features). Injected as `Authorization: Bearer` by the proxy. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | **One required** | — | Claude Code OAuth token (preferred, supports all features). Claude Code sends it itself; the proxy only checks that it is this one. Used before `ANTHROPIC_API_KEY` if both are set. |
 | `ANTHROPIC_API_KEY` | **One required** | — | Anthropic API key (fallback). Injected as `x-api-key` by the proxy. |
 
 ### Proxy Configuration (ISS-43)

@@ -385,6 +385,12 @@
                                 },
                                 {
                                   "exact": "x-syn-tools-generation"
+                                },
+                                {
+                                  "exact": "authorization"
+                                },
+                                {
+                                  "exact": "x-api-key"
                                 }
                               ]
                             }

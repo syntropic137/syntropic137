@@ -635,3 +635,36 @@ The setup phase wrote an installation token into `~/.git-credentials` and `~/.co
 - A leaked agent token reaches only the workspace's repositories, and usually dies at teardown rather than at its hour.
 - The agent still holds a raw, renewable GitHub token. Removing that is Tier 1, a per-workspace credential sidecar, and remains tracked by #725.
 
+---
+
+## 2026-12-28 Update: a plan login passes the proxy unchanged
+
+### Context
+
+Since 2026-05-01 Claude Code has its plan login in its own environment. The shared proxy still
+overwrote it on the way out. That had two problems:
+
+- The providers want a plan login to be used by their own CLI. A proxy that puts it into requests
+  is the pattern their terms warn about, even if it puts in the same login.
+- With both `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` set, the agent used the plan and the
+  proxy added the API key. Such a run could be billed to the key.
+
+### Decision
+
+No part of the platform puts a plan login into a request.
+
+- With `CLAUDE_CODE_OAUTH_TOKEN` set, `token-injector` adds nothing. It lets a request with exactly
+  this login pass, and refuses every other one. It compares digests, but the login is in its
+  environment, so this service still has to be protected like before.
+- The plan login comes before the API key everywhere. If it cannot be used, that is an error, and
+  the key does not take its place.
+- An API key alone is still injected as before. Terms for API keys do not restrict that. A request
+  that has a login is refused then, because the key would be added to it.
+
+### Consequences
+
+- After a login was changed, or replaced by an API key, a run that started with the old one is
+  refused by the proxy. Let runs finish first.
+- Codex is not affected. It holds its login in `~/.codex/auth.json` and does not use this proxy.
+  OpenAI asks for one such file per serialized stream of runs, so a deployment with a ChatGPT login
+  should set `SYN_EXECUTION_MAX_CONCURRENT=1`. The platform does not enforce that yet.

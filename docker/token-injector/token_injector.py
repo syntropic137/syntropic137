@@ -8,6 +8,8 @@ This service runs alongside the Envoy proxy and:
 4. Loads external tool secrets exclusively from regular files under
    ``/run/syn-tool-secrets/`` using ``syn_tools_schema.py`` (fail-closed 403)
 5. Runs with bounded worker concurrency and an absolute request-header deadline
+6. Never puts a plan login into a request. Claude Code holds that login itself, and the
+   request passes with it unchanged, or is refused if it has another one (ADR-024)
 
 Note: GitHub hosts are passthrough. The token injector does NOT handle
 GitHub auth. Agents hold a repo-scoped installation token that the setup
@@ -17,8 +19,8 @@ agent runs and revokes every token it issued at teardown. Moving GitHub
 auth behind a per-workspace credential sidecar is TODO(#725), Tier 1.
 
 Environment:
-    ANTHROPIC_API_KEY: Anthropic API key (used when CLAUDE_CODE_OAUTH_TOKEN not set)
-    CLAUDE_CODE_OAUTH_TOKEN: OAuth token for Claude (fallback when API key unset)
+    CLAUDE_CODE_OAUTH_TOKEN: Plan login of Claude Code. Only compared, never injected
+    ANTHROPIC_API_KEY: Anthropic API key (injected when CLAUDE_CODE_OAUTH_TOKEN not set)
     SYN_TOOLS_CONFIG_PATH: Path to tools.json (default: /etc/syn-tools/tools.json)
     SYN_TOOLS_SECRETS_DIR: Directory containing tool secret files
         (default: /run/syn-tool-secrets)
@@ -27,6 +29,7 @@ Environment:
 from __future__ import annotations
 
 import email.parser
+import hashlib
 import hmac
 import http.client
 import io
@@ -69,6 +72,7 @@ from syn_tools_schema import (  # noqa: E402
 if TYPE_CHECKING:
     import socket
     from collections.abc import Callable, Mapping
+    from email.message import Message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -104,6 +108,29 @@ class ServiceEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanLogin:
+    """The login of a coding plan, which only the provider's own CLI may send.
+
+    Kept as a digest, so that no log or header can get it from here by mistake. The login itself
+    is still in the environment of this service.
+    """
+
+    digest: bytes
+    service_name: str = "anthropic-plan"
+
+    @classmethod
+    def of(cls, token: str) -> PlanLogin:
+        return cls(hashlib.sha256(f"Bearer {token}".encode()).digest())
+
+    def is_in(self, headers: Message) -> bool:
+        """Whether a request has this login, and no other one next to it."""
+        given = headers.get_all("authorization") or []
+        # Compared as one value, so a second one can never be the right one either.
+        found = hashlib.sha256(",".join(given).encode("utf-8", "replace")).digest()
+        return hmac.compare_digest(found, self.digest) and "x-api-key" not in headers
+
+
+@dataclass(frozen=True, slots=True)
 class LoadedToolEntry:
     config: ToolConfig
     inject_headers: dict[str, str]
@@ -119,7 +146,7 @@ class LoadedToolEntry:
 
 @dataclass(frozen=True, slots=True)
 class InjectorState:
-    anthropic_registry: dict[str, ServiceEntry]
+    anthropic_registry: dict[str, ServiceEntry | PlanLogin]
     tools_manifest: ToolsManifest
     tools_by_host: dict[str, LoadedToolEntry]
 
@@ -158,35 +185,48 @@ def _sanitize_log(value: str, max_len: int = 128) -> str:
     return cleaned
 
 
-def _build_anthropic_entry(env: Mapping[str, str] | None = None) -> ServiceEntry | None:
-    """Resolve Anthropic credential, preferring API key over OAuth token.
+def _build_anthropic_entry(
+    env: Mapping[str, str] | None = None,
+) -> ServiceEntry | PlanLogin | None:
+    """Resolve the Anthropic credential, preferring the plan login over the API key.
 
-    Priority matters: agent containers are started with ANTHROPIC_API_KEY=proxy-managed
-    so Claude Code sends x-api-key requests. The injected credential must also use
-    x-api-key so Envoy overwrites the placeholder with the real key (ISS-43).
+    The agent environment has the same order (``agent_env.build_agent_env``). With another one
+    here, a run on a plan would be billed to the API key. For the same reason a plan login that
+    cannot be used is an error, and never replaced by the key.
     """
     source = os.environ if env is None else env
     api_key = source.get("ANTHROPIC_API_KEY", "").strip()
+    configured_login = source.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    if configured_login:
+        oauth_token = configured_login.strip()
+        if not oauth_token or has_control_chars(oauth_token):
+            logger.error(
+                "CLAUDE_CODE_OAUTH_TOKEN is blank or contains disallowed control characters; "
+                "ignoring"
+            )
+            return None
+        if api_key:
+            logger.warning(
+                "Both CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY are set. "
+                "Using CLAUDE_CODE_OAUTH_TOKEN."
+            )
+        return PlanLogin.of(oauth_token)
+
     if api_key:
         if has_control_chars(api_key):
             logger.error("ANTHROPIC_API_KEY contains disallowed control characters; ignoring")
             return None
         return ServiceEntry("anthropic", "x-api-key", api_key)
 
-    oauth_token = source.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if oauth_token:
-        if has_control_chars(oauth_token):
-            logger.error("CLAUDE_CODE_OAUTH_TOKEN contains disallowed control characters; ignoring")
-            return None
-        return ServiceEntry("anthropic", "Authorization", f"Bearer {oauth_token}")
-
     logger.warning("No Anthropic credential (set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN)")
     return None
 
 
-def _build_registry(env: Mapping[str, str] | None = None) -> dict[str, ServiceEntry]:
-    """Build host -> ServiceEntry mapping from environment variables."""
-    registry: dict[str, ServiceEntry] = {}
+def _build_registry(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, ServiceEntry | PlanLogin]:
+    """Map each Anthropic host to its credential from environment variables."""
+    registry: dict[str, ServiceEntry | PlanLogin] = {}
 
     anthropic_entry = _build_anthropic_entry(env)
     if anthropic_entry:
@@ -660,6 +700,22 @@ class TokenInjectorHandler(BaseHTTPRequestHandler):
         if entry is None:
             logger.warning("Host not in allowlist: %s", host)
             self._deny(f"Host not allowed: {host}")
+            return
+
+        if isinstance(entry, PlanLogin):
+            if not entry.is_in(self.headers):
+                logger.warning("Not the plan login of this deployment: host=%s", host)
+                self._deny("Not the login of this deployment")
+                return
+            logger.info("Passed with its own login: host=%s service=%s", host, entry.service_name)
+            self._allow({})
+            return
+
+        if "authorization" in self.headers:
+            # A session that began with a plan login. Envoy would keep that header and add the
+            # key to it, and the plan's work would be billed to the key.
+            logger.warning("A login where only the API key is used: host=%s", host)
+            self._deny("This deployment uses an API key, not a login")
             return
 
         logger.info("Auth approved: host=%s service=%s", host, entry.service_name)

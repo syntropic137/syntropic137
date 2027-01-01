@@ -215,12 +215,12 @@ httpx.delete(
 
 ### 4. Network Isolation
 
-Agent containers run on a restricted Docker network (`agent-net`):
+Agent containers run on their own Docker network (`agent-net`). It is not internal: they can reach the internet directly, without the proxy. For requests through the proxy:
 
-- **Anthropic API**: Routed through shared Envoy proxy (`envoy-proxy:8081`). Agents hold a placeholder key (`proxy-managed`); the token injector (`ext_authz`) replaces it with the real credential. Direct calls to `api.anthropic.com` fail.
+- **Anthropic API**: Routed through shared Envoy proxy (`envoy-proxy:8081`). Agents hold the credential they run with (ADR-024). The token injector (`ext_authz`) lets a plan login pass unchanged, or injects the API key. The network does not block direct calls to `api.anthropic.com`.
 - **GitHub API**: Passthrough — agents use the repo-scoped installation token in `~/.git-credentials` and `~/.config/gh/hosts.yml`, written during setup and rewritten by each renewal. The token injector does not handle GitHub auth; a per-workspace credential sidecar that would is tracked by #725 (Tier 1).
-- **Package registries**: Passthrough (pypi.org, npmjs.org, etc.)
-- **All other hosts**: Blocked by the Envoy allowlist (returns 403).
+- **External tools**: `<name>.tool.syn`, if the operator set them up (ADR-080)
+- **All other hosts**, package registries too: refused by Envoy (403). Agents reach those directly.
 
 ### 5. Audit Trail
 
@@ -300,21 +300,21 @@ if github.is_configured:
 The token injector is an HTTP service implementing Envoy's `ext_authz` protocol. It runs alongside the Envoy proxy and handles credential injection for agent containers.
 
 **What it handles:**
-- **Anthropic API** — injects `x-api-key` (or `Authorization: Bearer` for OAuth) by replacing the `proxy-managed` placeholder
+- **Anthropic API** — checks a plan login and lets it pass unchanged. Without one, injects the API key as `x-api-key`
 
 **What it does NOT handle:**
 - **GitHub API** — passthrough. Agents use repo-scoped installation tokens written by the setup phase and renewed while they run (#725).
-- **Package registries** — passthrough (pypi.org, npmjs.org, etc.)
+- **Package registries** — agents reach them directly, not through the proxy
 
 ```
 Agent Container                 Envoy Proxy              Token Injector (ext_authz)
       │                              │                              │
       │  ANTHROPIC_BASE_URL          │                              │
       │  = http://proxy:8081         │                              │
-      │──── x-api-key: proxy-managed ──►                            │
+      │──── its own login ──────────►│                              │
       │                              │──── ext_authz check ────────►│
       │                              │                              │
-      │                              │◄─── 200 + real x-api-key ───│
+      │                              │◄─── 200, or 403 if other ───│
       │                              │                              │
       │                              │──── request to anthropic ───►│
 ```

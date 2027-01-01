@@ -145,11 +145,14 @@ Sensitive credentials (database passwords, Redis passwords, MinIO passwords, Git
 
 ### Agent credential injection — Envoy ext_authz proxy
 
-Agent containers never hold real API keys. Instead:
-1. Agents are started with `ANTHROPIC_API_KEY=proxy-managed` (a placeholder)
-2. All Anthropic traffic routes through a shared Envoy proxy (`ANTHROPIC_BASE_URL=http://envoy-proxy:8081`)
-3. The **token injector** (ext_authz HTTP service) intercepts requests and replaces the placeholder with the real credential
-4. Direct calls to `api.anthropic.com` from agents fail — only the proxy path works
+**An agent can read the model credential it runs with.** Claude Code checks its credential before it sends anything, so a placeholder does not work (ADR-024). Only run workflows and repositories you trust with it.
+
+1. Claude Code gets the plan login (`CLAUDE_CODE_OAUTH_TOKEN`), or the API key if there is no plan login
+2. Its traffic goes through a shared Envoy proxy (`ANTHROPIC_BASE_URL=http://envoy-proxy:8081`)
+3. The **token injector** (ext_authz HTTP service) lets exactly this plan login pass, unchanged, and refuses others. Without a plan login it injects the API key
+4. The network does not stop an agent from calling `api.anthropic.com` directly
+
+Secrets of external tools are different: only the token injector has them, and agents never see them.
 
 GitHub API access uses a different pattern: short-lived installation tokens (1-hour TTL) are baked into `~/.git-credentials` during a setup phase, then the environment is cleared. The token injector treats GitHub hosts as passthrough.
 

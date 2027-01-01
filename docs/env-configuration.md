@@ -127,11 +127,11 @@ All env vars are routed through Pydantic Settings — **never use `os.environ.ge
 
 ### Proxy Configuration (ISS-43)
 
-Agent containers route API traffic through a shared Envoy proxy for credential injection. Agents never see real API keys — they hold a `proxy-managed` placeholder and send requests to the proxy, which injects credentials via ext_authz.
+Agent containers route API traffic through a shared Envoy proxy. Claude Code holds the credential it runs with (ADR-024). The proxy lets a plan login pass unchanged and refuses others. Without a plan login it injects the API key.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SYN_PROXY_URL` | No | `http://envoy-proxy:8081` | URL of the shared credential injection proxy. Agents use this as `ANTHROPIC_BASE_URL`. |
+| `SYN_PROXY_URL` | No | `http://envoy-proxy:8081` | URL of the shared proxy. Agents use this as `ANTHROPIC_BASE_URL`. |
 | `SYN_AGENT_NETWORK` | Selfhost | `syntropic137_selfhost_agent-net` | Docker network agents attach to. Must match the compose project's `agent-net` network name. |
 
 > **Note:** The proxy hostname `envoy-proxy` is the Docker Compose **service name**, not a container name. Docker DNS resolves service names within a compose network. Both the dev and selfhost stacks use the same service name, so this default works everywhere.
