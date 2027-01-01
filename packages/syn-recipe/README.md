@@ -210,6 +210,34 @@ also if the agent added it with `git add -f`, and a submodule stays at the commi
 
 `run` does not do this. Its command already runs as you.
 
+### In a deployment of the platform
+
+A workflow phase gets a recipe's instructions and tools with `recipe: NAME`. The API container then
+serves them, so the recipes, the tools' programs and the records have to be in there. For example, in
+a compose file of your own beside the published one:
+
+```yaml
+services:
+  api:
+    volumes:
+      - ./recipes:/recipes:ro            # one folder for each recipe
+      - ./recipe-tools:/recipe-tools:ro  # registry.yaml, the contracts and their programs
+      - ./recipe-records:/recipe-records # belongs to user 1000, and is not in ./workspaces
+```
+
+In `.env`: `SYN_RECIPES_DIR=/recipes`, `SYN_RECIPES_REGISTRY=/recipe-tools/registry.yaml` and
+`SYN_RECIPES_RECORDS_DIR=/recipe-records`. With the run queue on, the `executor` service needs the same
+volumes. Run `python -m syn_recipe.jobs register` in that container, because the entry that it prints
+has the tool's directory in there and the digests of the programs in there. Put it into
+`./recipe-tools/registry.yaml` on the host, since the container cannot write to that mount. Without
+these settings a phase that names a recipe is refused.
+
+**Register only programs here that send the work elsewhere**, for example a small client of a build
+service on another machine. A registered program runs in this container as the platform's own user, so
+it and all that it starts can read the platform's secrets. A program that runs code of the project,
+such as `cargo`, `pytest` or `bun`, would hand them to whatever the agent wrote. Nothing checks this:
+it is up to you. The digest in the registry only proves that a program is still the one you registered.
+
 What it does not do yet:
 
 - **It is not a sandbox.** `COMMAND` runs as you, with your environment and files. Wrap it yourself,

@@ -42,6 +42,7 @@ from syn_shared.settings.image_verification import (  # noqa: E402
 )
 from syn_shared.settings.infra import InfraSettings  # noqa: E402
 from syn_shared.settings.platform_access import PlatformAccessSettings  # noqa: E402
+from syn_shared.settings.recipes import RecipeSettings  # noqa: E402
 from syn_shared.settings.session_inventory import SessionInventorySettings  # noqa: E402
 from syn_shared.settings.session_store import SessionStoreSettings  # noqa: E402
 from syn_shared.settings.storage import StorageSettings  # noqa: E402
@@ -516,6 +517,20 @@ def generate_env_example() -> str:
             "DEPENDENCY SEEDS (warm uv/pnpm caches)",
             prefix="SYN_DEPENDENCY_SEED_",
             description="Platform-warmed, read-only seeds copied into each workspace's cache at provision (#1714).",
+        )
+    )
+
+    lines.extend(
+        generate_settings_section(
+            RecipeSettings,
+            "AGENT RECIPES (ADR-082)",
+            prefix="SYN_RECIPES_",
+            description=(
+                "Recipes that a workflow phase may name, and the tools that they may use. All "
+                "three are paths in the API container, so mount them there. The registered "
+                "programs run in that container too, beside the platform's secrets. Register only "
+                "clients that send the work elsewhere, never a program that runs a project's code."
+            ),
         )
     )
 

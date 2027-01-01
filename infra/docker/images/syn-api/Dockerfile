@@ -51,7 +51,10 @@ COPY packages/syn-tokens/ ./packages/syn-tokens/
 # 6. Adapters layer (depends on domain, shared, agentic packages, tokens)
 COPY packages/syn-adapters/ ./packages/syn-adapters/
 
-# 7. API application (depends on adapters, domain, shared)
+# 7. Agent recipes and their tools (no deps on other local packages, ADR-082)
+COPY packages/syn-recipe/ ./packages/syn-recipe/
+
+# 8. API application (depends on adapters, domain, shared)
 COPY apps/syn-api/ ./apps/syn-api/
 COPY lib/ui-feedback/backend/ui-feedback-api/ ./lib/ui-feedback/backend/ui-feedback-api/
 
@@ -70,6 +73,7 @@ RUN uv pip install ./lib/event-sourcing-platform/event-sourcing/python
 RUN uv pip install ./packages/syn-domain
 RUN uv pip install ./packages/syn-tokens
 RUN uv pip install "./packages/syn-adapters[all]"
+RUN uv pip install ./packages/syn-recipe
 RUN uv pip install ./lib/ui-feedback/backend/ui-feedback-api
 RUN uv pip install "./apps/syn-api[feedback]"
 
@@ -165,8 +169,9 @@ ENV LOG_FORMAT=json
 ENV LOG_LEVEL=INFO
 
 # Create non-root user for security
-# Install gosu for runtime privilege de-escalation (selfhost entrypoint)
-RUN apt-get update && apt-get install -y --no-install-recommends gosu && \
+# Install gosu for runtime privilege de-escalation (selfhost entrypoint), and git, with which
+# syn_recipe commits an agent's files outside its workspace before a tool builds them (ADR-082)
+RUN apt-get update && apt-get install -y --no-install-recommends git gosu && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -m -u 1000 syn && \
     mkdir -p /app/logs && \
