@@ -262,8 +262,9 @@ end is a list of steps (`jobs/steps.py`). One that fails adds a problem, and the
 outcome is worked out once, after the last of them, and a test makes each of them fail. If the broker
 failed, `job.json` is written before that is reported. What a job opened is closed one by one, and what
 does not close is a problem too. An interrupt waits until the rest is closed, and no plain error takes
-its place. For a phase the way to the record is the same if its caller failed or was cancelled. If the
-check is not needed, a broken surface is only on record.
+its place, also if that error comes from cleaning up in the step that was interrupted. For a phase the
+way to the record is the same if its caller failed or was cancelled. If the check is not needed, a
+broken surface is only on record.
 For the same reason the judge is asked about the pictures that there are, also if the answer cannot
 become a pass any more.
 

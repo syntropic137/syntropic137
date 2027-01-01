@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sys
 import traceback
 from enum import StrEnum
 from typing import TYPE_CHECKING, Self
@@ -39,13 +40,36 @@ class Step(StrEnum):
     JUDGE = "the judge could not be asked"
 
 
+def _behind(err: BaseException | None) -> list[BaseException]:
+    """``err``, and everything it was raised from or after, the oldest last. ``from None`` only
+    keeps that out of a traceback. Each of them once, because the chain can be a circle."""
+    found, after = list[BaseException](), [err]
+    while after:
+        one = after.pop()
+        if one is not None and not any(one is other for other in found):
+            found.append(one)
+            after += (one.__cause__, one.__context__)
+    return found
+
+
 @contextlib.contextmanager
 def noting(problems: list[str], step: Step, about: str = "") -> Iterator[None]:
-    """Not for an interrupt: whoever wants the job to end at once gets that."""
+    """Not for an interrupt: whoever wants the job to end at once gets that. Also if the step then
+    failed to clean up, and that error took the place of the interrupt."""
+    # Such as why the caller ended. Python puts it behind every error that is raised from now on.
+    before = {id(err) for err in _behind(sys.exception())}
     try:
         yield
     except Exception as err:
         problems.append(clean(f"{about}{step}: {err}", ()))
+        new = [one for one in _behind(err) if id(one) not in before]
+        if interrupts := [one for one in new if not isinstance(one, Exception)]:
+            problems.append(f"{about}{step}: {type(interrupts[-1]).__name__}")
+            raise interrupts[-1]  # noqa: B904
+    except BaseException as err:
+        # Nobody knows how far the step got, so that is a problem as well.
+        problems.append(f"{about}{step}: {type(err).__name__}")
+        raise
 
 
 class Closing:
@@ -85,8 +109,6 @@ class Closing:
                 with noting(self.problems, self._step):
                     context.__exit__(None, None, None)
             except BaseException as err:
-                # Nobody knows how far it got, so that is a problem as well.
-                self.problems.append(f"{self._step}: {type(err).__name__}")
                 self.hold(err)
 
     def __enter__(self) -> Self:

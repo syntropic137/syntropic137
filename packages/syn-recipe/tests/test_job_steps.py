@@ -6,15 +6,17 @@ import asyncio
 import contextlib
 import json
 import sys
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from test_job_live import Platform, _tool
 from test_job_tools import Setup
 
+from syn_recipe.evals import trees
 from syn_recipe.evals.trees import GitError, git
 from syn_recipe.jobs import __main__ as command
-from syn_recipe.jobs import live, run, steps
+from syn_recipe.jobs import live, run, snapshot, steps
 from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import NotSettledError
 from syn_recipe.jobs.steps import Closing, Step, noting
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
     from contextlib import AbstractContextManager
     from pathlib import Path
+    from types import ModuleType
 
     from syn_recipe.evals.trees import Exact
     from syn_recipe.jobs.broker import Ask
@@ -40,9 +43,11 @@ type Break = Callable[[pytest.MonkeyPatch], None]
 def _control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "control").mkdir()
     monkeypatch.setenv("CONTROL", str(tmp_path / "control"))
-    # The same errors are raised in many tests, and each of them is written on.
+    # The same errors are raised in many tests, and would keep their notes and what was behind them.
     for err in (*ENDS, *FAILS):
-        vars(err).pop("__notes__", None) if err else None
+        if err:
+            vars(err).pop("__notes__", None)
+            err.__cause__ = err.__context__ = None
 
 
 def _git_fails(module: object, word: str) -> Break:
@@ -288,6 +293,8 @@ def test_a_step_that_fails_is_on_record_however_the_caller_ended(
     assert done["commit"]
     assert done["passed"] == []
     assert done["detail"].startswith(f"{step}: ")
+    # Why the caller ended is for the caller, and no problem of a step.
+    assert "CancelledError" not in done["detail"]
 
 
 @pytest.mark.parametrize("ends", ENDS)
@@ -388,11 +395,191 @@ def test_a_record_that_cannot_be_written_does_not_hide_why_the_caller_ended(
     assert '"schema": "syn137.job/v1"' in notes
 
 
-def test_an_interrupt_is_no_problem_of_a_step() -> None:
+def _stopped(patch: pytest.MonkeyPatch, interrupt: BaseException) -> Callable[..., None]:
+    """An interrupt, and from then on no temporary directory goes away without an error."""
+    remove = tempfile.TemporaryDirectory.cleanup
+
+    def cleanup(place: tempfile.TemporaryDirectory[str]) -> None:
+        remove(place)
+        raise OSError(66, "it is not empty")
+
+    def stopped(*_: object) -> None:
+        patch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup)
+        raise interrupt
+
+    return stopped
+
+
+def _stopped_while_adding(patch: pytest.MonkeyPatch, interrupt: BaseException) -> None:
+    patch.setattr(trees, "_add", _stopped(patch, interrupt))
+
+
+def _stopped_while_copying(patch: pytest.MonkeyPatch, interrupt: BaseException) -> None:
+    patch.setattr(snapshot.Copy, "fill", _stopped(patch, interrupt))
+
+
+INTERRUPTS = [KeyboardInterrupt, asyncio.CancelledError]
+type Stops = Callable[[pytest.MonkeyPatch, BaseException], None]
+
+
+@pytest.mark.parametrize("interrupt", INTERRUPTS)
+@pytest.mark.parametrize(
+    ("module", "does", "stops"),
+    [
+        (run, _run, _stopped_while_adding),
+        (live, _live, _stopped_while_adding),
+        (live, _live, _stopped_while_copying),
+    ],
+)
+def test_a_directory_that_stays_does_not_hide_an_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    does: Callable[[Path], JsonObject],
+    stops: Stops,
+    interrupt: type[BaseException],
+) -> None:
+    """Both in one step: the interrupt, and then the temporary directory of that step."""
+    now, finished = interrupt("now"), module._finished
+    noted = list[list[str]]()
+
+    def finish(*args: Any) -> JsonObject:  # noqa: ANN401
+        # Only now: the builds of the job use the same code.
+        noted.append(args[-1])
+        stops(monkeypatch, now)
+        return finished(*args)
+
+    monkeypatch.setattr(module, "_finished", finish)
+    closed = _closing(monkeypatch, {})
+    assert _raised_by(lambda: does(tmp_path)) is now
+    (problems,) = noted
+    assert [problem.partition(": ")[0] for problem in problems][:2] == [Step.COMMIT] * 2
+    assert "it is not empty" in problems[0]
+    assert interrupt.__name__ in problems[1]
+    assert {*closed} >= {"checked_out", "holding", "open"}
+    assert not [*tmp_path.glob("**/job.json")]
+
+
+def _hidden(how: str, interrupt: BaseException) -> None:
+    """Raises a plain error, and the interrupt is somewhere behind it."""
+    try:
+        try:
+            raise interrupt
+        finally:
+            msg = "the directory stays"
+            raise OSError(msg)
+    except OSError as err:
+        if how == "directly":
+            raise
+        msg = "git failed"
+        if how == "from None":
+            raise GitError(msg) from None
+        other = GitError(msg)
+        if how == "only as the cause":
+            # Raised outside of this block, so there is no context.
+            other.__cause__ = err
+        else:
+            err.__context__, interrupt.__context__ = interrupt, err
+            raise other from err
+    raise other
+
+
+HIDDEN = ["directly", "from None", "only as the cause", "in a circle"]
+
+
+@pytest.mark.parametrize("how", HIDDEN)
+@pytest.mark.parametrize("interrupt", INTERRUPTS)
+def test_an_interrupt_behind_a_plain_error_is_raised(
+    how: str, interrupt: type[BaseException]
+) -> None:
+    problems, now = list[str](), interrupt("now")
+
+    def step() -> None:
+        with noting(problems, Step.REF):
+            _hidden(how, now)
+
+    assert _raised_by(step) is now
+    assert [problem.startswith(f"{Step.REF}: ") for problem in problems] == [True, True]
+    assert problems[1].endswith(interrupt.__name__)
+
+
+@pytest.mark.parametrize("how", HIDDEN)
+def test_an_interrupt_behind_an_error_in_closing_waits_for_the_rest(how: str) -> None:
+    now, closed = KeyboardInterrupt("now"), list[str]()
+
+    @contextlib.contextmanager
+    def opens(name: str, fails: bool = False) -> Iterator[None]:
+        yield
+        closed.append(name)
+        if fails:
+            _hidden(how, now)
+
+    def job() -> None:
+        with Closing() as closing:
+            closing.enter(opens("first"))
+            closing.enter(opens("second", fails=True))
+
+    assert _raised_by(job) is now
+    assert closed == ["second", "first"]
+    (note,) = now.__notes__
+    # Once as the error and once as the interrupt.
+    assert note.count(str(Step.CLOSE)) == 2
+
+
+def test_a_plain_error_behind_a_plain_error_is_only_a_problem() -> None:
+    problems = list[str]()
+    with noting(problems, Step.REF):
+        _hidden("directly", ValueError("not an interrupt"))
+    assert problems == [f"{Step.REF}: the directory stays"]
+
+
+def test_what_stopped_the_caller_before_the_step_is_not_counted_again() -> None:
+    problems = list[str]()
+    try:
+        try:
+            raise asyncio.CancelledError
+        finally:
+            # What the caller raises in the end, and what is behind it: both were there before.
+            raise ValueError
+    except ValueError:
+        with noting(problems, Step.REF):
+            msg = "no space"
+            raise OSError(msg)  # noqa: B904
+    assert problems == [f"{Step.REF}: no space"]
+
+
+def test_an_interrupt_in_a_step_counts_also_if_the_caller_was_cancelled_before() -> None:
+    now = KeyboardInterrupt("now")
+
+    def step() -> None:
+        try:
+            raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            with noting([], Step.REF):
+                _hidden("directly", now)
+
+    assert _raised_by(step) is now
+
+
+def test_a_step_that_raises_what_stopped_the_caller_is_stopped_too() -> None:
+    now, problems = asyncio.CancelledError("now"), list[str]()
+
+    def step() -> None:
+        try:
+            raise now
+        except asyncio.CancelledError:
+            with noting(problems, Step.REF):
+                raise now  # noqa: B904
+
+    assert _raised_by(step) is now
+    assert problems == [f"{Step.REF}: CancelledError"]
+
+
+def test_an_interrupt_ends_a_step_at_once_and_is_named() -> None:
     problems = list[str]()
     with pytest.raises(KeyboardInterrupt), noting(problems, Step.REF):
         raise KeyboardInterrupt
-    assert problems == []
+    assert problems == [f"{Step.REF}: KeyboardInterrupt"]
 
 
 def test_an_interrupted_platform_still_gets_its_record(tmp_path: Path) -> None:
