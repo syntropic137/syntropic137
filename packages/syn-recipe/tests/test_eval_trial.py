@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from syn_recipe.bundle import GateResult, tree_digest
 from syn_recipe.evals import broker, grading, harness
 from syn_recipe.evals.broker import Submission, clean, serve
 from syn_recipe.evals.grading import NoVerdictError, UnusableTaskError
+from syn_recipe.evals.lock import Lock
 from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack
 from syn_recipe.evals.plan_only import PAID_BY_USE
@@ -51,7 +53,7 @@ from syn_recipe.manifest import ExitClass, Retry
 from syn_recipe.tools import InvalidCallError, ToolResult
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from syn_recipe.evals.broker import Builder
     from syn_recipe.evals.pack import Task
@@ -189,7 +191,7 @@ class Unprotected:
 
 
 @pytest.fixture
-def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
+def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Runner]:
     clone = tmp_path / "clone"
     (clone / "tests").mkdir(parents=True)
     git("init", "-q", cwd=clone)
@@ -264,7 +266,26 @@ def runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runner:
         pass_secrets=(PLAN_TOKEN,),
         build_env=("CONTROL",),
     )
-    return Runner(pack, load_recipe(root), clone, tmp_path / "out", host)
+    with contextlib.closing(Lock(tmp_path / "out")) as lock:
+        yield Runner(pack, load_recipe(root), clone, lock, host)
+
+
+@contextlib.contextmanager
+def let_go(lock: Lock) -> Iterator[Path]:
+    """For what takes the lock by itself. ``lock`` holds the directory again after that."""
+    out = lock.out
+    lock.close()
+    try:
+        yield out
+    finally:
+        lock.__init__(out)
+
+
+@contextlib.contextmanager
+def moved(runner: Runner, out: Path) -> Iterator[Runner]:
+    """The same with another directory, or with the same one by another name."""
+    with let_go(runner.lock), contextlib.closing(Lock(out)) as lock:
+        yield replace(runner, lock=lock)
 
 
 def forget_jobs(runner: Runner) -> None:
@@ -853,16 +874,17 @@ def test_tools_the_agent_can_read_are_part_of_its_environment(tmp_path: Path) ->
     assert host.describe() != after
 
 
-def test_a_directory_that_others_can_enter_is_refused(runner: Runner) -> None:
-    runner.out.mkdir(mode=0o755)
+def test_a_directory_that_others_can_enter_is_refused(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir(mode=0o755)
     with pytest.raises(ExperimentChangedError, match="chmod 700"):
-        runner.claim()
-    assert not list(runner.out.iterdir())
-    with pytest.raises(ExperimentChangedError, match="chmod 700"), exclusive(runner.out):
+        Lock(out)
+    with pytest.raises(ExperimentChangedError, match="chmod 700"), exclusive(out):
         pass
-    runner.out.chmod(0o700)
-    with exclusive(runner.out):
-        runner.claim()
+    assert not list(out.iterdir())
+    out.chmod(0o700)
+    with exclusive(out) as lock:
+        assert lock.out == out.resolve()
 
 
 def test_another_program_of_the_same_version_is_another_harness(runner: Runner) -> None:
@@ -889,12 +911,14 @@ def test_a_task_whose_tests_need_the_fix_to_compile(runner: Runner, tmp_path: Pa
     runner, task = changed(runner, change)
     assert runner.reference(task).must_pass == ("pkg::fixed",)
     bad, wrong = changed(runner, {"fail_to_pass": ("keep",)})
-    with pytest.raises(UnusableTaskError, match="keep already passes without the fix"):
-        replace(bad, out=tmp_path / "wrong").reference(wrong)
+    refused = pytest.raises(UnusableTaskError, match="keep already passes without the fix")
+    with refused, moved(bad, tmp_path / "wrong") as there:
+        there.reference(wrong)
     # A failure that does not say it was the compiler proves nothing.
     (tmp_path / "control/answer").write_text('{"outcome": "CRASH"}')
-    with pytest.raises(NoVerdictError, match="does not fit"):
-        replace(runner, out=tmp_path / "other").reference(task)
+    unclear = pytest.raises(NoVerdictError, match="does not fit")
+    with unclear, moved(runner, tmp_path / "other") as there:
+        there.reference(task)
 
 
 @pytest.mark.parametrize("lucky", ["always", "sometimes"])
@@ -1403,12 +1427,12 @@ def test_files_of_somebody_else_in_the_output_directory_are_never_touched(
     runner: Runner, name: str
 ) -> None:
     theirs = runner.out / name
-    theirs.parent.mkdir(parents=True)
+    theirs.parent.mkdir(exist_ok=True)
     theirs.write_text("work of a week\n")
     with pytest.raises(ExperimentChangedError, match="Use a new directory"):
         runner.reference(runner.pack.tasks[0])
     assert theirs.read_text() == "work of a week\n"
-    assert [p for p in runner.out.rglob("*") if p.is_file()] == [theirs]
+    assert {p for p in runner.out.rglob("*") if p.is_file()} == {theirs, runner.out / "lock"}
 
 
 def test_a_beginning_that_was_interrupted_is_not_written_over(
@@ -1807,6 +1831,7 @@ def test_results_behind_a_link_are_refused(runner: Runner, tmp_path: Path, part:
 def test_a_lock_that_is_a_link_destroys_nothing(tmp_path: Path, hard: bool) -> None:
     out, row = tmp_path / "out", tmp_path / "out/trials/a/row.json"
     row.parent.mkdir(parents=True)
+    out.chmod(0o700)
     row.write_text("a result")
     if hard:
         (out / "lock").hardlink_to(row)
@@ -2387,8 +2412,9 @@ def test_a_build_with_a_changed_recipe_is_not_kept(
 
 
 def test_a_directory_inside_the_recipe_is_refused(runner: Runner) -> None:
-    with pytest.raises(ExperimentChangedError, match="inside the recipe"):
-        replace(runner, out=runner.recipe.root / "results").claim()
+    refused = pytest.raises(ExperimentChangedError, match="inside the recipe")
+    with refused, moved(runner, runner.recipe.root / "results") as there:
+        there.claim()
 
 
 def test_a_task_whose_tests_are_not_reliable_is_refused(runner: Runner) -> None:
@@ -2410,20 +2436,24 @@ def test_a_build_the_agent_left_running_is_waited_for(
     assert row.build_wait_s <= row.wall_s
 
 
-def test_relative_paths_work(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def relative(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> Iterator[Runner]:
     monkeypatch.chdir(runner.out.parent)
-    here = replace(runner, clone=Path("clone"), out=Path("out"))
-    assert here.reference(here.pack.tasks[0]).must_pass == ("pkg::fixed",)
-    assert not (runner.clone / "out").exists()
+    with moved(runner, Path("out")) as there:
+        yield replace(there, clone=Path("clone"))
+
+
+def test_relative_paths_work(relative: Runner) -> None:
+    assert relative.reference(relative.pack.tasks[0]).must_pass == ("pkg::fixed",)
+    assert not Path("clone/out").exists()
 
 
 def test_a_pending_gate_is_resumed_with_relative_paths(
-    runner: Runner, monkeypatch: pytest.MonkeyPatch
+    relative: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    monkeypatch.chdir(runner.out.parent)
+    here = relative
+    (task,), (arm,) = here.pack.tasks, here.pack.arms
     monkeypatch.setenv("AGENT", SOLVE)
-    here = replace(runner, clone=Path("clone"), out=Path("out"))
     here.prepare(task)
 
     def interrupted(*_: object) -> None:
@@ -2438,7 +2468,7 @@ def test_a_pending_gate_is_resumed_with_relative_paths(
     row = here.run_trial(task, arm, 1)
     assert row.outcome is Outcome.RESOLVED, row.detail
     assert (row.attempt, row.submission) == (waiting.attempt, waiting.submission)
-    assert not (runner.clone / "out").exists()
+    assert not Path("clone/out").exists()
 
 
 def test_a_row_from_another_environment_is_refused(runner: Runner) -> None:
@@ -2512,8 +2542,8 @@ def test_a_skipped_test_is_no_namesake(counts: dict[str, int], namesakes: int) -
 
 def test_every_output_directory_is_an_experiment_of_its_own(runner: Runner, tmp_path: Path) -> None:
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    other = replace(runner, out=tmp_path / "other")
-    other.run_trial(task, arm, 1)
+    with moved(runner, tmp_path / "other") as other:
+        other.run_trial(task, arm, 1)
     runner.reference(task)
     runner.run_trial(task, arm, 2)
     # The same pack, recipe and environment. But nobody knows if the references are the same.

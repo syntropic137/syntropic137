@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from syn_recipe.evals.lock import Lock
     from syn_recipe.evals.logins import Login
     from syn_recipe.evals.pack import Arm, Control, Pack, Row, Task
 
@@ -113,11 +114,11 @@ class _Start:
     data: str
 
 
-def _ask(judge: Judge, request: _Request, out: Path) -> str:
+def _ask(judge: Judge, request: _Request, lock: Lock) -> str:
     """One answer from a new process, on a login that is a plan's before and after."""
     cli = CLIS[judge.harness]
     argv = [str(harness.program(judge.harness)), *cli.argv(judge.model, request.instructions)]
-    with place(judge.harness, out) as its:
+    with place(judge.harness, lock) as its:
         before = _plan(its.login)
         raw, code = _printed(_Start(argv, its.env, its.work, request.data))
         if why := its.login.objection(before):
@@ -478,7 +479,7 @@ class _Subject:
 @dataclass(frozen=True)
 class _Judging:
     pack: Pack
-    out: Path
+    lock: Lock
     experiment: str
     scan: Scan | None
     say: Callable[[str], None]
@@ -490,7 +491,7 @@ class _Judging:
             material = self._readable(subject)
             while answer is None and tries < _TRIES:
                 tries += 1
-                answer, problem = _one_try(judge, subject.task, material, self.out)
+                answer, problem = _one_try(judge, subject.task, material, self.lock)
             del material
         except NoJudgementError as err:
             problem = str(err)
@@ -513,7 +514,7 @@ class _Judging:
                 "passed": passes(subject.kind, answer) if subject.kind and answer else None,
             }
         )
-        keep(self.out, judgement)
+        keep(self.lock.out, judgement)
         said = f"no judgement: {problem}" if problem else "judged"
         self.say(f"{judge.name} on {subject.label}: {said}")
         return judgement
@@ -549,13 +550,13 @@ class _Judging:
         return True
 
 
-def _one_try(judge: Judge, task: Task, material: _Material, out: Path) -> tuple[Answer | None, str]:
-    request = _request(task, material.reference, material.submission)
+def _one_try(judge: Judge, task: Task, given: _Material, lock: Lock) -> tuple[Answer | None, str]:
+    request = _request(task, given.reference, given.submission)
     answer, problem = None, ""
     # Before, because a request costs something, and after, because an update can come meanwhile.
     _refuse_another_version(judge)
     try:
-        answer = _read(_ask(judge, request, out), material)
+        answer = _read(_ask(judge, request, lock), given)
     except NoJudgementError as err:
         problem = str(err)
     except OSError as err:
@@ -595,11 +596,11 @@ def _runs(
             yield _Subject(task, change, {"attempt": row.attempt}, label)
 
 
-def _judge(which: Harness, model: str, pack: Pack, out: Path) -> Judge:
+def _judge(which: Harness, model: str, pack: Pack, lock: Lock) -> Judge:
     version = _version(which)
     if why := CLIS[which].objection(version):
         raise JudgeRefusedError(why)
-    with place(which, out) as its:
+    with place(which, lock) as its:
         _plan(its.login)
     return Judge(
         harness=which,
@@ -633,7 +634,7 @@ def _with_one(
 def judge_runs(
     pack: Pack,
     clone: Path,
-    out: Path,
+    lock: Lock,
     asked: Sequence[str],
     *,
     # The caller's own search for logins, for example of the account that the trials used.
@@ -651,7 +652,7 @@ def judge_runs(
         raise JudgeRefusedError(msg)
     for which, model in named:
         _refuse_own_family(which, model, arms)
-    experiment, rows = experiment_of(out, pack), read_rows(out)
+    experiment, rows = experiment_of(lock.out, pack), read_rows(lock.out)
     # Refuses rows that do not belong together, or that did not run what their arm declares.
     score_arms(pack, rows)
     runs = list(_runs(rows, arms, tasks, clone))
@@ -661,10 +662,10 @@ def judge_runs(
     check_clone(clone)
     controls = list(_controls(pack, clone))
     # All of them first: each must be there before one is asked.
-    judges = [_judge(which, model, pack, out) for which, model in named]
-    kept = read_judgements(out, pack)
+    judges = [_judge(which, model, pack, lock) for which, model in named]
+    kept = read_judgements(lock.out, pack)
     check_runs(kept, rows)
-    judging = _Judging(pack, out, experiment, scan, say)
+    judging = _Judging(pack, lock, experiment, scan, say)
     # Every one gets its turn, also after one that was refused.
     ended = [_with_one(judging, judge, controls, runs, kept) for judge in judges]
     return all(ended)

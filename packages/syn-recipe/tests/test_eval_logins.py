@@ -19,12 +19,12 @@ from test_eval_codex import trial as codex_trial
 from test_eval_codex import unproven as codex_unproven
 from test_eval_judge import SOLVED
 from test_eval_judge import world as claude_world
-from test_eval_trial import SOLVE, Unprotected
+from test_eval_trial import SOLVE, Unprotected, let_go, moved
 from test_eval_trial import runner as claude_runner
 
 from syn_recipe.capabilities import Harness
 from syn_recipe.evals import __main__ as evals_main
-from syn_recipe.evals import harness, homes, judge, logins, trees
+from syn_recipe.evals import harness, homes, judge, judge_clis, logins, trees
 from syn_recipe.evals.grading import UnusableTaskError
 from syn_recipe.evals.homes import HomeLeftError
 from syn_recipe.evals.judge import JudgeRefusedError
@@ -227,7 +227,7 @@ def test_a_login_that_changes_makes_the_run_invalid(
 def run_here(trial: Trial, *more: str) -> str:
     """The command, with the runner of the tests, which needs no Linux."""
     with trial.monkeypatch.context() as patch:
-        patch.setattr(evals_main, "_runner", lambda *_: trial.runner)
+        patch.setattr(evals_main, "_runner", lambda _, __, lock: replace(trial.runner, lock=lock))
         return run_main(trial, "--arm", "astra", *more)
 
 
@@ -371,15 +371,16 @@ os.chmod(home, 0)
     monkeypatch.setenv("AGENT", copies)
     # The directory of the process does not matter.
     monkeypatch.chdir(tmp_path)
-    mine = replace(runner, out=Path(runner.out.name))
-    if ends == "badly":
-        monkeypatch.setattr(harness, "_session", lambda *_: os.chdir("/") or 1 / 0)
-        with pytest.raises(ZeroDivisionError), exclusive(mine.out):
-            mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
-    else:
-        with exclusive(mine.out):
-            row = mine.run_trial(mine.pack.tasks[0], mine.pack.arms[0], 1)
-        assert row.outcome is Outcome.RESOLVED, row.detail
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    with moved(runner, Path(runner.out.name)) as mine:
+        homes.sweep(mine.lock)
+        if ends == "badly":
+            monkeypatch.setattr(harness, "_session", lambda *_: os.chdir("/") or 1 / 0)
+            with pytest.raises(ZeroDivisionError):
+                mine.run_trial(task, arm, 1)
+        else:
+            row = mine.run_trial(task, arm, 1)
+            assert row.outcome is Outcome.RESOLVED, row.detail
     assert homes_in(runner.out) == []
     # Only what was in there is gone, and nothing behind a link of the agent was touched.
     assert (ours / "auth.json").read_text() == SECRET
@@ -416,12 +417,12 @@ def test_a_home_that_cannot_be_removed_stops_before_the_grading(
     assert str(left.value) == f"delete {home}, which can hold a login"
     assert waiting.outcome is Outcome.INFRA
     # Nothing else is done before it is gone.
-    with pytest.raises(HomeLeftError, match="which can hold a login"), exclusive(runner.out):
-        raise AssertionError
+    with pytest.raises(HomeLeftError, match="which can hold a login"):
+        homes.sweep(runner.lock)
     # Once it can be removed, it is, and the same work is graded.
     monkeypatch.setattr(homes, "try_to_remove", trees.try_to_remove)
-    with exclusive(runner.out):
-        assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
+    homes.sweep(runner.lock)
+    assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
     assert not home.exists()
     assert (tmp_path / "control/sessions").read_text() == "x"
 
@@ -433,33 +434,16 @@ def test_an_error_and_a_home_that_stays_are_both_said(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: BaseException, said: str
 ) -> None:
     monkeypatch.setattr(homes, "try_to_remove", lambda _: None)
-    with pytest.raises(HomeLeftError) as stopped, homes.made(tmp_path) as home:
+    with pytest.raises(HomeLeftError) as stopped, homes.made(Lock(tmp_path)) as home:
         raise first
     assert str(stopped.value) == f"{said}; delete {home}, which can hold a login"
-
-
-def test_a_submission_that_waits_is_graded_without_a_home(
-    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("AGENT", f"{SOLVE}\nopen(os.environ['CONTROL'] + '/down', 'w')")
-    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
-    assert runner.run_trial(task, arm, 1).outcome is Outcome.INFRA
-    (tmp_path / "control/down").unlink()
-    home, grade = left_over(runner.out), Runner._grade
-
-    def watched(self: Runner, *more: object) -> object:
-        assert not home.exists()
-        return grade(self, *more)
-
-    monkeypatch.setattr(Runner, "_grade", watched)
-    with exclusive(runner.out):
-        assert runner.run_trial(task, arm, 1).outcome is Outcome.RESOLVED
 
 
 def left_over(out: Path, name: str = "0123456789abcdef") -> Path:
     """Of a runner that was killed in the middle of a session."""
     home = out / "session-homes" / name
-    home.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home.parent.mkdir(mode=0o700, exist_ok=True)
     (home.parent / MARKER).touch(mode=0o600)
     (home / ".codex").mkdir(parents=True)
     (home / ".codex/auth.json").write_text(SECRET)
@@ -522,7 +506,8 @@ KILLED = """
 import os, sys
 from pathlib import Path
 from syn_recipe.evals.judge_clis import Harness, place
-with place(Harness.CODEX, Path(sys.argv[1])) as its:
+from syn_recipe.evals.lock import Lock
+with place(Harness.CODEX, Lock(Path(sys.argv[1]))) as its:
     (its.home / "sessions").mkdir()
     os.kill(os.getpid(), 9)
 """
@@ -548,10 +533,7 @@ def test_what_a_killed_judge_left_is_removed_and_the_login_stays(
     assert login.read_text() == SECRET
 
 
-def test_a_trial_without_the_lock_removes_only_its_own_home(
-    runner: Runner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Somebody else can be in a session, and its home looks like one that was left."""
+def test_a_trial_removes_only_its_own_home(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT", SOLVE)
     (task,), (arm,) = runner.pack.tasks, runner.pack.arms
     runner.claim()
@@ -560,11 +542,84 @@ def test_a_trial_without_the_lock_removes_only_its_own_home(
     assert homes_in(runner.out) == [used]
 
 
-def test_a_judge_without_the_lock_removes_only_its_own_home(world: World) -> None:
+def test_a_judge_removes_only_its_own_home(world: World) -> None:
     world.submit(SOLVED)
     used = left_over(world.out)
     assert world.judge()
     assert homes_in(world.out) == [used]
+
+
+def another_command_is_refused(out: Path) -> None:
+    """In the middle of a session."""
+    (home,) = homes_in(out)
+    with pytest.raises(ExperimentChangedError, match="another run is using"), exclusive(out):
+        raise AssertionError
+    assert home.is_dir()
+
+
+def test_no_command_takes_the_home_of_a_trial_in_use(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read, seen = harness._session, list[Path]()
+
+    def watched(*how: object) -> object:
+        another_command_is_refused(runner.out)
+        seen.extend(homes_in(runner.out))
+        return read(*how)
+
+    monkeypatch.setattr(harness, "_session", watched)
+    monkeypatch.setenv("AGENT", SOLVE)
+    row = runner.run_trial(runner.pack.tasks[0], runner.pack.arms[0], 1)
+    assert (row.outcome, len(seen)) == (Outcome.RESOLVED, 1)
+
+
+def test_no_command_takes_the_home_of_a_judge_in_use(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask, seen = judge._printed, list[Path]()
+
+    def watched(start: object) -> object:
+        another_command_is_refused(world.out)
+        seen.extend(homes_in(world.out))
+        return ask(start)
+
+    monkeypatch.setattr(judge, "_printed", watched)
+    world.submit(SOLVED)
+    assert world.judge()
+    assert seen
+
+
+def test_a_lock_is_about_one_place_wherever_the_process_goes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours, theirs = (left_over(tmp_path / name / "out") for name in ("first", "second"))
+    monkeypatch.chdir(tmp_path / "first")
+    lock = Lock(Path("out"))
+    monkeypatch.chdir(tmp_path / "second")
+    with homes.made(lock) as home:
+        assert home.parent == ours.parent
+    homes.sweep(lock)
+    assert theirs.exists()
+    assert not ours.exists()
+
+
+def test_nothing_runs_on_a_lock_that_was_given_back(runner: Runner) -> None:
+    (task,), (arm,) = runner.pack.tasks, runner.pack.arms
+    given_back = pytest.raises(ExperimentChangedError, match="is not locked any more")
+    with let_go(runner.lock):
+        with given_back:
+            runner.run_trial(task, arm, 1)
+        with given_back, homes.made(runner.lock):
+            raise AssertionError
+        with given_back, judge_clis.place(Harness.CLAUDE, runner.lock):
+            raise AssertionError
+        with given_back:
+            judge.judge_runs(
+                *(runner.pack, runner.clone, runner.lock, ["claude:m"]),
+                scan=None,
+                arms=[],
+                tasks=[task],
+            )
 
 
 def test_all_homes_are_removed_only_with_the_lock_in_hand(tmp_path: Path) -> None:
@@ -666,8 +721,9 @@ def test_no_home_is_made_in_a_place_of_somebody_else(
     left_over(tmp_path)
     (tmp_path / "result").write_text("x")
     change(tmp_path)
+    lock = Lock(tmp_path)
     before = all_of(tmp_path)
-    with pytest.raises(HomeLeftError, match="was made here"), homes.made(tmp_path):
+    with pytest.raises(HomeLeftError, match="was made here"), homes.made(lock):
         raise AssertionError
     assert all_of(tmp_path) == before
 
@@ -679,7 +735,7 @@ def test_a_place_that_appears_meanwhile_is_not_taken_over(
     place.mkdir(mode=0o700)
     # As it was a moment before.
     monkeypatch.setattr(homes, "_place", lambda _: (place, False))
-    with pytest.raises(FileExistsError), homes.made(tmp_path):
+    with pytest.raises(FileExistsError), homes.made(Lock(tmp_path)):
         raise AssertionError
     assert not list(place.iterdir())
 

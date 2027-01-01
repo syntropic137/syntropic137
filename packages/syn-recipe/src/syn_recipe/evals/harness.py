@@ -218,7 +218,7 @@ def _session(arm: Arm, log: Path, home: Path, wall_s: float, timed_out: bool) ->
         report = parse_object(printed, "the report")
         has_output = claude_models.has_output(report)
     except HookFailure:
-        # It can have held an answer, and nobody can say that it did not.
+        # It can have held an answer, and with it the model that gave it is lost too.
         report, has_output = {}, bool(printed.strip())
     return _read_claude(arm, report, wall_s, timed_out, has_output=has_output)
 

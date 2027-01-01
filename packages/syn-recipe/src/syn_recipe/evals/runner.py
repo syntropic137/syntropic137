@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import stat
 import tempfile
 import time
 import uuid
@@ -125,14 +124,6 @@ def _set_umask() -> None:
     os.umask(0o022)
 
 
-def _refuse_open(out: Path) -> None:
-    """The harness's own log is kept as it is, and nobody knows what it holds."""
-    about = out.stat()
-    if about.st_uid != os.getuid() or stat.S_IMODE(about.st_mode) & 0o077:
-        msg = f"others can look into {out}, which will hold what the agents say; chmod 700 it"
-        raise ExperimentChangedError(msg)
-
-
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -227,15 +218,16 @@ class Runner:
     pack: Pack
     recipe: RecipeExtensions
     clone: Path
-    out: Path
+    # Held as long as this is used. It says where everything is kept.
+    lock: Lock
     # Only needed to run trials.
     host: Host | None = None
     # The pack's own file: it names the fix and the hidden tests.
     pack_file: Path | None = None
 
-    def __post_init__(self) -> None:
-        # Once, so that nothing depends on where the process is later.
-        object.__setattr__(self, "out", self.out.resolve())
+    @property
+    def out(self) -> Path:
+        return self.lock.out
 
     def claim(self) -> None:
         """Bind the output directory to this exact pack and recipe, or refuse."""
@@ -298,8 +290,6 @@ class Runner:
                     f"or put {path.name} back if there are results in it"
                 )
                 raise ExperimentChangedError(msg)
-        self.out.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _refuse_open(self.out)
         (self.out / _REDACTED).parent.mkdir(exist_ok=True)
         # The id tells apart two experiments with the same pack and recipe. Their references,
         # tools and harnesses can differ all the same.
@@ -486,7 +476,7 @@ class Runner:
             is_this = (row.task, row.arm, row.trial) == (task.id, arm.id, trial)
             if is_this and row.outcome is Outcome.INFRA:
                 return self._grade(path.parent, row, task)
-        with homes.made(self.out) as its_home:
+        with homes.made(self.lock) as its_home:
             return self._new_trial(task, arm, trial, its_home)
 
     def _grade(self, home: Path, row: Row, task: Task) -> Row:
@@ -820,18 +810,13 @@ def _over_budget(session: Session, budget_usd: float | None) -> tuple[Outcome, s
 
 
 @contextlib.contextmanager
-def exclusive(out: Path) -> Iterator[None]:
+def exclusive(out: Path) -> Iterator[Lock]:
     """Two runs in one directory would pay twice for the same trial."""
     _set_umask()
-    out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = Lock(out)
-    try:
-        _refuse_open(out)
+    with contextlib.closing(Lock(out)) as lock:
         # Before anything else can refuse to go on: no login stays in the home of a killed session.
         homes.sweep(lock)
-        yield
-    finally:
-        lock.close()
+        yield lock
 
 
 def unfinished(out: Path) -> int:

@@ -175,7 +175,8 @@ class Printed:
 
     @property
     def has_output(self) -> bool:
-        # A line without its end can have been one.
+        # A line without its end can have been one. That alone is no reason against a session that
+        # says which model ran.
         return self.has_item or bool(self.tokens.output or self.cut)
 
     @property

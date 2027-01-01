@@ -364,7 +364,7 @@ def compare(pack: Pack, rows: Sequence[Row], first: str, second: str) -> Differe
     every = len(pack.tasks) * pack.protocol.trials_per_arm
     is_complete = {len(_scored(ours)), len(_scored(theirs))} == {every}
     # Before that, tasks differ in their number of runs, and the exact count explodes.
-    ranges = {gaps: exact_interval(gaps) for gaps in ways} if is_complete else {}
+    ranges = {gaps: exact_interval(gaps) for gaps in dict.fromkeys(ways)} if is_complete else {}
     better, is_doubtful = _winner(ranges, is_enough=len(tasks) >= _ENOUGH_TASKS)
     doubtful = sum(r.ended_without_valid_result for r in (*ours, *theirs))
     return Difference(

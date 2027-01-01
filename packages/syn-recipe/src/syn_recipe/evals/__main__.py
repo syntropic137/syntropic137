@@ -29,6 +29,8 @@ from syn_recipe.loader import RecipeError, load_recipe
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from syn_recipe.evals.lock import Lock
+
 
 _STOPS = (
     KeptReportError,
@@ -98,16 +100,16 @@ def _run(args: argparse.Namespace) -> int:
     if args.action == "score":
         return _score(args, load_pack(args.pack))
     # Before anything can refuse, because this also removes what a killed session left.
-    with exclusive(args.out):
-        return _work(args, load_pack(args.pack))
+    with exclusive(args.out) as lock:
+        return _work(args, load_pack(args.pack), lock)
 
 
-def _work(args: argparse.Namespace, pack: Pack) -> int:
+def _work(args: argparse.Namespace, pack: Pack, lock: Lock) -> int:
     _refuse_unknown(args, pack)
     tasks, arms = _chosen(args.task, pack.tasks), _chosen(args.arm, pack.arms)
     if args.action == "judge":
-        return _judge(args, pack, tasks, arms)
-    runner = _runner(args, pack)
+        return _judge(args, pack, lock, tasks, arms)
+    runner = _runner(args, pack, lock)
     limit = pack.protocol.trials_per_arm
     if args.action == "check":
         return _check(runner, tasks)
@@ -125,12 +127,14 @@ def _score(args: argparse.Namespace, pack: Pack) -> int:
     return 0
 
 
-def _judge(args: argparse.Namespace, pack: Pack, tasks: list[Task], arms: list[Arm]) -> int:
-    if not (args.clone and (args.out / "experiment.json").exists()):
+def _judge(
+    args: argparse.Namespace, pack: Pack, lock: Lock, tasks: list[Task], arms: list[Arm]
+) -> int:
+    if not (args.clone and (lock.out / "experiment.json").exists()):
         msg = "judge needs --clone, and an --out with runs in it"
         raise JudgeRefusedError(msg)
     scan = scan_with(args.scan) if args.scan else None
-    ok = judge_runs(pack, args.clone, args.out, args.judge, scan=scan, arms=arms, tasks=tasks)
+    ok = judge_runs(pack, args.clone, lock, args.judge, scan=scan, arms=arms, tasks=tasks)
     return 0 if ok else 1
 
 
@@ -141,7 +145,7 @@ def _refuse_unknown(args: argparse.Namespace, pack: Pack) -> None:
         raise RecipeError(msg)
 
 
-def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
+def _runner(args: argparse.Namespace, pack: Pack, lock: Lock) -> Runner:
     if not (args.recipe and args.clone):
         msg = f"{args.action} needs --recipe and --clone"
         raise RecipeError(msg)
@@ -154,7 +158,7 @@ def _runner(args: argparse.Namespace, pack: Pack) -> Runner:
         tuple(args.build_env),
         tuple(args.build_secret),
     )
-    return Runner(pack, load_recipe(args.recipe), args.clone, args.out, host, args.pack)
+    return Runner(pack, load_recipe(args.recipe), args.clone, lock, host, args.pack)
 
 
 def _check(runner: Runner, tasks: list[Task]) -> int:

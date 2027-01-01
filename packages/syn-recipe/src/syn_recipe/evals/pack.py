@@ -231,6 +231,9 @@ _SAYS_ITS_LOGIN = frozenset({Harness.CLAUDE, Harness.CODEX})
 def may_omit_its_model(*, was_stopped: bool, has_output: bool) -> bool:
     """Only a session that was stopped, if nothing shows that a model had answered by then.
 
+    What was cut off and cannot be read is a sign of an answer. If the model is known all the same,
+    the time ran out for that model, and this is not asked.
+
     One rule for every harness, and for a row that is read again.
     """
     return was_stopped and not has_output

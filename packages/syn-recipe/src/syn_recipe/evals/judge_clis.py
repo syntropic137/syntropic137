@@ -18,6 +18,8 @@ from syn_recipe.runtime.hook_dispatch import as_object, as_text, parse_object
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
+    from syn_recipe.evals.lock import Lock
+
 
 class _CleanError(Exception):
     """What a program said can be in the message, so no secret gets any further than here."""
@@ -169,10 +171,10 @@ class Place:
 
 
 @contextlib.contextmanager
-def place(which: Harness, out: Path) -> Iterator[Place]:
+def place(which: Harness, lock: Lock) -> Iterator[Place]:
     """Raises HomeLeftError if its home cannot be removed: another try would leave another."""
-    # It does not start in ``out``, whose name can say what is compared there.
-    with homes.made(out) as home, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+    # It does not start in ``lock.out``, whose name can say what is compared there.
+    with homes.made(lock) as home, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
         env = {name: os.environ[name] for name in VARIABLES if name in os.environ}
         env |= {"HOME": str(home)} | dict(CLIS[which].settle(home))
         argv = logins.command(which, str(harness.program(which)))

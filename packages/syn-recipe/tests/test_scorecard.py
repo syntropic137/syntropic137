@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from syn_recipe.evals import scorecard
 from syn_recipe.evals.pack import Arm, Outcome, Pack, Row
 from syn_recipe.evals.scorecard import BadRowsError, _percent, compare, render, score_arms
 
@@ -584,6 +585,21 @@ def test_a_price_of_zero_is_a_price(
     runs: list[tuple[int, Outcome, float | None]], cells: str
 ) -> None:
     assert cells in render(PACK, [row("a", "t1", n, how, cost) for n, how, cost in runs])
+
+
+@pytest.mark.parametrize(("doubts", "times"), [(0, 1), (1, 2)])
+def test_a_range_is_counted_once_for_each_way_that_differs(
+    monkeypatch: pytest.MonkeyPatch, doubts: int, times: int
+) -> None:
+    """It is the expensive part, and without invalid runs all four ways are the same."""
+    counted: list[object] = []
+    count = scorecard.exact_interval
+    monkeypatch.setattr(scorecard, "exact_interval", lambda g: counted.append(g) or count(g))
+    runs = [*solved("a", 3), *solved("b", 2), *invalid("a", *TASKS * doubts)]
+    found = compare(PACK, runs, "a", "b")
+    assert found
+    assert found.rate == pytest.approx(1 / 3)
+    assert len(counted) == times
 
 
 def test_a_loss_that_was_made_invalid_wins_nothing() -> None:

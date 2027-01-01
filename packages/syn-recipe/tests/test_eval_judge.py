@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -25,6 +26,7 @@ from syn_recipe.evals import pack as pack_module
 from syn_recipe.evals.__main__ import main
 from syn_recipe.evals.judge import CLIS, JudgeRefusedError, judge_runs, scan_with
 from syn_recipe.evals.judgements import Answer, Evidence, Judgement, opinion, read_judgements
+from syn_recipe.evals.lock import Lock
 from syn_recipe.evals.logins import PLAN_TOKEN
 from syn_recipe.evals.pack import Outcome, Pack, Row, load_pack
 from syn_recipe.evals.plan_only import PAID_BY_USE
@@ -236,13 +238,14 @@ class World:
         arms: Sequence[str] = ("zebra",),
         say: Callable[[str], None] = lambda _: None,
     ) -> bool:
-        return judge_runs(
-            *(self.pack, self.clone, self.out, judges or (OPUS,)),
-            scan=scan,
-            arms=[a for a in self.pack.arms if a.id in arms],
-            tasks=self.pack.tasks,
-            say=say,
-        )
+        with contextlib.closing(Lock(self.out)) as lock:
+            return judge_runs(
+                *(self.pack, self.clone, lock, judges or (OPUS,)),
+                scan=scan,
+                arms=[a for a in self.pack.arms if a.id in arms],
+                tasks=self.pack.tasks,
+                say=say,
+            )
 
     @property
     def kept(self) -> dict[str, Judgement]:

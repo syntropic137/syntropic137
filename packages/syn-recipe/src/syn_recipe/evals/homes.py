@@ -1,7 +1,8 @@
 """The homes of trials and of judges. They start empty and can hold a login, so none stays.
 
 All are in one place in the output directory, so that the next start finds those of a killed one.
-Nothing is removed there unless this package made it, and everything else is left as it is.
+That place is marked right after it was made. In a marked one, every directory of this user with a
+name like that of a home counts as one, and everything else is left as it is.
 """
 
 from __future__ import annotations
@@ -55,9 +56,9 @@ def _is_marked(place: Path) -> bool:
     return stat.S_ISREG(mark.st_mode) and mark.st_nlink == 1 and mark.st_uid == os.getuid()
 
 
-def _place(out: Path) -> tuple[Path, bool]:
+def _place(lock: Lock) -> tuple[Path, bool]:
     """And whether it is there. Raises HomeLeftError if it is, and this package did not make it."""
-    place = out.resolve() / _PLACE
+    place = lock.out / _PLACE
     about = _about(place)
     if about is None:
         return place, False
@@ -71,8 +72,8 @@ def _place(out: Path) -> tuple[Path, bool]:
     return place, True
 
 
-def _make(out: Path) -> Path:
-    place, is_there = _place(out)
+def _make(lock: Lock) -> Path:
+    place, is_there = _place(lock)
     if not is_there:
         place.mkdir(mode=0o700)
         os.close(os.open(place / _MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
@@ -104,11 +105,8 @@ def check_gone(home: Path) -> None:
 
 
 def sweep(lock: Lock) -> None:
-    """Every home, so nobody else may have one in use. Raises HomeLeftError.
-
-    Somebody with the same user's rights could still exchange the directory after it was locked.
-    """
-    place, is_there = _place(lock.out)
+    """Every home. None is in use, because nobody has one without the lock. Raises HomeLeftError."""
+    place, is_there = _place(lock)
     if not is_there:
         return
     try:
@@ -122,9 +120,9 @@ def sweep(lock: Lock) -> None:
 
 
 @contextlib.contextmanager
-def made(out: Path) -> Iterator[Path]:
+def made(lock: Lock) -> Iterator[Path]:
     """A new home, for one session. If it stays, that is said, and what went wrong before too."""
-    home = _make(out)
+    home = _make(lock)
     try:
         yield home
     except BaseException as err:

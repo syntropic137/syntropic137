@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from codex_fixtures import ARM, install
 from recipe_fixtures import AssumeProven
-from test_eval_trial import BUILD, SOLVE
+from test_eval_trial import BUILD, SOLVE, let_go
 from test_eval_trial import runner as claude_runner
 
 from syn_recipe.adapters import ADAPTERS
@@ -184,7 +184,7 @@ def run_main(trial: Trial, *more: str) -> str:
         *more,
     ]
     trial.monkeypatch.setattr(sys, "argv", line)
-    with pytest.raises(SystemExit) as ended:
+    with let_go(trial.runner.lock), pytest.raises(SystemExit) as ended:
         main()
     return str(ended.value.code)
 
