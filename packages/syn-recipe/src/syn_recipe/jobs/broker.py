@@ -243,13 +243,10 @@ class Desk:
         if found := self._file(request):
             return 200, found
         ask = Ask.read(request)
-        is_for_a_file = "file" in request
-        problem = _NO_SUCH_FILE if is_for_a_file else self._problem(ask)
-        if not problem:
-            result, returned = self._with_files(ask, attempt)
-        else:
-            result = self._refused(ask, problem)
-            returned = None if is_for_a_file else self._not_started(ask)
+        problem = _NO_SUCH_FILE if "file" in request else self._problem(ask)
+        result, returned = (
+            self._turned_away(ask, problem) if problem else self._with_files(ask, attempt)
+        )
         asked = self._kept(ask, is_accepted=not problem, is_sent=attempt.is_sent)
         try:
             self._write(asked | _files_in(returned), result, time.monotonic() - attempt.started)
@@ -361,10 +358,12 @@ class Desk:
         retry = Retry.AFTER_FIX_OF_REQUEST
         return ToolResult(contract, ask.operation, ExitClass.REFUSED, retry, None, why, {})
 
-    def _not_started(self, ask: Ask) -> Returned | None:
-        """The outcome of an operation that returns files is always there. Others have none."""
+    def _turned_away(self, ask: Ask, problem: str) -> tuple[ToolResult, Returned | None]:
+        """The outcome of an operation that returns files is always there. Others have none, and
+        neither has a request for a file, which is no call."""
         grant = self.grants.get(ask.ref)
-        return _NOT_STARTED if grant and grant.returns_files(ask.operation) else None
+        has_one = grant and grant.returns_files(ask.operation) and problem != _NO_SUCH_FILE
+        return self._refused(ask, problem), _NOT_STARTED if has_one else None
 
     def _with_files(self, ask: Ask, attempt: Attempt) -> tuple[ToolResult, Returned | None]:
         """Also what the tool left, if both its contract and its registration allow files."""

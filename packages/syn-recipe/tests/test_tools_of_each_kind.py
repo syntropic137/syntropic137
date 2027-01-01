@@ -8,7 +8,8 @@ import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import yaml
@@ -18,6 +19,8 @@ from test_job_tools import Setup
 from test_tool_files import PNG, Studio, _look, _refused, _returned
 
 from syn_recipe import tool_files
+from syn_recipe.evals.broker import Door
+from syn_recipe.jobs.broker import Desk
 from syn_recipe.jobs.registry import NotSettledError, settle
 from syn_recipe.jobs.run import run
 from syn_recipe.loader import RecipeError, load_recipe
@@ -25,6 +28,7 @@ from syn_recipe.loader import RecipeError, load_recipe
 if TYPE_CHECKING:
     from test_http_tools import Service
 
+    from syn_recipe.evals.broker import Submission
     from syn_recipe.runtime.hook_dispatch import JsonObject, JsonValue
 
 pytestmark = pytest.mark.unit
@@ -32,6 +36,14 @@ pytestmark = pytest.mark.unit
 __all__ = ["service"]  # the fixture
 
 SEARCH = "tool issues search text=a limit=5"
+
+
+def desk_of_grants(setup: Setup, service: Service) -> Desk:
+    """A broker without a job around it, for all that the recipe asks for."""
+    submission = SimpleNamespace(door=Door(), end=lambda: None)
+    grants = settle(load_recipe(setup.recipe), "main", setup.registry)
+    record = setup.root / "calls.jsonl"
+    return Desk("job", grants, {}, cast("Submission", submission), record, connectors=service.place)
 
 
 @pytest.fixture
@@ -102,6 +114,19 @@ def test_a_request_for_a_file_is_never_a_call(http: HttpSetup, service: Service)
     assert service.seen == []
     record = json.loads(desk.record.read_text())
     assert (record["outcome"], "inputs" in record) == ("refused", False)
+
+
+def test_a_request_for_a_file_has_no_outcome_of_files(both: Studio, service: Service) -> None:
+    setup = both.setup
+    asked: JsonObject = {"tool": "builder", "operation": "look", "inputs": {"query": "a"}}
+    desk = desk_of_grants(setup, service)
+    _, said = desk.answer(asked | {"file": "a" * 64})
+    assert isinstance(said, dict)
+    assert (said["outcome"], "returned_files" in said) == ("refused", False)
+    # As opposed to a call that is refused.
+    _, said = desk.answer(asked | {"inputs": {}})
+    assert isinstance(said, dict)
+    assert said["returned_files"] == {"refused": "the tool did not run"}
 
 
 def test_no_files_without_the_word_of_the_operator(both: Studio) -> None:
